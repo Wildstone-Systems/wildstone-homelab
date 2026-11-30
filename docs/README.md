@@ -3,7 +3,7 @@
 Wildstone product documentation and ADRs.
 
 **Start here for new work:** [`architecture/`](architecture/README.md) —
-the in-place replacement's layout and dependency rules (#350), and the
+the Compose-first layout and dependency rules under [ADR-W052](decisions/ADR-W052-compose-first-household-platform.md), and the
 [legacy reuse inventory](architecture/legacy-inventory.md). Most
 other documents below describe the **legacy architecture** and remain
 available for reference until full-platform validation and later cleanup.
@@ -35,7 +35,7 @@ The original design brief (`00-design-brief-v0.1.md`) and architecture proposal 
 - [Package comparison](design/application-management-contract-v0.1-comparison.md) — source-based application matrix and unresolved runtime verification.
 - [Failure-domain review](design/failure-domain-recovery-review.md) — investigation order, candidate dispositions and acceptance gates; no feature removal or cutover approved.
 - [Native capability Helm packaging](design/native-capability-helm-packaging.md) — code-backed process, configuration, storage and recovery inventory; proposed first-party management chart (#259).
-- [W050 migration plan](design/w050-migration-plan.md) — amended composition roadmap: Helm/Flux/Traefik, issue dispositions and approval-to-Git integration.
+- [W050 migration plan](design/w050-migration-plan.md) — superseded Kubernetes roadmap, retained for historical reference.
 - [Documentation review](design/documentation-refresh-2026-10-22.md) — what was refreshed, source baseline and limits.
 - [Disk and recovery guardrails](operations/disk-and-recovery.md) — existing operator setup for capacity, mounts and external observation.
 
