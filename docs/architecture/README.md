@@ -14,6 +14,11 @@ Wildstone owns host setup, Homarr and shared household services, curated
 stacks, and recovery. Additional hosts enroll in Arcane and run their
 assigned stacks independently.
 
+The [product and installer contract](../design/compose-first-product-and-installer-contract.md)
+defines the mandatory Caddy/LLDAP/Authelia/Homarr/Arcane foundation, the
+`wildstone.home.arpa` default, full Arcane administration, catalog ownership,
+and SOPS/age secret custody.
+
 The published installer under `scripts/install.sh` installs the legacy
 release. The Compose-first setup ships after validation.
 
