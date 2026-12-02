@@ -4,6 +4,7 @@
 - **Date** — 2026-11-30
 - **First milestone** — [#359](https://github.com/Wildstone-Systems/wildstone-homelab/issues/359)
 - **Supersedes** — [ADR-W050](ADR-W050-multi-node-runtime-kubernetes-engine-host-providers-editions.md) for the standard deployment architecture. [ADR-W051](ADR-W051-failure-domains-and-recovery.md) remains historical design input.
+- **Product contract** — [Compose-first product and installer contract](../design/compose-first-product-and-installer-contract.md)
 
 ## Decision
 
@@ -21,10 +22,16 @@ there is a demonstrated household need. Arcane is the infrastructure console
 for operators. This consolidation removes the need to maintain Wildstone
 views for routine container and stack administration.
 
+The product combines a homelab foundation, a simple household hub, and later
+approved agent integrations. The standard foundation is Caddy, LLDAP,
+Authelia, Homarr, and Arcane. It is private-LAN-first, optionally reachable
+through Tailscale, and uses split DNS for owned domains. The default household
+URL is `wildstone.home.arpa`; applications receive their own subdomains.
+
 | Responsibility | Owner |
 | --- | --- |
 | Primary host setup and adding hosts | Wildstone configures Docker and Compose, validates storage and mounts, installs the core stacks, and guides Arcane enrollment. |
-| Household dashboard and central services | Wildstone supplies Homarr configuration, private routing, and shared sign-in through Authelia/LLDAP where supported. Applications own their data and permissions. |
+| Household dashboard and central services | Wildstone supplies Caddy, Homarr, private routing, and shared sign-in through Authelia/LLDAP where supported. Applications own their data and permissions. |
 | Stack definitions and placement | Local Git holds pinned Compose definitions and explicit host assignments. An operator deploys the reviewed revision using Compose. |
 | Routine operations | Arcane Manager and agents provide health, logs, and stack operations. SSH and Compose provide direct operator access. |
 | Persistent storage | Local disks hold app state. A NAS can provide bulk libraries. Validate required mounts before starting dependent services. |
@@ -38,13 +45,26 @@ agent. Keep household and admin access separate. Treat access to a rootful
 Docker engine as host-level authority. Test a direct SSH/Compose recovery
 path that works with Arcane and shared SSO unavailable.
 
-Use the checked-in Compose revision as the source of deployment intent. Keep
-secrets outside Git and retain independent recovery access to repository data
-and keys. The first slice uses operator-run Compose for deployments and
-configuration changes. Arcane supports day-to-day inspection and restarts.
-Leave automatic image updates and Git write-back disabled for managed stacks.
+Local Git is authoritative for Wildstone-managed definitions, explicit host
+assignment, and adopted local changes. Wildstone-managed releases use
+immutable image references. Deployment secrets are encrypted with SOPS and
+age; plaintext never enters Git, and the age identity is escrowed outside the
+host and ciphertext it unlocks.
+
+Arcane is a full administrator workspace, not a read-only console. An
+administrator may create, import, edit, deploy, and redeploy stacks. Stacks
+created in Arcane remain user-managed unless explicitly adopted. When an
+administrator changes a Wildstone-managed stack, Wildstone marks it modified
+and never silently overwrites it; the administrator can keep, adopt, diff, or
+deliberately reset the definition. Leave automatic image updates and Git
+write-back disabled for managed stacks unless a later decision defines them.
 Adding a Git server or scheduled deployment reconciliation requires a
 separate decision based on an observed need.
+
+Application state defaults to `/srv/wildstone`; optional NAS mounts hold bulk
+media. Off-host backup configuration is recommended but does not block the
+first installation. Wildstone reports recovery incomplete until a destination
+and restore have been verified.
 
 The dashboard can link to the private Arcane console for operators. Household
 integrations use application APIs. For [#339](https://github.com/Wildstone-Systems/wildstone-homelab/issues/339),
