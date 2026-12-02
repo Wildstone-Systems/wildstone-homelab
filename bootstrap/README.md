@@ -21,7 +21,11 @@ a symlink. Never combine an alternate root with uncontrolled production host
 commands. The root is opened once with a no-follow directory descriptor. OS,
 memory, cgroup, storage, and installation facts are resolved beneath that same
 descriptor with no-follow component traversal; its descriptor and pathname
-identity are verified again before completion. The checked-in
+identity are verified again before completion. Time synchronization is determined
+only by descriptor-relative, no-follow inspection of the regular
+`/run/systemd/timesync/synchronized` marker beneath that root. A missing, linked,
+wrong-type, changed, or unreadable marker is reported as unsynchronized and
+refused; preflight never invokes `timedatectl` or D-Bus for this check. The checked-in
 [`fixtures/clean-host-policy.json`](fixtures/clean-host-policy.json) is a
 scrubbed schema-validation example. Its names, paths, versions, ports, byte
 thresholds, IDs, and ownership values are examples, **not qualification

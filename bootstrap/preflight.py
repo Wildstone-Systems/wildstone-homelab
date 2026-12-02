@@ -516,9 +516,58 @@ def _read_root_text(
     return data
 
 
+def _os_release_entry_state(
+    root_fd: int,
+) -> tuple[str, _PathSnapshot, tuple[int, int, int, int, int, int] | None, str | None]:
+    """Inspect /etc/os-release without following its final component."""
+
+    etc_snapshot, etc_fd, error = _descriptor_path(
+        root_fd, "/etc", final_directory=True, keep_final_fd=True
+    )
+    if error is not None or etc_snapshot is None or not etc_snapshot.exists or etc_fd is None:
+        raise OSError("/etc is unavailable")
+    try:
+        try:
+            before = os.stat("os-release", dir_fd=etc_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            state = ("missing", etc_snapshot, None, None)
+        else:
+            if stat_module.S_ISREG(before.st_mode):
+                state = ("regular", etc_snapshot, _fingerprint(before), None)
+            elif stat_module.S_ISLNK(before.st_mode):
+                target = os.readlink("os-release", dir_fd=etc_fd)
+                after = os.stat("os-release", dir_fd=etc_fd, follow_symlinks=False)
+                if _fingerprint(after) != _fingerprint(before):
+                    raise OSError("/etc/os-release changed during readlink")
+                state = ("symlink", etc_snapshot, _fingerprint(after), target)
+            else:
+                raise OSError("/etc/os-release has the wrong type")
+    finally:
+        os.close(etc_fd)
+    if not _path_unchanged(root_fd, etc_snapshot):
+        raise OSError("/etc changed while os-release was inspected")
+    return state
+
+
+def _read_os_release_text(root_fd: int) -> str:
+    state = _os_release_entry_state(root_fd)
+    kind, _etc_snapshot, _fingerprint_value, target = state
+    if kind == "regular":
+        return _read_root_text(root_fd, "/etc/os-release", encoding="utf-8")
+    if kind == "symlink" and target != "../usr/lib/os-release":
+        raise OSError("unexpected /etc/os-release symlink target")
+    if kind not in {"missing", "symlink"}:
+        raise OSError("unsupported /etc/os-release state")
+
+    text = _read_root_text(root_fd, "/usr/lib/os-release", encoding="utf-8")
+    if _os_release_entry_state(root_fd) != state:
+        raise OSError("/etc/os-release changed during canonical read")
+    return text
+
+
 def _parse_os_release(root_fd: int) -> tuple[str, str]:
     values: dict[str, str] = {}
-    text = _read_root_text(root_fd, "/etc/os-release", encoding="utf-8")
+    text = _read_os_release_text(root_fd)
     for line_number, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -762,6 +811,8 @@ def _listener_port(endpoint: str) -> int:
         address = base_address
     if address != "*":
         ipaddress.ip_address(address)
+    if not re.fullmatch(r"[0-9]+", raw_port):
+        raise ValueError
     port = int(raw_port)
     if not 1 <= port <= 65535:
         raise ValueError
@@ -876,12 +927,20 @@ def _collect_service_facts(
     dns = _probe(runner, ("getent", "ahosts", policy.dns_probe))
     if dns.outcome == "ok":
         try:
-            lines = [line.split() for line in dns.stdout.splitlines() if line.strip()]
-            if not lines or any(len(line) < 3 for line in lines):
+            raw_lines = dns.stdout.splitlines()
+            if not raw_lines or any(not line.strip() for line in raw_lines):
                 raise ValueError
-            for line in lines:
-                ipaddress.ip_address(line[0])
-        except ValueError:
+            for raw_line in raw_lines:
+                fields = raw_line.split()
+                if len(fields) not in {2, 3}:
+                    raise ValueError
+                fields[0].encode("ascii")
+                ipaddress.ip_address(fields[0])
+                if fields[1] not in {"STREAM", "DGRAM", "RAW"}:
+                    raise ValueError
+                if len(fields) == 3 and not fields[2]:
+                    raise ValueError
+        except (UnicodeError, ValueError):
             dns = _Probe("malformed")
     findings.append(Finding(
         "network.dns", "pass" if dns.outcome == "ok" else "refuse",
@@ -889,22 +948,36 @@ def _collect_service_facts(
         else _command_failure(f"DNS probe for {policy.dns_probe} failed", dns.outcome),
     ))
 
-    time_probe = _probe(
-        runner, ("timedatectl", "show", "--property=NTPSynchronized", "--value")
-    )
-    if time_probe.outcome == "ok" and time_probe.stdout.strip() in {"yes", "no"}:
-        values["time_synchronized"] = time_probe.stdout.strip() == "yes"
-    elif time_probe.outcome == "ok":
-        time_probe = _Probe("malformed")
-    if time_probe.outcome != "ok":
-        time_status = "refuse"
-        time_summary = _command_failure("Time synchronization probe failed", time_probe.outcome)
-    elif not values["time_synchronized"]:
-        time_status = "refuse"
-        time_summary = "System time is not synchronized"
-    else:
+    try:
+        marker_snapshot, marker_fd, marker_error = _descriptor_path(
+            root_fd,
+            "/run/systemd/timesync/synchronized",
+            final_directory=False,
+            keep_final_fd=True,
+        )
+    except OSError:
+        marker_snapshot, marker_fd, marker_error = None, None, "traversal failed"
+    synchronized = False
+    if (
+        marker_error is None
+        and marker_snapshot is not None
+        and marker_snapshot.exists
+        and marker_fd is not None
+    ):
+        try:
+            os.read(marker_fd, 1)
+            synchronized = _path_unchanged(root_fd, marker_snapshot)
+        except OSError:
+            synchronized = False
+        finally:
+            os.close(marker_fd)
+    values["time_synchronized"] = synchronized
+    if synchronized:
         time_status = "pass"
         time_summary = "System time is synchronized"
+    else:
+        time_status = "refuse"
+        time_summary = "System time is not synchronized; synchronization marker is absent or unsafe"
     findings.append(Finding("host.time", time_status, time_summary))
 
     listeners_probe = _probe(runner, ("ss", "-H", "-lntu", "-p"))
@@ -917,7 +990,7 @@ def _collect_service_facts(
                     raise ValueError
                 port = _listener_port(fields[4])
                 if "users:" in line:
-                    owner_field = line[line.index("users:") :]
+                    owner_field = line[line.index("users:") :].strip(" \t\r\n\v\f")
                     if not re.fullmatch(
                         r'users:\(\("[^\"]+",pid=[0-9]+,fd=[0-9]+\)'
                         r'(?:,\("[^\"]+",pid=[0-9]+,fd=[0-9]+\))*\)',

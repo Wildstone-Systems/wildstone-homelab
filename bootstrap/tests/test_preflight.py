@@ -88,9 +88,6 @@ HEALTHY_COMMANDS = {
     ("getent", "ahosts", "wildstone.home.arpa"): subprocess.CompletedProcess(
         (), 0, "192.168.1.20 STREAM wildstone.home.arpa\n", ""
     ),
-    ("timedatectl", "show", "--property=NTPSynchronized", "--value"): subprocess.CompletedProcess(
-        (), 0, "yes\n", ""
-    ),
     ("ss", "-H", "-lntu", "-p"): subprocess.CompletedProcess((), 0, "", ""),
     ("df", "-B1", "--output=avail", "--", "/"): subprocess.CompletedProcess(
         (), 0, "Avail\n999999\n", ""
@@ -125,6 +122,9 @@ class PreflightTestCase(unittest.TestCase):
         self.root = Path(self.temporary_directory.name)
         (self.root / "etc").mkdir()
         (self.root / "proc").mkdir()
+        self.time_marker = self.root / "run" / "systemd" / "timesync" / "synchronized"
+        self.time_marker.parent.mkdir(parents=True)
+        self.time_marker.touch()
         self.policy = PreflightPolicy.from_mapping(POLICY_DATA)
         self.command_runner = FakeCommandRunner()
 
@@ -513,6 +513,210 @@ class PolicyTests(unittest.TestCase):
 
 
 class BaseHostChecks(PreflightTestCase):
+    def write_canonical_os_release(self):
+        canonical = self.root / "usr" / "lib" / "os-release"
+        canonical.parent.mkdir(parents=True)
+        canonical.write_text('ID=ubuntu\nVERSION_ID="24.04"\n', encoding="utf-8")
+        return canonical
+
+    def test_missing_etc_os_release_uses_canonical_fallback(self):
+        self.write_canonical_os_release()
+        self.write_meminfo()
+
+        report = self.preflight()
+
+        self.assertEqual("pass", report.finding("host.os").status)
+        self.assertEqual("ubuntu", report.facts.os_id)
+        self.assertEqual("24.04", report.facts.os_version_id)
+
+    def test_missing_etc_and_missing_canonical_os_release_are_refused(self):
+        self.write_meminfo()
+
+        report = self.preflight()
+
+        self.assertEqual("refuse", report.finding("host.os").status)
+        self.assertIsNone(report.facts.os_id)
+        self.assertIsNone(report.facts.os_version_id)
+
+    def test_external_etc_os_release_symlink_refuses_valid_canonical_fallback(self):
+        self.write_canonical_os_release()
+        outside = self.root.parent / f"outside-os-release-{self.root.name}"
+        outside.write_text('ID=ubuntu\nVERSION_ID="24.04"\n', encoding="utf-8")
+        self.addCleanup(outside.unlink)
+        (self.root / "etc" / "os-release").symlink_to(outside)
+        self.write_meminfo()
+
+        report = self.preflight()
+
+        self.assertEqual("refuse", report.finding("host.os").status)
+        self.assertIsNone(report.facts.os_id)
+
+    def test_os_release_directory_fifo_and_socket_refuse_valid_canonical_fallback(self):
+        self.write_canonical_os_release()
+        entry = self.root / "etc" / "os-release"
+        self.write_meminfo()
+
+        entry.mkdir()
+        report = self.preflight()
+        self.assertEqual("refuse", report.finding("host.os").status)
+        self.assertIsNone(report.facts.os_id)
+        entry.rmdir()
+
+        os.mkfifo(entry)
+        report = self.preflight()
+        self.assertEqual("refuse", report.finding("host.os").status)
+        self.assertIsNone(report.facts.os_id)
+        entry.unlink()
+
+        unix_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            unix_socket.bind(str(entry))
+            report = self.preflight()
+            self.assertEqual("refuse", report.finding("host.os").status)
+            self.assertIsNone(report.facts.os_id)
+        finally:
+            unix_socket.close()
+            entry.unlink(missing_ok=True)
+
+    def test_invalid_utf8_regular_os_release_refuses_valid_canonical_fallback(self):
+        self.write_canonical_os_release()
+        (self.root / "etc" / "os-release").write_bytes(
+            b'ID=ubuntu\nVERSION_ID="24.04"\n\xff'
+        )
+        self.write_meminfo()
+
+        report = self.preflight()
+
+        self.assertEqual("refuse", report.finding("host.os").status)
+        self.assertIsNone(report.facts.os_id)
+
+    def test_regular_os_release_read_error_refuses_valid_canonical_fallback(self):
+        self.write_canonical_os_release()
+        entry = self.root / "etc" / "os-release"
+        entry.write_text('ID=ubuntu\nVERSION_ID="24.04"\n', encoding="utf-8")
+        self.write_meminfo()
+        entry_identity = (entry.stat().st_dev, entry.stat().st_ino)
+        real_read = os.read
+
+        def fail_entry_read(fd, count):
+            metadata = os.fstat(fd)
+            if (metadata.st_dev, metadata.st_ino) == entry_identity:
+                raise PermissionError("injected os-release read failure")
+            return real_read(fd, count)
+
+        with mock.patch("bootstrap.preflight.os.read", side_effect=fail_entry_read):
+            report = self.preflight()
+
+        self.assertEqual("refuse", report.finding("host.os").status)
+        self.assertIsNone(report.facts.os_id)
+
+    def test_malformed_regular_os_release_refuses_valid_canonical_fallback(self):
+        self.write_canonical_os_release()
+        self.write_os_release('ID=ubuntu\nVERSION_ID\n')
+        self.write_meminfo()
+
+        report = self.preflight()
+
+        self.assertEqual("refuse", report.finding("host.os").status)
+        self.assertIsNone(report.facts.os_id)
+
+    def test_unexpected_relative_os_release_symlink_refuses_valid_canonical_fallback(self):
+        self.write_canonical_os_release()
+        (self.root / "etc" / "os-release").symlink_to("../usr/lib/./os-release")
+        self.write_meminfo()
+
+        report = self.preflight()
+
+        self.assertEqual("refuse", report.finding("host.os").status)
+        self.assertIsNone(report.facts.os_id)
+
+    def test_unexpected_absolute_os_release_symlink_refuses_valid_canonical_fallback(self):
+        self.write_canonical_os_release()
+        (self.root / "etc" / "os-release").symlink_to("/usr/lib/os-release")
+        self.write_meminfo()
+
+        report = self.preflight()
+
+        self.assertEqual("refuse", report.finding("host.os").status)
+        self.assertIsNone(report.facts.os_id)
+
+    def test_standard_os_release_symlink_race_is_refused(self):
+        canonical = self.write_canonical_os_release()
+        link = self.root / "etc" / "os-release"
+        link.symlink_to("../usr/lib/os-release")
+        self.write_meminfo()
+        canonical_identity = (canonical.stat().st_dev, canonical.stat().st_ino)
+        real_read = os.read
+        raced = False
+
+        def race_during_canonical_read(fd, count):
+            nonlocal raced
+            metadata = os.fstat(fd)
+            if not raced and (metadata.st_dev, metadata.st_ino) == canonical_identity:
+                raced = True
+                link.unlink()
+                link.symlink_to("../usr/lib/other-release")
+            return real_read(fd, count)
+
+        with mock.patch("bootstrap.preflight.os.read", side_effect=race_during_canonical_read):
+            report = self.preflight()
+
+        self.assertTrue(raced)
+        self.assertEqual("refuse", report.finding("host.os").status)
+        self.assertIsNone(report.facts.os_id)
+
+    def test_standard_ubuntu_os_release_symlink_uses_canonical_fallback(self):
+        canonical = self.root / "usr" / "lib" / "os-release"
+        canonical.parent.mkdir(parents=True)
+        canonical.write_text(
+            'NAME="Ubuntu"\nID=ubuntu\nVERSION_ID="24.04"\n', encoding="utf-8"
+        )
+        (self.root / "etc" / "os-release").symlink_to("../usr/lib/os-release")
+        self.write_meminfo()
+
+        report = self.preflight()
+
+        self.assertEqual("pass", report.finding("host.os").status)
+        self.assertEqual("ubuntu", report.facts.os_id)
+        self.assertEqual("24.04", report.facts.os_version_id)
+
+    def test_canonical_os_release_fallback_symlink_is_not_followed(self):
+        outside = self.root.parent / f"outside-canonical-{self.root.name}"
+        outside.write_text('ID=ubuntu\nVERSION_ID="24.04"\n', encoding="utf-8")
+        self.addCleanup(outside.unlink)
+        canonical = self.root / "usr" / "lib" / "os-release"
+        canonical.parent.mkdir(parents=True)
+        canonical.symlink_to(outside)
+        self.write_meminfo()
+        outside_identity = (outside.stat().st_dev, outside.stat().st_ino)
+        outside_reads = []
+        real_read = os.read
+
+        def guarded_read(fd, count):
+            metadata = os.fstat(fd)
+            if (metadata.st_dev, metadata.st_ino) == outside_identity:
+                outside_reads.append(fd)
+            return real_read(fd, count)
+
+        with mock.patch("bootstrap.preflight.os.read", side_effect=guarded_read):
+            report = self.preflight()
+
+        self.assertEqual([], outside_reads)
+        self.assertEqual("refuse", report.finding("host.os").status)
+        self.assertIsNone(report.facts.os_id)
+
+    def test_malformed_canonical_os_release_fallback_is_refused(self):
+        canonical = self.root / "usr" / "lib" / "os-release"
+        canonical.parent.mkdir(parents=True)
+        canonical.write_text('ID=ubuntu\nVERSION_ID\n', encoding="utf-8")
+        self.write_meminfo()
+
+        report = self.preflight()
+
+        self.assertEqual("refuse", report.finding("host.os").status)
+        self.assertIsNone(report.facts.os_id)
+        self.assertIsNone(report.facts.os_version_id)
+
     def test_alternate_root_os_release_and_meminfo_symlinks_are_not_followed(self):
         outside = self.root.parent / f"outside-{self.root.name}"
         outside.mkdir()
@@ -679,6 +883,18 @@ class BaseHostChecks(PreflightTestCase):
 
 
 class ServiceAndNetworkChecks(PreflightTestCase):
+    def test_time_sync_uses_anchored_marker_without_invoking_timedatectl(self):
+        self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
+        self.write_meminfo()
+
+        report = self.preflight()
+
+        self.assertTrue(report.facts.time_synchronized)
+        self.assertEqual("pass", report.finding("host.time").status)
+        self.assertFalse(
+            any(command and command[0] == "timedatectl" for command in self.command_runner.calls)
+        )
+
     def test_docker_probes_explicitly_use_the_local_rootful_socket(self):
         self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
         self.write_meminfo()
@@ -933,6 +1149,50 @@ class ServiceAndNetworkChecks(PreflightTestCase):
         self.assertEqual((), report.facts.lan_addresses)
         self.assertIn("No usable", report.finding("network.lan").summary)
 
+    def test_dns_accepts_two_and_three_field_ahosts_rows(self):
+        self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
+        self.write_meminfo()
+        command = ("getent", "ahosts", "wildstone.home.arpa")
+        commands = dict(HEALTHY_COMMANDS)
+        commands[command] = subprocess.CompletedProcess(
+            (),
+            0,
+            "127.0.0.1 STREAM localhost\n"
+            "127.0.0.1 DGRAM\n"
+            "127.0.0.1 RAW\n",
+            "",
+        )
+        self.command_runner = FakeCommandRunner(commands)
+
+        report = self.preflight()
+
+        self.assertEqual("pass", report.finding("network.dns").status)
+
+    def test_dns_rejects_unknown_types_extra_fields_and_malformed_rows(self):
+        self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
+        self.write_meminfo()
+        command = ("getent", "ahosts", "wildstone.home.arpa")
+        cases = (
+            "127.0.0.1 SEQPACKET localhost\n",
+            "127.0.0.1 STREAM localhost extra\n",
+            "127.0.0.1\n",
+            "not-an-ip STREAM localhost\n",
+            "１２７.０.０.１ STREAM localhost\n",
+            "127.0.0.1 STREAM localhost\n\n127.0.0.1 DGRAM\n",
+            "",
+        )
+
+        for output in cases:
+            with self.subTest(output=output):
+                commands = dict(HEALTHY_COMMANDS)
+                commands[command] = subprocess.CompletedProcess((), 0, output, "")
+                self.command_runner = FakeCommandRunner(commands)
+
+                report = self.preflight()
+
+                self.assertEqual("refuse", report.finding("network.dns").status)
+                self.assertIn("malformed", report.finding("network.dns").summary)
+
     def test_failed_dns_probe_is_refused_and_names_the_policy_target(self):
         self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
         self.write_meminfo()
@@ -949,27 +1209,119 @@ class ServiceAndNetworkChecks(PreflightTestCase):
         self.assertIn("nonzero", finding.summary)
         self.assertEqual("wildstone.home.arpa", report.facts.dns_probe)
 
-    def test_unsynchronized_time_and_malformed_time_output_are_refused(self):
+    def test_missing_time_sync_marker_is_refused_with_stable_fact(self):
         self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
         self.write_meminfo()
-        command = ("timedatectl", "show", "--property=NTPSynchronized", "--value")
-        cases = (
-            ("no\n", False, "not synchronized"),
-            ("maybe\n", None, "malformed"),
+        self.time_marker.unlink()
+
+        report = self.preflight()
+
+        finding = report.finding("host.time")
+        self.assertEqual("refuse", finding.status)
+        self.assertFalse(report.facts.time_synchronized)
+        self.assertEqual(
+            "System time is not synchronized; synchronization marker is absent or unsafe",
+            finding.summary,
         )
 
-        for output, fact, summary in cases:
-            with self.subTest(output=output):
-                commands = dict(HEALTHY_COMMANDS)
-                commands[command] = subprocess.CompletedProcess((), 0, output, "")
-                self.command_runner = FakeCommandRunner(commands)
+    def test_time_sync_marker_wrong_type_is_refused_with_stable_fact(self):
+        self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
+        self.write_meminfo()
+        self.time_marker.unlink()
+        self.time_marker.mkdir()
 
-                report = self.preflight()
+        report = self.preflight()
 
-                finding = report.finding("host.time")
-                self.assertEqual("refuse", finding.status)
-                self.assertEqual(fact, report.facts.time_synchronized)
-                self.assertIn(summary, finding.summary)
+        self.assertFalse(report.facts.time_synchronized)
+        self.assertEqual("refuse", report.finding("host.time").status)
+
+    def test_time_sync_marker_symlink_is_not_followed_outside_alternate_root(self):
+        self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
+        self.write_meminfo()
+        outside = self.root.parent / f"outside-time-marker-{self.root.name}"
+        outside.touch()
+        self.addCleanup(outside.unlink)
+        self.time_marker.unlink()
+        self.time_marker.symlink_to(outside)
+        outside_identity = (outside.stat().st_dev, outside.stat().st_ino)
+        outside_reads = []
+        real_read = os.read
+
+        def guarded_read(fd, count):
+            metadata = os.fstat(fd)
+            if (metadata.st_dev, metadata.st_ino) == outside_identity:
+                outside_reads.append(fd)
+            return real_read(fd, count)
+
+        with mock.patch("bootstrap.preflight.os.read", side_effect=guarded_read):
+            report = self.preflight()
+
+        self.assertEqual([], outside_reads)
+        self.assertFalse(report.facts.time_synchronized)
+        self.assertEqual("refuse", report.finding("host.time").status)
+
+    def test_time_sync_marker_parent_symlink_is_not_traversed(self):
+        self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
+        self.write_meminfo()
+        outside = self.root.parent / f"outside-timesync-{self.root.name}"
+        outside.mkdir()
+        (outside / "synchronized").touch()
+        self.addCleanup(outside.rmdir)
+        self.addCleanup(lambda: (outside / "synchronized").unlink())
+        self.time_marker.unlink()
+        self.time_marker.parent.rmdir()
+        self.time_marker.parent.symlink_to(outside, target_is_directory=True)
+
+        report = self.preflight()
+
+        self.assertFalse(report.facts.time_synchronized)
+        self.assertEqual("refuse", report.finding("host.time").status)
+
+    def test_time_sync_marker_read_error_is_refused_with_stable_fact(self):
+        self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
+        self.write_meminfo()
+        marker_identity = (self.time_marker.stat().st_dev, self.time_marker.stat().st_ino)
+        real_read = os.read
+
+        def fail_marker_read(fd, count):
+            metadata = os.fstat(fd)
+            if (metadata.st_dev, metadata.st_ino) == marker_identity:
+                raise PermissionError("injected marker read failure")
+            return real_read(fd, count)
+
+        with mock.patch("bootstrap.preflight.os.read", side_effect=fail_marker_read):
+            report = self.preflight()
+
+        self.assertFalse(report.facts.time_synchronized)
+        finding = report.finding("host.time")
+        self.assertEqual("refuse", finding.status)
+        self.assertEqual(
+            "System time is not synchronized; synchronization marker is absent or unsafe",
+            finding.summary,
+        )
+
+    def test_time_sync_marker_traversal_error_is_refused_with_stable_fact(self):
+        self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
+        self.write_meminfo()
+        real_descriptor_path = preflight_module._descriptor_path
+
+        def fail_marker_traversal(root_fd, logical_path, **kwargs):
+            if logical_path == "/run/systemd/timesync/synchronized":
+                raise OSError("injected marker traversal failure")
+            return real_descriptor_path(root_fd, logical_path, **kwargs)
+
+        with mock.patch(
+            "bootstrap.preflight._descriptor_path", side_effect=fail_marker_traversal
+        ):
+            report = self.preflight()
+
+        self.assertFalse(report.facts.time_synchronized)
+        finding = report.finding("host.time")
+        self.assertEqual("refuse", finding.status)
+        self.assertEqual(
+            "System time is not synchronized; synchronization marker is absent or unsafe",
+            finding.summary,
+        )
 
     def test_verified_matching_compose_project_passes_for_rerun(self):
         self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
@@ -1124,6 +1476,52 @@ class ServiceAndNetworkChecks(PreflightTestCase):
             report.facts.to_dict()["listeners"],
         )
 
+    def test_listener_owner_field_accepts_real_ss_ascii_padding(self):
+        self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
+        self.write_meminfo()
+        command = ("ss", "-H", "-lntu", "-p")
+        commands = dict(HEALTHY_COMMANDS)
+        commands[command] = subprocess.CompletedProcess(
+            (),
+            0,
+            'udp UNCONN 0 0 127.0.0.53%lo:5353 0.0.0.0:*    users:(("systemd-resolve",pid=734,fd=16))   \t\n',
+            "",
+        )
+        self.command_runner = FakeCommandRunner(commands)
+
+        report = self.preflight()
+
+        self.assertEqual("pass", report.finding("network.ports").status)
+        self.assertEqual(("systemd-resolve",), report.facts.listeners[0].owners)
+        self.assertEqual((734,), report.facts.listeners[0].pids)
+
+    def test_listener_owner_field_rejects_internal_or_non_ascii_padding(self):
+        self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
+        self.write_meminfo()
+        command = ("ss", "-H", "-lntu", "-p")
+        owner_fields = (
+            'users: (("service",pid=7,fd=3))',
+            'users:(("service", pid=7,fd=3))',
+            'users:(("service",pid=7,fd=3))\u00a0',
+        )
+
+        for owner_field in owner_fields:
+            with self.subTest(owner_field=owner_field):
+                commands = dict(HEALTHY_COMMANDS)
+                commands[command] = subprocess.CompletedProcess(
+                    (),
+                    0,
+                    f"tcp LISTEN 0 4096 127.0.0.1:9999 0.0.0.0:* {owner_field}\n",
+                    "",
+                )
+                self.command_runner = FakeCommandRunner(commands)
+
+                report = self.preflight()
+
+                self.assertEqual("refuse", report.finding("network.ports").status)
+                self.assertIn("malformed", report.finding("network.ports").summary)
+                self.assertEqual((), report.facts.listeners)
+
     def test_ambiguous_listener_owner_syntax_fails_closed(self):
         self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
         self.write_meminfo()
@@ -1166,6 +1564,50 @@ class ServiceAndNetworkChecks(PreflightTestCase):
                 self.assertEqual("refuse", finding.status)
                 self.assertIn("malformed", finding.summary)
                 self.assertEqual((), report.facts.listeners)
+
+    def test_listener_ports_require_canonical_ascii_decimal_syntax(self):
+        self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
+        self.write_meminfo()
+        command = ("ss", "-H", "-lntu", "-p")
+
+        for raw_port in ("+123", "-123", "١٢٣", "１２３", "\u00a0123"):
+            with self.subTest(raw_port=raw_port):
+                commands = dict(HEALTHY_COMMANDS)
+                commands[command] = subprocess.CompletedProcess(
+                    (),
+                    0,
+                    f'tcp LISTEN 0 4096 0.0.0.0:{raw_port} 0.0.0.0:* users:(("other",pid=9,fd=5))\n',
+                    "",
+                )
+                self.command_runner = FakeCommandRunner(commands)
+
+                report = self.preflight()
+
+                finding = report.finding("network.ports")
+                self.assertEqual("refuse", finding.status)
+                self.assertIn("malformed", finding.summary)
+                self.assertEqual((), report.facts.listeners)
+
+    def test_listener_ports_accept_canonical_ascii_decimal_boundaries(self):
+        self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
+        self.write_meminfo()
+        command = ("ss", "-H", "-lntu", "-p")
+
+        for raw_port in ("1", "65535"):
+            with self.subTest(raw_port=raw_port):
+                commands = dict(HEALTHY_COMMANDS)
+                commands[command] = subprocess.CompletedProcess(
+                    (),
+                    0,
+                    f'tcp LISTEN 0 4096 0.0.0.0:{raw_port} 0.0.0.0:* users:(("other",pid=9,fd=5))\n',
+                    "",
+                )
+                self.command_runner = FakeCommandRunner(commands)
+
+                report = self.preflight()
+
+                self.assertEqual("pass", report.finding("network.ports").status)
+                self.assertEqual(int(raw_port), report.facts.listeners[0].port)
 
     def test_malformed_listener_address_is_refused(self):
         self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
