@@ -1,16 +1,24 @@
+import inspect
 import json
+import multiprocessing
+import os
+import socket
+import stat
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import bootstrap.preflight as preflight_module
 from bootstrap.preflight import (
     BoundedCommandRunner,
     Finding,
     HostFacts,
     PolicyError,
     PreflightPolicy,
+    StoragePathPolicy,
+    _strict_json_loads,
     aggregate_report,
     run_preflight,
 )
@@ -40,6 +48,20 @@ POLICY_DATA = {
             "expected_compose_project": "wildstone-foundation",
         },
     ],
+    "storage": {
+        "root_minimum_free_bytes": 1024,
+        "local_path": {
+            "path": "/srv/wildstone",
+            "minimum_free_bytes": 2048,
+            "expected_uid": 1000,
+            "expected_gid": 1000,
+        },
+        "required_mounts": [],
+    },
+    "installation": {
+        "identity_path": "/srv/wildstone/.installation.json",
+        "expected_identity": "household-alpha",
+    },
 }
 
 
@@ -70,17 +92,27 @@ HEALTHY_COMMANDS = {
         (), 0, "yes\n", ""
     ),
     ("ss", "-H", "-lntu", "-p"): subprocess.CompletedProcess((), 0, "", ""),
+    ("df", "-B1", "--output=avail", "--", "/"): subprocess.CompletedProcess(
+        (), 0, "Avail\n999999\n", ""
+    ),
+    ("stat", "--format=%u:%g", "--", "/"): subprocess.CompletedProcess(
+        (), 0, "1000:1000\n", ""
+    ),
 }
 
 
 class FakeCommandRunner:
-    def __init__(self, results=None):
+    def __init__(self, results=None, hooks=None):
         self.results = dict(HEALTHY_COMMANDS if results is None else results)
+        self.hooks = dict(hooks or {})
         self.calls = []
 
     def run(self, argv):
         command = tuple(argv)
         self.calls.append(command)
+        hook = self.hooks.get(command)
+        if hook is not None:
+            hook()
         result = self.results[command]
         if isinstance(result, BaseException):
             raise result
@@ -107,13 +139,14 @@ class PreflightTestCase(unittest.TestCase):
             f"MemTotal:       {kibibytes} kB\n", encoding="ascii"
         )
 
-    def preflight(self, architecture="x86_64", cpu_count=4):
+    def preflight(self, architecture="x86_64", cpu_count=4, **kwargs):
         return run_preflight(
             self.policy,
             root=self.root,
             architecture=architecture,
             cpu_count=cpu_count,
             command_runner=self.command_runner,
+            **kwargs,
         )
 
 
@@ -157,6 +190,9 @@ class ReportTests(unittest.TestCase):
 
 
 class CommandRunnerTests(unittest.TestCase):
+    def test_run_preflight_has_no_public_filesystem_race_hook(self):
+        self.assertNotIn("filesystem_hook", inspect.signature(run_preflight).parameters)
+
     def test_runner_uses_argument_array_c_locale_timeout_and_no_shell(self):
         completed = subprocess.CompletedProcess((), 0, "ok", "")
         with mock.patch("bootstrap.preflight.subprocess.run", return_value=completed) as run:
@@ -214,6 +250,14 @@ class CommandRunnerTests(unittest.TestCase):
         )
 
 
+class StrictJsonTests(unittest.TestCase):
+    def test_non_finite_json_numbers_are_rejected(self):
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(constant=constant):
+                with self.assertRaisesRegex(ValueError, "non-finite"):
+                    _strict_json_loads('{"value":' + constant + "}")
+
+
 class PolicyTests(unittest.TestCase):
     def test_planned_port_requires_an_expected_compose_project(self):
         value = {
@@ -254,22 +298,190 @@ class PolicyTests(unittest.TestCase):
                     PreflightPolicy.from_mapping(policy)
 
     def test_direct_construction_cannot_bypass_architecture_validation(self):
+        local = StoragePathPolicy("/srv/wildstone", 1, 1000, 1000)
         with self.assertRaises(PolicyError):
             PreflightPolicy(
                 1, "ubuntu", "24.04", [],
                 "26.0.0", "2.27.0", "example.test", (),
+                1, local, (), "/srv/wildstone/.installation.json", "alpha",
             )
 
         supplied_architectures = ["x86_64"]
         policy = PreflightPolicy(
             1, "ubuntu", "24.04", supplied_architectures,
             "26.0.0", "2.27.0", "example.test", (),
+            1, local, (), "/srv/wildstone/.installation.json", "alpha",
         )
         supplied_architectures.append("aarch64")
 
         self.assertEqual(("x86_64",), policy.architectures)
         with self.assertRaises((AttributeError, TypeError)):
             policy.architectures[0] = "aarch64"
+
+    def test_direct_construction_requires_storage_and_installation_contract(self):
+        with self.assertRaises(PolicyError):
+            PreflightPolicy(
+                1, "ubuntu", "24.04", ("x86_64",),
+                "26.0.0", "2.27.0", "example.test", (),
+            )
+
+    def test_installation_identity_path_must_be_inside_local_path(self):
+        value = {
+            **POLICY_DATA,
+            "installation": {
+                "identity_path": "/etc/install-id.json",
+                "expected_identity": "household-alpha",
+            },
+        }
+
+        with self.assertRaisesRegex(PolicyError, "within.*local_path"):
+            PreflightPolicy.from_mapping(value)
+
+    def test_installation_identity_path_rejects_lexical_traversal(self):
+        value = {
+            **POLICY_DATA,
+            "installation": {
+                "identity_path": "/srv/wildstone/../etc/install-id.json",
+                "expected_identity": "household-alpha",
+            },
+        }
+
+        with self.assertRaisesRegex(PolicyError, "normalized absolute path"):
+            PreflightPolicy.from_mapping(value)
+
+    def test_policy_paths_reject_control_and_format_characters(self):
+        mount_template = {
+            "path": "/srv/wildstone/media",
+            "expected_source": "nas:/media",
+            "filesystems": ["nfs4"],
+            "access_mode": "ro",
+            "expected_uid": 1000,
+            "expected_gid": 1000,
+            "minimum_free_bytes": 4096,
+        }
+        for character in ("\x00", "\n", "\u202e"):
+            cases = (
+                (
+                    "local",
+                    {
+                        **POLICY_DATA,
+                        "storage": {
+                            **POLICY_DATA["storage"],
+                            "local_path": {
+                                **POLICY_DATA["storage"]["local_path"],
+                                "path": f"/srv/wildstone{character}confusing",
+                            },
+                        },
+                    },
+                ),
+                (
+                    "identity",
+                    {
+                        **POLICY_DATA,
+                        "installation": {
+                            **POLICY_DATA["installation"],
+                            "identity_path": f"/srv/wildstone/.install{character}id.json",
+                        },
+                    },
+                ),
+                (
+                    "mount",
+                    {
+                        **POLICY_DATA,
+                        "storage": {
+                            **POLICY_DATA["storage"],
+                            "required_mounts": [
+                                {**mount_template, "path": f"/srv/wildstone/media{character}confusing"}
+                            ],
+                        },
+                    },
+                ),
+            )
+            for field, value in cases:
+                with self.subTest(character=repr(character), field=field):
+                    with self.assertRaisesRegex(PolicyError, "control or format"):
+                        PreflightPolicy.from_mapping(value)
+
+    def test_required_mount_expected_source_must_be_non_empty(self):
+        for source in (None, ""):
+            with self.subTest(source=source):
+                mount = {
+                    "path": "/srv/wildstone/media",
+                    "expected_source": source,
+                    "filesystems": ["nfs4"],
+                    "access_mode": "ro",
+                    "expected_uid": 1000,
+                    "expected_gid": 1000,
+                    "minimum_free_bytes": 4096,
+                }
+                value = {
+                    **POLICY_DATA,
+                    "storage": {
+                        **POLICY_DATA["storage"],
+                        "required_mounts": [mount],
+                    },
+                }
+                with self.assertRaisesRegex(PolicyError, "expected_source"):
+                    PreflightPolicy.from_mapping(value)
+
+        with self.assertRaisesRegex(PolicyError, "expected_source"):
+            StoragePathPolicy(
+                "/srv/wildstone/media", 4096, 1000, 1000,
+                None, ("nfs4",), "ro",
+            )
+
+        candidate = StoragePathPolicy(
+            "/srv/wildstone/media", 4096, 1000, 1000,
+        )
+        local = StoragePathPolicy("/srv/wildstone", 4096, 1000, 1000)
+        with self.assertRaisesRegex(PolicyError, "expected_source"):
+            PreflightPolicy(
+                1, "ubuntu", "24.04", ("x86_64",),
+                "26.0.0", "2.27.0", "example.test", (),
+                1024, local, (candidate,),
+                "/srv/wildstone/.installation.json", "alpha",
+            )
+
+    def test_storage_filesystems_reject_string_and_bytes(self):
+        for filesystems in ("nfs4", b"nfs4"):
+            with self.subTest(filesystems=filesystems):
+                with self.assertRaisesRegex(PolicyError, "non-string"):
+                    StoragePathPolicy(
+                        "/srv/wildstone/media", 4096, 1000, 1000,
+                        "nas:/media", filesystems, "ro",
+                    )
+
+    def test_required_mount_filesystem_allowlist_must_not_be_empty(self):
+        mount = {
+            "path": "/srv/wildstone/media",
+            "expected_source": "nas:/media",
+            "filesystems": [],
+            "access_mode": "ro",
+            "expected_uid": 1000,
+            "expected_gid": 1000,
+            "minimum_free_bytes": 4096,
+        }
+        value = {
+            **POLICY_DATA,
+            "storage": {**POLICY_DATA["storage"], "required_mounts": [mount]},
+        }
+
+        with self.assertRaisesRegex(PolicyError, "filesystems.*non-empty"):
+            PreflightPolicy.from_mapping(value)
+
+    def test_policy_requires_explicit_storage_and_installation_contract(self):
+        policy = PreflightPolicy.from_mapping(POLICY_DATA)
+
+        self.assertEqual(1024, policy.root_minimum_free_bytes)
+        self.assertEqual("/srv/wildstone", policy.local_path.path)
+        self.assertEqual("household-alpha", policy.expected_installation_identity)
+
+        for missing in ("storage", "installation"):
+            value = dict(POLICY_DATA)
+            del value[missing]
+            with self.subTest(missing=missing):
+                with self.assertRaises(PolicyError):
+                    PreflightPolicy.from_mapping(value)
 
     def test_policy_requires_explicit_valid_probe_versions_ports_and_projects(self):
         invalid = []
@@ -1067,6 +1279,573 @@ class ServiceAndNetworkChecks(PreflightTestCase):
             reports.append(self.preflight().to_dict())
 
         self.assertEqual(reports[0], reports[1])
+
+
+class StorageAndInstallationChecks(PreflightTestCase):
+    def prepare_host(self):
+        self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
+        self.write_meminfo()
+
+    def policy_with_mount(self, **overrides):
+        mount = {
+            "path": "/srv/wildstone/media",
+            "expected_source": "nas:/media",
+            "filesystems": ["nfs4"],
+            "access_mode": "ro",
+            "expected_uid": 1000,
+            "expected_gid": 1000,
+            "minimum_free_bytes": 4096,
+        }
+        mount.update(overrides)
+        value = {**POLICY_DATA, "storage": {**POLICY_DATA["storage"], "required_mounts": [mount]}}
+        return PreflightPolicy.from_mapping(value)
+
+    def prepare_existing_install(self):
+        (self.root / "srv" / "wildstone").mkdir(parents=True)
+        (self.root / "srv" / "wildstone" / ".installation.json").write_text(
+            '{"identity":"household-alpha"}\n', encoding="utf-8"
+        )
+        self.command_runner.results.update({
+            ("df", "-B1", "--output=avail", "--", "/srv/wildstone"): subprocess.CompletedProcess((), 0, "Avail\n999999\n", ""),
+            ("stat", "--format=%u:%g", "--", "/srv/wildstone"): subprocess.CompletedProcess((), 0, "1000:1000\n", ""),
+        })
+
+    def assert_identity_refused_without_hanging(self):
+        context = multiprocessing.get_context("fork")
+        queue = context.Queue()
+
+        def child():
+            try:
+                finding = self.preflight().finding("installation.identity")
+                queue.put((finding.status, finding.summary))
+            except BaseException as error:
+                queue.put(("error", repr(error)))
+
+        process = context.Process(target=child)
+        process.start()
+        process.join(1.0)
+        if process.is_alive():
+            process.terminate()
+            process.join()
+            self.fail("identity special-file probe hung")
+        self.assertEqual(0, process.exitcode)
+        status, summary = queue.get(timeout=1.0)
+        self.assertEqual("refuse", status, summary)
+        self.assertIn("identity", summary.lower())
+
+    def test_identity_fifo_socket_and_available_device_are_bounded_refusals(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        marker = self.root / "srv" / "wildstone" / ".installation.json"
+
+        marker.unlink()
+        os.mkfifo(marker)
+        self.assert_identity_refused_without_hanging()
+        marker.unlink()
+
+        unix_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            unix_socket.bind(str(marker))
+            self.assert_identity_refused_without_hanging()
+        finally:
+            unix_socket.close()
+            marker.unlink(missing_ok=True)
+
+        try:
+            os.mknod(marker, stat.S_IFCHR | 0o600, os.makedev(1, 3))
+        except PermissionError:
+            pass
+        else:
+            try:
+                self.assert_identity_refused_without_hanging()
+            finally:
+                marker.unlink(missing_ok=True)
+
+    def test_regular_identity_read_remains_supported(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+
+        finding = self.preflight().finding("installation.identity")
+
+        self.assertEqual("pass", finding.status)
+
+    def test_identity_read_helper_exception_is_refused(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        with mock.patch(
+            "bootstrap.preflight._read_identity_descriptor",
+            side_effect=RuntimeError("injected failure"),
+        ):
+            finding = self.preflight().finding("installation.identity")
+
+        self.assertEqual("refuse", finding.status)
+        self.assertIn("read safely", finding.summary)
+
+    def test_identity_path_swap_after_open_is_refused_without_following_symlink(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        directory = self.root / "srv" / "wildstone"
+        marker = directory / ".installation.json"
+        target = directory / "target.json"
+        target.write_text('{"identity":"household-alpha"}', encoding="utf-8")
+        invoked = []
+
+        def swap(fd, logical_path):
+            invoked.append(("identity_read_helper", logical_path))
+            marker.rename(directory / ".installation.original")
+            marker.symlink_to("target.json")
+            return real_identity_read(fd, logical_path)
+
+        target_identity = (target.stat().st_dev, target.stat().st_ino)
+        target_reads = []
+        real_read = os.read
+        real_identity_read = preflight_module._read_identity_descriptor
+
+        def guarded_read(fd, count):
+            metadata = os.fstat(fd)
+            if (metadata.st_dev, metadata.st_ino) == target_identity:
+                target_reads.append(fd)
+            return real_read(fd, count)
+
+        with mock.patch("bootstrap.preflight.os.read", side_effect=guarded_read):
+            with mock.patch(
+                "bootstrap.preflight._read_identity_descriptor",
+                side_effect=swap,
+            ):
+                report = self.preflight()
+
+        self.assertEqual([], target_reads)
+        self.assertEqual(
+            [("identity_read_helper", "/srv/wildstone/.installation.json")],
+            invoked,
+        )
+        finding = report.finding("installation.identity")
+        self.assertEqual("refuse", finding.status)
+        self.assertIn("race", finding.summary)
+
+    def test_directory_swap_during_external_probe_is_refused_as_race(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        local = self.root / "srv" / "wildstone"
+        command = ("df", "-B1", "--output=avail", "--", "/srv/wildstone")
+
+        def swap_local_directory():
+            local.rename(self.root / "srv" / "wildstone.original")
+            local.symlink_to("../etc", target_is_directory=True)
+
+        self.command_runner.hooks[command] = swap_local_directory
+
+        finding = self.preflight().finding("storage.local")
+
+        self.assertEqual("refuse", finding.status)
+        self.assertIn("race", finding.summary)
+
+    def test_mount_target_swap_during_findmnt_is_refused_as_race(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        target = self.root / "srv" / "wildstone" / "media"
+        target.mkdir()
+        self.policy = self.policy_with_mount()
+        entry = {
+            "target": "/srv/wildstone/media",
+            "source": "nas:/media",
+            "fstype": "nfs4",
+            "options": "ro",
+        }
+        self.command_runner.results.update(self.mount_probe_commands(entry))
+        command = ("findmnt", "--json", "--target", "/srv/wildstone/media", "--output", "TARGET,SOURCE,FSTYPE,OPTIONS")
+
+        def swap_mount_target():
+            target.rename(self.root / "srv" / "wildstone" / "media.original")
+            target.symlink_to(".", target_is_directory=True)
+
+        self.command_runner.hooks[command] = swap_mount_target
+
+        finding = self.preflight().finding("storage.mount./srv/wildstone/media")
+
+        self.assertEqual("refuse", finding.status)
+        self.assertIn("race", finding.summary)
+
+    def test_duplicate_installation_identity_key_is_refused(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        marker = self.root / "srv" / "wildstone" / ".installation.json"
+        marker.write_text(
+            '{"identity":"household-alpha","identity":"household-alpha"}',
+            encoding="utf-8",
+        )
+
+        finding = self.preflight().finding("installation.identity")
+
+        self.assertEqual("refuse", finding.status)
+        self.assertIn("duplicate", finding.summary)
+
+    def test_duplicate_findmnt_source_key_is_refused(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        (self.root / "srv" / "wildstone" / "media").mkdir()
+        self.policy = self.policy_with_mount()
+        self.command_runner.results.update(self.mount_probe_commands(
+            {"target": "/srv/wildstone/media", "source": "nas:/media", "fstype": "nfs4", "options": "ro"}
+        ))
+        command = ("findmnt", "--json", "--target", "/srv/wildstone/media", "--output", "TARGET,SOURCE,FSTYPE,OPTIONS")
+        self.command_runner.results[command] = subprocess.CompletedProcess(
+            (), 0,
+            '{"filesystems":[{"target":"/srv/wildstone/media","source":"nas:/media","source":"nas:/media","fstype":"nfs4","options":"ro"}]}',
+            "",
+        )
+
+        finding = self.preflight().finding("storage.mount./srv/wildstone/media")
+
+        self.assertEqual("refuse", finding.status)
+        self.assertIn("duplicate", finding.summary)
+
+    def test_findmnt_reserved_access_mode_assignments_are_refused(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        (self.root / "srv" / "wildstone" / "media").mkdir()
+        self.policy = self.policy_with_mount()
+        for options in ("ro,ro=value", "rw,rw=value"):
+            with self.subTest(options=options):
+                entry = {
+                    "target": "/srv/wildstone/media",
+                    "source": "nas:/media",
+                    "fstype": "nfs4",
+                    "options": options,
+                }
+                self.command_runner = FakeCommandRunner()
+                self.prepare_existing_install_commands()
+                self.command_runner.results.update(self.mount_probe_commands(entry))
+
+                finding = self.preflight().finding("storage.mount./srv/wildstone/media")
+
+                self.assertEqual("refuse", finding.status)
+                self.assertIn("malformed", finding.summary)
+
+    def test_findmnt_other_key_value_option_is_valid(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        (self.root / "srv" / "wildstone" / "media").mkdir()
+        self.policy = self.policy_with_mount()
+        entry = {
+            "target": "/srv/wildstone/media",
+            "source": "nas:/media",
+            "fstype": "nfs4",
+            "options": "ro,vers=4.2",
+        }
+        self.command_runner.results.update(self.mount_probe_commands(entry))
+
+        finding = self.preflight().finding("storage.mount./srv/wildstone/media")
+
+        self.assertEqual("pass", finding.status)
+
+    def test_findmnt_malformed_option_tokens_are_refused(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        (self.root / "srv" / "wildstone" / "media").mkdir()
+        self.policy = self.policy_with_mount()
+        for options in ("ro, rw", "ro,ro", "ro,,relatime", "ro,rw"):
+            with self.subTest(options=options):
+                entry = {
+                    "target": "/srv/wildstone/media",
+                    "source": "nas:/media",
+                    "fstype": "nfs4",
+                    "options": options,
+                }
+                self.command_runner = FakeCommandRunner()
+                self.prepare_existing_install_commands()
+                self.command_runner.results.update(self.mount_probe_commands(entry))
+
+                finding = self.preflight().finding("storage.mount./srv/wildstone/media")
+
+                self.assertEqual("refuse", finding.status)
+                self.assertIn("malformed", finding.summary)
+
+    def test_findmnt_unexpected_top_level_key_is_refused(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        (self.root / "srv" / "wildstone" / "media").mkdir()
+        self.policy = self.policy_with_mount()
+        command = ("findmnt", "--json", "--target", "/srv/wildstone/media", "--output", "TARGET,SOURCE,FSTYPE,OPTIONS")
+        self.command_runner.results.update(self.mount_probe_commands(
+            {"target": "/srv/wildstone/media", "source": "nas:/media", "fstype": "nfs4", "options": "ro"}
+        ))
+        self.command_runner.results[command] = subprocess.CompletedProcess(
+            (), 0,
+            '{"filesystems":[{"target":"/srv/wildstone/media","source":"nas:/media","fstype":"nfs4","options":"ro"}],"ignored":true}',
+            "",
+        )
+
+        finding = self.preflight().finding("storage.mount./srv/wildstone/media")
+
+        self.assertEqual("refuse", finding.status)
+        self.assertIn("malformed", finding.summary)
+
+    def test_unicode_decode_failure_from_df_is_refused_as_malformed(self):
+        self.prepare_host()
+        command = ("df", "-B1", "--output=avail", "--", "/")
+        self.command_runner.results[command] = UnicodeDecodeError(
+            "utf-8", b"\xff", 0, 1, "invalid start byte"
+        )
+
+        finding = self.preflight().finding("storage.root")
+
+        self.assertEqual("refuse", finding.status)
+        self.assertIn("malformed", finding.summary)
+
+    def test_absent_required_mount_is_refused_without_probing_or_creating_it(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        self.policy = self.policy_with_mount()
+
+        finding = self.preflight().finding("storage.mount./srv/wildstone/media")
+
+        self.assertEqual("refuse", finding.status)
+        self.assertIn("absent", finding.summary)
+        self.assertFalse((self.root / "srv" / "wildstone" / "media").exists())
+        self.assertNotIn("findmnt", [command[0] for command in self.command_runner.calls])
+
+    def test_ordinary_directory_with_covering_root_mount_is_refused(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        (self.root / "srv" / "wildstone" / "media").mkdir()
+        self.policy = self.policy_with_mount()
+        entry = {"target": "/", "source": "/dev/root", "fstype": "ext4", "options": "rw"}
+        self.command_runner.results.update(self.mount_probe_commands(entry))
+
+        finding = self.preflight().finding("storage.mount./srv/wildstone/media")
+
+        self.assertEqual("refuse", finding.status)
+        self.assertIn("exact target", finding.summary)
+
+    def test_required_mount_symlink_and_wrong_path_type_are_refused(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        self.policy = self.policy_with_mount()
+        target = self.root / "srv" / "wildstone" / "media"
+        for kind in ("symlink", "file"):
+            with self.subTest(kind=kind):
+                target.unlink(missing_ok=True)
+                if kind == "symlink":
+                    target.symlink_to(".")
+                else:
+                    target.write_text("not a directory", encoding="utf-8")
+                finding = self.preflight().finding("storage.mount./srv/wildstone/media")
+                self.assertEqual("refuse", finding.status)
+                self.assertIn("symlink" if kind == "symlink" else "wrong type", finding.summary)
+
+    def test_root_df_failures_are_distinct_refusals(self):
+        self.prepare_host()
+        command = ("df", "-B1", "--output=avail", "--", "/")
+        cases = (
+            (subprocess.CompletedProcess((), 1, "", "denied"), "nonzero"),
+            (subprocess.TimeoutExpired(command, 5), "timed out"),
+            (subprocess.CompletedProcess((), 0, "garbage", ""), "malformed"),
+        )
+        for result, expected in cases:
+            with self.subTest(expected=expected):
+                self.command_runner = FakeCommandRunner()
+                self.command_runner.results[command] = result
+                finding = self.preflight().finding("storage.root")
+                self.assertEqual("refuse", finding.status)
+                self.assertIn(expected, finding.summary)
+
+    def test_local_df_failures_are_distinct_refusals(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        command = ("df", "-B1", "--output=avail", "--", "/srv/wildstone")
+        cases = (
+            (subprocess.CompletedProcess((), 1, "", "denied"), "nonzero"),
+            (subprocess.TimeoutExpired(command, 5), "timed out"),
+            (subprocess.CompletedProcess((), 0, "Avail\nnot-a-number\n", ""), "malformed"),
+        )
+        for result, expected in cases:
+            with self.subTest(expected=expected):
+                self.command_runner.results[command] = result
+                finding = self.preflight().finding("storage.local")
+                self.assertEqual("refuse", finding.status)
+                self.assertIn(expected, finding.summary)
+
+    def test_findmnt_failures_are_distinct_refusals(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        (self.root / "srv" / "wildstone" / "media").mkdir()
+        self.policy = self.policy_with_mount()
+        command = ("findmnt", "--json", "--target", "/srv/wildstone/media", "--output", "TARGET,SOURCE,FSTYPE,OPTIONS")
+        cases = (
+            (FileNotFoundError("findmnt"), "unavailable"),
+            (subprocess.CompletedProcess((), 1, "", "not mounted"), "nonzero"),
+            (subprocess.TimeoutExpired(command, 5), "timed out"),
+            (subprocess.CompletedProcess((), 0, "not-json", ""), "malformed"),
+        )
+        for result, expected in cases:
+            with self.subTest(expected=expected):
+                self.command_runner = FakeCommandRunner()
+                self.prepare_existing_install_commands()
+                self.command_runner.results[command] = result
+                finding = self.preflight().finding("storage.mount./srv/wildstone/media")
+                self.assertEqual("refuse", finding.status)
+                self.assertIn(expected, finding.summary)
+
+    def test_required_mount_matching_exact_contract_passes(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        (self.root / "srv" / "wildstone" / "media").mkdir()
+        self.policy = self.policy_with_mount()
+        self.command_runner.results.update({
+            ("findmnt", "--json", "--target", "/srv/wildstone/media", "--output", "TARGET,SOURCE,FSTYPE,OPTIONS"): subprocess.CompletedProcess(
+                (), 0, '{"filesystems":[{"target":"/srv/wildstone/media","source":"nas:/media","fstype":"nfs4","options":"ro,relatime"}]}\n', ""
+            ),
+            ("df", "-B1", "--output=avail", "--", "/srv/wildstone/media"): subprocess.CompletedProcess((), 0, "Avail\n999999\n", ""),
+            ("stat", "--format=%u:%g", "--", "/srv/wildstone/media"): subprocess.CompletedProcess((), 0, "1000:1000\n", ""),
+        })
+
+        report = self.preflight()
+
+        self.assertEqual("pass", report.finding("storage.mount./srv/wildstone/media").status)
+        mount = next(fact for fact in report.facts.storage_paths if fact.path.endswith("/media"))
+        self.assertTrue(mount.mounted)
+        self.assertEqual("nas:/media", mount.source)
+        self.assertEqual("nfs4", mount.filesystem)
+        self.assertEqual("ro", mount.access_mode)
+        self.assertNotIn("stat", [command[0] for command in self.command_runner.calls])
+
+    def test_required_mount_refuses_covering_mount_and_contract_mismatches(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        (self.root / "srv" / "wildstone" / "media").mkdir()
+        self.policy = self.policy_with_mount()
+        base = {"target": "/srv/wildstone/media", "source": "nas:/media", "fstype": "nfs4", "options": "ro"}
+        cases = (
+            ({**base, "target": "/"}, "exact target"),
+            ({**base, "source": "nas:/other"}, "source"),
+            ({**base, "fstype": "ext4"}, "filesystem"),
+            ({**base, "options": "rw"}, "access mode"),
+        )
+        for entry, expected in cases:
+            with self.subTest(expected=expected):
+                self.command_runner = FakeCommandRunner()
+                self.prepare_existing_install_commands()
+                self.command_runner.results.update(self.mount_probe_commands(entry))
+                report = self.preflight()
+                finding = report.finding("storage.mount./srv/wildstone/media")
+                self.assertEqual("refuse", finding.status)
+                self.assertIn(expected, finding.summary)
+
+    def prepare_existing_install_commands(self):
+        self.command_runner.results.update({
+            ("df", "-B1", "--output=avail", "--", "/srv/wildstone"): subprocess.CompletedProcess((), 0, "Avail\n999999\n", ""),
+            ("stat", "--format=%u:%g", "--", "/srv/wildstone"): subprocess.CompletedProcess((), 0, "1000:1000\n", ""),
+        })
+
+    def mount_probe_commands(self, entry):
+        return {
+            ("findmnt", "--json", "--target", "/srv/wildstone/media", "--output", "TARGET,SOURCE,FSTYPE,OPTIONS"): subprocess.CompletedProcess((), 0, json.dumps({"filesystems": [entry]}) + "\n", ""),
+            ("df", "-B1", "--output=avail", "--", "/srv/wildstone/media"): subprocess.CompletedProcess((), 0, "Avail\n999999\n", ""),
+            ("stat", "--format=%u:%g", "--", "/srv/wildstone/media"): subprocess.CompletedProcess((), 0, "1000:1000\n", ""),
+        }
+
+    def test_required_mount_refuses_wrong_ownership_low_space_and_probe_failures(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        (self.root / "srv" / "wildstone" / "media").mkdir()
+        base = {"target": "/srv/wildstone/media", "source": "nas:/media", "fstype": "nfs4", "options": "ro"}
+        commands = self.mount_probe_commands(base)
+
+        self.policy = self.policy_with_mount(expected_uid=2000)
+        self.command_runner.results.update(commands)
+        ownership = self.preflight().finding("storage.mount./srv/wildstone/media")
+        self.assertEqual("refuse", ownership.status)
+        self.assertIn("ownership", ownership.summary)
+
+        self.policy = self.policy_with_mount()
+        cases = (
+            (("df", "-B1", "--output=avail", "--", "/srv/wildstone/media"), subprocess.CompletedProcess((), 0, "Avail\n1\n", ""), "minimum"),
+            (("findmnt", "--json", "--target", "/srv/wildstone/media", "--output", "TARGET,SOURCE,FSTYPE,OPTIONS"), subprocess.CompletedProcess((), 0, "bad-json", ""), "malformed"),
+            (("df", "-B1", "--output=avail", "--", "/srv/wildstone/media"), subprocess.CompletedProcess((), 1, "", "denied"), "nonzero"),
+        )
+        for command, result, expected in cases:
+            with self.subTest(expected=expected):
+                self.command_runner = FakeCommandRunner()
+                self.prepare_existing_install_commands()
+                self.command_runner.results.update(commands)
+                self.command_runner.results[command] = result
+                finding = self.preflight().finding("storage.mount./srv/wildstone/media")
+                self.assertEqual("refuse", finding.status)
+                self.assertIn(expected, finding.summary)
+
+    def test_local_wrong_type_symlink_and_low_headroom_are_refused(self):
+        self.prepare_host()
+        cases = ("wrong-type", "symlink", "low-space")
+        for case in cases:
+            with self.subTest(case=case):
+                if (self.root / "srv").exists() or (self.root / "srv").is_symlink():
+                    if (self.root / "srv").is_symlink() or (self.root / "srv").is_file():
+                        (self.root / "srv").unlink()
+                    else:
+                        import shutil
+                        shutil.rmtree(self.root / "srv")
+                self.command_runner = FakeCommandRunner()
+                if case == "wrong-type":
+                    (self.root / "srv").write_text("not a directory", encoding="utf-8")
+                elif case == "symlink":
+                    (self.root / "srv").symlink_to("etc")
+                else:
+                    self.command_runner.results[("df", "-B1", "--output=avail", "--", "/")] = subprocess.CompletedProcess((), 0, "Avail\n1\n", "")
+                report = self.preflight()
+                self.assertEqual("refuse", report.finding("storage.local").status if case != "low-space" else report.finding("storage.root").status)
+
+    def test_existing_installation_identity_matches_and_foreign_or_ambiguous_refuses(self):
+        self.prepare_host()
+        self.prepare_existing_install()
+        self.assertEqual("pass", self.preflight().finding("installation.identity").status)
+        self.assertEqual("household-alpha", self.preflight().facts.installation_identity)
+
+        marker = self.root / "srv" / "wildstone" / ".installation.json"
+        for content, expected in ((None, "no installation identity"), ('{"identity":"foreign"}', "Foreign"), ('{"identity":"a","extra":1}', "ambiguous")):
+            with self.subTest(expected=expected):
+                if content is None:
+                    marker.unlink(missing_ok=True)
+                else:
+                    marker.write_text(content, encoding="utf-8")
+                finding = self.preflight().finding("installation.identity")
+                self.assertEqual("refuse", finding.status)
+                self.assertIn(expected, finding.summary)
+
+    def test_running_twice_is_byte_identical_and_read_only(self):
+        self.prepare_host()
+        before_files = {str(path.relative_to(self.root)): ("L:" + str(path.readlink()) if path.is_symlink() else "D" if path.is_dir() else "F:" + path.read_bytes().hex()) for path in self.root.rglob("*")}
+        results_before = dict(self.command_runner.results)
+
+        first = self.preflight()
+        split = len(self.command_runner.calls)
+        second = self.preflight()
+
+        encoded_first = json.dumps(first.to_dict(), sort_keys=True, separators=(",", ":")).encode()
+        encoded_second = json.dumps(second.to_dict(), sort_keys=True, separators=(",", ":")).encode()
+        after_files = {str(path.relative_to(self.root)): ("L:" + str(path.readlink()) if path.is_symlink() else "D" if path.is_dir() else "F:" + path.read_bytes().hex()) for path in self.root.rglob("*")}
+        self.assertEqual(encoded_first, encoded_second)
+        self.assertEqual(before_files, after_files)
+        self.assertEqual(results_before, self.command_runner.results)
+        self.assertEqual(self.command_runner.calls[:split], self.command_runner.calls[split:])
+        forbidden = {"mkdir", "touch", "mount", "umount", "chmod", "chown", "systemctl", "install", "rm", "mv", "cp"}
+        self.assertTrue(forbidden.isdisjoint(command[0] for command in self.command_runner.calls))
+
+    def test_clean_install_uses_nearest_existing_ancestor_without_creation(self):
+        self.prepare_host()
+        before = sorted(str(path.relative_to(self.root)) for path in self.root.rglob("*"))
+
+        report = self.preflight()
+
+        after = sorted(str(path.relative_to(self.root)) for path in self.root.rglob("*"))
+        self.assertEqual(before, after)
+        self.assertEqual("pass", report.finding("storage.local").status)
+        self.assertIn("planned absent", report.finding("storage.local").summary)
+        self.assertEqual("pass", report.finding("installation.identity").status)
+        local = next(fact for fact in report.facts.storage_paths if fact.path == "/srv/wildstone")
+        self.assertFalse(local.exists)
+        self.assertEqual("/", local.probe_path)
+        self.assertEqual(999999, local.free_bytes)
 
 
 if __name__ == "__main__":

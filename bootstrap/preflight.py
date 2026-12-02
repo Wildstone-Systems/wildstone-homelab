@@ -7,6 +7,7 @@ not need to inspect or mutate the running host.
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import math
@@ -14,8 +15,10 @@ import os
 import platform
 import re
 import shlex
+import stat as stat_module
 import subprocess
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -75,6 +78,34 @@ class ListenerFact:
 
 
 @dataclass(frozen=True)
+class StorageFact:
+    path: str
+    probe_path: str | None
+    exists: bool
+    free_bytes: int | None
+    uid: int | None = None
+    gid: int | None = None
+    source: str | None = None
+    filesystem: str | None = None
+    access_mode: str | None = None
+    mounted: bool | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "probe_path": self.probe_path,
+            "exists": self.exists,
+            "free_bytes": self.free_bytes,
+            "uid": self.uid,
+            "gid": self.gid,
+            "source": self.source,
+            "filesystem": self.filesystem,
+            "access_mode": self.access_mode,
+            "mounted": self.mounted,
+        }
+
+
+@dataclass(frozen=True)
 class HostFacts:
     """Immutable base facts observed from a host."""
 
@@ -89,6 +120,8 @@ class HostFacts:
     dns_probe: str | None = None
     time_synchronized: bool | None = None
     listeners: tuple[ListenerFact, ...] = ()
+    storage_paths: tuple[StorageFact, ...] = ()
+    installation_identity: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -103,6 +136,8 @@ class HostFacts:
             "dns_probe": self.dns_probe,
             "time_synchronized": self.time_synchronized,
             "listeners": [listener.to_dict() for listener in self.listeners],
+            "storage_paths": [fact.to_dict() for fact in self.storage_paths],
+            "installation_identity": self.installation_identity,
         }
 
 
@@ -126,6 +161,65 @@ class PlannedPort:
             )
 
 
+def _absolute_path(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.startswith("/") or value == "/":
+        raise PolicyError(f"{field} must be an absolute non-root path")
+    if any(unicodedata.category(character) in {"Cc", "Cf"} for character in value):
+        raise PolicyError(f"{field} must not contain Unicode control or format characters")
+    if "//" in value or value.endswith("/") or any(
+        part in {".", ".."} for part in value.split("/")
+    ):
+        raise PolicyError(f"{field} must be a normalized absolute path")
+    return value
+
+
+def _nonnegative_integer(value: Any, field: str) -> int:
+    if type(value) is not int or value < 0:
+        raise PolicyError(f"{field} must be a non-negative integer")
+    return value
+
+
+@dataclass(frozen=True)
+class StoragePathPolicy:
+    path: str
+    minimum_free_bytes: int
+    expected_uid: int
+    expected_gid: int
+    expected_source: str | None = None
+    filesystems: tuple[str, ...] = ()
+    access_mode: str = "rw"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", _absolute_path(self.path, "storage path"))
+        _nonnegative_integer(self.minimum_free_bytes, "storage minimum_free_bytes")
+        _nonnegative_integer(self.expected_uid, "storage expected_uid")
+        _nonnegative_integer(self.expected_gid, "storage expected_gid")
+        if self.expected_source is not None and (
+            not isinstance(self.expected_source, str) or not self.expected_source
+        ):
+            raise PolicyError("storage expected_source must be a non-empty string")
+        raw_filesystems = self.filesystems
+        if isinstance(raw_filesystems, (str, bytes)):
+            raise PolicyError("storage filesystems must be a non-string iterable")
+        try:
+            filesystems = tuple(raw_filesystems)
+        except TypeError as error:
+            raise PolicyError("storage filesystems must be a non-string iterable") from error
+        if filesystems and (
+            not isinstance(self.expected_source, str) or not self.expected_source
+        ):
+            raise PolicyError("storage expected_source must be a non-empty string")
+        if self.expected_source is not None and not filesystems:
+            raise PolicyError("storage filesystems must be a non-empty allowlist")
+        if any(not isinstance(item, str) or not item for item in filesystems):
+            raise PolicyError("storage filesystems must contain non-empty strings")
+        if len(filesystems) != len(set(filesystems)):
+            raise PolicyError("storage filesystems must not contain duplicates")
+        object.__setattr__(self, "filesystems", filesystems)
+        if self.access_mode not in {"ro", "rw"}:
+            raise PolicyError("storage access_mode must be ro or rw")
+
+
 @dataclass(frozen=True)
 class PreflightPolicy:
     """Validated policy for the supported base host profile."""
@@ -138,6 +232,11 @@ class PreflightPolicy:
     minimum_compose_version: str
     dns_probe: str
     planned_ports: tuple[PlannedPort, ...]
+    root_minimum_free_bytes: int | object = _UNSET
+    local_path: StoragePathPolicy | object = _UNSET
+    required_mounts: tuple[StoragePathPolicy, ...] | object = _UNSET
+    installation_identity_path: str | object = _UNSET
+    expected_installation_identity: str | object = _UNSET
 
     def __post_init__(self) -> None:
         if type(self.schema_version) is not int or self.schema_version != 1:
@@ -169,16 +268,58 @@ class PreflightPolicy:
         if len(keys) != len(set(keys)):
             raise PolicyError("policy planned_ports must not contain duplicate protocol/port pairs")
         object.__setattr__(self, "planned_ports", ports)
+        if self.root_minimum_free_bytes is _UNSET:
+            raise PolicyError("policy storage.root_minimum_free_bytes is required")
+        _nonnegative_integer(
+            self.root_minimum_free_bytes, "policy storage.root_minimum_free_bytes"
+        )
+        if not isinstance(self.local_path, StoragePathPolicy):
+            raise PolicyError("policy storage.local_path must be a storage path")
+        if self.required_mounts is _UNSET:
+            raise PolicyError("policy storage.required_mounts is required")
+        if not isinstance(self.required_mounts, (list, tuple)):
+            raise PolicyError("policy storage.required_mounts must be a sequence")
+        mounts = tuple(self.required_mounts)
+        if any(not isinstance(item, StoragePathPolicy) for item in mounts):
+            raise PolicyError("policy storage.required_mounts must contain storage paths")
+        for mount in mounts:
+            if not isinstance(mount.expected_source, str) or not mount.expected_source:
+                raise PolicyError(
+                    "policy storage required mount expected_source must be a non-empty string"
+                )
+            if not mount.filesystems:
+                raise PolicyError(
+                    "policy storage required mount filesystems must be a non-empty allowlist"
+                )
+        paths = [item.path for item in mounts]
+        if len(paths) != len(set(paths)):
+            raise PolicyError("policy storage paths must not contain duplicates")
+        object.__setattr__(self, "required_mounts", mounts)
+        if not isinstance(self.installation_identity_path, str):
+            raise PolicyError("policy installation.identity_path is required")
+        identity_path = _absolute_path(
+            self.installation_identity_path, "policy installation.identity_path"
+        )
+        if not identity_path.startswith(self.local_path.path + "/"):
+            raise PolicyError(
+                "policy installation.identity_path must be within storage.local_path"
+            )
+        if (
+            not isinstance(self.expected_installation_identity, str)
+            or not self.expected_installation_identity
+        ):
+            raise PolicyError("policy installation.expected_identity must be a non-empty string")
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "PreflightPolicy":
         if not isinstance(value, Mapping):
             raise PolicyError("policy must be an object")
         if set(value) != {
-            "schema_version", "host", "docker", "network", "planned_ports"
+            "schema_version", "host", "docker", "network", "planned_ports",
+            "storage", "installation",
         }:
             raise PolicyError(
-                "policy must contain schema_version, host, docker, network, and planned_ports"
+                "policy must contain schema_version, host, docker, network, planned_ports, storage, and installation"
             )
         if type(value["schema_version"]) is not int or value["schema_version"] != 1:
             raise PolicyError("policy schema_version must be 1")
@@ -237,6 +378,52 @@ class PreflightPolicy:
                 )
             )
 
+        storage = value["storage"]
+        if not isinstance(storage, Mapping) or set(storage) != {
+            "root_minimum_free_bytes", "local_path", "required_mounts"
+        }:
+            raise PolicyError(
+                "policy storage must contain root_minimum_free_bytes, local_path, and required_mounts"
+            )
+
+        def parse_storage_path(raw: Any, field: str, *, mount: bool) -> StoragePathPolicy:
+            required = {"path", "minimum_free_bytes", "expected_uid", "expected_gid"}
+            if mount:
+                required |= {"expected_source", "filesystems", "access_mode"}
+            if not isinstance(raw, Mapping) or set(raw) != required:
+                raise PolicyError(f"{field} must contain explicit storage policy fields")
+            filesystems = raw.get("filesystems", [])
+            if not isinstance(filesystems, list):
+                raise PolicyError(f"{field}.filesystems must be an array")
+            if mount and (
+                not isinstance(raw["expected_source"], str)
+                or not raw["expected_source"]
+            ):
+                raise PolicyError(f"{field}.expected_source must be a non-empty string")
+            return StoragePathPolicy(
+                raw["path"], raw["minimum_free_bytes"], raw["expected_uid"],
+                raw["expected_gid"], raw.get("expected_source"),
+                tuple(filesystems), raw.get("access_mode", "rw"),
+            )
+
+        local_path = parse_storage_path(
+            storage["local_path"], "policy storage.local_path", mount=False
+        )
+        raw_mounts = storage["required_mounts"]
+        if not isinstance(raw_mounts, list):
+            raise PolicyError("policy storage.required_mounts must be an array")
+        required_mounts = tuple(
+            parse_storage_path(item, "policy storage.required_mounts item", mount=True)
+            for item in raw_mounts
+        )
+        installation = value["installation"]
+        if not isinstance(installation, Mapping) or set(installation) != {
+            "identity_path", "expected_identity"
+        }:
+            raise PolicyError(
+                "policy installation must contain identity_path and expected_identity"
+            )
+
         return cls(
             schema_version=1,
             os_id=os_id,
@@ -246,6 +433,16 @@ class PreflightPolicy:
             minimum_compose_version=docker["minimum_compose_version"],
             dns_probe=network["dns_probe"],
             planned_ports=tuple(ports),
+            root_minimum_free_bytes=_nonnegative_integer(
+                storage["root_minimum_free_bytes"],
+                "policy storage.root_minimum_free_bytes",
+            ),
+            local_path=local_path,
+            required_mounts=required_mounts,
+            installation_identity_path=_absolute_path(
+                installation["identity_path"], "policy installation.identity_path"
+            ),
+            expected_installation_identity=installation["expected_identity"],
         )
 
 
@@ -407,6 +604,29 @@ class _Probe:
     stdout: str = ""
 
 
+class _DuplicateJsonKey(ValueError):
+    pass
+
+
+def _strict_json_loads(value: str) -> Any:
+    def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, item in pairs:
+            if key in result:
+                raise _DuplicateJsonKey(f"duplicate JSON key: {key}")
+            result[key] = item
+        return result
+
+    def reject_non_finite(constant: str) -> Any:
+        raise ValueError(f"non-finite JSON number: {constant}")
+
+    return json.loads(
+        value,
+        object_pairs_hook=reject_duplicates,
+        parse_constant=reject_non_finite,
+    )
+
+
 def _probe(command_runner: Any, argv: tuple[str, ...]) -> _Probe:
     try:
         result = command_runner.run(argv)
@@ -414,6 +634,8 @@ def _probe(command_runner: Any, argv: tuple[str, ...]) -> _Probe:
         return _Probe("missing")
     except subprocess.TimeoutExpired:
         return _Probe("timeout")
+    except UnicodeError:
+        return _Probe("malformed")
     except OSError:
         return _Probe("error")
     if result.returncode != 0:
@@ -430,6 +652,7 @@ def _command_failure(subject: str, outcome: str) -> str:
         "nonzero": "command exited nonzero",
         "error": "command could not be executed",
         "malformed": "command returned malformed output",
+        "duplicate": "command returned duplicate JSON object keys",
     }
     return f"{subject}: {descriptions[outcome]}"
 
@@ -507,7 +730,7 @@ def _collect_service_facts(
     docker = _probe(runner, (*_LOCAL_DOCKER, "version", "--format", "{{json .}}"))
     if docker.outcome == "ok":
         try:
-            docker_data = json.loads(docker.stdout)
+            docker_data = _strict_json_loads(docker.stdout)
             client_version = docker_data["Client"]["Version"]
             engine_version = docker_data["Server"]["Version"]
             if (
@@ -519,7 +742,7 @@ def _collect_service_facts(
                 raise KeyError("Client.Version")
             values["docker_engine_version"] = engine_version
             observed = _parse_version(engine_version, "Docker Engine version")
-        except (KeyError, TypeError, json.JSONDecodeError, PolicyError):
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError, PolicyError):
             docker = _Probe("malformed")
     if docker.outcome != "ok":
         summary = _command_failure("Docker Engine probe failed", docker.outcome)
@@ -544,10 +767,10 @@ def _collect_service_facts(
     )
     if compose.outcome == "ok":
         try:
-            compose_version = json.loads(compose.stdout)["version"]
+            compose_version = _strict_json_loads(compose.stdout)["version"]
             observed_compose = _parse_version(compose_version, "Compose version")
             values["compose_version"] = compose_version.removeprefix("v")
-        except (KeyError, TypeError, json.JSONDecodeError, PolicyError):
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError, PolicyError):
             compose = _Probe("malformed")
     if compose.outcome != "ok":
         findings.append(Finding(
@@ -565,7 +788,7 @@ def _collect_service_facts(
     addresses: list[str] = []
     if address_probe.outcome == "ok":
         try:
-            interfaces = json.loads(address_probe.stdout)
+            interfaces = _strict_json_loads(address_probe.stdout)
             if not isinstance(interfaces, list):
                 raise TypeError
             for interface in interfaces:
@@ -692,14 +915,14 @@ def _collect_service_facts(
                         project = None
                         if inspect.outcome == "ok":
                             try:
-                                labels = json.loads(inspect.stdout)
+                                labels = _strict_json_loads(inspect.stdout)
                                 if isinstance(labels, dict):
                                     candidate = labels.get(
                                         "com.docker.compose.project"
                                     )
                                     if isinstance(candidate, str) and candidate:
                                         project = candidate
-                            except json.JSONDecodeError:
+                            except (ValueError, json.JSONDecodeError):
                                 pass
                         inspected_projects[container_id] = project
                     if (
@@ -720,6 +943,385 @@ def _collect_service_facts(
         ports_summary = "Planned ports are free or owned by this installation"
     findings.append(Finding("network.ports", ports_status, ports_summary))
     return values, findings
+
+
+@dataclass(frozen=True)
+class _PathSnapshot:
+    logical_path: str
+    exists: bool
+    probe_path: str
+    fingerprints: tuple[tuple[int, int, int, int, int, int], ...]
+    metadata: os.stat_result = field(compare=False)
+    final_directory: bool
+
+
+def _fingerprint(metadata: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        stat_module.S_IFMT(metadata.st_mode),
+        metadata.st_uid,
+        metadata.st_gid,
+        metadata.st_ctime_ns,
+    )
+
+
+def _descriptor_path(
+    root: Path,
+    logical_path: str,
+    *,
+    final_directory: bool,
+    keep_final_fd: bool = False,
+) -> tuple[_PathSnapshot | None, int | None, str | None]:
+    """Traverse beneath root by descriptors without following any symlink."""
+
+    directory_flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_DIRECTORY
+    file_flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        current_fd = os.open(root, directory_flags)
+    except OSError:
+        return None, None, "injected root is unavailable, changed, or a symlink"
+    fingerprints: list[tuple[int, int, int, int, int, int]] = []
+    logical_current = "/"
+    try:
+        current_metadata = os.fstat(current_fd)
+        fingerprints.append(_fingerprint(current_metadata))
+        components = Path(logical_path).parts[1:]
+        for index, component in enumerate(components):
+            is_final = index == len(components) - 1
+            flags = directory_flags if not is_final or final_directory else file_flags
+            try:
+                next_fd = os.open(component, flags, dir_fd=current_fd)
+            except FileNotFoundError:
+                snapshot = _PathSnapshot(
+                    logical_path,
+                    False,
+                    logical_current,
+                    tuple(fingerprints),
+                    current_metadata,
+                    final_directory,
+                )
+                return snapshot, None, None
+            except OSError as error:
+                if error.errno in {errno.ELOOP, errno.ENOTDIR}:
+                    try:
+                        metadata = os.stat(component, dir_fd=current_fd, follow_symlinks=False)
+                    except OSError:
+                        return None, None, "path changed while it was being validated"
+                    if stat_module.S_ISLNK(metadata.st_mode):
+                        return None, None, f"symlink component refused: {component}"
+                    return None, None, "path component has the wrong type"
+                return None, None, "path metadata could not be read safely"
+            os.close(current_fd)
+            current_fd = next_fd
+            current_metadata = os.fstat(current_fd)
+            expected_type = stat_module.S_ISDIR if not is_final or final_directory else stat_module.S_ISREG
+            if not expected_type(current_metadata.st_mode):
+                return None, None, "path component has the wrong type"
+            fingerprints.append(_fingerprint(current_metadata))
+            logical_current = "/" + "/".join(components[: index + 1])
+        snapshot = _PathSnapshot(
+            logical_path,
+            True,
+            logical_path,
+            tuple(fingerprints),
+            current_metadata,
+            final_directory,
+        )
+        if keep_final_fd:
+            retained_fd = current_fd
+            current_fd = -1
+            return snapshot, retained_fd, None
+        return snapshot, None, None
+    finally:
+        if current_fd >= 0:
+            os.close(current_fd)
+
+
+def _path_unchanged(root: Path, expected: _PathSnapshot) -> bool:
+    observed, _fd, error = _descriptor_path(
+        root,
+        expected.logical_path,
+        final_directory=expected.final_directory,
+    )
+    return error is None and observed == expected
+
+
+def _parse_df(probe: _Probe) -> int | None:
+    if probe.outcome != "ok":
+        return None
+    lines = probe.stdout.splitlines()
+    if len(lines) != 2 or lines[0].strip() != "Avail" or not re.fullmatch(r"[0-9]+", lines[1].strip()):
+        return None
+    return int(lines[1].strip())
+
+
+def _probe_with_path_revalidation(
+    runner: Any,
+    argv: tuple[str, ...],
+    root: Path,
+    expected: _PathSnapshot,
+) -> tuple[_Probe, bool]:
+    """Run a pathname tool only while the descriptor identity stays stable.
+
+    df and findmnt cannot consume our already-open descriptors.  Re-open every
+    component without following links immediately before and after each command
+    so a pathname swap cannot make their output authorize a different object.
+    """
+
+    before, _fd, error = _descriptor_path(
+        root,
+        expected.logical_path,
+        final_directory=expected.final_directory,
+    )
+    if error is not None or before != expected:
+        return _Probe("error"), True
+    result = _probe(runner, argv)
+    return result, not _path_unchanged(root, before)
+
+
+def _read_fd(fd: int, maximum_bytes: int = 1_048_576) -> str:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, min(65_536, maximum_bytes + 1 - total))
+        if not chunk:
+            return b"".join(chunks).decode("utf-8")
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > maximum_bytes:
+            raise ValueError("file exceeds read limit")
+
+
+def _read_identity_descriptor(fd: int, logical_path: str) -> str:
+    """Private post-validation seam; never reopens ``logical_path``."""
+
+    del logical_path
+    return _read_fd(fd)
+
+
+def _storage_checks(
+    policy: PreflightPolicy,
+    runner: Any,
+    root: Path,
+) -> tuple[tuple[StorageFact, ...], str | None, list[Finding]]:
+    findings: list[Finding] = []
+    facts: list[StorageFact] = []
+
+    root_snapshot, _root_fd, root_path_error = _descriptor_path(
+        root, "/", final_directory=True
+    )
+    root_race = False
+    if root_snapshot is None:
+        root_probe = _Probe("error")
+    else:
+        root_probe, root_race = _probe_with_path_revalidation(
+            runner,
+            ("df", "-B1", "--output=avail", "--", "/"),
+            root,
+            root_snapshot,
+        )
+    root_free = _parse_df(root_probe)
+    facts.append(StorageFact("/", "/", root_snapshot is not None, root_free))
+    if root_path_error is not None:
+        findings.append(Finding("storage.root", "refuse", f"Root path validation failed: {root_path_error}"))
+    elif root_race:
+        findings.append(Finding("storage.root", "refuse", "Root path changed during free-space probe; possible race refused"))
+    elif root_probe.outcome != "ok":
+        findings.append(Finding("storage.root", "refuse", _command_failure("Root free-space probe failed", root_probe.outcome)))
+    elif root_free is None:
+        findings.append(Finding("storage.root", "refuse", "Root free-space probe failed: command returned malformed output"))
+    elif root_free < policy.root_minimum_free_bytes:
+        findings.append(Finding("storage.root", "refuse", f"Root has {root_free} free bytes; minimum is {policy.root_minimum_free_bytes}"))
+    else:
+        findings.append(Finding("storage.root", "pass", f"Root has {root_free} free bytes; minimum is {policy.root_minimum_free_bytes}"))
+
+    local = policy.local_path
+    local_snapshot, _local_fd, path_error = _descriptor_path(
+        root, local.path, final_directory=True
+    )
+    exists = local_snapshot.exists if local_snapshot is not None else False
+    ancestor = local_snapshot.probe_path if local_snapshot is not None else "/"
+    free: int | None = None
+    uid = local_snapshot.metadata.st_uid if local_snapshot is not None and exists else None
+    gid = local_snapshot.metadata.st_gid if local_snapshot is not None and exists else None
+    if path_error is None and local_snapshot is not None:
+        df_probe, raced = _probe_with_path_revalidation(
+            runner,
+            ("df", "-B1", "--output=avail", "--", ancestor),
+            root,
+            local_snapshot,
+        )
+        free = _parse_df(df_probe)
+        if raced:
+            path_error = f"local path changed during free-space probe; possible race refused"
+        elif df_probe.outcome != "ok":
+            path_error = _command_failure(f"Free-space probe for {local.path} failed", df_probe.outcome)
+        elif free is None:
+            path_error = f"Free-space probe for {local.path} failed: command returned malformed output"
+    facts.append(StorageFact(local.path, ancestor, exists, free, uid, gid))
+    if path_error is not None:
+        local_status, local_summary = "refuse", f"Local storage {local.path}: {path_error}"
+    elif free is not None and free < local.minimum_free_bytes:
+        local_status, local_summary = "refuse", f"Local storage has {free} free bytes; minimum is {local.minimum_free_bytes}"
+    elif exists and (uid, gid) != (local.expected_uid, local.expected_gid):
+        local_status, local_summary = "refuse", f"Local storage ownership is {uid}:{gid}; expected {local.expected_uid}:{local.expected_gid}"
+    elif exists:
+        local_status, local_summary = "pass", f"Local storage {local.path} is ready with {free} free bytes"
+    else:
+        local_status, local_summary = "pass", f"Local storage {local.path} is planned absent; checked nearest existing ancestor {ancestor}"
+    findings.append(Finding("storage.local", local_status, local_summary))
+
+    for mount in policy.required_mounts:
+        mount_snapshot, _mount_fd, mount_error = _descriptor_path(
+            root, mount.path, final_directory=True
+        )
+        mount_exists = mount_snapshot.exists if mount_snapshot is not None else False
+        mount_ancestor = mount_snapshot.probe_path if mount_snapshot is not None else "/"
+        free = None
+        uid = mount_snapshot.metadata.st_uid if mount_snapshot is not None and mount_exists else None
+        gid = mount_snapshot.metadata.st_gid if mount_snapshot is not None and mount_exists else None
+        source = filesystem = access_mode = None
+        mounted = False
+        if mount_error is None and not mount_exists:
+            mount_error = f"required mount target is absent; nearest existing ancestor is {mount_ancestor}"
+        if mount_error is None and mount_snapshot is not None:
+            findmnt, raced = _probe_with_path_revalidation(
+                runner,
+                ("findmnt", "--json", "--target", mount.path, "--output", "TARGET,SOURCE,FSTYPE,OPTIONS"),
+                root,
+                mount_snapshot,
+            )
+            if raced:
+                mount_error = f"mount target changed during mount probe; possible race refused"
+            if mount_error is None and findmnt.outcome == "ok":
+                try:
+                    data = _strict_json_loads(findmnt.stdout)
+                    if not isinstance(data, Mapping) or set(data) != {"filesystems"}:
+                        raise ValueError
+                    entries = data["filesystems"]
+                    if not isinstance(entries, list) or len(entries) != 1:
+                        raise ValueError
+                    entry = entries[0]
+                    if not isinstance(entry, Mapping) or set(entry) != {"target", "source", "fstype", "options"}:
+                        raise ValueError
+                    if any(not isinstance(entry[key], str) or not entry[key] for key in entry):
+                        raise ValueError
+                    source, filesystem = entry["source"], entry["fstype"]
+                    options = entry["options"].split(",")
+                    if (
+                        any(
+                            not option
+                            or option != option.strip()
+                            or option.startswith(("ro=", "rw="))
+                            or any(
+                                character.isspace()
+                                or unicodedata.category(character).startswith("C")
+                                for character in option
+                            )
+                            for option in options
+                        )
+                        or len(options) != len(set(options))
+                        or (("ro" in options) + ("rw" in options)) != 1
+                    ):
+                        raise ValueError
+                    access_mode = "ro" if "ro" in options else "rw"
+                    if entry["target"] != mount.path:
+                        mount_error = f"required mount is covered by {entry['target']}, not mounted at the exact target"
+                    else:
+                        mounted = True
+                except _DuplicateJsonKey:
+                    findmnt = _Probe("duplicate")
+                except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                    findmnt = _Probe("malformed")
+            if mount_error is None and findmnt.outcome != "ok":
+                mount_error = _command_failure(f"Mount probe for {mount.path} failed", findmnt.outcome)
+        if mount_error is None and mount_snapshot is not None:
+            df_probe, raced = _probe_with_path_revalidation(
+                runner,
+                ("df", "-B1", "--output=avail", "--", mount.path),
+                root,
+                mount_snapshot,
+            )
+            free = _parse_df(df_probe)
+            if raced:
+                mount_error = f"mount target changed during free-space probe; possible race refused"
+            elif df_probe.outcome != "ok":
+                mount_error = _command_failure(f"Free-space probe for {mount.path} failed", df_probe.outcome)
+            elif free is None:
+                mount_error = f"Free-space probe for {mount.path} failed: command returned malformed output"
+        facts.append(StorageFact(mount.path, mount.path if mount_exists else mount_ancestor, mount_exists, free, uid, gid, source, filesystem, access_mode, mounted))
+        if mount_error is not None:
+            status, summary = "refuse", f"Required mount {mount.path}: {mount_error}"
+        elif source != mount.expected_source:
+            status, summary = "refuse", f"Required mount {mount.path} source is {source}; expected {mount.expected_source}"
+        elif filesystem not in mount.filesystems:
+            status, summary = "refuse", f"Required mount {mount.path} filesystem is {filesystem}; allowed: {', '.join(mount.filesystems)}"
+        elif access_mode != mount.access_mode:
+            status, summary = "refuse", f"Required mount {mount.path} access mode is {access_mode}; expected {mount.access_mode}"
+        elif (uid, gid) != (mount.expected_uid, mount.expected_gid):
+            status, summary = "refuse", f"Required mount {mount.path} ownership is {uid}:{gid}; expected {mount.expected_uid}:{mount.expected_gid}"
+        elif free is not None and free < mount.minimum_free_bytes:
+            status, summary = "refuse", f"Required mount {mount.path} has {free} free bytes; minimum is {mount.minimum_free_bytes}"
+        else:
+            status, summary = "pass", f"Required mount {mount.path} exactly matches source, filesystem, access, ownership, and free-space policy"
+        findings.append(Finding(f"storage.mount.{mount.path}", status, summary))
+
+    identity: str | None = None
+    identity_path = policy.installation_identity_path
+    if path_error is not None:
+        identity_finding = Finding(
+            "installation.identity",
+            "refuse",
+            f"Installation identity is ambiguous because local storage is unsafe: {path_error}",
+        )
+    elif not exists:
+        identity_finding = Finding("installation.identity", "pass", "Installation identity is planned absent on clean install")
+    elif identity_path is None:
+        identity_finding = Finding("installation.identity", "refuse", "Installation identity policy is missing")
+    else:
+        identity_snapshot, identity_fd, identity_error = _descriptor_path(
+            root,
+            identity_path,
+            final_directory=False,
+            keep_final_fd=True,
+        )
+        if identity_error is not None:
+            identity_finding = Finding("installation.identity", "refuse", f"Installation identity is ambiguous: {identity_error}")
+        elif identity_snapshot is None or not identity_snapshot.exists or identity_fd is None:
+            identity_finding = Finding("installation.identity", "refuse", "Existing local storage has no installation identity")
+        else:
+            try:
+                identity_text = _read_identity_descriptor(identity_fd, identity_path)
+            except Exception:
+                identity_text = None
+            finally:
+                os.close(identity_fd)
+            if not _path_unchanged(root, identity_snapshot):
+                identity_finding = Finding(
+                    "installation.identity",
+                    "refuse",
+                    "Installation identity path changed during descriptor read; possible race refused",
+                )
+            elif identity_text is None:
+                identity_finding = Finding("installation.identity", "refuse", "Installation identity could not be read safely")
+            else:
+                try:
+                    raw = _strict_json_loads(identity_text)
+                    if not isinstance(raw, Mapping) or set(raw) != {"identity"} or not isinstance(raw["identity"], str) or not raw["identity"]:
+                        raise ValueError
+                    identity = raw["identity"]
+                except _DuplicateJsonKey:
+                    identity_finding = Finding("installation.identity", "refuse", "Installation identity contains a duplicate JSON key")
+                except (ValueError, json.JSONDecodeError):
+                    identity_finding = Finding("installation.identity", "refuse", "Installation identity is malformed or ambiguous")
+                else:
+                    if identity == policy.expected_installation_identity:
+                        identity_finding = Finding("installation.identity", "pass", f"Existing installation identity {identity} matches policy")
+                    else:
+                        identity_finding = Finding("installation.identity", "refuse", f"Foreign installation identity {identity} conflicts with policy")
+    findings.append(identity_finding)
+    return tuple(facts), identity, findings
 
 
 def run_preflight(
@@ -759,6 +1361,9 @@ def run_preflight(
     memory_bytes = _read_memory_bytes(root_path / "proc" / "meminfo")
     runner = BoundedCommandRunner() if command_runner is None else command_runner
     service_values, service_findings = _collect_service_facts(policy, runner, root_path)
+    storage_facts, installation_identity, storage_findings = _storage_checks(
+        policy, runner, root_path
+    )
 
     facts = HostFacts(
         os_id=os_id,
@@ -767,6 +1372,8 @@ def run_preflight(
         cpu_count=observed_cpu_count,
         memory_bytes=memory_bytes,
         **service_values,
+        storage_paths=storage_facts,
+        installation_identity=installation_identity,
     )
 
     required_os = f"{policy.os_id} {policy.os_version_id}"
@@ -818,5 +1425,6 @@ def run_preflight(
 
     return aggregate_report(
         facts,
-        [os_finding, architecture_finding, cpu_finding, memory_finding, *service_findings],
+        [os_finding, architecture_finding, cpu_finding, memory_finding,
+         *service_findings, *storage_findings],
     )
