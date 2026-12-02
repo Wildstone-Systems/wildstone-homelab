@@ -29,6 +29,7 @@ REPORT_SCHEMA_VERSION = 1
 POLICY_MAX_BYTES = 1_048_576
 _TRUSTED_SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 _LOCAL_DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
+_MAX_DOCKER_PORT_CANDIDATES = 64
 _VALID_STATUSES = frozenset({"pass", "warn", "refuse"})
 _OS_RELEASE_KEY = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _UNSET = object()
@@ -784,7 +785,17 @@ def _container_id_for_pid(root_fd: int, pid: int) -> str | None:
     return next(iter(container_ids))
 
 
-def _listener_port(endpoint: str) -> int:
+def _pid_is_in_docker_service(root_fd: int, pid: int) -> bool:
+    try:
+        lines = _read_root_text(
+            root_fd, f"/proc/{pid}/cgroup", encoding="utf-8"
+        ).splitlines()
+    except (OSError, UnicodeError):
+        return False
+    return lines == ["0::/system.slice/docker.service"]
+
+
+def _listener_endpoint(endpoint: str) -> tuple[str, int]:
     if endpoint.startswith("["):
         closing = endpoint.find("]")
         if closing < 0:
@@ -810,13 +821,119 @@ def _listener_port(endpoint: str) -> int:
             raise ValueError
         address = base_address
     if address != "*":
-        ipaddress.ip_address(address)
+        address = str(ipaddress.ip_address(address))
+        if scope_separator:
+            address = f"{address}%{scope}"
     if not re.fullmatch(r"[0-9]+", raw_port):
         raise ValueError
     port = int(raw_port)
     if not 1 <= port <= 65535:
         raise ValueError
-    return port
+    return address, port
+
+
+def _published_listener_container(
+    runner: Any, protocol: str, address: str, port: int
+) -> str | None:
+    candidates = _probe(
+        runner,
+        (
+            *_LOCAL_DOCKER,
+            "container",
+            "ls",
+            "--no-trunc",
+            "--filter",
+            f"publish={port}/{protocol}",
+            "--format",
+            "{{json .ID}}",
+        ),
+    )
+    if candidates.outcome != "ok":
+        return None
+    container_ids: list[str] = []
+    try:
+        for line in candidates.stdout.splitlines():
+            container_id = _strict_json_loads(line)
+            if not isinstance(container_id, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", container_id
+            ):
+                raise ValueError
+            container_ids.append(container_id)
+        if (
+            len(container_ids) > _MAX_DOCKER_PORT_CANDIDATES
+            or len(container_ids) != len(set(container_ids))
+        ):
+            raise ValueError
+    except (ValueError, json.JSONDecodeError):
+        return None
+
+    matching: list[str] = []
+    for container_id in sorted(container_ids):
+        ports_probe = _probe(
+            runner,
+            (
+                *_LOCAL_DOCKER,
+                "inspect",
+                "--format",
+                "{{json .NetworkSettings.Ports}}",
+                container_id,
+            ),
+        )
+        if ports_probe.outcome != "ok":
+            return None
+        try:
+            ports = _strict_json_loads(ports_probe.stdout)
+            if not isinstance(ports, Mapping):
+                raise ValueError
+            matched = False
+            for container_endpoint, bindings in ports.items():
+                endpoint_match = (
+                    re.fullmatch(r"([0-9]+)/(tcp|udp)", container_endpoint)
+                    if isinstance(container_endpoint, str)
+                    else None
+                )
+                if endpoint_match is None:
+                    raise ValueError
+                container_port = int(endpoint_match.group(1))
+                if not 1 <= container_port <= 65535:
+                    raise ValueError
+                endpoint_protocol = endpoint_match.group(2)
+                if bindings is None:
+                    continue
+                if not isinstance(bindings, list):
+                    raise ValueError
+                for binding in bindings:
+                    if not isinstance(binding, Mapping) or set(binding) != {
+                        "HostIp", "HostPort"
+                    }:
+                        raise ValueError
+                    host_ip = binding["HostIp"]
+                    host_port = binding["HostPort"]
+                    if not isinstance(host_ip, str) or not isinstance(host_port, str):
+                        raise ValueError
+                    parsed_ip_value = ipaddress.ip_address(host_ip)
+                    parsed_ip = str(parsed_ip_value)
+                    if not re.fullmatch(r"[0-9]+", host_port):
+                        raise ValueError
+                    parsed_port = int(host_port)
+                    if not 1 <= parsed_port <= 65535:
+                        raise ValueError
+                    if (
+                        endpoint_protocol == protocol
+                        and (
+                            parsed_ip == address
+                            or (address == "*" and parsed_ip_value.is_unspecified)
+                        )
+                        and parsed_port == port
+                    ):
+                        matched = True
+            if matched:
+                matching.append(container_id)
+        except (_DuplicateJsonKey, TypeError, ValueError, json.JSONDecodeError):
+            return None
+    if len(matching) != 1:
+        return None
+    return matching[0]
 
 
 def _collect_service_facts(
@@ -981,14 +1098,14 @@ def _collect_service_facts(
     findings.append(Finding("host.time", time_status, time_summary))
 
     listeners_probe = _probe(runner, ("ss", "-H", "-lntu", "-p"))
-    listeners = []
+    listener_observations: list[tuple[ListenerFact, str]] = []
     if listeners_probe.outcome == "ok":
         try:
             for line in listeners_probe.stdout.splitlines():
                 fields = line.split()
                 if len(fields) < 5 or fields[0] not in {"tcp", "udp"}:
                     raise ValueError
-                port = _listener_port(fields[4])
+                address, port = _listener_endpoint(fields[4])
                 if "users:" in line:
                     owner_field = line[line.index("users:") :].strip(" \t\r\n\v\f")
                     if not re.fullmatch(
@@ -1005,29 +1122,54 @@ def _collect_service_facts(
                 else:
                     owners = []
                     pids = []
-                listeners.append(
-                    ListenerFact(fields[0], port, tuple(owners), tuple(pids))
-                )
+                listener_observations.append((
+                    ListenerFact(fields[0], port, tuple(owners), tuple(pids)),
+                    address,
+                ))
         except (ValueError, IndexError):
             listeners_probe = _Probe("malformed")
-            listeners = []
-    listeners.sort(
-        key=lambda item: (item.protocol, item.port, item.owners, item.pids)
+            listener_observations = []
+    listener_observations.sort(
+        key=lambda item: (
+            item[0].protocol,
+            item[0].port,
+            item[0].owners,
+            item[0].pids,
+            item[1],
+        )
     )
+    listeners = [observation[0] for observation in listener_observations]
     values["listeners"] = tuple(listeners)
     collisions = []
     inspected_projects: dict[str, str | None] = {}
     if listeners_probe.outcome == "ok":
         for planned in policy.planned_ports:
-            for listener in listeners:
+            for listener, address in listener_observations:
                 if (listener.protocol, listener.port) != (planned.protocol, planned.port):
                     continue
-                verified = bool(listener.pids)
+                container_ids: list[str] = []
+                verified = len(listener.pids) == 1
+                if len(listener.pids) != 1:
+                    collisions.append(f"{planned.protocol}/{planned.port}")
+                    continue
                 for pid in listener.pids:
                     container_id = _container_id_for_pid(root_fd, pid)
                     if container_id is None:
                         verified = False
                         continue
+                    container_ids.append(container_id)
+                if (
+                    not verified
+                    and len(listener.pids) == 1
+                    and _pid_is_in_docker_service(root_fd, listener.pids[0])
+                ):
+                    container_id = _published_listener_container(
+                        runner, listener.protocol, address, listener.port
+                    )
+                    if container_id is not None:
+                        container_ids = [container_id]
+                        verified = True
+                for container_id in container_ids:
                     if container_id not in inspected_projects:
                         inspect = _probe(
                             runner,

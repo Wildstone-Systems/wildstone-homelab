@@ -68,6 +68,26 @@ All constants that decide host acceptance are explicit policy fields. A policy
 becomes qualified only through the issue-owned VM/bare-metal qualification
 process; neither module defaults nor this fixture qualify values.
 
+A planned port is accepted as an installation rerun only when every observed
+listener can be tied to the expected Compose project. Container cgroups are
+verified directly. For normal bridge-mode published ports whose host listener
+runs in `docker.service`, preflight uses only the local rootful Docker socket to
+list running candidates and inspect their published protocol/address/port and
+`com.docker.compose.project` label. Only the Ubuntu 24.04 unified-cgroup-v2
+shape `0::/system.slice/docker.service` authorizes this fallback; extra or mixed
+hierarchies are refused. Listener and Docker IP literals are canonicalized.
+Specific addresses must match exactly within their address family, while an
+`ss` `*` listener matches only Docker's unspecified `0.0.0.0` or `::` binding.
+Dual-stack ownership therefore requires Docker metadata for both family
+bindings when both listener sockets are observed. The complete candidate list
+is validated before inspection: zero, duplicate, non-full IDs, more than 64
+candidates, missing or malformed metadata, ambiguous/multiple containers,
+foreign projects, and any listener with other than exactly one PID are refused.
+The complete list is not truncated, so the documented command-output-size
+availability limitation still applies. Process names alone are never treated
+as ownership evidence; all Docker commands remain read-only, argument-array,
+fixed-environment, and time-bounded probes.
+
 ## Report and exit contract
 
 On success, stdout contains exactly one newline-terminated, compact JSON object

@@ -65,6 +65,13 @@ POLICY_DATA = {
 }
 
 
+def policy_data_for_fixture(metadata):
+    policy_data = json.loads(json.dumps(POLICY_DATA))
+    policy_data["storage"]["local_path"]["expected_uid"] = metadata.st_uid
+    policy_data["storage"]["local_path"]["expected_gid"] = metadata.st_gid
+    return policy_data
+
+
 HEALTHY_COMMANDS = {
     (
         "docker", "--host", "unix:///var/run/docker.sock", "version", "--format", "{{json .}}"
@@ -125,7 +132,9 @@ class PreflightTestCase(unittest.TestCase):
         self.time_marker = self.root / "run" / "systemd" / "timesync" / "synchronized"
         self.time_marker.parent.mkdir(parents=True)
         self.time_marker.touch()
-        self.policy = PreflightPolicy.from_mapping(POLICY_DATA)
+        self.policy = PreflightPolicy.from_mapping(
+            policy_data_for_fixture(self.root.stat())
+        )
         self.command_runner = FakeCommandRunner()
 
     def tearDown(self):
@@ -883,6 +892,51 @@ class BaseHostChecks(PreflightTestCase):
 
 
 class ServiceAndNetworkChecks(PreflightTestCase):
+    def docker_proxy_commands(self, container_ports, labels=None):
+        list_command = (
+            "docker", "--host", "unix:///var/run/docker.sock", "container", "ls",
+            "--no-trunc", "--filter", "publish=443/tcp", "--format", "{{json .ID}}",
+        )
+        commands = dict(HEALTHY_COMMANDS)
+        container_ids = sorted(container_ports)
+        commands[list_command] = subprocess.CompletedProcess(
+            (), 0, "".join(json.dumps(container_id) + "\n" for container_id in container_ids), ""
+        )
+        for container_id, ports in container_ports.items():
+            commands[(
+                "docker", "--host", "unix:///var/run/docker.sock", "inspect",
+                "--format", "{{json .NetworkSettings.Ports}}", container_id,
+            )] = subprocess.CompletedProcess((), 0, ports, "")
+            commands[(
+                "docker", "--host", "unix:///var/run/docker.sock", "inspect",
+                "--format", "{{json .Config.Labels}}", container_id,
+            )] = subprocess.CompletedProcess(
+                (), 0, json.dumps((labels or {}).get(
+                    container_id,
+                    {"com.docker.compose.project": "wildstone-foundation"},
+                )) + "\n", ""
+            )
+        return commands
+
+    def prepare_docker_proxy_listener(
+        self,
+        commands,
+        owners='("docker-proxy",pid=7,fd=3)',
+        endpoint="0.0.0.0:443",
+        cgroup="0::/system.slice/docker.service\n",
+    ):
+        self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
+        self.write_meminfo()
+        cgroup_path = self.root / "proc" / "7" / "cgroup"
+        cgroup_path.parent.mkdir(parents=True, exist_ok=True)
+        cgroup_path.write_text(cgroup, encoding="utf-8")
+        commands[("ss", "-H", "-lntu", "-p")] = subprocess.CompletedProcess(
+            (), 0,
+            f'tcp LISTEN 0 4096 {endpoint} 0.0.0.0:* users:({owners})\n',
+            "",
+        )
+        self.command_runner = FakeCommandRunner(commands)
+
     def test_time_sync_uses_anchored_marker_without_invoking_timedatectl(self):
         self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
         self.write_meminfo()
@@ -1374,6 +1428,279 @@ class ServiceAndNetworkChecks(PreflightTestCase):
             report.facts.to_dict()["listeners"],
         )
 
+    def test_docker_proxy_binding_is_resolved_from_read_only_docker_metadata(self):
+        container_id = "d" * 64
+        commands = self.docker_proxy_commands({
+            container_id: '{"443/tcp":[{"HostIp":"0.0.0.0","HostPort":"443"}]}\n'
+        })
+        self.prepare_docker_proxy_listener(commands)
+
+        finding = self.preflight().finding("network.ports")
+
+        self.assertEqual("pass", finding.status)
+        self.assertIn("owned by this installation", finding.summary)
+
+    def test_docker_proxy_multiple_matching_containers_are_refused_as_ambiguous(self):
+        binding = '{"443/tcp":[{"HostIp":"0.0.0.0","HostPort":"443"}]}\n'
+        commands = self.docker_proxy_commands({"d" * 64: binding, "e" * 64: binding})
+        self.prepare_docker_proxy_listener(commands)
+
+        finding = self.preflight().finding("network.ports")
+
+        self.assertEqual("refuse", finding.status)
+        self.assertIn("tcp/443", finding.summary)
+
+    def test_docker_proxy_malformed_metadata_is_refused(self):
+        container_id = "d" * 64
+        commands = self.docker_proxy_commands({
+            container_id: '{"443/tcp":[],"443/tcp":[{"HostIp":"0.0.0.0","HostPort":"443"}]}\n'
+        })
+        self.prepare_docker_proxy_listener(commands)
+
+        finding = self.preflight().finding("network.ports")
+
+        self.assertEqual("refuse", finding.status)
+        self.assertIn("tcp/443", finding.summary)
+
+    def test_docker_proxy_foreign_compose_project_is_refused(self):
+        container_id = "d" * 64
+        commands = self.docker_proxy_commands(
+            {container_id: '{"443/tcp":[{"HostIp":"0.0.0.0","HostPort":"443"}]}\n'},
+            {container_id: {"com.docker.compose.project": "foreign"}},
+        )
+        self.prepare_docker_proxy_listener(commands)
+
+        finding = self.preflight().finding("network.ports")
+
+        self.assertEqual("refuse", finding.status)
+        self.assertIn("tcp/443", finding.summary)
+
+    def test_docker_proxy_binding_requires_exact_protocol_address_and_port(self):
+        mismatches = (
+            '{"443/udp":[{"HostIp":"0.0.0.0","HostPort":"443"}]}\n',
+            '{"443/tcp":[{"HostIp":"127.0.0.1","HostPort":"443"}]}\n',
+            '{"443/tcp":[{"HostIp":"0.0.0.0","HostPort":"444"}]}\n',
+        )
+        for ports in mismatches:
+            with self.subTest(ports=ports):
+                commands = self.docker_proxy_commands({"d" * 64: ports})
+                self.prepare_docker_proxy_listener(commands)
+
+                finding = self.preflight().finding("network.ports")
+
+                self.assertEqual("refuse", finding.status)
+                self.assertIn("tcp/443", finding.summary)
+
+    def test_docker_proxy_mixed_listener_ownership_is_refused(self):
+        container_id = "d" * 64
+        commands = self.docker_proxy_commands({
+            container_id: '{"443/tcp":[{"HostIp":"0.0.0.0","HostPort":"443"}]}\n'
+        })
+        self.prepare_docker_proxy_listener(
+            commands,
+            '("docker-proxy",pid=7,fd=3),("foreign",pid=8,fd=4)',
+        )
+
+        finding = self.preflight().finding("network.ports")
+
+        self.assertEqual("refuse", finding.status)
+        self.assertIn("tcp/443", finding.summary)
+
+    def test_listener_with_two_verified_expected_project_container_pids_is_refused(self):
+        first_id = "d" * 64
+        second_id = "e" * 64
+        commands = dict(HEALTHY_COMMANDS)
+        commands[("ss", "-H", "-lntu", "-p")] = subprocess.CompletedProcess(
+            (), 0,
+            'tcp LISTEN 0 4096 0.0.0.0:443 0.0.0.0:* '
+            'users:(("first",pid=7,fd=3),("second",pid=8,fd=4))\n',
+            "",
+        )
+        for pid, container_id in ((7, first_id), (8, second_id)):
+            cgroup = self.root / "proc" / str(pid) / "cgroup"
+            cgroup.parent.mkdir(parents=True)
+            cgroup.write_text(f"0::/docker/{container_id}\n", encoding="utf-8")
+            commands[(
+                "docker", "--host", "unix:///var/run/docker.sock", "inspect",
+                "--format", "{{json .Config.Labels}}", container_id,
+            )] = subprocess.CompletedProcess(
+                (), 0, '{"com.docker.compose.project":"wildstone-foundation"}\n', ""
+            )
+        self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
+        self.write_meminfo()
+        self.command_runner = FakeCommandRunner(commands)
+
+        finding = self.preflight().finding("network.ports")
+
+        self.assertEqual("refuse", finding.status)
+        self.assertIn("tcp/443", finding.summary)
+
+    def test_docker_service_cgroup_requires_exact_unified_v2_shape(self):
+        cgroup_path = self.root / "proc" / "7" / "cgroup"
+        cgroup_path.parent.mkdir(parents=True)
+        root_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            cgroup_path.write_text(
+                "0::/system.slice/docker.service\n", encoding="utf-8"
+            )
+            self.assertTrue(preflight_module._pid_is_in_docker_service(root_fd, 7))
+
+            invalid = (
+                "0::/system.slice/docker.service\n1:name=systemd:/user.slice/foreign.service\n",
+                "0::/system.slice/docker.service\n0::/user.slice/foreign.service\n",
+                "1:name=systemd:/system.slice/docker.service\n",
+                "0::/system.slice/docker.service/child\n",
+            )
+            for content in invalid:
+                with self.subTest(content=content):
+                    cgroup_path.write_text(content, encoding="utf-8")
+                    self.assertFalse(
+                        preflight_module._pid_is_in_docker_service(root_fd, 7)
+                    )
+        finally:
+            os.close(root_fd)
+
+    def test_docker_wildcard_bindings_match_generic_listener_wildcard(self):
+        for host_ip in ("0.0.0.0", "::"):
+            with self.subTest(host_ip=host_ip):
+                container_id = "d" * 64
+                ports = json.dumps({
+                    "443/tcp": [{"HostIp": host_ip, "HostPort": "443"}]
+                }) + "\n"
+                commands = self.docker_proxy_commands({container_id: ports})
+                self.prepare_docker_proxy_listener(commands, endpoint="*:443")
+
+                finding = self.preflight().finding("network.ports")
+
+                self.assertEqual("pass", finding.status)
+
+    def test_listener_and_docker_ipv6_addresses_are_canonicalized(self):
+        container_id = "d" * 64
+        commands = self.docker_proxy_commands({
+            container_id: '{"443/tcp":[{"HostIp":"2001:db8::1","HostPort":"443"}]}\n'
+        })
+        self.prepare_docker_proxy_listener(
+            commands, endpoint="[2001:0db8:0:0:0:0:0:1]:443"
+        )
+
+        finding = self.preflight().finding("network.ports")
+
+        self.assertEqual("pass", finding.status)
+
+    def test_specific_docker_address_does_not_own_different_listener_address(self):
+        container_id = "d" * 64
+        commands = self.docker_proxy_commands({
+            container_id: '{"443/tcp":[{"HostIp":"192.168.1.21","HostPort":"443"}]}\n'
+        })
+        self.prepare_docker_proxy_listener(
+            commands, endpoint="192.168.1.20:443"
+        )
+
+        finding = self.preflight().finding("network.ports")
+
+        self.assertEqual("refuse", finding.status)
+
+    def test_dual_stack_docker_bindings_own_both_family_wildcard_listeners(self):
+        container_id = "d" * 64
+        ports = (
+            '{"443/tcp":['
+            '{"HostIp":"0.0.0.0","HostPort":"443"},'
+            '{"HostIp":"::","HostPort":"443"}]}\n'
+        )
+        commands = self.docker_proxy_commands({container_id: ports})
+        commands[("ss", "-H", "-lntu", "-p")] = subprocess.CompletedProcess(
+            (), 0,
+            'tcp LISTEN 0 4096 0.0.0.0:443 0.0.0.0:* users:(("docker-proxy",pid=7,fd=3))\n'
+            'tcp LISTEN 0 4096 [::]:443 [::]:* users:(("docker-proxy",pid=7,fd=4))\n',
+            "",
+        )
+        self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
+        self.write_meminfo()
+        cgroup = self.root / "proc" / "7" / "cgroup"
+        cgroup.parent.mkdir(parents=True)
+        cgroup.write_text("0::/system.slice/docker.service\n", encoding="utf-8")
+        self.command_runner = FakeCommandRunner(commands)
+
+        finding = self.preflight().finding("network.ports")
+
+        self.assertEqual("pass", finding.status)
+
+    def test_published_listener_empty_candidate_list_is_refused(self):
+        runner = FakeCommandRunner(self.docker_proxy_commands({}))
+
+        result = preflight_module._published_listener_container(
+            runner, "tcp", "0.0.0.0", 443
+        )
+
+        self.assertIsNone(result)
+
+    def test_published_listener_duplicate_candidate_ids_are_refused(self):
+        list_command = (
+            "docker", "--host", "unix:///var/run/docker.sock", "container", "ls",
+            "--no-trunc", "--filter", "publish=443/tcp", "--format", "{{json .ID}}",
+        )
+        container_id = "d" * 64
+        commands = self.docker_proxy_commands({
+            container_id: '{"443/tcp":[{"HostIp":"0.0.0.0","HostPort":"443"}]}\n'
+        })
+        commands[list_command] = subprocess.CompletedProcess(
+            (), 0, json.dumps(container_id) + "\n" + json.dumps(container_id) + "\n", ""
+        )
+        runner = FakeCommandRunner(commands)
+
+        result = preflight_module._published_listener_container(
+            runner, "tcp", "0.0.0.0", 443
+        )
+
+        self.assertIsNone(result)
+
+    def test_published_listener_candidate_ids_must_be_full_length(self):
+        list_command = (
+            "docker", "--host", "unix:///var/run/docker.sock", "container", "ls",
+            "--no-trunc", "--filter", "publish=443/tcp", "--format", "{{json .ID}}",
+        )
+        commands = self.docker_proxy_commands({})
+        commands[list_command] = subprocess.CompletedProcess((), 0, '"abc123"\n', "")
+        runner = FakeCommandRunner(commands)
+
+        result = preflight_module._published_listener_container(
+            runner, "tcp", "0.0.0.0", 443
+        )
+
+        self.assertIsNone(result)
+
+    def test_published_listener_exactly_64_candidates_are_inspected(self):
+        nonmatching = '{"443/tcp":[{"HostIp":"127.0.0.1","HostPort":"443"}]}\n'
+        container_ports = {f"{index:064x}": nonmatching for index in range(64)}
+        expected_id = f"{1:064x}"
+        container_ports[expected_id] = (
+            '{"443/tcp":[{"HostIp":"0.0.0.0","HostPort":"443"}]}\n'
+        )
+        runner = FakeCommandRunner(self.docker_proxy_commands(container_ports))
+
+        result = preflight_module._published_listener_container(
+            runner, "tcp", "0.0.0.0", 443
+        )
+
+        self.assertEqual(expected_id, result)
+        self.assertEqual(64, sum(
+            command[3:5] == ("inspect", "--format") for command in runner.calls
+        ))
+
+    def test_published_listener_65_candidates_are_refused_before_inspect(self):
+        binding = '{"443/tcp":[{"HostIp":"127.0.0.1","HostPort":"443"}]}\n'
+        container_ports = {f"{index:064x}": binding for index in range(65)}
+        runner = FakeCommandRunner(self.docker_proxy_commands(container_ports))
+
+        result = preflight_module._published_listener_container(
+            runner, "tcp", "0.0.0.0", 443
+        )
+
+        self.assertIsNone(result)
+        self.assertFalse(any(
+            command[3:5] == ("inspect", "--format") for command in runner.calls
+        ))
+
     def test_mismatched_compose_project_listener_is_refused(self):
         self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
         self.write_meminfo()
@@ -1744,22 +2071,43 @@ class ServiceAndNetworkChecks(PreflightTestCase):
 
 
 class StorageAndInstallationChecks(PreflightTestCase):
+    def test_fixture_policy_derives_non_default_ownership_from_metadata(self):
+        metadata = mock.Mock(st_uid=1001, st_gid=1002)
+
+        policy = PreflightPolicy.from_mapping(policy_data_for_fixture(metadata))
+
+        self.assertEqual(1001, policy.local_path.expected_uid)
+        self.assertEqual(1002, policy.local_path.expected_gid)
+
     def prepare_host(self):
         self.write_os_release('ID=ubuntu\nVERSION_ID="24.04"\n')
         self.write_meminfo()
 
     def policy_with_mount(self, **overrides):
+        fixture_metadata = self.root.stat()
         mount = {
             "path": "/srv/wildstone/media",
             "expected_source": "nas:/media",
             "filesystems": ["nfs4"],
             "access_mode": "ro",
-            "expected_uid": 1000,
-            "expected_gid": 1000,
+            "expected_uid": fixture_metadata.st_uid,
+            "expected_gid": fixture_metadata.st_gid,
             "minimum_free_bytes": 4096,
         }
         mount.update(overrides)
-        value = {**POLICY_DATA, "storage": {**POLICY_DATA["storage"], "required_mounts": [mount]}}
+        local_path = {
+            **POLICY_DATA["storage"]["local_path"],
+            "expected_uid": fixture_metadata.st_uid,
+            "expected_gid": fixture_metadata.st_gid,
+        }
+        value = {
+            **POLICY_DATA,
+            "storage": {
+                **POLICY_DATA["storage"],
+                "local_path": local_path,
+                "required_mounts": [mount],
+            },
+        }
         return PreflightPolicy.from_mapping(value)
 
     def prepare_existing_install(self):
@@ -2214,7 +2562,7 @@ class StorageAndInstallationChecks(PreflightTestCase):
         base = {"target": "/srv/wildstone/media", "source": "nas:/media", "fstype": "nfs4", "options": "ro"}
         commands = self.mount_probe_commands(base)
 
-        self.policy = self.policy_with_mount(expected_uid=2000)
+        self.policy = self.policy_with_mount(expected_uid=self.root.stat().st_uid + 1)
         self.command_runner.results.update(commands)
         ownership = self.preflight().finding("storage.mount./srv/wildstone/media")
         self.assertEqual("refuse", ownership.status)
