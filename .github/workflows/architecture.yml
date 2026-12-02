@@ -58,9 +58,17 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - uses: docker/setup-compose-action@v1
-        with:
-          version: v2.40.3
+      - name: Install pinned Docker Compose
+        run: |
+          set -euo pipefail
+          v=v2.40.3
+          binary="$HOME/.docker/cli-plugins/docker-compose"
+          mkdir -p "$(dirname "$binary")"
+          curl -fsSL -o "$binary" \
+            "https://github.com/docker/compose/releases/download/$v/docker-compose-linux-x86_64"
+          echo "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372  $binary" | sha256sum -c -
+          chmod +x "$binary"
+          docker compose version
       - name: Compose validator tests
         run: python3 -m unittest tools.architecture.test_check_compose -v
       - name: Render and validate tracked Compose projects
