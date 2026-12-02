@@ -195,10 +195,11 @@ python3 -m bootstrap.secret_custody --repo /srv/wildstone/config \
 
 Plaintext files are mode `0600` beneath mode `0700` generation directories.
 Activation atomically changes the relative `current` symlink only after the
-complete generation is written and synced; a failed projection preserves the
-previous generation. Compose projects consume file-backed secrets through
-`current`. Rotating a value therefore requires deliberate container recreation
-after projection and health verification.
+complete generation is written and synced. A failure before the atomic switch
+preserves the previous generation; a failure reported after the switch retains
+the newly active generation so `current` never dangles. Compose projects consume
+file-backed secrets through `current`. Rotating a value therefore requires
+deliberate container recreation after projection and health verification.
 
 An age identity grants decryption authority wherever it is copied; age does
 not cryptographically bind a key to a machine. Each host therefore receives a

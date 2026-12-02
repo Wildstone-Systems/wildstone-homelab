@@ -324,6 +324,32 @@ def _open_or_create_child(parent: int, name: str, mode: int) -> int:
     return descriptor
 
 
+def _descriptor_is_within(child: int, ancestor: int) -> bool:
+    ancestor_metadata = os.fstat(ancestor)
+    ancestor_identity = (ancestor_metadata.st_dev, ancestor_metadata.st_ino)
+    current = os.dup(child)
+    try:
+        while True:
+            current_metadata = os.fstat(current)
+            current_identity = (current_metadata.st_dev, current_metadata.st_ino)
+            if current_identity == ancestor_identity:
+                return True
+            parent = os.open(
+                "..",
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=current,
+            )
+            parent_metadata = os.fstat(parent)
+            parent_identity = (parent_metadata.st_dev, parent_metadata.st_ino)
+            if parent_identity == current_identity:
+                os.close(parent)
+                return False
+            os.close(current)
+            current = parent
+    finally:
+        os.close(current)
+
+
 def _open_repository_secrets(repo: Path) -> tuple[int, int]:
     repository = _open_absolute_directory(repo, create=False)
     try:
@@ -455,6 +481,10 @@ def seal_document(
 def project_document(layout: Layout, runner: Runner, name: str) -> OperationReport:
     if re.fullmatch(r"[a-z0-9][a-z0-9._-]*", name) is None:
         raise ValueError("document name is invalid")
+    repository = Path(os.path.abspath(layout.repo))
+    runtime = Path(os.path.abspath(layout.runtime))
+    if runtime.is_relative_to(repository):
+        raise ValueError("runtime plaintext must remain outside repository")
     repository_descriptor, secrets_descriptor = _open_repository_secrets(layout.repo)
     try:
         ciphertext = _read_bounded_regular_file_at(
@@ -470,69 +500,91 @@ def project_document(layout: Layout, runner: Runner, name: str) -> OperationRepo
     if _encrypted_recipients(ciphertext) != [recipient]:
         raise ValueError("encrypted document does not contain exactly the host recipient")
     _validate_runtime_boundary(layout.runtime)
-    plaintext = runner.decrypt(ciphertext, layout.identity)
-    document = _parse_document(plaintext)
-
-    runtime_descriptor = _open_or_create_directory(layout.runtime, 0o700)
-    generations_descriptor = _open_or_create_child(runtime_descriptor, "generations", 0o700)
-    generation_name = secrets.token_hex(12)
-    os.mkdir(generation_name, 0o700, dir_fd=generations_descriptor)
-    generation_descriptor = os.open(
-        generation_name,
-        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-        dir_fd=generations_descriptor,
-    )
-    generation = layout.runtime / "generations" / generation_name
-    temporary_link: str | None = None
+    repository_boundary_descriptor = _open_absolute_directory(layout.repo, create=False)
+    runtime_descriptor: int | None = None
+    generations_descriptor: int | None = None
+    generation_descriptor: int | None = None
     try:
-        projected: list[str] = []
-        for item in document["files"]:
-            parts = PurePosixPath(item["path"]).parts
-            parent_descriptor = os.dup(generation_descriptor)
-            try:
-                for part in parts[:-1]:
-                    child = _open_or_create_child(parent_descriptor, part, 0o700)
+        runtime_descriptor = _open_or_create_directory(layout.runtime, 0o700)
+        if _descriptor_is_within(runtime_descriptor, repository_boundary_descriptor):
+            raise ValueError("runtime plaintext must remain outside repository")
+        plaintext = runner.decrypt(ciphertext, layout.identity)
+        document = _parse_document(plaintext)
+        if _descriptor_is_within(runtime_descriptor, repository_boundary_descriptor):
+            raise ValueError("runtime plaintext must remain outside repository")
+
+        generations_descriptor = _open_or_create_child(
+            runtime_descriptor, "generations", 0o700
+        )
+        generation_name = secrets.token_hex(12)
+        os.mkdir(generation_name, 0o700, dir_fd=generations_descriptor)
+        generation_descriptor = os.open(
+            generation_name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=generations_descriptor,
+        )
+        generation = layout.runtime / "generations" / generation_name
+        temporary_link: str | None = None
+        try:
+            projected: list[str] = []
+            for item in document["files"]:
+                parts = PurePosixPath(item["path"]).parts
+                parent_descriptor = os.dup(generation_descriptor)
+                try:
+                    for part in parts[:-1]:
+                        child = _open_or_create_child(parent_descriptor, part, 0o700)
+                        os.close(parent_descriptor)
+                        parent_descriptor = child
+                    descriptor = os.open(
+                        parts[-1],
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o600,
+                        dir_fd=parent_descriptor,
+                    )
+                    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                        stream.write(item["content"])
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.fsync(parent_descriptor)
+                finally:
                     os.close(parent_descriptor)
-                    parent_descriptor = child
-                descriptor = os.open(
-                    parts[-1],
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                    0o600,
-                    dir_fd=parent_descriptor,
-                )
-                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                    stream.write(item["content"])
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.fsync(parent_descriptor)
-            finally:
-                os.close(parent_descriptor)
-            projected.append(item["path"])
-        os.fsync(generation_descriptor)
-        temporary_link = f".current-{secrets.token_hex(8)}"
-        os.symlink(
-            f"generations/{generation_name}", temporary_link, dir_fd=runtime_descriptor
-        )
-        os.replace(
-            temporary_link,
-            "current",
-            src_dir_fd=runtime_descriptor,
-            dst_dir_fd=runtime_descriptor,
-        )
-        os.fsync(runtime_descriptor)
-    except BaseException:
-        if temporary_link is not None:
+                projected.append(item["path"])
+            os.fsync(generation_descriptor)
+            temporary_link = f".current-{secrets.token_hex(8)}"
+            os.symlink(
+                f"generations/{generation_name}",
+                temporary_link,
+                dir_fd=runtime_descriptor,
+            )
+            os.replace(
+                temporary_link,
+                "current",
+                src_dir_fd=runtime_descriptor,
+                dst_dir_fd=runtime_descriptor,
+            )
+            os.fsync(runtime_descriptor)
+        except BaseException:
+            if temporary_link is not None:
+                try:
+                    os.unlink(temporary_link, dir_fd=runtime_descriptor)
+                except FileNotFoundError:
+                    pass
             try:
-                os.unlink(temporary_link, dir_fd=runtime_descriptor)
-            except FileNotFoundError:
-                pass
-        shutil.rmtree(generation, ignore_errors=True)
-        raise
+                active_target = os.readlink("current", dir_fd=runtime_descriptor)
+            except OSError:
+                active_target = None
+            if active_target != f"generations/{generation_name}":
+                shutil.rmtree(generation, ignore_errors=True)
+            raise
+        return OperationReport("project", "ok", tuple(projected))
     finally:
-        os.close(generation_descriptor)
-        os.close(generations_descriptor)
-        os.close(runtime_descriptor)
-    return OperationReport("project", "ok", tuple(projected))
+        if generation_descriptor is not None:
+            os.close(generation_descriptor)
+        if generations_descriptor is not None:
+            os.close(generations_descriptor)
+        if runtime_descriptor is not None:
+            os.close(runtime_descriptor)
+        os.close(repository_boundary_descriptor)
 
 
 def verify_repository(layout: Layout, runner: Runner) -> OperationReport:

@@ -472,6 +472,79 @@ class SecretCustodyTests(unittest.TestCase):
             self.assertEqual(marker.read_text(encoding="utf-8"), "unchanged")
             self.assertFalse(layout.runtime.exists())
 
+    def test_project_refuses_runtime_inside_repository_before_decryption(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            layout, runner = self._sealed_layout(root)
+            unsafe_layout = Layout(
+                layout.repo,
+                layout.identity,
+                layout.repo / "plaintext",
+            )
+
+            with self.assertRaisesRegex(ValueError, "outside repository"):
+                project_document(unsafe_layout, runner, "foundation")
+
+            self.assertEqual(runner.decrypt_count, 0)
+            self.assertFalse(unsafe_layout.runtime.exists())
+
+    def test_project_refuses_runtime_moved_onto_repository_at_open_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            layout, runner = self._sealed_layout(root)
+            original_open_runtime = __import__(
+                "bootstrap.secret_custody", fromlist=["_open_or_create_directory"]
+            )._open_or_create_directory
+
+            def move_repository_then_open(path: Path, mode: int) -> int:
+                layout.repo.replace(layout.runtime)
+                return original_open_runtime(path, mode)
+
+            with mock.patch(
+                "bootstrap.secret_custody._open_or_create_directory",
+                side_effect=move_repository_then_open,
+            ):
+                with self.assertRaisesRegex(ValueError, "outside repository"):
+                    project_document(layout, runner, "foundation")
+
+            self.assertEqual(runner.decrypt_count, 0)
+            self.assertFalse((layout.runtime / "generations").exists())
+
+    def test_project_refuses_open_runtime_moved_into_repository_during_decryption(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            layout, runner = self._sealed_layout(root)
+            original_decrypt = runner.decrypt
+            moved_runtime = layout.repo / "plaintext"
+
+            def move_runtime_then_decrypt(
+                ciphertext: bytes,
+                identity_path: Path,
+            ) -> bytes:
+                layout.runtime.replace(moved_runtime)
+                return original_decrypt(ciphertext, identity_path)
+
+            runner.decrypt = move_runtime_then_decrypt
+
+            with self.assertRaisesRegex(ValueError, "outside repository"):
+                project_document(layout, runner, "foundation")
+
+            self.assertEqual(runner.decrypt_count, 1)
+            self.assertFalse((moved_runtime / "generations").exists())
+
+    def test_project_decrypt_failure_closes_boundary_descriptors(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            layout, runner = self._sealed_layout(root)
+            runner.decrypt = mock.Mock(side_effect=RuntimeError("decrypt failed"))
+            before = len(os.listdir("/proc/self/fd"))
+
+            for _ in range(3):
+                with self.assertRaisesRegex(RuntimeError, "decrypt failed"):
+                    project_document(layout, runner, "foundation")
+
+            self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+
     def test_project_refuses_symlinked_runtime_root_without_touching_target(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -578,6 +651,73 @@ class SecretCustodyTests(unittest.TestCase):
             self.assertEqual(set((layout.runtime / "generations").iterdir()), before)
             self.assertEqual(list(layout.runtime.glob(".current-*")), [])
             self.assertEqual((previous / "app" / "token").read_text(), "first")
+
+    def test_project_post_switch_fsync_failure_keeps_active_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            layout, runner = self._sealed_layout(root)
+            project_document(layout, runner, "foundation")
+            before = set((layout.runtime / "generations").iterdir())
+            second = json.dumps({
+                "schema_version": 1,
+                "files": [{"path": "app/token", "content": "second"}],
+            }).encode()
+            seal_document(layout, runner, "foundation", second)
+            runtime_identity = (
+                layout.runtime.stat().st_dev,
+                layout.runtime.stat().st_ino,
+            )
+            original_fsync = os.fsync
+
+            def fail_runtime_fsync(descriptor: int) -> None:
+                metadata = os.fstat(descriptor)
+                if (metadata.st_dev, metadata.st_ino) == runtime_identity:
+                    raise OSError("runtime fsync failed")
+                original_fsync(descriptor)
+
+            with mock.patch(
+                "bootstrap.secret_custody.os.fsync",
+                side_effect=fail_runtime_fsync,
+            ):
+                with self.assertRaisesRegex(OSError, "runtime fsync failed"):
+                    project_document(layout, runner, "foundation")
+
+            current = layout.runtime / "current"
+            self.assertTrue(current.is_symlink())
+            active = current.resolve(strict=True)
+            self.assertEqual((active / "app" / "token").read_text(), "second")
+            self.assertEqual(
+                set((layout.runtime / "generations").iterdir()),
+                before | {active},
+            )
+
+    def test_project_replace_then_interrupt_keeps_active_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            layout, runner = self._sealed_layout(root)
+            project_document(layout, runner, "foundation")
+            second = json.dumps({
+                "schema_version": 1,
+                "files": [{"path": "app/token", "content": "second"}],
+            }).encode()
+            seal_document(layout, runner, "foundation", second)
+            original_replace = os.replace
+
+            def replace_then_interrupt(*args: object, **kwargs: object) -> None:
+                original_replace(*args, **kwargs)
+                raise KeyboardInterrupt("after replace")
+
+            with mock.patch(
+                "bootstrap.secret_custody.os.replace",
+                side_effect=replace_then_interrupt,
+            ):
+                with self.assertRaisesRegex(KeyboardInterrupt, "after replace"):
+                    project_document(layout, runner, "foundation")
+
+            current = layout.runtime / "current"
+            self.assertTrue(current.is_symlink())
+            active = current.resolve(strict=True)
+            self.assertEqual((active / "app" / "token").read_text(), "second")
 
     def test_verify_decrypts_and_validates_every_ciphertext(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
