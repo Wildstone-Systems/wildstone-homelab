@@ -8,7 +8,9 @@ Exit status: 0 clean, 1 violations found, 2 usage error.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -21,9 +23,6 @@ UNSUPPORTED_COMPOSE_FILES = ("compose.yml", "docker-compose.yaml", "docker-compo
 FIXTURE_ENV = "compose.fixture.env"
 CONTRACT_FILE = "compose.contract.json"
 IMMUTABLE_IMAGE = re.compile(r"@sha256:[0-9a-f]{64}$")
-INTERPOLATION = re.compile(
-    r"(?<!\$)\$(?:\{([A-Za-z_][A-Za-z0-9_]*)([^}]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
-)
 SECRET_NAME = re.compile(
     r"(?:^|_)(?:password|passwd|token|secret)(?:_?(?:key|value))?$"
     r"|(?:^|_)(?:api_?key|credentials?|private_key)$"
@@ -33,6 +32,9 @@ SECRET_NAME = re.compile(
 )
 CREDENTIAL_URL_NAME = re.compile(r"(?:^|_)(?:url|uri|dsn)$", re.IGNORECASE)
 UNSET_WARNING = re.compile(r'The "([A-Za-z_][A-Za-z0-9_]*)" variable is not set')
+REQUIRED_VARIABLE_ERROR = re.compile(
+    r"required variable ([A-Za-z_][A-Za-z0-9_]*) is missing"
+)
 DSN_PASSWORD = re.compile(
     r"(?:^|\s)password\s*=\s*(?:'[^']+'|\"[^\"]+\"|\S+)",
     re.IGNORECASE,
@@ -68,8 +70,14 @@ def discover_unsupported_compose_files(repo: Path) -> list[Path]:
 
 
 def render_project(project: Path) -> tuple[dict | None, str | None]:
+    docker = shutil.which("docker")
+    if docker is None:
+        return None, "cannot run docker compose: docker executable not found"
+    docker_config = os.environ.get("DOCKER_CONFIG", str(Path.home() / ".docker"))
     command = [
-        "docker",
+        docker,
+        "--config",
+        docker_config,
         "compose",
         "--env-file",
         str(project / FIXTURE_ENV),
@@ -80,11 +88,14 @@ def render_project(project: Path) -> tuple[dict | None, str | None]:
         "json",
     ]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        result = subprocess.run(command, capture_output=True, text=True, check=False, env={})
     except OSError as error:
         return None, f"cannot run docker compose: {error}"
     if result.returncode:
         detail = (result.stderr or result.stdout).strip().replace("\n", "; ")
+        required = sorted(set(REQUIRED_VARIABLE_ERROR.findall(detail)))
+        if required:
+            return None, f"unresolved variable {', '.join(required)} reported by docker compose config"
         return None, f"docker compose config failed: {detail}"
     unset = sorted(set(UNSET_WARNING.findall(result.stderr.replace('\\"', '"'))))
     if unset:
@@ -163,6 +174,14 @@ def validate_model(relative: str, model: dict, contract: dict) -> list[Violation
                 )
             )
     declared_secrets = model.get("secrets", {})
+    for secret_name, declaration in sorted(declared_secrets.items()):
+        if declaration.get("file") != "/dev/null":
+            found.append(
+                Violation(
+                    relative,
+                    f"fixture secret {secret_name} must use /dev/null instead of plaintext fixture data",
+                )
+            )
     for requirement in contract.get("secrets", []):
         service_name = requirement["service"]
         secret_name = requirement["name"]
@@ -174,13 +193,6 @@ def validate_model(relative: str, model: dict, contract: dict) -> list[Violation
                 Violation(
                     relative,
                     f"service {service_name!r} must reference required secret {secret_name} backed by a file",
-                )
-            )
-        elif secret_file != "/dev/null":
-            found.append(
-                Violation(
-                    relative,
-                    f"fixture secret {secret_name} must use /dev/null instead of plaintext fixture data",
                 )
             )
     for requirement in contract.get("media", []):
@@ -210,29 +222,6 @@ def validate_model(relative: str, model: dict, contract: dict) -> list[Violation
                 )
             )
     return found
-
-
-def unresolved_variables(project: Path) -> list[str]:
-    compose = (project / COMPOSE_FILE).read_text(encoding="utf-8")
-    fixture = project / FIXTURE_ENV
-    references = [
-        (match.group(1) or match.group(3), match.group(2) or "")
-        for match in INTERPOLATION.finditer(compose)
-    ]
-    if not fixture.is_file():
-        return sorted({name for name, _ in references})
-    values = {
-        line.split("=", 1)[0].strip()
-        for line in fixture.read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.lstrip().startswith("#") and "=" in line
-    }
-    return sorted(
-        {
-            name
-            for name, modifier in references
-            if name not in values and not modifier.startswith(("-", ":-", "+", ":+"))
-        }
-    )
 
 
 def plaintext_fixture_keys(project: Path) -> list[str]:
@@ -314,10 +303,6 @@ def check_repository(repo: Path) -> list[Violation]:
         contract, contract_error = load_contract(contract_path)
         if contract_error:
             found.append(Violation(relative, contract_error))
-            continue
-        missing = unresolved_variables(project)
-        if missing:
-            found.extend(Violation(relative, f"unresolved variable {name}") for name in missing)
             continue
         plaintext = plaintext_fixture_keys(project)
         if plaintext:

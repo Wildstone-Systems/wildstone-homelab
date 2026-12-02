@@ -6,6 +6,7 @@ Run: python3 -m unittest tools.architecture.test_check_compose -v
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -89,6 +90,16 @@ class ComposeValidationTests(unittest.TestCase):
 
         self.assertEqual(cc.check_repository(fixture.root), [])
 
+    def test_render_ignores_callers_interpolation_environment(self):
+        fixture = Fixture(self)
+        fixture.write_project()
+
+        with mock.patch.dict(os.environ, {"FIXTURE_MODE": "from-callers-shell"}):
+            model, error = cc.render_project(fixture.project)
+
+        self.assertIsNone(error)
+        self.assertEqual(model["services"]["fixture"]["environment"]["FIXTURE_MODE"], "validation")
+
     def test_mutable_image_tag_is_rejected(self):
         fixture = Fixture(self)
         fixture.write_project()
@@ -114,6 +125,18 @@ class ComposeValidationTests(unittest.TestCase):
 
         found = [str(v) for v in cc.check_repository(fixture.root)]
         self.assertTrue(any("unresolved variable FIXTURE_MODE" in value for value in found), found)
+
+    def test_interpolation_documented_only_in_yaml_comment_is_allowed(self):
+        fixture = Fixture(self)
+        fixture.write_project()
+        compose = fixture.project / "compose.yaml"
+        compose.write_text(
+            "# Set ${DEPLOY_HOST} in the production environment.\n"
+            + compose.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+
+        self.assertEqual(cc.check_repository(fixture.root), [])
 
     def test_unresolved_unbraced_variable_is_rejected(self):
         fixture = Fixture(self)
@@ -247,6 +270,22 @@ class ComposeValidationTests(unittest.TestCase):
         found = [str(v) for v in cc.check_repository(fixture.root)]
 
         self.assertTrue(any("fixture secret fixture_token must use /dev/null" in value for value in found), found)
+
+    def test_every_declared_secret_gets_fixture_safety_validation(self):
+        fixture = Fixture(self)
+        fixture.write_project()
+        compose = fixture.project / "compose.yaml"
+        text = compose.read_text(encoding="utf-8")
+        text = text.replace(
+            "    secrets:\n      - fixture_token\n",
+            "    secrets:\n      - fixture_token\n      - extra_secret\n",
+        )
+        text += "  extra_secret:\n    file: /tmp/plaintext-extra-secret.txt\n"
+        compose.write_text(text, encoding="utf-8")
+
+        found = [str(v) for v in cc.check_repository(fixture.root)]
+
+        self.assertTrue(any("fixture secret extra_secret must use /dev/null" in value for value in found), found)
 
     def test_writable_catalog_media_mount_is_rejected(self):
         fixture = Fixture(self)
