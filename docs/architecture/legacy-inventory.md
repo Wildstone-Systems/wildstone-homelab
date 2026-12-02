@@ -61,6 +61,7 @@ detailed storage audit behind the `deploy/` and `scripts/engine-*` rows.
 | `packages` | Retire | Legacy Docker app catalog. Per-app data/OIDC knowledge is reference input for #345/#346, re-derived as upstream Helm values. | #343, #346 | Catalog gate. |
 | `packaging` | Retire | Management image + `wardstoned` unit. `host-logging/` row below. | retirement PR | Keystone + Wardstone gates. |
 | `proto` | Retire | gRPC contract between Keystone, Wardstone and `wild`. | retirement PR | Keystone + Wardstone gates. |
+| `recovery` | Retain | Compose-first independent configuration snapshot and age-identity escrow recovery. | #368 | — |
 | `release` | Retire | `management-policy.json` for the management release (#316). | retirement PR | Keystone gate. |
 | `runtimes` | Retire | Native agent + DDGS worker; evaluation moved to #339. | #339 | #339 decision. |
 | `scripts` | Adapt (part) | Mixed: legacy installer and drills, plus reusable checks. Per-file rows below. | #341, #347 | — |
