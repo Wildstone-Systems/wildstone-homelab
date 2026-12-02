@@ -1,0 +1,119 @@
+# Host preflight
+
+`bootstrap.preflight` is the read-only, fail-closed host inspection for the
+Compose-first bootstrap. It evaluates a caller-supplied JSON policy and emits
+one machine-readable report. It does not install, repair, qualify, or mutate a
+host.
+
+## Run it
+
+```bash
+python3 -m bootstrap.preflight --policy /path/to/qualified-policy.json
+python3 -m bootstrap.preflight --policy /path/to/qualified-policy.json --root /path/to/test-root
+python3 -m unittest discover -s bootstrap/tests -p 'test_*.py' -v
+```
+
+`--policy` is required. Production execution uses the default root, `/`.
+`--root` is only for controlled qualification and test execution: it redirects
+filesystem observations but does not redirect host command probes. An alternate
+root must exist, be a directory, be openable/traversable, and must not itself be
+a symlink. Never combine an alternate root with uncontrolled production host
+commands. The root is opened once with a no-follow directory descriptor. OS,
+memory, cgroup, storage, and installation facts are resolved beneath that same
+descriptor with no-follow component traversal; its descriptor and pathname
+identity are verified again before completion. The checked-in
+[`fixtures/clean-host-policy.json`](fixtures/clean-host-policy.json) is a
+scrubbed schema-validation example. Its names, paths, versions, ports, byte
+thresholds, IDs, and ownership values are examples, **not qualification
+authority** and not approved deployment values.
+
+## Strict policy schema
+
+The top-level object has exactly these fields; unknown or missing fields,
+duplicate JSON keys, non-finite numbers, and malformed JSON are rejected.
+Every nested object is also exact: no implicit or extension fields are
+accepted.
+
+The policy input itself must be a no-follow regular file containing at most
+1 MiB of strict UTF-8. Symlinks, FIFOs, sockets, devices, files initially over
+the limit, and files that grow over the limit while being read are rejected.
+The nonblocking bounded reader never waits for a FIFO writer.
+
+- `schema_version`: integer `1`.
+- `host`: `os_id`, `os_version_id`, and a non-empty, duplicate-free
+  `architectures` string array.
+- `docker`: semantic-version strings `minimum_engine_version` and
+  `minimum_compose_version`.
+- `network`: non-empty `dns_probe` hostname.
+- `planned_ports`: array of exact `{protocol, port,
+  expected_compose_project}` objects. Protocol is `tcp` or `udp`; port is
+  `1..65535`; each protocol/port pair is unique.
+- `storage.root_minimum_free_bytes`: non-negative integer.
+- `storage.local_path`: exact `{path, minimum_free_bytes, expected_uid,
+  expected_gid}` object. The path is normalized, absolute, and non-root;
+  numeric values are non-negative integers.
+- `storage.required_mounts`: array of exact `{path, minimum_free_bytes,
+  expected_uid, expected_gid, expected_source, filesystems, access_mode}`
+  objects. Sources are non-empty, filesystem allowlists are non-empty and
+  duplicate-free, paths are unique, and access is `ro` or `rw`.
+- `installation`: exact `{identity_path, expected_identity}` object. The
+  normalized identity path must be below `storage.local_path`; the expected
+  identity is non-empty.
+
+All constants that decide host acceptance are explicit policy fields. A policy
+becomes qualified only through the issue-owned VM/bare-metal qualification
+process; neither module defaults nor this fixture qualify values.
+
+## Report and exit contract
+
+On success, stdout contains exactly one newline-terminated, compact JSON object
+with sorted keys. Diagnostics go only to stderr. The report schema is:
+
+```text
+{
+  "schema_version": 1,
+  "result": "pass" | "warn" | "refuse",
+  "facts": { ...stable observed host fields... },
+  "findings": [
+    {"check_id": "...", "status": "pass" | "warn" | "refuse", "summary": "..."}
+  ]
+}
+```
+
+Findings are sorted by `check_id`; `refuse` takes precedence over `warn`, which
+takes precedence over `pass`. Exit status is `0` for `pass` or `warn`, `1` for
+`refuse`, and `2` for invalid policy/input or when no trustworthy complete
+report can be produced. The complete report is serialized before the first
+stdout write, and write/flush failures return `2` without exception details.
+An operating-system write can accept some bytes before reporting a later
+failure, so callers must discard stdout whenever the exit status is `2`.
+After a failure on the process's real stdout, the CLI redirects that process
+stream to the null device so interpreter shutdown cannot reflush the failed
+destination; injected streams are neither replaced nor closed. Unexpected
+exception text is not exposed. Diagnostics are best effort: stderr write or
+flush failure is suppressed while preserving the intended exit status, and a
+failed real process stderr is redirected to the null device to prevent a
+shutdown reflush. Argument errors use the same injected-stderr, return-`2`
+contract.
+
+## Safety and exclusions
+
+The preflight only reads files and metadata and runs fixed argument-array
+inspection commands with a trusted path, fixed locale, no shell, and a five
+second timeout. It never writes files, creates directories, formats or mounts
+storage, changes services, installs software, reads Docker credentials, or
+prints command stderr. Policies must not contain secrets; diagnostics never
+repeat policy contents or unexpected exception text.
+
+This slice does **not** perform VM qualification, installation, repair,
+service rollout, secret provisioning, destructive testing, or application
+readiness checks.
+
+### Bounded-output defense in depth
+
+Identity-file reads are capped at 1 MiB and command execution is time-bounded.
+Captured stdout from fixed inspection commands and the resulting listener/fact
+arrays are not yet byte/count bounded. Treat that as a known defense-in-depth
+limit: run only on a controlled host, retain the timeout, and add explicit
+command-output/report-size caps before accepting hostile-host output as a
+strong availability boundary.

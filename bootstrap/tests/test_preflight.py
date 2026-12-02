@@ -513,6 +513,26 @@ class PolicyTests(unittest.TestCase):
 
 
 class BaseHostChecks(PreflightTestCase):
+    def test_alternate_root_os_release_and_meminfo_symlinks_are_not_followed(self):
+        outside = self.root.parent / f"outside-{self.root.name}"
+        outside.mkdir()
+        self.addCleanup(lambda: outside.rmdir())
+        outside_os = outside / "os-release"
+        outside_memory = outside / "meminfo"
+        outside_os.write_text('ID=ubuntu\nVERSION_ID="24.04"\n', encoding="utf-8")
+        outside_memory.write_text("MemTotal:       8388608 kB\n", encoding="ascii")
+        self.addCleanup(outside_os.unlink)
+        self.addCleanup(outside_memory.unlink)
+        (self.root / "etc" / "os-release").symlink_to(outside_os)
+        (self.root / "proc" / "meminfo").symlink_to(outside_memory)
+
+        report = self.preflight()
+
+        self.assertEqual("refuse", report.finding("host.os").status)
+        self.assertEqual("warn", report.finding("host.memory").status)
+        self.assertIsNone(report.facts.os_id)
+        self.assertIsNone(report.facts.memory_bytes)
+
     def test_ubuntu_24_04_is_accepted(self):
         self.write_os_release('NAME="Ubuntu"\nID=ubuntu\nVERSION_ID="24.04"\n')
         self.write_meminfo()

@@ -18,6 +18,28 @@ permissions:
   contents: read
 
 jobs:
+  bootstrap:
+    name: bootstrap preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Bootstrap unit tests
+        run: python3 -m unittest discover -s bootstrap/tests -p 'test_*.py' -v
+      - name: Deterministic invalid-policy CLI smoke
+        run: |
+          set -euo pipefail
+          if python3 -m bootstrap.preflight --policy /dev/null >stdout 2>stderr; then
+            echo "invalid policy unexpectedly passed" >&2
+            exit 1
+          else
+            status=$?
+          fi
+          test "$status" -eq 2
+          test ! -s stdout
+          printf 'preflight: invalid policy\n' >expected-stderr
+          cmp expected-stderr stderr
+
   boundaries:
     name: architecture boundaries
     runs-on: ubuntu-latest

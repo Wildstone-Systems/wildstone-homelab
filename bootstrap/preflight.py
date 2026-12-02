@@ -7,6 +7,7 @@ not need to inspect or mutate the running host.
 
 from __future__ import annotations
 
+import argparse
 import errno
 import ipaddress
 import json
@@ -17,13 +18,15 @@ import re
 import shlex
 import stat as stat_module
 import subprocess
+import sys
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, TextIO
 
 
 REPORT_SCHEMA_VERSION = 1
+POLICY_MAX_BYTES = 1_048_576
 _TRUSTED_SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 _LOCAL_DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 _VALID_STATUSES = frozenset({"pass", "warn", "refuse"})
@@ -490,9 +493,32 @@ def aggregate_report(
     return PreflightReport(REPORT_SCHEMA_VERSION, result, facts, ordered)
 
 
-def _parse_os_release(path: Path) -> tuple[str, str]:
+def _read_root_text(
+    root_fd: int,
+    logical_path: str,
+    *,
+    encoding: str,
+    maximum_bytes: int = 1_048_576,
+) -> str:
+    snapshot, fd, error = _descriptor_path(
+        root_fd, logical_path, final_directory=False, keep_final_fd=True
+    )
+    if error is not None or snapshot is None or not snapshot.exists or fd is None:
+        raise OSError("root-relative file is unavailable")
+    try:
+        data = _read_fd(fd, maximum_bytes)
+    finally:
+        os.close(fd)
+    if not _path_unchanged(root_fd, snapshot):
+        raise OSError("root-relative file changed during read")
+    if encoding == "ascii":
+        data.encode("ascii")
+    return data
+
+
+def _parse_os_release(root_fd: int) -> tuple[str, str]:
     values: dict[str, str] = {}
-    text = path.read_text(encoding="utf-8")
+    text = _read_root_text(root_fd, "/etc/os-release", encoding="utf-8")
     for line_number, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -538,9 +564,11 @@ def _parse_os_release(path: Path) -> tuple[str, str]:
     return os_id, version_id
 
 
-def _read_memory_bytes(path: Path) -> int | None:
+def _read_memory_bytes(root_fd: int) -> int | None:
     try:
-        lines = path.read_text(encoding="ascii").splitlines()
+        lines = _read_root_text(
+            root_fd, "/proc/meminfo", encoding="ascii"
+        ).splitlines()
     except (OSError, UnicodeError):
         return None
     for line in lines:
@@ -627,6 +655,32 @@ def _strict_json_loads(value: str) -> Any:
     )
 
 
+def _load_policy_text(path: str | os.PathLike[str]) -> str:
+    """Read one bounded, no-follow regular policy file as strict UTF-8."""
+
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(path, flags)
+    try:
+        metadata = os.fstat(fd)
+        if not stat_module.S_ISREG(metadata.st_mode):
+            raise ValueError("policy is not a regular file")
+        if metadata.st_size > POLICY_MAX_BYTES:
+            raise ValueError("policy exceeds size limit")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65_536, POLICY_MAX_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > POLICY_MAX_BYTES:
+                raise ValueError("policy exceeds size limit")
+        return b"".join(chunks).decode("utf-8")
+    finally:
+        os.close(fd)
+
+
 def _probe(command_runner: Any, argv: tuple[str, ...]) -> _Probe:
     try:
         result = command_runner.run(argv)
@@ -657,10 +711,10 @@ def _command_failure(subject: str, outcome: str) -> str:
     return f"{subject}: {descriptions[outcome]}"
 
 
-def _container_id_for_pid(root: Path, pid: int) -> str | None:
+def _container_id_for_pid(root_fd: int, pid: int) -> str | None:
     try:
-        lines = (root / "proc" / str(pid) / "cgroup").read_text(
-            encoding="utf-8"
+        lines = _read_root_text(
+            root_fd, f"/proc/{pid}/cgroup", encoding="utf-8"
         ).splitlines()
     except (OSError, UnicodeError):
         return None
@@ -715,7 +769,7 @@ def _listener_port(endpoint: str) -> int:
 
 
 def _collect_service_facts(
-    policy: PreflightPolicy, runner: Any, root: Path
+    policy: PreflightPolicy, runner: Any, root_fd: int
 ) -> tuple[dict[str, Any], list[Finding]]:
     findings: list[Finding] = []
     values: dict[str, Any] = {
@@ -897,7 +951,7 @@ def _collect_service_facts(
                     continue
                 verified = bool(listener.pids)
                 for pid in listener.pids:
-                    container_id = _container_id_for_pid(root, pid)
+                    container_id = _container_id_for_pid(root_fd, pid)
                     if container_id is None:
                         verified = False
                         continue
@@ -967,7 +1021,7 @@ def _fingerprint(metadata: os.stat_result) -> tuple[int, int, int, int, int, int
 
 
 def _descriptor_path(
-    root: Path,
+    root_fd: int,
     logical_path: str,
     *,
     final_directory: bool,
@@ -978,9 +1032,9 @@ def _descriptor_path(
     directory_flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_DIRECTORY
     file_flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        current_fd = os.open(root, directory_flags)
+        current_fd = os.dup(root_fd)
     except OSError:
-        return None, None, "injected root is unavailable, changed, or a symlink"
+        return None, None, "injected root descriptor is unavailable"
     fingerprints: list[tuple[int, int, int, int, int, int]] = []
     logical_current = "/"
     try:
@@ -1038,9 +1092,9 @@ def _descriptor_path(
             os.close(current_fd)
 
 
-def _path_unchanged(root: Path, expected: _PathSnapshot) -> bool:
+def _path_unchanged(root_fd: int, expected: _PathSnapshot) -> bool:
     observed, _fd, error = _descriptor_path(
-        root,
+        root_fd,
         expected.logical_path,
         final_directory=expected.final_directory,
     )
@@ -1059,7 +1113,7 @@ def _parse_df(probe: _Probe) -> int | None:
 def _probe_with_path_revalidation(
     runner: Any,
     argv: tuple[str, ...],
-    root: Path,
+    root_fd: int,
     expected: _PathSnapshot,
 ) -> tuple[_Probe, bool]:
     """Run a pathname tool only while the descriptor identity stays stable.
@@ -1070,14 +1124,14 @@ def _probe_with_path_revalidation(
     """
 
     before, _fd, error = _descriptor_path(
-        root,
+        root_fd,
         expected.logical_path,
         final_directory=expected.final_directory,
     )
     if error is not None or before != expected:
         return _Probe("error"), True
     result = _probe(runner, argv)
-    return result, not _path_unchanged(root, before)
+    return result, not _path_unchanged(root_fd, before)
 
 
 def _read_fd(fd: int, maximum_bytes: int = 1_048_576) -> str:
@@ -1103,13 +1157,13 @@ def _read_identity_descriptor(fd: int, logical_path: str) -> str:
 def _storage_checks(
     policy: PreflightPolicy,
     runner: Any,
-    root: Path,
+    root_fd: int,
 ) -> tuple[tuple[StorageFact, ...], str | None, list[Finding]]:
     findings: list[Finding] = []
     facts: list[StorageFact] = []
 
     root_snapshot, _root_fd, root_path_error = _descriptor_path(
-        root, "/", final_directory=True
+        root_fd, "/", final_directory=True
     )
     root_race = False
     if root_snapshot is None:
@@ -1118,7 +1172,7 @@ def _storage_checks(
         root_probe, root_race = _probe_with_path_revalidation(
             runner,
             ("df", "-B1", "--output=avail", "--", "/"),
-            root,
+            root_fd,
             root_snapshot,
         )
     root_free = _parse_df(root_probe)
@@ -1138,7 +1192,7 @@ def _storage_checks(
 
     local = policy.local_path
     local_snapshot, _local_fd, path_error = _descriptor_path(
-        root, local.path, final_directory=True
+        root_fd, local.path, final_directory=True
     )
     exists = local_snapshot.exists if local_snapshot is not None else False
     ancestor = local_snapshot.probe_path if local_snapshot is not None else "/"
@@ -1149,7 +1203,7 @@ def _storage_checks(
         df_probe, raced = _probe_with_path_revalidation(
             runner,
             ("df", "-B1", "--output=avail", "--", ancestor),
-            root,
+            root_fd,
             local_snapshot,
         )
         free = _parse_df(df_probe)
@@ -1174,7 +1228,7 @@ def _storage_checks(
 
     for mount in policy.required_mounts:
         mount_snapshot, _mount_fd, mount_error = _descriptor_path(
-            root, mount.path, final_directory=True
+            root_fd, mount.path, final_directory=True
         )
         mount_exists = mount_snapshot.exists if mount_snapshot is not None else False
         mount_ancestor = mount_snapshot.probe_path if mount_snapshot is not None else "/"
@@ -1189,7 +1243,7 @@ def _storage_checks(
             findmnt, raced = _probe_with_path_revalidation(
                 runner,
                 ("findmnt", "--json", "--target", mount.path, "--output", "TARGET,SOURCE,FSTYPE,OPTIONS"),
-                root,
+                root_fd,
                 mount_snapshot,
             )
             if raced:
@@ -1240,7 +1294,7 @@ def _storage_checks(
             df_probe, raced = _probe_with_path_revalidation(
                 runner,
                 ("df", "-B1", "--output=avail", "--", mount.path),
-                root,
+                root_fd,
                 mount_snapshot,
             )
             free = _parse_df(df_probe)
@@ -1281,7 +1335,7 @@ def _storage_checks(
         identity_finding = Finding("installation.identity", "refuse", "Installation identity policy is missing")
     else:
         identity_snapshot, identity_fd, identity_error = _descriptor_path(
-            root,
+            root_fd,
             identity_path,
             final_directory=False,
             keep_final_fd=True,
@@ -1297,7 +1351,7 @@ def _storage_checks(
                 identity_text = None
             finally:
                 os.close(identity_fd)
-            if not _path_unchanged(root, identity_snapshot):
+            if not _path_unchanged(root_fd, identity_snapshot):
                 identity_finding = Finding(
                     "installation.identity",
                     "refuse",
@@ -1324,10 +1378,10 @@ def _storage_checks(
     return tuple(facts), identity, findings
 
 
-def run_preflight(
+def _run_preflight_fd(
     policy: PreflightPolicy,
     *,
-    root: str | os.PathLike[str] = "/",
+    root_fd: int,
     architecture: str | None = None,
     cpu_count: int | None | object = _UNSET,
     command_runner: Any | None = None,
@@ -1338,10 +1392,9 @@ def run_preflight(
     when omitted they are read through the standard library.
     """
 
-    root_path = Path(root)
     os_error = False
     try:
-        os_id, os_version_id = _parse_os_release(root_path / "etc" / "os-release")
+        os_id, os_version_id = _parse_os_release(root_fd)
     except (OSError, UnicodeError, ValueError):
         os_id = None
         os_version_id = None
@@ -1358,11 +1411,11 @@ def run_preflight(
         )
     ):
         observed_cpu_count = None
-    memory_bytes = _read_memory_bytes(root_path / "proc" / "meminfo")
+    memory_bytes = _read_memory_bytes(root_fd)
     runner = BoundedCommandRunner() if command_runner is None else command_runner
-    service_values, service_findings = _collect_service_facts(policy, runner, root_path)
+    service_values, service_findings = _collect_service_facts(policy, runner, root_fd)
     storage_facts, installation_identity, storage_findings = _storage_checks(
-        policy, runner, root_path
+        policy, runner, root_fd
     )
 
     facts = HostFacts(
@@ -1428,3 +1481,199 @@ def run_preflight(
         [os_finding, architecture_finding, cpu_finding, memory_finding,
          *service_findings, *storage_findings],
     )
+
+
+class RootTrustError(RuntimeError):
+    """Raised when one opened root cannot remain a trustworthy anchor."""
+
+
+def _root_identity(metadata: os.stat_result) -> tuple[int, int, int]:
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        stat_module.S_IFMT(metadata.st_mode),
+    )
+
+
+@dataclass
+class _RootHandle:
+    path: Path
+    fd: int
+    identity: tuple[int, int, int]
+
+    def verify_unchanged(self) -> None:
+        descriptor = os.fstat(self.fd)
+        pathname = os.stat(self.path, follow_symlinks=False)
+        if (
+            not stat_module.S_ISDIR(descriptor.st_mode)
+            or not stat_module.S_ISDIR(pathname.st_mode)
+            or _root_identity(descriptor) != self.identity
+            or _root_identity(pathname) != self.identity
+        ):
+            raise RootTrustError("root identity changed")
+
+    def close(self) -> None:
+        os.close(self.fd)
+
+
+def _open_root_handle(value: str | os.PathLike[str]) -> _RootHandle:
+    """Open one no-follow directory descriptor for the complete preflight."""
+
+    root = Path(value).absolute()
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_DIRECTORY
+    root_fd = os.open(root, flags)
+    try:
+        metadata = os.fstat(root_fd)
+        if not stat_module.S_ISDIR(metadata.st_mode):
+            raise RootTrustError("root is not a directory")
+        probe_fd = os.open(".", flags, dir_fd=root_fd)
+        os.close(probe_fd)
+        return _RootHandle(root, root_fd, _root_identity(metadata))
+    except Exception:
+        os.close(root_fd)
+        raise
+
+
+def run_preflight(
+    policy: PreflightPolicy,
+    *,
+    root: str | os.PathLike[str] = "/",
+    architecture: str | None = None,
+    cpu_count: int | None | object = _UNSET,
+    command_runner: Any | None = None,
+) -> PreflightReport:
+    """Open one root descriptor, collect facts beneath it, and verify identity."""
+
+    handle = _open_root_handle(root)
+    try:
+        report = _run_preflight_fd(
+            policy,
+            root_fd=handle.fd,
+            architecture=architecture,
+            cpu_count=cpu_count,
+            command_runner=command_runner,
+        )
+        handle.verify_unchanged()
+        return report
+    finally:
+        handle.close()
+
+
+def _quarantine_failed_process_stdout(stream: TextIO) -> None:
+    """Move the process stdout to devnull after its real stream fails."""
+
+    if stream is not sys.stdout:
+        return
+    try:
+        if stream.fileno() != 1:
+            return
+    except (AttributeError, OSError, ValueError):
+        return
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY | os.O_CLOEXEC)
+        try:
+            os.dup2(devnull_fd, 1)
+        finally:
+            os.close(devnull_fd)
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    except Exception:
+        # The original write error remains the CLI result.  Never close an
+        # injected or caller-owned stream while attempting shutdown hygiene.
+        pass
+
+
+def _quarantine_failed_process_stderr(stream: TextIO) -> None:
+    """Move the process stderr to devnull after its real stream fails."""
+
+    if stream is not sys.stderr:
+        return
+    try:
+        if stream.fileno() != 2:
+            return
+    except (AttributeError, OSError, ValueError):
+        return
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY | os.O_CLOEXEC)
+        try:
+            os.dup2(devnull_fd, 2)
+        finally:
+            os.close(devnull_fd)
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _diagnostic(stderr: TextIO, message: str) -> None:
+    """Write and flush one bounded diagnostic without changing CLI outcome."""
+
+    try:
+        stderr.write(message + "\n")
+        stderr.flush()
+    except Exception:
+        _quarantine_failed_process_stderr(stderr)
+
+
+class _CliArgumentError(ValueError):
+    pass
+
+
+class _CliArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        del message
+        raise _CliArgumentError("invalid arguments")
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    stdout: TextIO = sys.stdout,
+    stderr: TextIO = sys.stderr,
+) -> int:
+    """Run the preflight CLI and write one compact report to stdout."""
+
+    parser = _CliArgumentParser(prog="python3 -m bootstrap.preflight")
+    parser.add_argument("--policy", required=True)
+    parser.add_argument("--root", default="/")
+    try:
+        arguments = parser.parse_args(argv)
+    except _CliArgumentError:
+        _diagnostic(stderr, "preflight: invalid arguments")
+        return 2
+    try:
+        policy_data = _strict_json_loads(_load_policy_text(arguments.policy))
+        policy = PreflightPolicy.from_mapping(policy_data)
+    except (OSError, UnicodeError, ValueError):
+        _diagnostic(stderr, "preflight: invalid policy")
+        return 2
+    try:
+        report = run_preflight(policy, root=arguments.root)
+    except (OSError, RootTrustError, ValueError):
+        _diagnostic(stderr, "preflight: invalid root")
+        return 2
+    except Exception:
+        _diagnostic(stderr, "preflight: unable to produce a trustworthy report")
+        return 2
+    try:
+        if report.result not in _VALID_STATUSES:
+            raise ValueError("invalid report result")
+        encoded_report = json.dumps(
+            report.to_dict(),
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    except Exception:
+        _diagnostic(stderr, "preflight: unable to produce a trustworthy report")
+        return 2
+    try:
+        stdout.write(encoded_report + "\n")
+        stdout.flush()
+    except Exception:
+        _quarantine_failed_process_stdout(stdout)
+        _diagnostic(stderr, "preflight: unable to write report")
+        return 2
+    return 1 if report.result == "refuse" else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

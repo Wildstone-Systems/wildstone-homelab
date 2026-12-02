@@ -86,11 +86,32 @@ every pull request and push to `main`. It fails when:
 The same job runs `shellcheck` (pinned, same version and checksums as
 `ci.yml`) on every `*.sh` under the new roots.
 
+The unconditional `bootstrap preflight` job runs the standard-library unit
+suite and a deterministic invalid-policy CLI smoke without probing the CI
+runner. Locally, run:
+
+```bash
+python3 -m unittest discover -s bootstrap/tests -p 'test_*.py' -v
+python3 -m bootstrap.preflight --policy /path/to/qualified-policy.json
+```
+
+The CLI requires `--policy`. Production uses root `/`; alternate `--root`
+values redirect filesystem observations only and are restricted to controlled
+test/qualification execution.
+On a completed inspection stdout is exactly one compact, sorted-key,
+newline-terminated JSON report with `schema_version`, aggregate `result`,
+`facts`, and check-ID-sorted `findings`. Diagnostics are stderr-only. Exit `0`
+means pass or warn, `1` means refuse, and `2` means invalid input/policy or no
+trustworthy complete report. The command is read-only. The full strict policy
+schema, safety exclusions, report fields, and scrubbed non-authoritative
+example are documented in [`bootstrap/README.md`](../../bootstrap/README.md).
+
 Run the required architecture checks locally (Docker Compose v2 is required):
 
 ```bash
 python3 tools/architecture/check_boundaries.py
 python3 tools/architecture/check_compose.py
+python3 -m unittest discover -s bootstrap/tests -p 'test_*.py' -v
 python3 -m unittest discover -s tools/architecture -p 'test_*.py' -v
 git diff --check
 ```
