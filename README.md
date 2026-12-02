@@ -4,9 +4,8 @@
 
 **A household platform for your home server — built on tools you can trust.**
 
-Guided setup, a curated app experience, approved changes and a
-constrained AI operator (the Butler), on top of established open-source
-infrastructure.
+Guided host setup, shared services, and a household dashboard on
+standard Docker Compose.
 
 [![CI](https://github.com/Wildstone-Systems/wildstone-homelab/actions/workflows/ci.yml/badge.svg)](https://github.com/Wildstone-Systems/wildstone-homelab/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Wildstone-Systems/wildstone-homelab?include_prereleases&label=release)](https://github.com/Wildstone-Systems/wildstone-homelab/releases)
@@ -19,83 +18,31 @@ infrastructure.
 
 ---
 
-> Less like Portainer. More like hiring an experienced systems administrator.
-
-> [!IMPORTANT]
-> **The architecture is being replaced in place.** New development follows
-> [docs/architecture/](docs/architecture/README.md): Ubuntu 24.04 + K3s,
-> Longhorn, Forgejo, Flux, Rancher, Authelia/LLDAP and Homarr (#338).
-> Keystone, Wardstone, the Console, `wild`, `packages/` and the Docker
-> installer below are the **legacy architecture**: non-production, frozen
-> and retained as reference while the new platform is built and validated.
-> The [inventory](docs/architecture/legacy-inventory.md) is for selective reuse,
-> not early retirement.
-> The published installer keeps working until its replacement ships.
-
-## Why Wildstone?
-
-The modern home is full of other people's computers. Wildstone is the
-counter-move: the home lab as **household infrastructure**.
-
-- **You stay in charge** — infrastructure changes are proposed as Plans and need your approval. Agents can propose, never approve.
-- **Local first** — your settings, secrets and deployment config stay on your machines. No GitHub account, cloud service or telemetry required.
-- **No reinvented wheels** — proven tools do the heavy lifting; Wildstone adds the household experience on top.
-- **Safe by design** — no arbitrary shell; every action is typed and permission-checked.
-
-Read the full story in [docs/vision.md](docs/vision.md).
-
-## How it works
-
-Wildstone is the **product layer**. Established tools do the infrastructure work.
-
-| Job | Done by |
-|---|---|
-| Household intent, approvals, integrations, audit | **Wildstone** (Keystone, Console, CLI, Butler) |
-| Running and scheduling apps | Kubernetes (K3s) |
-| Deploying approved config | Flux + Helm (upstream charts) |
-| Web access / ingress | Traefik |
-| Sign-in | Authelia + LLDAP |
-| Deployment secrets | SOPS / age |
-| Backups | Restic + app-native tools |
-| Narrow host tasks | Wardstone (typed host agent) |
-
-**The flow, in plain terms:**
-
-1. You (or the Butler) propose a change.
-2. You review and approve the Plan.
-3. Wildstone writes the approved config to a **local** Git repo on your server.
-4. Flux picks it up and Kubernetes runs it.
-5. Wildstone shows you what actually happened.
-
-Details: [ADR-W050](docs/decisions/ADR-W050-multi-node-runtime-kubernetes-engine-host-providers-editions.md) ·
-[migration plan](docs/design/w050-migration-plan.md) ·
-[local deployment](docs/design/approved-local-deployment.md).
+Wildstone sets up a household dashboard, central services, and curated
+applications on standard Docker Compose. Start on one Ubuntu server and
+assign apps to additional hosts as needed. Arcane is the private
+administration console for those hosts.
 
 ## Project status
 
-> [!WARNING]
-> **Alpha, and mid-transition.** The project is moving from its own Docker-based
-> runtime to the Kubernetes/Flux/Helm platform above. Expect breaking changes.
-> Back up anything you can't afford to lose.
+**Alpha.** [ADR-W052](docs/decisions/ADR-W052-compose-first-household-platform.md)
+sets the Compose-first direction. The first milestone covers a fresh
+install, a dashboard, two Docker hosts, and recovery of an app to a
+replacement host. [Follow #359](https://github.com/Wildstone-Systems/wildstone-homelab/issues/359).
 
-| Area | State |
+| Job | Owner |
 |---|---|
-| Linux/systemd + Docker installer | ✅ Available today ([`v0.1.13-alpha`](https://github.com/Wildstone-Systems/wildstone-homelab/releases/tag/v0.1.13-alpha) was the first public release) |
-| Plans, approvals, Console/CLI, Butler | ✅ Working, actively evolving |
-| Local & off-site backup and recovery | 🧪 Implemented, being re-validated for the new platform |
-| K3s + Flux deployment path | 🚧 In progress — single-node proofs, not yet the default |
-| Apps as upstream Helm charts | 🚧 Being added in curated waves |
-| Multi-node, HA, automatic failover | 📋 Planned ([ADR-W051](docs/decisions/ADR-W051-failure-domains-and-recovery.md), proposed) |
-| Self-upgrade of the management release | 📋 Planned — release metadata is published, upgrades not enabled |
+| Host setup, curated app configuration, and recovery | Wildstone |
+| Household dashboard and shared sign-in | Homarr, Authelia, and LLDAP |
+| Running each app on its assigned host | Docker Compose |
+| Infrastructure administration | Arcane, with SSH and Compose for direct access |
+| Deployment definitions | Local Git |
+| Bulk media and backups | Optional NAS and independent off-host backup |
 
-Follow along in the [alpha tracker](https://github.com/Wildstone-Systems/wildstone-homelab/issues/13)
-and [open pull requests](https://github.com/Wildstone-Systems/wildstone-homelab/pulls).
+The quick start below installs the previously published Linux/systemd
+and Docker release. The Compose-first replacement is under development.
 
 ## Quick start
-
-> [!NOTE]
-> This installs the **current** Linux/systemd + Docker path, not the new
-> Kubernetes platform.
 
 On a Linux host, run:
 
@@ -129,12 +76,12 @@ Manual installs, extra nodes, version pinning and more:
 | [Install](docs/install.md) | Installing the current release |
 | [Recovery](docs/recovery.md) | Recovery contract and total-host-loss runbook |
 | [Threat model](docs/threat-model.md) | Trust boundaries and residual risks |
-| [Decisions](docs/decisions/) | W-series ADRs (start with W050) |
+| [Decisions](docs/decisions/) | W-series ADRs (start with W052) |
 | [Releasing](docs/releasing.md) · [Release contract](docs/design/management-release-contract.md) | How releases are cut and signed |
 | [Glossary](docs/glossary.md) | Shared vocabulary |
 | [Full index](docs/README.md) | Everything, with authority order |
 
-## Ground rules
+## Published release ground rules
 
 1. **No secrets in this repository, ever** — including test fixtures. CI runs a secret scanner on every push.
 2. **No arbitrary shell in Wardstone.** "No arbitrary shell" is a property of the wire format, not a policy hope.
@@ -142,7 +89,7 @@ Manual installs, extra nodes, version pinning and more:
 4. **Infrastructure changes use Plans.** No Agent may approve its own Plan.
 5. **Your deployment config stays local.** Never pushed to GitHub or any external service by default.
 
-## Building from source
+## Building the published release from source
 
 Requires **Go 1.26+** and **Node.js** (for the Console).
 
@@ -165,7 +112,7 @@ Everything below the first two rows is legacy architecture.
 
 | Path | Contents |
 |---|---|
-| `bootstrap/`, `platform/`, `catalog/`, `recovery/` | **New architecture** — created by #341, #343, #347 ([contract](docs/architecture/README.md)) |
+| `bootstrap/`, `platform/`, `catalog/`, `recovery/` | **Compose-first architecture** — introduced in implementation slices ([contract](docs/architecture/README.md)) |
 | `tools/architecture/` | Boundary checker for the new tree |
 | `proto/` | gRPC + resource schemas — the shared contract |
 | `keystone/` | Control plane: API, Plans, policy, Statefile, Butler |
@@ -173,7 +120,7 @@ Everything below the first two rows is legacy architecture.
 | `cli/` | `wild` CLI |
 | `console/` | Web UI (TypeScript/React) |
 | `charts/` | Helm chart for the Wildstone management release |
-| `packages/` | App packages (legacy catalog, migrating to upstream charts) |
+| `packages/` | Legacy app packages |
 | `runtimes/` | Agent/worker runtimes |
 | `scripts/` | Installer and release tooling |
 | `testing/` | e2e harness, scrubbed fixtures, restore drills |

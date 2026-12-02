@@ -24,15 +24,15 @@
     },
     {
       "pattern": "\\bstatefile\\b",
-      "reason": "the Keystone Statefile is legacy state; Git/Flux is the source of truth"
+      "reason": "the Keystone Statefile is legacy state; Git is the source of deployment intent"
     },
     {
       "pattern": "\\bwildstone-management\\b",
-      "reason": "the legacy management chart and release are retired"
+      "reason": "the management chart and release are legacy"
     },
     {
       "pattern": "\\bwildstone-console\\b",
-      "reason": "the legacy Console is retired; Homarr is the landing page"
+      "reason": "the Console is legacy; Homarr is the household dashboard"
     },
     {
       "pattern": "wildstone-homelab/(cli|proto|testing)\\b",

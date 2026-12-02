@@ -1,6 +1,6 @@
 # ADR-W050: Composed homelab platform — Kubernetes, Helm and Flux
 
-- **Status:** accepted direction, amended by owner instruction on 2026-11-01; implementation is incremental and not yet complete.
+- **Status:** superseded for the standard deployment architecture by [ADR-W052](ADR-W052-compose-first-household-platform.md). Retained as historical design evidence.
 - **Original acceptance:** 2026-10-24, following #152/#153.
 - **Amendment:** owner selected a minimal experience/integration platform over established tools after an independent single-node proof. This replaces the custom application execution direction below; it does not remove working code or approve deployment.
 - **Implementation:** [migration plan](../design/w050-migration-plan.md); first integration #254.
