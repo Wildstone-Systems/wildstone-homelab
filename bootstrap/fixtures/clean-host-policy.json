@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "host": {
+    "os_id": "ubuntu",
+    "os_version_id": "24.04",
+    "architectures": [
+      "x86_64"
+    ]
+  },
+  "docker": {
+    "minimum_engine_version": "26.0.0",
+    "minimum_compose_version": "2.27.0"
+  },
+  "network": {
+    "dns_probe": "example.invalid"
+  },
+  "planned_ports": [
+    {
+      "protocol": "tcp",
+      "port": 8443,
+      "expected_compose_project": "validation-example"
+    }
+  ],
+  "storage": {
+    "root_minimum_free_bytes": 1073741824,
+    "local_path": {
+      "path": "/srv/validation-example",
+      "minimum_free_bytes": 1073741824,
+      "expected_uid": 1000,
+      "expected_gid": 1000
+    },
+    "required_mounts": [
+      {
+        "path": "/mnt/validation-example",
+        "minimum_free_bytes": 1073741824,
+        "expected_uid": 1000,
+        "expected_gid": 1000,
+        "expected_source": "/dev/disk/by-id/validation-example",
+        "filesystems": [
+          "ext4"
+        ],
+        "access_mode": "rw"
+      }
+    ]
+  },
+  "installation": {
+    "identity_path": "/srv/validation-example/.installation.json",
+    "expected_identity": "validation-example"
+  }
+}

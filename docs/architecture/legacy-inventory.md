@@ -47,6 +47,7 @@ detailed storage audit behind the `deploy/` and `scripts/engine-*` rows.
 | `LICENSE` | Retain | AGPL-3.0. | — | — |
 | `README.md` | Retain | Updated in #350: new path is authoritative; legacy labelled. Rewrite the quick start when the new installer ships. | #350, #341–#345 | Installer switch (see gates). |
 | `SECURITY.md` | Retain | Reporting policy applies to both trees. | — | — |
+| `bootstrap` | Retain | Compose-first read-only host preflight and its scrubbed validation fixture. | #367 | — |
 | `catalog` | Retain | Compose-first catalog validation fixtures and, later, curated application projects. | #366 | — |
 | `charts` | Retire | `wildstone-management` packages Keystone+Console+native runtime (#269). The pinned-Helm test pattern is adapted, not the chart. | retirement PR | Keystone gate. |
 | `cli` | Retire | `wild` imports `keystone` (`cli/go.mod`). The new CLI is written fresh under `bootstrap/`. `cli/cmd/agent-bridge`, `chat-adapter` belong to #339. | #341, #343 | New CLI covers create/join/app install; #339 decision for agent commands. |
