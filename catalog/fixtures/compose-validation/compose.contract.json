@@ -1,0 +1,20 @@
+{
+  "persistence": [
+    {
+      "service": "fixture",
+      "target": "/var/lib/fixture"
+    }
+  ],
+  "secrets": [
+    {
+      "service": "fixture",
+      "name": "fixture_token"
+    }
+  ],
+  "media": [
+    {
+      "service": "fixture",
+      "target": "/media"
+    }
+  ]
+}

@@ -25,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: boundary checker tests
-        run: python3 -m unittest discover -s tools/architecture -p 'test_*.py' -v
+        run: python3 -m unittest tools.architecture.test_check_boundaries -v
       - name: new tree has no legacy dependency; inventory is complete
         run: python3 tools/architecture/check_boundaries.py
       # Same version and checksums as ci.yml's shellcheck: one reviewed
@@ -51,3 +51,25 @@ jobs:
           tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
           for f in "${files[@]}"; do bash -n "$f"; done
           "$RUNNER_TEMP/shellcheck-$v/shellcheck" "${files[@]}"
+
+  compose:
+    name: Compose project contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned Docker Compose
+        run: |
+          set -euo pipefail
+          v=v2.40.3
+          binary="$HOME/.docker/cli-plugins/docker-compose"
+          mkdir -p "$(dirname "$binary")"
+          curl -fsSL -o "$binary" \
+            "https://github.com/docker/compose/releases/download/$v/docker-compose-linux-x86_64"
+          echo "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372  $binary" | sha256sum -c -
+          chmod +x "$binary"
+          docker compose version
+      - name: Compose validator tests
+        run: python3 -m unittest tools.architecture.test_check_compose -v
+      - name: Render and validate tracked Compose projects
+        run: python3 tools/architecture/check_compose.py
