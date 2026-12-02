@@ -141,3 +141,67 @@ arrays are not yet byte/count bounded. Treat that as a known defense-in-depth
 limit: run only on a controlled host, retain the timeout, and add explicit
 command-output/report-size caps before accepting hostile-host output as a
 strong availability boundary.
+
+## Local configuration and secret custody
+
+`bootstrap.secret_custody` initializes the host-local Git repository and keeps
+its SOPS/age identity outside that repository. The supported defaults are:
+
+- configuration repository: `/srv/wildstone/config`;
+- deployment identity: `/var/lib/wildstone/custody/age.key`; and
+- projected plaintext: `/run/wildstone/secrets`.
+
+The repository contains reviewed non-secret intent plus `*.sops.json`
+ciphertext. It never contains an age private identity or projected plaintext.
+Directories are created only when they hold real intent; placeholder files are
+not used. Each encrypted document has the exact versioned JSON shape
+`{"schema_version":1,"files":[{"path":"...","content":"..."}]}`. The
+projector rejects empty documents, unsafe or duplicate paths, unknown fields,
+wrong recipients, malformed ciphertext, failed MAC/decryption, and unsafe
+identity permissions before changing the active runtime generation.
+
+Generate a new identity and repository:
+
+```bash
+python3 -m bootstrap.secret_custody \
+  --repo /srv/wildstone/config \
+  --identity /var/lib/wildstone/custody/age.key \
+  --runtime /run/wildstone/secrets initialize
+```
+
+Import an operator-provided identity without placing it in an argument:
+
+```bash
+python3 -m bootstrap.secret_custody \
+  --repo /srv/wildstone/config \
+  --identity /var/lib/wildstone/custody/age.key \
+  --runtime /run/wildstone/secrets initialize \
+  --import-identity /media/offline/deployment.key
+```
+
+Seal from standard input, verify all ciphertext, and project one document:
+
+```bash
+python3 -m bootstrap.secret_custody --repo /srv/wildstone/config \
+  --identity /var/lib/wildstone/custody/age.key \
+  --runtime /run/wildstone/secrets seal foundation < foundation-secrets.json
+python3 -m bootstrap.secret_custody --repo /srv/wildstone/config \
+  --identity /var/lib/wildstone/custody/age.key \
+  --runtime /run/wildstone/secrets verify
+python3 -m bootstrap.secret_custody --repo /srv/wildstone/config \
+  --identity /var/lib/wildstone/custody/age.key \
+  --runtime /run/wildstone/secrets project foundation
+```
+
+Plaintext files are mode `0600` beneath mode `0700` generation directories.
+Activation atomically changes the relative `current` symlink only after the
+complete generation is written and synced; a failed projection preserves the
+previous generation. Compose projects consume file-backed secrets through
+`current`. Rotating a value therefore requires deliberate container recreation
+after projection and health verification.
+
+An age identity grants decryption authority wherever it is copied; age does
+not cryptographically bind a key to a machine. Each host therefore receives a
+distinct identity, ciphertext is restricted to exactly that recipient, and the
+identity is separately escrowed using the recovery procedure in
+[`recovery/README.md`](../recovery/README.md).

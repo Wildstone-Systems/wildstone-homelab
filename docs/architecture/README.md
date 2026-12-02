@@ -112,6 +112,9 @@ Run the required architecture checks locally (Docker Compose v2 is required):
 python3 tools/architecture/check_boundaries.py
 python3 tools/architecture/check_compose.py
 python3 -m unittest discover -s bootstrap/tests -p 'test_*.py' -v
+python3 -m unittest discover -s recovery/tests -p 'test_*.py' -v
+# Requires pinned sops and age binaries:
+python3 -m recovery.tests.real_tool_smoke
 python3 -m unittest discover -s tools/architecture -p 'test_*.py' -v
 git diff --check
 ```
