@@ -1,0 +1,21 @@
+services:
+  fixture:
+    image: docker.io/library/busybox@sha256:66a6306db78bf2dbf3487f293aa8d6990d8e506fdffab9cc43fe422becf886e4
+    command: ["sleep", "infinity"]
+    environment:
+      FIXTURE_MODE: ${FIXTURE_MODE:?set by compose.fixture.env}
+    volumes:
+      - type: bind
+        source: ${STATE_PATH:?set by compose.fixture.env}
+        target: /var/lib/fixture
+      - type: bind
+        source: ${MEDIA_PATH:?set by compose.fixture.env}
+        target: /media
+        read_only: true
+        bind:
+          create_host_path: false
+    secrets:
+      - fixture_token
+secrets:
+  fixture_token:
+    file: ${FIXTURE_TOKEN_FILE:?set by compose.fixture.env}

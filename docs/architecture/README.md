@@ -86,12 +86,20 @@ every pull request and push to `main`. It fails when:
 The same job runs `shellcheck` (pinned, same version and checksums as
 `ci.yml`) on every `*.sh` under the new roots.
 
-Run it locally:
+Run the required architecture checks locally (Docker Compose v2 is required):
 
 ```bash
 python3 tools/architecture/check_boundaries.py
+python3 tools/architecture/check_compose.py
 python3 -m unittest discover -s tools/architecture -p 'test_*.py' -v
+git diff --check
 ```
+
+A clean checkout reports zero boundary violations, zero Compose violations, all
+architecture tests passing, and no whitespace errors. Every managed
+`platform/` or `catalog/` project uses `compose.yaml`, a checked-in scrubbed
+`compose.fixture.env`, and `compose.contract.json`; the convention and field
+meanings are demonstrated in `catalog/fixtures/compose-validation/`.
 
 ### CI cost and legacy jobs
 
