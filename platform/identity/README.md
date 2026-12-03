@@ -5,7 +5,20 @@ without Homarr, Arcane, or shared sign-in. No Homarr or Arcane dependency is
 required for operation or recovery. Run commands from a reviewed checkout at
 `/srv/wildstone`. This document does not authorize a live deployment.
 
-## Prerequisites and host layout
+## Audited root-operator boundary and host layout
+
+Open one explicit audited root-operator session before any operational command:
+
+```bash
+sudo -i
+cd /srv/wildstone
+```
+
+All operational Git, Compose, backup, and recovery commands below run inside
+this same root shell from `/srv/wildstone`. Do not mix an unprivileged checkout
+with root-owned configuration. Exit the root shell when the procedure is done.
+This boundary makes every shown command able to read the root-owned mode-`0700`
+directories and mode-`0600` files it uses.
 
 The identity host state, configuration, and runtime anchors are root-owned.
 Directories below are mode `0700`; configuration, the host lock, and projected
@@ -15,18 +28,17 @@ selects `current`. The first-Owner CLI safely creates and holds
 `/run/wildstone-identity-first-owner.lock` as `root:root` mode `0600`.
 
 ```bash
-cd /srv/wildstone
-sudo install -d -o root -g root -m 0700 /srv/wildstone/platform/identity/lldap
-sudo install -d -o root -g root -m 0700 /srv/wildstone/platform/identity/authelia
-sudo install -d -o root -g root -m 0700 /srv/wildstone/config/platform/identity
-sudo install -d -o root -g root -m 0700 /run/wildstone/secrets
-sudo install -o root -g root -m 0600 \
+install -d -o root -g root -m 0700 /srv/wildstone/platform/identity/lldap
+install -d -o root -g root -m 0700 /srv/wildstone/platform/identity/authelia
+install -d -o root -g root -m 0700 /srv/wildstone/config/platform/identity
+install -d -o root -g root -m 0700 /run/wildstone/secrets
+install -o root -g root -m 0600 \
   platform/identity/config/configuration.yml \
   /srv/wildstone/config/platform/identity/configuration.yml
-sudo test -e /srv/wildstone/config/platform/identity/compose.env || \
-  sudo install -o root -g root -m 0600 /dev/null \
+test -e /srv/wildstone/config/platform/identity/compose.env || \
+  install -o root -g root -m 0600 /dev/null \
   /srv/wildstone/config/platform/identity/compose.env
-sudo stat -c '%U:%G %a %n' \
+stat -c '%U:%G %a %n' \
   /srv/wildstone/platform/identity/lldap \
   /srv/wildstone/platform/identity/authelia \
   /srv/wildstone/config/platform/identity \
@@ -35,9 +47,8 @@ sudo stat -c '%U:%G %a %n' \
   /run/wildstone/secrets
 ```
 
-Populate `compose.env` through `sudoedit` with the data, config, loopback port,
-routing network, and projected-secret paths specified later in this runbook. It
-contains paths and non-secret settings, never credential values.
+Populate `compose.env` in this root shell with a private editor. It contains
+paths and non-secret settings, never credential values.
 
 Create the external routing network once, using Caddy's established convention:
 
@@ -70,34 +81,49 @@ The Homarr digest is one-way provider configuration; issue #372 separately owns
 the relying party's plaintext client secret. The Owner password is transient TTY
 input and is never part of this document.
 
-Prepare the exact version-1 document in an offline private editor, then paste the
-complete JSON only to standard input after running the command below. The shell
-disables terminal echo while the CLI reads stdin. Do not pass plaintext in an
-argument or environment variable, and never print secret values. End input with
-Ctrl-D; the trap restores terminal echo on interruption.
+The accepted v1 shape is exactly
+`{"schema_version":1,"files":[{"path":"identity/<artifact>","content":"<nonempty private value>"}]}`:
+only `schema_version` and `files` exist at the top level, and every file object
+has only `path` and `content`. The following executable producer opens the
+controlling `/dev/tty`, prompts privately with echo disabled by `getpass`,
+rejects any empty value, and emits JSON only to the custody command's stdin.
+Plaintext is never placed in argv, environment, a disk file, or logs. Never print secret values.
 
 ```bash
-cd /srv/wildstone
-restore_tty() { stty echo; }
-trap restore_tty EXIT HUP INT TERM
-stty -echo
-sudo python3 -m bootstrap.secret_custody \
+# identity-secret-producer
+python3 - <<'PY' | python3 -m bootstrap.secret_custody \
   --repo /srv/wildstone/config \
   --identity /var/lib/wildstone/custody/age.key \
   --runtime /run/wildstone/secrets seal identity
-restore_tty
-trap - EXIT HUP INT TERM
-sudo python3 -m bootstrap.secret_custody \
+import getpass
+import json
+import sys
+
+ARTIFACTS = (
+    "identity/lldap-bind-password",
+    "identity/lldap-jwt-secret",
+    "identity/lldap-key-seed",
+    "identity/authelia-session-secret",
+    "identity/authelia-storage-encryption-key",
+    "identity/authelia-reset-password-jwt-secret",
+    "identity/authelia-oidc-hmac-secret",
+    "identity/authelia-oidc-jwks.pem",
+    "identity/homarr-oidc-client-secret-digest",
+)
+files = []
+with open("/dev/tty", "r+", encoding="utf-8", buffering=1) as tty:
+    for path in ARTIFACTS:
+        value = getpass.getpass(f"{path}: ", stream=tty)
+        if not value:
+            print("all nine identity artifacts must be nonempty", file=sys.stderr)
+            raise SystemExit(1)
+        files.append({"path": path, "content": value})
+json.dump({"schema_version": 1, "files": files}, sys.stdout, separators=(",", ":"))
+PY
+python3 -m bootstrap.secret_custody \
   --repo /srv/wildstone/config \
   --identity /var/lib/wildstone/custody/age.key \
   --runtime /run/wildstone/secrets verify
-git -C /srv/wildstone/config diff -- secrets/identity.sops.json
-git -C /srv/wildstone/config add secrets/identity.sops.json
-git -C /srv/wildstone/config commit -m 'ops(identity): update reviewed ciphertext'
-sudo python3 -m bootstrap.secret_custody \
-  --repo /srv/wildstone/config \
-  --identity /var/lib/wildstone/custody/age.key \
-  --runtime /run/wildstone/secrets project identity
 ```
 
 Review only the ciphertext diff, recipient metadata, fixed artifact names, and
@@ -116,9 +142,9 @@ for secret in \
   /run/wildstone/secrets/current/identity/authelia-oidc-jwks.pem \
   /run/wildstone/secrets/current/identity/homarr-oidc-client-secret-digest
 do
-  sudo test -f "$secret" || exit 1
-  sudo test "$(sudo stat -Lc '%U:%G %a' "$secret")" = 'root:root 600' || exit 1
-  sudo stat -Lc '%U:%G %a %n' "$secret"
+  test -f "$secret" || exit 1
+  test "$(stat -Lc '%U:%G %a' "$secret")" = 'root:root 600' || exit 1
+  stat -Lc '%U:%G %a %n' "$secret"
 done
 ```
 
@@ -127,8 +153,8 @@ authority, not an ordinary configuration file. Keep its offline encrypted escrow
 and recovery identity outside the host and local Git boundary. Never commit,
 copy into the state archive, or print the age identity.
 
-Configure `/srv/wildstone/config/platform/identity/compose.env` through
-`sudoedit` with these non-secret paths:
+Configure `/srv/wildstone/config/platform/identity/compose.env` with a private
+editor in the audited root shell, using these non-secret paths:
 
 ```dotenv
 LLDAP_DATA_PATH=/srv/wildstone/platform/identity/lldap
@@ -146,6 +172,32 @@ AUTHELIA_OIDC_HMAC_SECRET_FILE=/run/wildstone/secrets/current/identity/authelia-
 AUTHELIA_OIDC_JWKS_FILE=/run/wildstone/secrets/current/identity/authelia-oidc-jwks.pem
 HOMARR_OIDC_CLIENT_SECRET_DIGEST_FILE=/run/wildstone/secrets/current/identity/homarr-oidc-client-secret-digest
 ```
+
+### Commit the complete local configuration generation
+
+`/srv/wildstone` is the product checkout. `/srv/wildstone/config` is the
+root-owned local configuration Git repository. Review and commit the
+configuration, environment path contract, and ciphertext as one generation:
+
+```bash
+git -C /srv/wildstone/config diff -- \
+  platform/identity/configuration.yml \
+  platform/identity/compose.env \
+  secrets/identity.sops.json
+git -C /srv/wildstone/config add -- \
+  platform/identity/configuration.yml \
+  platform/identity/compose.env \
+  secrets/identity.sops.json
+git -C /srv/wildstone/config diff --cached
+git -C /srv/wildstone/config commit -m 'ops(identity): update reviewed identity generation'
+test -z "$(git -C /srv/wildstone/config status --porcelain)"
+python3 -m bootstrap.secret_custody \
+  --repo /srv/wildstone/config \
+  --identity /var/lib/wildstone/custody/age.key \
+  --runtime /run/wildstone/secrets project identity
+```
+
+The empty porcelain status is mandatory before backup.
 
 ## Validate, start, and inspect
 
@@ -214,17 +266,30 @@ standard input. The persistent data directories remain unchanged and preserved;
 rollback does not replace LLDAP or Authelia state.
 
 ```bash
-cd /srv/wildstone
 read -r reviewed_prior_commit
 git -C /srv/wildstone/config cat-file -e "$reviewed_prior_commit^{commit}"
 git -C /srv/wildstone/config show --stat --oneline "$reviewed_prior_commit"
+for required_path in \
+  platform/identity/configuration.yml \
+  platform/identity/compose.env \
+  secrets/identity.sops.json
+do
+  git -C /srv/wildstone/config ls-tree -r --name-only \
+    "$reviewed_prior_commit" -- "$required_path" | grep -Fx -- "$required_path"
+done
 git -C /srv/wildstone/config restore --source="$reviewed_prior_commit" -- \
-  secrets/identity.sops.json platform/identity/configuration.yml
-sudo python3 -m bootstrap.secret_custody \
+  platform/identity/configuration.yml \
+  platform/identity/compose.env \
+  secrets/identity.sops.json
+test -z "$(git -C /srv/wildstone/config diff -- \
+  platform/identity/configuration.yml \
+  platform/identity/compose.env \
+  secrets/identity.sops.json)"
+python3 -m bootstrap.secret_custody \
   --repo /srv/wildstone/config \
   --identity /var/lib/wildstone/custody/age.key \
   --runtime /run/wildstone/secrets verify
-sudo python3 -m bootstrap.secret_custody \
+python3 -m bootstrap.secret_custody \
   --repo /srv/wildstone/config \
   --identity /var/lib/wildstone/custody/age.key \
   --runtime /run/wildstone/secrets project identity
@@ -246,14 +311,16 @@ persistent data in place and escalate for reviewed recovery.
 ## First household Owner
 
 Run this only from an interactive host TTY after LLDAP is healthy. The password
-prompt reads the human password from that TTY only; the password never appears
-in argv, environment, Git, or a file. Fresh creation uses the scrubbed identity
-below and reports `created` only after password authentication and final Owner
-membership verification.
+reader must open `/dev/tty`; there is no stdin fallback, and inability to open or
+read that TTY fails closed with a redacted error. Echo is disabled only for the
+bounded password read and restored even on interruption. The password never
+appears in argv, environment, Git, or a file. Fresh creation uses the scrubbed
+identity below and reports `created` only after password authentication and final
+Owner membership verification. Direct function injection used by unit and smoke
+tests remains independent of the CLI TTY reader.
 
 ```bash
-cd /srv/wildstone
-sudo python3 platform/identity/first_owner.py \
+python3 platform/identity/first_owner.py \
   --base-url http://127.0.0.1:17170 \
   --bind-secret-file /run/wildstone/secrets/current/identity/lldap-bind-password \
   --username owner \
@@ -266,7 +333,7 @@ An exact idempotent rerun uses the identical command. It reports
 password:
 
 ```bash
-sudo python3 platform/identity/first_owner.py \
+python3 platform/identity/first_owner.py \
   --base-url http://127.0.0.1:17170 \
   --bind-secret-file /run/wildstone/secrets/current/identity/lldap-bind-password \
   --username owner \
@@ -306,64 +373,185 @@ ciphertext, and offline encrypted escrow of
 `/run/wildstone/secrets` in a backup or ordinary archive: projected plaintext is
 regenerated from reviewed ciphertext.
 
-With `/media/offline/recovery-recipient.txt` containing only the public offline
-recovery recipient, create the encrypted state archive, clean Git bundle, and
-age identity escrow:
+With `/media/offline/recovery-recipient.txt` containing one public offline
+recovery recipient, run this root-owned executable script. Every preflight occurs
+before writers stop. The EXIT trap always starts both writers and performs
+bounded health; if backup and restart both fail, it reports both and returns the
+original backup failure. A failed private temporary generation is retained for
+review rather than broadly deleted.
 
 ```bash
-cd /srv/wildstone
+# identity-backup-script
+set -Eeuo pipefail
 umask 077
-docker compose \
-  --env-file /srv/wildstone/config/platform/identity/compose.env \
-  -f platform/identity/compose.yaml stop authelia lldap
-sudo tar --create --numeric-owner --acls --xattrs \
+compose=(docker compose --env-file /srv/wildstone/config/platform/identity/compose.env -f platform/identity/compose.yaml)
+backup_root=/media/offline/identity-backups
+generation="$(date -u +%Y%m%dT%H%M%SZ)"
+final_generation="$backup_root/$generation"
+
+# Preflight: clean config, public recipient, tools, writable off-host mount, absent final.
+test -z "$(git -C /srv/wildstone/config status --porcelain)"
+for tool in age git tar python3 mountpoint mktemp; do command -v "$tool" >/dev/null; done
+mountpoint -q /media/offline
+install -d -o root -g root -m 0700 "$backup_root"
+test -w "$backup_root"
+test ! -e "$final_generation"
+recipient="$(cat /media/offline/recovery-recipient.txt)"
+printf '%s\n' "$recipient" | grep -Eq '^age1[0-9a-z]{8,4096}$'
+test "$(wc -l < /media/offline/recovery-recipient.txt)" -eq 1
+temporary_generation="$(mktemp --directory "$backup_root/.identity-generation.XXXXXXXX")"
+chmod 0700 "$temporary_generation"
+
+restart_writers() {
+  backup_status=$?
+  trap - EXIT
+  set +e
+  "${compose[@]}" up -d authelia lldap
+  start_status=$?
+  "${compose[@]}" up -d --wait --wait-timeout 180 authelia lldap
+  health_status=$?
+  if (( backup_status != 0 )); then
+    printf 'identity backup failed; private generation retained: %s\n' \
+      "$temporary_generation" >&2
+  fi
+  if (( start_status != 0 || health_status != 0 )); then
+    printf 'identity writer restart or bounded health failed\n' >&2
+  fi
+  if (( backup_status != 0 )); then
+    exit "$backup_status"
+  fi
+  if (( start_status != 0 || health_status != 0 )); then
+    exit 1
+  fi
+  exit 0
+}
+trap restart_writers EXIT
+
+"${compose[@]}" stop authelia lldap
+tar --create --numeric-owner --acls --xattrs \
   --directory /srv/wildstone/platform/identity lldap authelia | \
   age --recipients-file /media/offline/recovery-recipient.txt \
-  --output /media/offline/identity-state.tar.age
-sudo python3 - <<'PY'
+    --output "$temporary_generation/identity-state.tar.age"
+python3 - "$temporary_generation" "$recipient" <<'PY'
 from pathlib import Path
+import sys
 from recovery.secret_custody import RecoveryRunner, export_custody, snapshot_repository
 
+generation = Path(sys.argv[1])
+recipient = sys.argv[2]
 runner = RecoveryRunner()
 snapshot_repository(
-    Path("/srv/wildstone/config"),
-    Path("/media/offline/configuration.bundle"),
-    runner,
+    Path("/srv/wildstone/config"), generation / "configuration.bundle", runner
 )
-recipient = Path("/media/offline/recovery-recipient.txt").read_text(encoding="utf-8").strip()
 export_custody(
     Path("/var/lib/wildstone/custody/age.key"),
     recipient,
-    Path("/media/offline/deployment-identity.age"),
+    generation / "deployment-identity.age",
     runner,
+)
+PY
+age --decrypt --identity /media/offline/recovery.key \
+  "$temporary_generation/identity-state.tar.age" | tar --list --file - >/dev/null
+git bundle verify "$temporary_generation/configuration.bundle" >/dev/null
+age --decrypt --identity /media/offline/recovery.key \
+  "$temporary_generation/deployment-identity.age" | \
+  python3 -c 'import json,sys; d=json.load(sys.stdin); assert set(d)=={"identity","schema_version"} and d["schema_version"]==1 and isinstance(d["identity"],str) and bool(d["identity"])'
+test "$(find "$temporary_generation" -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 3
+mv -- "$temporary_generation" "$final_generation"
+```
+
+The encrypted generation contains `/media/offline/identity-state.tar.age`,
+`/media/offline/configuration.bundle`, and
+`/media/offline/deployment-identity.age` as the three conceptual artifacts;
+the actual published files are together under the generation directory. No live
+projected plaintext is backed up. Verify all three before restore or promotion.
+
+## Non-destructive staged restore
+
+The real safe recovery API is
+`restore(snapshot, custody_export, recovery_identity, destination, runner)`.
+It accepts only an absent or empty destination, clones the Git bundle, restores
+the encrypted custody artifact, derives its recipient, and verifies every SOPS
+ciphertext before atomically publishing the staging destination.
+
+Select a reviewed published generation, then restore configuration and custody
+only into staging:
+
+```bash
+read -r reviewed_generation
+test -d "/media/offline/identity-backups/$reviewed_generation"
+install -d -o root -g root -m 0700 /srv/wildstone-recovery
+test ! -e /srv/wildstone-recovery/staged-config || \
+  test -z "$(find /srv/wildstone-recovery/staged-config -mindepth 1 -maxdepth 1 -print -quit)"
+python3 - "$reviewed_generation" <<'PY'
+from pathlib import Path
+import sys
+from recovery.secret_custody import RecoveryRunner, restore
+
+generation = Path("/media/offline/identity-backups") / sys.argv[1]
+restore(
+    generation / "configuration.bundle",
+    generation / "deployment-identity.age",
+    Path("/media/offline/recovery.key"),
+    Path("/srv/wildstone-recovery/staged-config"),
+    RecoveryRunner(),
 )
 PY
 ```
 
-Verify all three artifacts before restarting services and before any restore or
-promotion. These checks list archive paths and validate escrow structure without
-printing an identity or secret value:
+Decrypt and extract state into a different absent or empty staging root. Numeric
+owners, modes, ACLs, and xattrs are preserved:
 
 ```bash
+test ! -e /srv/wildstone-recovery/staged-state || \
+  test -z "$(find /srv/wildstone-recovery/staged-state -mindepth 1 -maxdepth 1 -print -quit)"
+install -d -o root -g root -m 0700 /srv/wildstone-recovery/staged-state
 age --decrypt --identity /media/offline/recovery.key \
-  /media/offline/identity-state.tar.age | tar --list --file -
-git bundle verify /media/offline/configuration.bundle
-age --decrypt --identity /media/offline/recovery.key \
-  /media/offline/deployment-identity.age | \
-  python3 -c 'import json,sys; d=json.load(sys.stdin); assert set(d)=={"identity","schema_version"} and d["schema_version"]==1 and isinstance(d["identity"],str) and bool(d["identity"])'
-docker compose \
-  --env-file /srv/wildstone/config/platform/identity/compose.env \
-  -f platform/identity/compose.yaml up -d --wait --wait-timeout 180
+  "/media/offline/identity-backups/$reviewed_generation/identity-state.tar.age" | \
+  tar --extract --numeric-owner --same-owner --acls --xattrs \
+    --directory /srv/wildstone-recovery/staged-state
 ```
 
-Store encrypted state, the Git bundle, and escrow under the approved off-host
-retention policy. Keep the offline recovery private identity separately. Verify
-checksums, decryption, inventory, expected generation, ownership, modes, and
-application behavior before restore or promotion. A restore targets an absent or
-empty staging destination first. This runbook intentionally provides no restore
-command that writes over live or in-place state. Destructive replacement or
-fencing requires explicit user approval after staged verification; preserve the
-old host and backup until the promoted replacement passes directory and OIDC
+Validate structure, nonempty databases, Git cleanliness and ciphertext, metadata,
+and an expected projected generation without printing any secret:
+
+```bash
+test -d /srv/wildstone-recovery/staged-state/lldap
+test -s /srv/wildstone-recovery/staged-state/lldap/users.db
+test -d /srv/wildstone-recovery/staged-state/authelia
+test -s /srv/wildstone-recovery/staged-state/authelia/db.sqlite3
+test -z "$(git -C /srv/wildstone-recovery/staged-config/repository status --porcelain)"
+python3 - <<'PY'
+import json
+from pathlib import Path
+path = Path("/srv/wildstone-recovery/staged-config/repository/secrets/identity.sops.json")
+document = json.loads(path.read_text(encoding="utf-8"))
+assert isinstance(document.get("sops", {}).get("age"), list)
+assert document["sops"]["age"]
+PY
+stat -c '%u:%g %a %n' \
+  /srv/wildstone-recovery/staged-state/lldap \
+  /srv/wildstone-recovery/staged-state/lldap/users.db \
+  /srv/wildstone-recovery/staged-state/authelia \
+  /srv/wildstone-recovery/staged-state/authelia/db.sqlite3 \
+  /srv/wildstone-recovery/staged-config/custody/age.key
+python3 -m bootstrap.secret_custody \
+  --repo /srv/wildstone-recovery/staged-config/repository \
+  --identity /srv/wildstone-recovery/staged-config/custody/age.key \
+  --runtime /srv/wildstone-recovery/staged-secrets verify
+python3 -m bootstrap.secret_custody \
+  --repo /srv/wildstone-recovery/staged-config/repository \
+  --identity /srv/wildstone-recovery/staged-config/custody/age.key \
+  --runtime /srv/wildstone-recovery/staged-secrets project identity
+test "$(find /srv/wildstone-recovery/staged-secrets/current/identity \
+  -maxdepth 1 -type f | wc -l)" -eq 9
+```
+
+Stop here. There is no restore command that writes over live or in-place state,
+and no command in this runbook that promotes, replaces, or fences live state.
+Destructive replacement or fencing requires explicit user approval after this
+staged evidence is reviewed. Preserve the old host and published encrypted
+generation until any separately approved recovery passes full directory and OIDC
 checks.
 
 ## Break-glass recovery without shared sign-in
@@ -407,11 +595,11 @@ consumers. These commands run on the identity host:
 
 ```bash
 cd /srv/wildstone
-sudo python3 -m bootstrap.secret_custody \
+python3 -m bootstrap.secret_custody \
   --repo /srv/wildstone/config \
   --identity /var/lib/wildstone/custody/age.key \
   --runtime /run/wildstone/secrets verify
-sudo python3 -m bootstrap.secret_custody \
+python3 -m bootstrap.secret_custody \
   --repo /srv/wildstone/config \
   --identity /var/lib/wildstone/custody/age.key \
   --runtime /run/wildstone/secrets project identity

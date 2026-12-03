@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import termios
 import unicodedata
 import unittest
 from unittest import mock
@@ -1609,6 +1610,37 @@ class FirstOwnerSecretBoundaryTests(unittest.TestCase):
             ):
                 run_password_setter(PASSWORD_SETTER_ARGV, payload)
             popen.assert_not_called()
+
+    def test_tty_password_reader_fails_closed_without_consuming_stdin(self) -> None:
+        stdin = mock.Mock()
+        stdin.buffer.readline.side_effect = AssertionError("stdin secret consumption")
+        with mock.patch("first_owner.os.open", side_effect=OSError("no tty")), \
+                mock.patch.object(first_owner_module.sys, "stdin", stdin), \
+                self.assertRaisesRegex(
+                    OwnerProvisioningError, "^Owner password TTY is unavailable$"
+                ):
+            first_owner_module._tty_password_reader()
+        stdin.buffer.readline.assert_not_called()
+
+    def test_tty_password_reader_restores_echo_on_base_exception(self) -> None:
+        original = [1, 2, 3, termios.ECHO | 0x100, 5, 6, [7]]
+        calls = []
+        with mock.patch("first_owner.os.open", return_value=41), \
+                mock.patch("first_owner.termios.tcgetattr", return_value=original), \
+                mock.patch(
+                    "first_owner.termios.tcsetattr",
+                    side_effect=lambda descriptor, when, settings: calls.append(
+                        (descriptor, when, settings.copy())
+                    ),
+                ), mock.patch("first_owner.os.write"), \
+                mock.patch("first_owner.os.read", side_effect=KeyboardInterrupt), \
+                mock.patch("first_owner.os.close") as close, \
+                self.assertRaises(KeyboardInterrupt):
+            first_owner_module._tty_password_reader()
+        self.assertEqual(2, len(calls))
+        self.assertEqual(0, calls[0][2][3] & termios.ECHO)
+        self.assertEqual(original, calls[1][2])
+        close.assert_called_once_with(41)
 
     def test_cli_parse_errors_are_fixed_redacted_and_quiet(self) -> None:
         stdout = io.StringIO()

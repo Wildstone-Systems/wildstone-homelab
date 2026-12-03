@@ -958,8 +958,7 @@ def _tty_password_reader() -> str:
         os.write(descriptor, b"\n")
         return _decode_password_line(bytes(payload))
     except OSError:
-        payload = sys.stdin.buffer.readline(PASSWORD_MAX_BYTES + 2)
-        return _decode_password_line(payload)
+        raise OwnerProvisioningError("Owner password TTY is unavailable") from None
     finally:
         if descriptor >= 0:
             if previous is not None:

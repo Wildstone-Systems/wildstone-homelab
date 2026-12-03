@@ -38,6 +38,23 @@ def contract_failures(text: str) -> set[str]:
     return failures
 
 
+def backup_contract_failures(script: str) -> set[str]:
+    failures: set[str] = set()
+    if "set -Eeuo pipefail" not in script:
+        failures.add("pipefail disabled")
+    if "trap restart_writers EXIT" not in script:
+        failures.add("restart trap missing")
+    elif script.index("trap restart_writers EXIT") > script.index("stop authelia lldap"):
+        failures.add("restart trap installed late")
+    if "backup_status=$?" not in script or 'exit "$backup_status"' not in script:
+        failures.add("backup failure not preserved")
+    if 'mv -- "$temporary_generation" "$final_generation"' not in script:
+        failures.add("atomic publish missing")
+    if "rm -rf" in script:
+        failures.add("broad cleanup")
+    return failures
+
+
 class RunbookContracts(unittest.TestCase):
     def test_prerequisites_pin_paths_ownership_modes_network_and_private_port(self) -> None:
         text = read_runbook()
@@ -76,7 +93,7 @@ class RunbookContracts(unittest.TestCase):
         text = read_runbook()
         commands = shell_blocks(text)
         common = (
-            "sudo python3 -m bootstrap.secret_custody "
+            "python3 -m bootstrap.secret_custody "
             "--repo /srv/wildstone/config "
             "--identity /var/lib/wildstone/custody/age.key "
             "--runtime /run/wildstone/secrets "
@@ -84,14 +101,8 @@ class RunbookContracts(unittest.TestCase):
         self.assertIn(common + "seal identity", commands)
         self.assertIn(common + "verify", commands)
         self.assertIn(common + "project identity", commands)
-        self.assertIn(
-            "git -C /srv/wildstone/config diff -- secrets/identity.sops.json",
-            commands,
-        )
-        self.assertIn(
-            "git -C /srv/wildstone/config add secrets/identity.sops.json",
-            commands,
-        )
+        self.assertIn("git -C /srv/wildstone/config diff --", commands)
+        self.assertIn("git -C /srv/wildstone/config add --", commands)
         artifacts = (
             "lldap-bind-password",
             "lldap-jwt-secret",
@@ -139,7 +150,7 @@ class RunbookContracts(unittest.TestCase):
             self.assertIn(command, commands)
         self.assertIn("read -r reviewed_prior_commit", commands)
         self.assertIn(
-            "git -C /srv/wildstone/config restore --source=\"$reviewed_prior_commit\" -- secrets/identity.sops.json platform/identity/configuration.yml",
+            "git -C /srv/wildstone/config restore --source=\"$reviewed_prior_commit\" -- platform/identity/configuration.yml platform/identity/compose.env secrets/identity.sops.json",
             commands,
         )
         self.assertRegex(text, r"(?is)rollback.{0,500}(?:persistent data|data directories).{0,100}(?:preserve|unchanged|retain)")
@@ -150,7 +161,7 @@ class RunbookContracts(unittest.TestCase):
         text = read_runbook()
         commands = shell_blocks(text)
         invocation = (
-            "sudo python3 platform/identity/first_owner.py "
+            "python3 platform/identity/first_owner.py "
             "--base-url http://127.0.0.1:17170 "
             "--bind-secret-file /run/wildstone/secrets/current/identity/lldap-bind-password "
             "--username owner "
@@ -193,7 +204,7 @@ class RunbookContracts(unittest.TestCase):
             "docker compose --env-file /srv/wildstone/config/platform/identity/compose.env "
             "-f platform/identity/compose.yaml "
         )
-        self.assertIn(compose + "stop authelia lldap", commands)
+        self.assertIn('"${compose[@]}" stop authelia lldap', commands)
         self.assertIn("tar --create --numeric-owner --acls --xattrs", commands)
         self.assertIn("age --recipients-file /media/offline/recovery-recipient.txt", commands)
         self.assertIn("snapshot_repository(", commands)
@@ -219,7 +230,7 @@ class RunbookContracts(unittest.TestCase):
             compose + "ps",
             compose + "stop authelia",
             "ssh -N -L 127.0.0.1:17170:127.0.0.1:17170 operator@identity-host.home.arpa",
-            "sudo python3 -m bootstrap.secret_custody --repo /srv/wildstone/config --identity /var/lib/wildstone/custody/age.key --runtime /run/wildstone/secrets project identity",
+            "python3 -m bootstrap.secret_custody --repo /srv/wildstone/config --identity /var/lib/wildstone/custody/age.key --runtime /run/wildstone/secrets project identity",
             compose + "up -d --force-recreate lldap authelia",
         ):
             self.assertIn(command, commands)
@@ -280,6 +291,133 @@ class RunbookContracts(unittest.TestCase):
             self.assertIn("Re-derived", row)
             self.assertIn("historical", row.lower())
             self.assertIn("not a runtime dependency", row)
+
+    def test_root_operator_session_precedes_root_only_operations(self) -> None:
+        text = read_runbook()
+        commands = shell_blocks(text)
+        boundary = commands.index("sudo -i\ncd /srv/wildstone")
+        for command in (
+            "git -C /srv/wildstone/config",
+            "docker compose",
+            "python3 -m bootstrap.secret_custody",
+        ):
+            self.assertGreater(commands.index(command), boundary)
+        self.assertIn(
+            "all operational git, compose, backup, and recovery commands",
+            text.lower(),
+        )
+        self.assertNotRegex(commands[boundary + len("sudo -i\ncd /srv/wildstone"):], r"(?m)^sudo ")
+
+    def test_secret_producer_emits_exact_v1_nine_file_allowlist(self) -> None:
+        text = read_runbook()
+        producer = re.search(
+            r"```bash\n# identity-secret-producer\n(.*?)```", text, re.DOTALL
+        )
+        self.assertIsNotNone(producer)
+        paths = re.findall(r'^\s+"(identity/[^"]+)",?$', producer.group(1), re.MULTILINE)
+        expected = {
+            "identity/lldap-bind-password",
+            "identity/lldap-jwt-secret",
+            "identity/lldap-key-seed",
+            "identity/authelia-session-secret",
+            "identity/authelia-storage-encryption-key",
+            "identity/authelia-reset-password-jwt-secret",
+            "identity/authelia-oidc-hmac-secret",
+            "identity/authelia-oidc-jwks.pem",
+            "identity/homarr-oidc-client-secret-digest",
+        }
+        self.assertEqual(9, len(paths))
+        self.assertEqual(expected, set(paths))
+        self.assertIn('{"schema_version": 1, "files": files}', producer.group(1))
+        self.assertIn("getpass.getpass", producer.group(1))
+        self.assertIn("file=sys.stderr", producer.group(1))
+        self.assertIn("| python3 -m bootstrap.secret_custody", shell_blocks(text))
+
+    def test_local_config_commit_and_rollback_are_three_path_atomic(self) -> None:
+        commands = shell_blocks(read_runbook())
+        paths = (
+            "platform/identity/configuration.yml",
+            "platform/identity/compose.env",
+            "secrets/identity.sops.json",
+        )
+        self.assertIn("git -C /srv/wildstone/config diff --cached", commands)
+        self.assertIn("test -z \"$(git -C /srv/wildstone/config status --porcelain)\"", commands)
+        for path in paths:
+            self.assertIn(path, commands)
+        self.assertIn("git -C /srv/wildstone/config ls-tree -r --name-only", commands)
+        restore = re.search(r"git -C /srv/wildstone/config restore[^\n]*\\\n(?:.*\n){1,4}", read_runbook())
+        self.assertIsNotNone(restore)
+        for path in paths:
+            self.assertIn(path, restore.group(0))
+
+    def test_backup_is_trapped_pipefail_and_atomically_published(self) -> None:
+        text = read_runbook()
+        script = re.search(r"```bash\n# identity-backup-script\n(.*?)```", text, re.DOTALL)
+        self.assertIsNotNone(script)
+        body = script.group(1)
+        for value in (
+            "set -Eeuo pipefail",
+            "trap restart_writers EXIT",
+            "mktemp --directory",
+            "identity-state.tar.age",
+            "configuration.bundle",
+            "deployment-identity.age",
+            "mv -- \"$temporary_generation\" \"$final_generation\"",
+        ):
+            self.assertIn(value, body)
+        self.assertLess(body.index("trap restart_writers EXIT"), body.index("stop authelia lldap"))
+        self.assertLess(body.index("status --porcelain"), body.index("stop authelia lldap"))
+        self.assertLess(body.index("test ! -e \"$final_generation\""), body.index("stop authelia lldap"))
+        self.assertNotIn("rm -rf", body)
+        self.assertNotIn("/run/wildstone/secrets", body)
+
+    def test_backup_sabotage_detects_pipefail_trap_publish_and_cleanup_regressions(self) -> None:
+        text = read_runbook()
+        body = re.search(
+            r"```bash\n# identity-backup-script\n(.*?)```", text, re.DOTALL
+        ).group(1)
+        sabotages = (
+            (body.replace("set -Eeuo pipefail", "set -Eeu"), "pipefail disabled"),
+            (body.replace("trap restart_writers EXIT", "", 1), "restart trap missing"),
+            (
+                body.replace("backup_status=$?", "backup_status=0", 1),
+                "backup failure not preserved",
+            ),
+            (
+                body.replace(
+                    'mv -- "$temporary_generation" "$final_generation"', "false"
+                ),
+                "atomic publish missing",
+            ),
+            (body + "\nrm -rf -- \"$temporary_generation\"\n", "broad cleanup"),
+        )
+        self.assertEqual(set(), backup_contract_failures(body))
+        for sabotaged, expected in sabotages:
+            with self.subTest(expected=expected):
+                self.assertIn(expected, backup_contract_failures(sabotaged))
+
+    def test_restore_uses_actual_safe_api_and_staging_only(self) -> None:
+        import inspect
+        from recovery.secret_custody import RecoveryRunner, restore
+
+        self.assertEqual(
+            ["snapshot", "custody_export", "recovery_identity", "destination", "runner"],
+            list(inspect.signature(restore).parameters),
+        )
+        self.assertTrue(inspect.isclass(RecoveryRunner))
+        text = read_runbook()
+        commands = shell_blocks(text)
+        self.assertIn("from recovery.secret_custody import RecoveryRunner, restore", commands)
+        self.assertIn("Path(\"/media/offline/", commands)
+        self.assertIn("Path(\"/srv/wildstone-recovery/staged-config\")", commands)
+        self.assertIn("/srv/wildstone-recovery/staged-state", commands)
+        self.assertNotRegex(commands, r"tar[^\n]*(?:--directory|-C) /srv/wildstone/platform/identity[^\n]*(?:--extract|-x)")
+        self.assertRegex(text.lower(), r"explicit user\s+approval")
+
+    def test_owner_password_is_documented_as_dev_tty_only_without_stdin_fallback(self) -> None:
+        text = read_runbook().lower()
+        self.assertIn("/dev/tty", text)
+        self.assertIn("no stdin fallback", text)
 
     def test_sabotage_detects_omitted_contract_and_unsafe_commands(self) -> None:
         text = read_runbook()
