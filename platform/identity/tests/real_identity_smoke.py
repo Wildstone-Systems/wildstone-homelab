@@ -8,7 +8,6 @@ only the public W3C WebDriver HTTP protocol and Python's standard library.
 from __future__ import annotations
 
 import base64
-import contextlib
 import fcntl
 import hashlib
 import hmac
@@ -24,13 +23,11 @@ import shutil
 import socket
 import select
 import ssl
-import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
 from urllib import parse
 
 HERE = Path(__file__).resolve().parent
@@ -172,7 +169,10 @@ def run_helper_container(name: str, create_args: tuple[str, ...], *, timeout=60)
     if failed:
         if not isinstance(primary_exception, Exception):
             raise primary_exception
-        raise SmokeError("helper container failed") from None
+        replacement = SmokeError("helper container failed")
+        if cleanup_failed:
+            replacement.add_note("isolated helper cleanup also failed")
+        raise replacement from None
     if cleanup_failed:
         raise SmokeError("helper container cleanup failed") from None
 
@@ -856,7 +856,7 @@ def validate_rsa_jwk(key, expected_kid):
     if raw_n[0] == 0 or raw_e[0] == 0:
         raise SmokeError("ID token key refused")
     n, e = int.from_bytes(raw_n, "big"), int.from_bytes(raw_e, "big")
-    if n.bit_length() < 2048 or e < 3 or e > 0xffffffff or e % 2 == 0:
+    if n.bit_length() < 2048 or n % 2 == 0 or e < 3 or e > 0xffffffff or e % 2 == 0:
         raise SmokeError("ID token key refused")
     return n, e, len(raw_n)
 
@@ -906,8 +906,10 @@ def verify_id_token(token, jwks, expected, nonce):
         if len(parts) != 3:
             raise SmokeError("invalid ID token")
         header, claims = _decode_jwt_object(parts[0], "header"), _decode_jwt_object(parts[1], "claims")
+        crit = header.get("crit", [])
         if (not {"alg", "kid"} <= set(header) or header.get("alg") != "RS256" or
-                not isinstance(header.get("kid"), str) or not header["kid"]):
+                not isinstance(header.get("kid"), str) or not header["kid"] or
+                not isinstance(crit, list) or crit):
             raise SmokeError("ID token algorithm refused")
         now = int(time.time())
         validate_id_token_claims(claims, expected, nonce, now)

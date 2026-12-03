@@ -126,6 +126,30 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(calls[0][:4], ("docker", "create", "--name", isolation.cleanup_container))
         self.assertFalse(any("prune" in call for call in calls))
 
+    def test_helper_primary_exception_preserves_cleanup_failure_note_on_redacted_error(self) -> None:
+        isolation = smoke.Isolation("wildstone-identity-smoke-aaaaaaaaaaaaaaaa")
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(tuple(argv))
+            if tuple(argv[:3]) == ("docker", "start", "-a"):
+                raise ValueError("primary-sensitive-detail")
+            if tuple(argv) == ("docker", "rm", "-f", isolation.cleanup_container):
+                raise smoke.SmokeError("cleanup-sensitive-detail")
+            return b""
+
+        with mock.patch.object(smoke, "run", side_effect=fake_run):
+            with self.assertRaisesRegex(smoke.SmokeError, "^helper container failed$") as caught:
+                smoke.run_helper_container(isolation.cleanup_container, (smoke.CADDY_IMAGE,))
+
+        self.assertEqual(
+            getattr(caught.exception, "__notes__", []),
+            ["isolated helper cleanup also failed"],
+        )
+        self.assertNotIn("primary-sensitive-detail", str(caught.exception))
+        self.assertNotIn("cleanup-sensitive-detail", str(caught.exception))
+        self.assertEqual(calls[-1], ("docker", "rm", "-f", isolation.cleanup_container))
+
     def test_prepare_failure_cleanup_targets_all_exact_helper_names_and_preserves_primary_error(self) -> None:
         isolation = smoke.Isolation("wildstone-identity-smoke-2222222222222222")
         calls = []
@@ -442,15 +466,42 @@ class Task6HardeningTests(unittest.TestCase):
         with self.assertRaisesRegex(smoke.SmokeError, "^ID token validation failed$"):
             smoke.verify_id_token(token, {"keys": []}, valid_claims["iss"], "nonce")
 
+    def test_verify_id_token_rejects_unsupported_and_malformed_crit_headers(self) -> None:
+        def segment(value):
+            return base64.urlsafe_b64encode(
+                json.dumps(value, separators=(",", ":")).encode()
+            ).rstrip(b"=").decode()
+
+        now = int(smoke.time.time())
+        claims = segment({
+            "iss": "https://auth.wildstone.home.arpa", "sub": "subject",
+            "preferred_username": "smokeowner", "email": "smokeowner@wildstone.invalid",
+            "aud": "homarr", "nonce": "nonce", "iat": now, "exp": now + 300,
+            "groups": ["wildstone_owners"],
+        })
+        for crit in (["b64"], ["unknown"], "b64", {"b64": True}, [1], None):
+            header = segment({"alg": "RS256", "kid": "key", "crit": crit})
+            with self.subTest(crit=crit):
+                with self.assertRaisesRegex(smoke.SmokeError, "^ID token algorithm refused$"):
+                    smoke.verify_id_token(
+                        f"{header}.{claims}.AQ",
+                        {"keys": []},
+                        "https://auth.wildstone.home.arpa",
+                        "nonce",
+                    )
+
     def test_jwk_validation_rejects_weak_or_noncanonical_parameters(self) -> None:
         modulus = (1 << 2047) | 1
         canonical_n = base64.urlsafe_b64encode(modulus.to_bytes(256, "big")).rstrip(b"=").decode()
         key = {"kid":"key", "kty":"RSA", "use":"sig", "alg":"RS256",
                "n":canonical_n, "e":"AQAB"}
         self.assertEqual(smoke.validate_rsa_jwk(key, "key")[:2], (modulus, 65537))
+        even_modulus = 1 << 2047
+        even_n = base64.urlsafe_b64encode(even_modulus.to_bytes(256, "big")).rstrip(b"=").decode()
         sabotage = (
             dict(key, n="AA" + canonical_n),
             dict(key, n="AQ"),
+            dict(key, n=even_n),
             dict(key, e="Ag"),
             dict(key, e="AQ"),
             dict(key, e="AQ="),
