@@ -78,13 +78,15 @@ class RunbookContractTests(unittest.TestCase):
             "/etc/dnsmasq.d/wildstone.conf",
             "/var/backups/wildstone-dnsmasq/wildstone.conf",
             "sudo dnsmasq --test",
-            "sudo systemctl reload dnsmasq",
+            "sudo systemctl restart dnsmasq",
             "dig @192.168.50.1",
             "sudo rm -f /etc/dnsmasq.d/wildstone.conf",
         )
         for command in required:
             with self.subTest(command=command):
                 self.assertIn(command, self.text)
+        self.assertEqual(2, self.text.count("sudo systemctl restart dnsmasq"))
+        self.assertNotIn("sudo systemctl reload dnsmasq", self.text)
 
 
 if __name__ == "__main__":

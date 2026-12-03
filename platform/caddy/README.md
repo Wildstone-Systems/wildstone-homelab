@@ -164,7 +164,7 @@ RFC 1918 ingress address and the household resolver's address below.
 
 Generate the fragment atomically, back up the prior installed fragment (if any),
 install the generated file, test the complete dnsmasq configuration, and only
-then reload:
+then restart dnsmasq so it rereads the configuration fragment:
 
 ```bash
 python3 platform/caddy/routes.py render-dnsmasq \
@@ -183,7 +183,7 @@ sudo install -m 0644 \
   /srv/wildstone/config/platform/caddy/wildstone.dnsmasq.conf \
   /etc/dnsmasq.d/wildstone.conf
 sudo dnsmasq --test
-sudo systemctl reload dnsmasq
+sudo systemctl restart dnsmasq
 ```
 
 Verify each generated hostname directly against dnsmasq and through the normal
@@ -267,7 +267,7 @@ separate Tailscale bind override. LAN access remains unchanged.
 
 Stop route changes first. Restore exactly the fragment captured by the install
 procedure, or remove the Wildstone fragment when no prior fragment existed.
-Test the full resolver configuration before reloading, then verify the old answer
+Test the full resolver configuration before restarting dnsmasq, then verify the old answer
 or NXDOMAIN both directly and through a normal client:
 
 ```bash
@@ -278,7 +278,7 @@ else
   sudo rm -f /etc/dnsmasq.d/wildstone.conf
 fi
 sudo dnsmasq --test
-sudo systemctl reload dnsmasq
+sudo systemctl restart dnsmasq
 dig @192.168.50.1 wildstone.home.arpa A +short
 dig wildstone.home.arpa A +short
 ```
