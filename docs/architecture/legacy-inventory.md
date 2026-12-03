@@ -151,8 +151,8 @@ manifest, not the new create/join installer.
 | `testing/e2e/adrreconciliation_test.go` | Retire | Legacy ADR/audit structure tests. | — | Keystone gate. |
 | `testing/e2e/auditcurrent_test.go` | Retire | Same. | — | Keystone gate. |
 | `testing/e2e/auditregister_test.go` | Retire | Same. | — | Keystone gate. |
-| `testing/fixtures/authelia` | Adapt | Scrubbed Authelia config reference for #345 Helm values. | #345 | Re-derived in `catalog/` or `platform/`. |
-| `testing/fixtures/lldap` | Adapt | LLDAP reference for #345. | #345 | Same. |
+| `testing/fixtures/authelia` | Retain | Re-derived in `platform/identity`; retained as a historical scrubbed reference, not a runtime dependency or imported configuration. | #345, #370 | Replacement independently tested in `platform/identity`. |
+| `testing/fixtures/lldap` | Retain | Re-derived in `platform/identity`; retained as a historical scrubbed reference, not a runtime dependency or imported configuration. | #345, #370 | Replacement independently tested in `platform/identity`. |
 | `testing/fixtures/immich` | Adapt | Immich OIDC reference for #346. | #346 | Same. |
 | `testing/fixtures/jellyfin` | Adapt | Jellyfin LDAP reference for #346. | #346 | Same. |
 | `testing/fixtures/caddy` | Retire | Traefik replaces Caddy. | — | Keystone gate. |

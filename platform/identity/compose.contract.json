@@ -1,0 +1,62 @@
+{
+  "persistence": [
+    {
+      "service": "lldap",
+      "target": "/data"
+    },
+    {
+      "service": "authelia",
+      "target": "/var/lib/authelia"
+    }
+  ],
+  "secrets": [
+    {
+      "service": "lldap",
+      "name": "lldap_jwt_secret"
+    },
+    {
+      "service": "lldap",
+      "name": "lldap_key_seed"
+    },
+    {
+      "service": "lldap",
+      "name": "lldap_bind_password"
+    },
+    {
+      "service": "authelia",
+      "name": "lldap_bind_password"
+    },
+    {
+      "service": "authelia",
+      "name": "authelia_session_secret"
+    },
+    {
+      "service": "authelia",
+      "name": "authelia_storage_encryption_key"
+    },
+    {
+      "service": "authelia",
+      "name": "authelia_reset_password_jwt_secret"
+    },
+    {
+      "service": "authelia",
+      "name": "authelia_oidc_hmac_secret"
+    },
+    {
+      "service": "authelia",
+      "name": "authelia_oidc_jwks"
+    },
+    {
+      "service": "authelia",
+      "name": "homarr_oidc_client_secret_digest"
+    }
+  ],
+  "media": [],
+  "published_ports": [
+    {
+      "service": "lldap",
+      "target": 17170,
+      "protocol": "tcp"
+    }
+  ]
+}
