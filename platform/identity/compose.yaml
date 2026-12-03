@@ -1,0 +1,115 @@
+name: wildstone-identity
+
+services:
+  lldap:
+    image: docker.io/lldap/lldap:v0.6.3@sha256:90b849059c42ed8f92b95624ae71e38ca137a994736c68fb25dd167f2bbc9808
+    platform: linux/amd64
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    environment:
+      LLDAP_JWT_SECRET_FILE: /run/secrets/lldap_jwt_secret
+      LLDAP_KEY_SEED_FILE: /run/secrets/lldap_key_seed
+      LLDAP_LDAP_USER_PASS_FILE: /run/secrets/lldap_bind_password
+    secrets:
+      - lldap_jwt_secret
+      - lldap_key_seed
+      - lldap_bind_password
+    ports:
+      - target: 17170
+        published: "${LLDAP_LOOPBACK_HTTP_PORT:-17170}"
+        host_ip: 127.0.0.1
+        protocol: tcp
+    networks:
+      - identity
+    healthcheck:
+      test: ["CMD", "/app/lldap", "healthcheck", "--config-file", "/data/lldap_config.toml"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    volumes:
+      - type: bind
+        source: ${LLDAP_DATA_PATH:-/srv/wildstone/platform/identity/lldap}
+        target: /data
+        bind:
+          create_host_path: false
+
+  authelia:
+    image: docker.io/authelia/authelia:4.39.28@sha256:a9931f4443882fcc43bc368bffd40b51ff1867045d46c8dc2e87fb2b03a32178
+    platform: linux/amd64
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    depends_on:
+      lldap:
+        condition: service_healthy
+    environment:
+      AUTHELIA_AUTHENTICATION_BACKEND_LDAP_PASSWORD_FILE: /run/secrets/lldap_bind_password
+      AUTHELIA_SESSION_SECRET_FILE: /run/secrets/authelia_session_secret
+      AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE: /run/secrets/authelia_storage_encryption_key
+      AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE: /run/secrets/authelia_reset_password_jwt_secret
+      AUTHELIA_IDENTITY_PROVIDERS_OIDC_HMAC_SECRET_FILE: /run/secrets/authelia_oidc_hmac_secret
+      X_AUTHELIA_HEALTHCHECK: "1"
+    secrets:
+      - lldap_bind_password
+      - authelia_session_secret
+      - authelia_storage_encryption_key
+      - authelia_reset_password_jwt_secret
+      - authelia_oidc_hmac_secret
+    healthcheck:
+      test: ["CMD", "/app/healthcheck.sh"]
+      interval: 30s
+      timeout: 3s
+      retries: 5
+      start_period: 60s
+    networks:
+      identity: {}
+      routing:
+        aliases:
+          - wildstone-auth
+    volumes:
+      - type: bind
+        source: ${AUTHELIA_DATA_PATH:-/srv/wildstone/platform/identity/authelia}
+        target: /var/lib/authelia
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AUTHELIA_CONFIG_PATH:-/srv/wildstone/config/platform/identity}
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
+
+networks:
+  identity:
+    internal: true
+  routing:
+    name: ${WILDSTONE_ROUTING_NETWORK:-wildstone-routing}
+    external: true
+
+secrets:
+  lldap_jwt_secret:
+    file: ${LLDAP_JWT_SECRET_FILE:?project the LLDAP JWT secret}
+  lldap_key_seed:
+    file: ${LLDAP_KEY_SEED_FILE:?project the LLDAP key seed}
+  lldap_bind_password:
+    file: ${LLDAP_BIND_PASSWORD_FILE:?project the LLDAP bind password}
+  authelia_session_secret:
+    file: ${AUTHELIA_SESSION_SECRET_FILE:?project the Authelia session secret}
+  authelia_storage_encryption_key:
+    file: ${AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE:?project the Authelia storage encryption key}
+  authelia_reset_password_jwt_secret:
+    file: ${AUTHELIA_RESET_PASSWORD_JWT_SECRET_FILE:?project the Authelia reset-password JWT secret}
+  authelia_oidc_hmac_secret:
+    file: ${AUTHELIA_OIDC_HMAC_SECRET_FILE:?project the Authelia OIDC HMAC secret}
