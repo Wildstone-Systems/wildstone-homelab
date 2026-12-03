@@ -1740,7 +1740,7 @@ class FirstOwnerHTTPClientTests(unittest.TestCase):
     def test_endpoint_rejects_nonliteral_or_malformed_loopback_urls(self) -> None:
         hostile = (
             "http://localhost:17170",
-            "http://192.168.1.10:17170",
+            "http://192.0.2.10:17170",
             "http://user@127.0.0.1:17170",
             "http://127.0.0.1",
             "http://127.0.0.1:0",
