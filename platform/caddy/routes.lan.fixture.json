@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "certificate_mode": "internal",
+  "routes": [
+    {
+      "name": "household",
+      "host": "wildstone.home.arpa",
+      "upstream": "household-hub:7575"
+    },
+    {
+      "name": "books",
+      "host": "books.wildstone.home.arpa",
+      "upstream": "books-app:8080"
+    }
+  ]
+}

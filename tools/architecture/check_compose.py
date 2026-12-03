@@ -128,6 +128,10 @@ def contains_plaintext_credential(value: object) -> bool:
 
 def validate_model(relative: str, model: dict, contract: dict) -> list[Violation]:
     found: list[Violation] = []
+    allowed_ports = {
+        (entry["service"], entry["target"], entry["protocol"])
+        for entry in contract.get("published_ports", [])
+    }
     for service_name, service in sorted(model.get("services", {}).items()):
         image = service.get("image", "")
         if not IMMUTABLE_IMAGE.search(image):
@@ -156,6 +160,16 @@ def validate_model(relative: str, model: dict, contract: dict) -> list[Violation
                     Violation(
                         relative,
                         f"service {service_name!r} has plaintext credential-bearing URL environment {key}",
+                    )
+                )
+        for port in service.get("ports", []):
+            target = port.get("target")
+            protocol = port.get("protocol")
+            if (service_name, target, protocol) not in allowed_ports:
+                found.append(
+                    Violation(
+                        relative,
+                        f"service {service_name!r} has undeclared published port {target}/{protocol}",
                     )
                 )
     services = model.get("services", {})
@@ -266,15 +280,26 @@ def load_contract(path: Path) -> tuple[dict | None, str | None]:
         "persistence": {"service", "target"},
         "secrets": {"service", "name"},
         "media": {"service", "target"},
+        "published_ports": {"service", "target", "protocol"},
     }
     for section, fields in expected_fields.items():
         entries = contract.get(section)
         if not isinstance(entries, list):
             return None, f"invalid {CONTRACT_FILE}: {section} must be an array"
         for entry in entries:
-            if not isinstance(entry, dict) or set(entry) != fields or not all(
-                isinstance(entry[field], str) and entry[field] for field in fields
-            ):
+            valid = isinstance(entry, dict) and set(entry) == fields
+            if valid and section == "published_ports":
+                valid = (
+                    isinstance(entry["service"], str)
+                    and bool(entry["service"])
+                    and type(entry["target"]) is int
+                    and 1 <= entry["target"] <= 65535
+                    and isinstance(entry["protocol"], str)
+                    and entry["protocol"] in {"tcp", "udp"}
+                )
+            elif valid:
+                valid = all(isinstance(entry[field], str) and entry[field] for field in fields)
+            if not valid:
                 return None, f"invalid {CONTRACT_FILE} {section} entry: expected {sorted(fields)}"
     unknown = set(contract) - set(expected_fields)
     if unknown:

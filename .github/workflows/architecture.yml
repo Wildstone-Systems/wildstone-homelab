@@ -131,5 +131,9 @@ jobs:
           docker compose version
       - name: Compose validator tests
         run: python3 -m unittest tools.architecture.test_check_compose -v
+      - name: Caddy routing and runbook tests
+        run: python3 -m unittest discover -s platform/caddy/tests -p 'test_*.py' -v
       - name: Render and validate tracked Compose projects
         run: python3 tools/architecture/check_compose.py
+      - name: Real Caddy routing probes
+        run: python3 platform/caddy/tests/real_caddy_smoke.py
