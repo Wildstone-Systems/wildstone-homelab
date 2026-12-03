@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import posixpath
 import re
 import subprocess
 import tempfile
@@ -63,6 +64,15 @@ def assert_homarr_secret_contract(homarr: dict, compose: dict) -> None:
         raise AssertionError("Homarr contract documents no projected secret path")
     for key, value in projected.items():
         path = PurePosixPath(value)
+        if (
+            not path.is_absolute()
+            or value.startswith("//")
+            or posixpath.normpath(value) != value
+            or any(part in {".", ".."} for part in value.split("/"))
+        ):
+            raise AssertionError(
+                f"secret path must be a canonical absolute POSIX path: {key}={value}"
+            )
         try:
             relative = path.relative_to(root)
         except ValueError as error:
@@ -125,8 +135,21 @@ def assert_oidc_client_contract(configuration: dict, homarr: dict) -> None:
         raise AssertionError("auth-method drift: token endpoint methods differ")
     if [homarr.get("flow")] != client.get("grant_types"):
         raise AssertionError("flow drift: Homarr and Authelia grant types differ")
-    if client.get("response_types") != ["code"]:
-        raise AssertionError("flow drift: Authelia must return an authorization code")
+    if homarr.get("response_type") != "code" or [homarr["response_type"]] != client.get(
+        "response_types"
+    ):
+        raise AssertionError("response-type drift: Homarr and Authelia response types differ")
+    if homarr.get("require_pkce") is not True or homarr["require_pkce"] != client.get(
+        "require_pkce"
+    ):
+        raise AssertionError("PKCE drift: Homarr and Authelia must require PKCE")
+    if (
+        homarr.get("pkce_challenge_method") != "S256"
+        or homarr["pkce_challenge_method"] != client.get("pkce_challenge_method")
+    ):
+        raise AssertionError(
+            "PKCE method drift: Homarr and Authelia must use S256"
+        )
 
     claims = homarr.get("claims")
     expected_claims = {
@@ -308,6 +331,40 @@ class IntegrationContractTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "group attribute drift"):
             assert_oidc_client_contract(configuration, wrong_group)
 
+    def test_homarr_response_type_and_pkce_match_authelia(self) -> None:
+        configuration = load_authelia_configuration()
+        homarr = json.loads(HOMARR.read_text(encoding="utf-8"))
+
+        homarr_sabotages = (
+            ("PKCE drift", "require_pkce", False),
+            ("PKCE drift", "require_pkce", None),
+            ("PKCE method drift", "pkce_challenge_method", "plain"),
+            ("PKCE method drift", "pkce_challenge_method", None),
+            ("response-type drift", "response_type", "token"),
+            ("response-type drift", "response_type", None),
+        )
+        for message, field, value in homarr_sabotages:
+            with self.subTest(side="Homarr", field=field, value=value):
+                drifted = copy.deepcopy(homarr)
+                if value is None:
+                    drifted.pop(field, None)
+                else:
+                    drifted[field] = value
+                with self.assertRaisesRegex(AssertionError, message):
+                    assert_oidc_client_contract(configuration, drifted)
+
+        authelia_sabotages = (
+            ("PKCE drift", "require_pkce", False),
+            ("PKCE method drift", "pkce_challenge_method", "plain"),
+            ("response-type drift", "response_types", ["token"]),
+        )
+        for message, field, value in authelia_sabotages:
+            with self.subTest(side="Authelia", field=field):
+                drifted = copy.deepcopy(configuration)
+                drifted["identity_providers"]["oidc"]["clients"][0][field] = value
+                with self.assertRaisesRegex(AssertionError, message):
+                    assert_oidc_client_contract(drifted, homarr)
+
     def test_arcane_and_infrastructure_authority_are_absent(self) -> None:
         routes = json.loads(ROUTES.read_text(encoding="utf-8"))
         configuration = load_authelia_configuration()
@@ -343,6 +400,20 @@ class IntegrationContractTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(AssertionError, "secret path escapes identity subtree"):
             assert_homarr_secret_contract(escaped, compose)
+
+        noncanonical_paths = (
+            "/run/wildstone/secrets/current/identity/../homarr-secret",
+            "/run/wildstone/secrets/current/identity/subdir/../../homarr-secret",
+            "run/wildstone/secrets/current/identity/homarr-secret",
+            "/run/wildstone/secrets/current/identity/./homarr-secret",
+            "/run/wildstone/secrets/current//identity/homarr-secret",
+        )
+        for path in noncanonical_paths:
+            with self.subTest(path=path):
+                drifted = copy.deepcopy(homarr)
+                drifted["client_secret_file"] = path
+                with self.assertRaisesRegex(AssertionError, "canonical absolute POSIX path"):
+                    assert_homarr_secret_contract(drifted, compose)
 
         plaintext_owned = copy.deepcopy(compose)
         plaintext_owned["secrets"]["homarr_oidc_client_secret"] = {
