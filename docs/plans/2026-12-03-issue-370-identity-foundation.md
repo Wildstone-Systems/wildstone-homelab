@@ -590,4 +590,4 @@ Inspect checks and all review surfaces. Investigate findings against code, fix w
 
 **Step 5: Completion criteria**
 
-Issue #370 delivery is complete only when the PR exists with the intended diff, current-head required checks pass, unresolved review threads are zero, and remaining external qualification is stated accurately. Do not deploy to the live household environment without Mikey's explicit request.
+Issue #370 delivery is complete only when the PR exists with the intended diff, current-head required checks pass, unresolved review threads are zero, and remaining external qualification is stated accurately. Do not deploy to the live household environment without the maintainer's explicit request.

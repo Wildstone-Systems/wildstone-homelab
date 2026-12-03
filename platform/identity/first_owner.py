@@ -75,6 +75,8 @@ BIND_SECRET_MAX_BYTES = 4096
 HTTP_RESPONSE_MAX_BYTES = 262144
 DEFAULT_BASE_URL = "http://127.0.0.1:17170"
 DEFAULT_BIND_SECRET_PATH = "/run/wildstone/secrets/current/identity/lldap-bind-password"
+BIND_SECRET_APPROVED_ROOT = "/run/wildstone/secrets/current/identity"
+BIND_SECRET_BASENAME = "lldap-bind-password"
 # Fixed directly below the trusted root-owned /run anchor; the CLI has no override.
 OWNER_LOCK_RUNTIME_DIR = "/run"
 OWNER_LOCK_FILENAME = "wildstone-identity-first-owner.lock"
@@ -685,8 +687,23 @@ def provision_first_owner(
         )
 
 
-def read_bind_secret(path: str | os.PathLike[str], *, expected_uid: int = 0) -> str:
+def read_bind_secret(
+    path: str | os.PathLike[str],
+    *,
+    expected_uid: int = 0,
+    _approved_root: str | os.PathLike[str] = BIND_SECRET_APPROVED_ROOT,
+) -> str:
     """Read one root-owned regular secret through one no-follow descriptor."""
+    raw_path = os.fspath(path)
+    approved_root = os.fspath(_approved_root)
+    if (
+        not isinstance(raw_path, str)
+        or not isinstance(approved_root, str)
+        or not os.path.isabs(approved_root)
+        or os.path.normpath(approved_root) != approved_root
+        or raw_path != f"{approved_root}/{BIND_SECRET_BASENAME}"
+    ):
+        raise OwnerProvisioningError("bind secret file is unsafe")
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
     if not hasattr(os, "O_NOFOLLOW"):
         raise OwnerProvisioningError("bind secret file is unsafe")
