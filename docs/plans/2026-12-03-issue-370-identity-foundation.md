@@ -47,7 +47,7 @@ The test must reject:
 Run each new test directly, for example:
 
 ```bash
-python3 -m unittest platform.identity.tests.test_compose.IdentityComposeTests.test_images_are_immutable -v
+python3 -m unittest discover -s platform/identity/tests -p 'test_compose.py' -k test_images_are_immutable -v
 ```
 
 Expected: FAIL because `platform/identity/compose.yaml` does not exist or lacks the asserted behavior.
@@ -119,7 +119,7 @@ Add one test at a time for:
 **Step 2: Verify RED**
 
 ```bash
-python3 -m unittest platform.identity.tests.test_configuration -v
+python3 -m unittest discover -s platform/identity/tests -p 'test_configuration.py' -v
 ```
 
 Expected: FAIL because the configuration contract does not exist.
@@ -156,7 +156,7 @@ The Owner password is transient user input and must never be included in this do
 **Step 4: Verify GREEN**
 
 ```bash
-python3 -m unittest platform.identity.tests.test_configuration -v
+python3 -m unittest discover -s platform/identity/tests -p 'test_configuration.py' -v
 python3 tools/architecture/check_compose.py
 python3 -m unittest discover -s bootstrap/tests -p 'test_secret_custody.py' -v
 ```
@@ -194,7 +194,7 @@ Cover:
 **Step 2: Verify each RED result**
 
 ```bash
-python3 -m unittest platform.identity.tests.test_first_owner.FirstOwnerTests.test_reserved_admin_is_rejected -v
+python3 -m unittest discover -s platform/identity/tests -p 'test_first_owner.py' -k test_reserved_admin_is_rejected -v
 ```
 
 Expected: FAIL because the requested API is missing.
@@ -218,7 +218,7 @@ Add an injectable LLDAP client interface. Inventory users and groups before muta
 **Step 4: Verify GREEN**
 
 ```bash
-python3 -m unittest platform.identity.tests.test_first_owner -v
+python3 -m unittest discover -s platform/identity/tests -p 'test_first_owner.py' -v
 ```
 
 Expected: validation and conflict tests pass.
@@ -272,7 +272,7 @@ The CLI may accept only non-secret username/email/display name as options. Read 
 **Step 4: Verify GREEN and sabotage the tests**
 
 ```bash
-python3 -m unittest platform.identity.tests.test_first_owner -v
+python3 -m unittest discover -s platform/identity/tests -p 'test_first_owner.py' -v
 ```
 
 Temporarily reverse the completion-order guard or disable a conflict check, run the matching test, confirm it fails, restore the implementation, and rerun green.
@@ -312,7 +312,7 @@ Require:
 **Step 2: Verify RED**
 
 ```bash
-python3 -m unittest platform.identity.tests.test_integration_contracts -v
+python3 -m unittest discover -s platform/identity/tests -p 'test_integration_contracts.py' -v
 ```
 
 Expected: FAIL until fixtures agree.
@@ -324,7 +324,7 @@ Do not modify Caddy's schema. Caddy remains transport-only and default-deny. The
 **Step 4: Verify GREEN**
 
 ```bash
-python3 -m unittest platform.identity.tests.test_integration_contracts -v
+python3 -m unittest discover -s platform/identity/tests -p 'test_integration_contracts.py' -v
 python3 -m unittest discover -s platform/caddy/tests -p 'test_*.py' -v
 ```
 
@@ -357,7 +357,7 @@ Require bounded commands and HTTP, randomized project/network names and ports, c
 **Step 2: Verify RED**
 
 ```bash
-python3 -m unittest platform.identity.tests.test_real_identity_smoke -v
+python3 -m unittest discover -s platform/identity/tests -p 'test_real_identity_smoke.py' -v
 ```
 
 Expected: FAIL until the driver exists.
@@ -382,7 +382,7 @@ If a full browser dependency is unsuitable for unconditional CI, package a pinne
 **Step 4: Verify GREEN and regression bite**
 
 ```bash
-python3 -m unittest platform.identity.tests.test_real_identity_smoke -v
+python3 -m unittest discover -s platform/identity/tests -p 'test_real_identity_smoke.py' -v
 python3 platform/identity/tests/real_identity_smoke.py
 ```
 
@@ -426,7 +426,7 @@ Require exact commands/paths for:
 **Step 2: Verify RED**
 
 ```bash
-python3 -m unittest platform.identity.tests.test_runbook -v
+python3 -m unittest discover -s platform/identity/tests -p 'test_runbook.py' -v
 ```
 
 Expected: FAIL because the runbook is absent.
@@ -438,7 +438,7 @@ Document that the persistent backup boundaries are `/srv/wildstone/platform/iden
 **Step 4: Verify GREEN**
 
 ```bash
-python3 -m unittest platform.identity.tests.test_runbook -v
+python3 -m unittest discover -s platform/identity/tests -p 'test_runbook.py' -v
 python3 tools/architecture/check_boundaries.py
 ```
 

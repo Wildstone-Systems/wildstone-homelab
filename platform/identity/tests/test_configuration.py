@@ -14,6 +14,7 @@ COMPOSE = PROJECT / "compose.yaml"
 CONTRACT = PROJECT / "compose.contract.json"
 FIXTURE = PROJECT / "homarr.oidc.fixture.json"
 TEMPLATE = PROJECT / "config" / "oidc-jwks.pem.tmpl"
+PLAN = PROJECT.parents[1] / "docs" / "plans" / "2026-12-03-issue-370-identity-foundation.md"
 
 
 def load_configuration() -> dict:
@@ -170,6 +171,21 @@ class IdentityConfigurationTests(unittest.TestCase):
         self.assertNotIn("arcane", tracked)
         self.assertNotRegex(tracked, r"(?:admin|role)[_-]?claim")
         self.assertNotIn("wildstone_owners", tracked)
+
+    def test_plan_uses_discovery_commands_without_shadowing_stdlib_platform(self) -> None:
+        plan = PLAN.read_text(encoding="utf-8")
+
+        self.assertNotIn("python3 -m unittest platform.identity", plan)
+        self.assertIn(
+            "python3 -m unittest discover -s platform/identity/tests "
+            "-p 'test_configuration.py' -v",
+            plan,
+        )
+        self.assertIn(
+            "python3 -m unittest discover -s platform/identity/tests "
+            "-p 'test_compose.py' -k test_images_are_immutable -v",
+            plan,
+        )
 
 
 if __name__ == "__main__":

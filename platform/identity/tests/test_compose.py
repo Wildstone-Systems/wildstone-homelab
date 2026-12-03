@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -81,6 +82,52 @@ class IdentityComposeTests(unittest.TestCase):
         command.append(service["image"])
         command.extend(entrypoint[1:])
         return command
+
+    @staticmethod
+    @contextlib.contextmanager
+    def protected_runtime_fixture(
+        *, image: str, container_names: list[str], network_name: str
+    ):
+        with contextlib.ExitStack() as cleanup:
+            temporary = cleanup.enter_context(
+                tempfile.TemporaryDirectory(prefix="wildstone-authelia-contract-")
+            )
+            root = Path(temporary)
+            cleanup.callback(
+                subprocess.run,
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--user",
+                    "0:0",
+                    "--entrypoint",
+                    "/bin/sh",
+                    "--mount",
+                    f"type=bind,source={root},target=/work",
+                    image,
+                    "-ec",
+                    f"chown -R {os.getuid()}:{os.getgid()} /work",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            cleanup.callback(
+                subprocess.run,
+                ["docker", "network", "rm", network_name],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            cleanup.callback(
+                subprocess.run,
+                ["docker", "rm", "--force", *container_names],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            yield root
 
     def test_images_are_immutable_and_platform_pinned(self) -> None:
         model = self.render_compose()
@@ -564,6 +611,50 @@ class IdentityComposeTests(unittest.TestCase):
                     check=False,
                 )
 
+    def test_runtime_fixture_cleanup_covers_preparation_failure(self) -> None:
+        image = self.render_compose()["services"]["authelia"]["image"]
+        suffix = uuid.uuid4().hex[:12]
+        root: Path | None = None
+
+        with self.assertRaisesRegex(RuntimeError, "injected preparation failure"):
+            with self.protected_runtime_fixture(
+                image=image,
+                container_names=[f"missing-contract-{suffix}"],
+                network_name=f"missing-contract-{suffix}",
+            ) as root:
+                residue = root / "root-owned-residue"
+                residue.mkdir()
+                marker = residue / "marker"
+                marker.write_text("throwaway", encoding="ascii")
+                prepared = subprocess.run(
+                    [
+                        "docker",
+                        "run",
+                        "--rm",
+                        "--user",
+                        "0:0",
+                        "--entrypoint",
+                        "/bin/sh",
+                        "--mount",
+                        f"type=bind,source={root},target=/work",
+                        image,
+                        "-ec",
+                        "chown -R 0:0 /work/root-owned-residue; "
+                        "chmod 700 /work/root-owned-residue; "
+                        "chmod 600 /work/root-owned-residue/marker; "
+                        "stat -c %u /work/root-owned-residue/marker",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(0, prepared.returncode)
+                self.assertEqual("0", prepared.stdout.strip())
+                raise RuntimeError("injected preparation failure")
+
+        self.assertIsNotNone(root)
+        self.assertFalse(root.exists(), msg="cleanup left root-owned temporary residue")
+
     def test_authelia_validates_and_starts_healthy_with_fresh_lldap(self) -> None:
         model = self.render_compose()["services"]
         lldap = model["lldap"]
@@ -573,8 +664,11 @@ class IdentityComposeTests(unittest.TestCase):
         lldap_name = f"wildstone-lldap-contract-{suffix}"
         authelia_name = f"wildstone-authelia-contract-{suffix}"
 
-        with tempfile.TemporaryDirectory(prefix="wildstone-authelia-contract-") as temporary:
-            root = Path(temporary)
+        with self.protected_runtime_fixture(
+            image=authelia["image"],
+            container_names=[authelia_name, lldap_name],
+            network_name=network,
+        ) as root:
             lldap_data = root / "lldap"
             authelia_data = root / "authelia"
             config = root / "config"
