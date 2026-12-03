@@ -753,6 +753,81 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
             provision_first_owner(OwnerRequest("mikey", "mikey@example.test", "Mikey"), client, lambda: "pw", lambda a, d: None)
         self.assertEqual([], client.users)
 
+    def test_pending_add_lost_response_resumes_committed_marker(self) -> None:
+        class LostResponseClient(ProvisioningClient):
+            def add_user_to_group(self, username, group):
+                super().add_user_to_group(username, group)
+                if group == PENDING_GROUP and self.calls.count(f"add:{group}") == 1:
+                    raise RuntimeError("transport failed after commit")
+
+        client = LostResponseClient()
+
+        result = provision_first_owner(
+            OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
+            lambda: "pw", lambda argv, data: None,
+        )
+
+        self.assertEqual("resumed", result.status)
+        self.assertEqual(
+            [DirectoryUser("mikey", "mikey@example.test")], client.users
+        )
+        self.assertNotIn("delete_user:mikey", client.calls)
+        self.assertIn("mikey", next(g.members for g in client.groups if g.name == OWNER_GROUP))
+        self.assertNotIn(
+            "mikey", next(g.members for g in client.groups if g.name == PENDING_GROUP)
+        )
+
+    def test_pending_add_reinventory_failure_requires_manual_recovery_without_delete(self) -> None:
+        class ReinventoryFailureClient(FailingProvisioningClient):
+            def __init__(self):
+                super().__init__(fail_at=f"add:{PENDING_GROUP}")
+                self.user_reads = 0
+
+            def list_users(self):
+                self.user_reads += 1
+                if self.user_reads == 2:
+                    raise RuntimeError("inventory transport failure")
+                return super().list_users()
+
+        client = ReinventoryFailureClient()
+
+        with self.assertRaisesRegex(
+            OwnerProvisioningError,
+            "^manual recovery required for incomplete bootstrap user$",
+        ):
+            provision_first_owner(
+                OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
+                lambda: self.fail("password read"),
+                lambda argv, data: self.fail("setter ran"),
+            )
+
+        self.assertEqual([DirectoryUser("mikey", "mikey@example.test")], client.users)
+        self.assertNotIn("delete_user:mikey", client.calls)
+
+    def test_pending_add_ambiguous_reinventory_never_deletes_marked_user(self) -> None:
+        class UnexpectedOwnerCommitClient(ProvisioningClient):
+            def add_user_to_group(self, username, group):
+                if group == PENDING_GROUP:
+                    super().add_user_to_group(username, OWNER_GROUP)
+                    raise RuntimeError("unexpected server-side mutation")
+                return super().add_user_to_group(username, group)
+
+        client = UnexpectedOwnerCommitClient()
+
+        with self.assertRaisesRegex(
+            OwnerProvisioningError,
+            "^manual recovery required for incomplete bootstrap user$",
+        ):
+            provision_first_owner(
+                OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
+                lambda: self.fail("password read"),
+                lambda argv, data: self.fail("setter ran"),
+            )
+
+        self.assertEqual([DirectoryUser("mikey", "mikey@example.test")], client.users)
+        self.assertNotIn("delete_user:mikey", client.calls)
+        self.assertIn("mikey", next(g.members for g in client.groups if g.name == OWNER_GROUP))
+
     def test_pending_add_failure_rolls_back_only_just_created_user(self) -> None:
         client = FailingProvisioningClient(fail_at=f"add:{PENDING_GROUP}")
         with self.assertRaisesRegex(OwnerProvisioningError, "^Owner pending marker failed; created user rolled back$"):
@@ -923,6 +998,27 @@ class FirstOwnerSecretBoundaryTests(unittest.TestCase):
                 self.assertEqual([], commands)
                 self.assertNotIn(f"add:{OWNER_GROUP}", client.calls)
 
+    def test_password_setter_bounds_child_inside_container_before_host_timeout(self) -> None:
+        with mock.patch("first_owner.subprocess.Popen") as popen:
+            process = popen.return_value
+            process.communicate.return_value = (b"", b"")
+            process.returncode = 0
+
+            run_password_setter(PASSWORD_SETTER_ARGV, b"mikey\nhuman-password")
+
+        inner_shell = PASSWORD_SETTER_ARGV[-1]
+        timeout_command = (
+            "/usr/bin/timeout -s TERM -k 2 10 "
+            "/app/lldap run --config-file /dev/null"
+        )
+        self.assertIn(timeout_command, inner_shell)
+        self.assertIn("setter_status=$?", inner_shell)
+        self.assertIn('case "$setter_status" in 137|143) exit 1', inner_shell)
+        self.assertLess(inner_shell.index("trap"), inner_shell.index("cat >"))
+        self.assertLess(inner_shell.index("cat >"), inner_shell.index(timeout_command))
+        self.assertLess(inner_shell.index(timeout_command), inner_shell.index("setter_status=$?"))
+        self.assertEqual(15, process.communicate.call_args.kwargs["timeout"])
+
     def test_password_setter_uses_force_reset_file_contract(self) -> None:
         with mock.patch("first_owner.subprocess.Popen") as popen:
             process = popen.return_value
@@ -947,7 +1043,11 @@ class FirstOwnerSecretBoundaryTests(unittest.TestCase):
         self.assertIn("trap", inner_shell)
         self.assertIn("rm -f", inner_shell)
         self.assertIn("cat >", inner_shell)
-        self.assertTrue(inner_shell.endswith(">/dev/null 2>&1; exit 0"))
+        self.assertIn(
+            '>/dev/null 2>&1; setter_status=$?; case "$setter_status" in '
+            '137|143) exit 1 ;; *) exit 0 ;; esac',
+            inner_shell,
+        )
         for forbidden in (
             "/app/lldap_set_password", "--password", "--admin-password",
             "bind-secret", "human-password", "/data/", "/run/secrets/",

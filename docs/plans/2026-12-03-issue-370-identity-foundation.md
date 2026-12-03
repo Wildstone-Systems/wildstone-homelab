@@ -266,13 +266,16 @@ Run the exact new test with `python3 -m unittest ... -v` and confirm the asserti
 
 Use LLDAP's login and GraphQL interfaces for inventory/user/group mutation. Before user creation, create a deterministic non-secret reservation group whose name is a fixed prefix plus SHA-256 of the canonical username and email. Keep it as an audit/recovery marker. An exact unmarked identity may transition to pending only with exactly its expected reservation and no foreign reservation; legacy pending identities remain resumable. Never store a password or token in the marker.
 
-Reset the password through the pinned image's supported OPAQUE-aware `LLDAP_FORCE_LDAP_USER_PASS_RESET=true` startup path. A fixed `docker exec` shell reads the bounded canonical username and human password from stdin, streams the password directly into a mode-`0600` temporary file on `/tmp` tmpfs, sets only `LLDAP_LDAP_USER_DN` and `LLDAP_LDAP_USER_PASS_FILE` plus the force-reset flag, invokes `/app/lldap run --config-file /dev/null`, discards child output, and trap-removes the file. The transition runner never receives the bind password or token. Authentication through the already-running server is the final proof because v0.6.3 intentionally exits the force-reset invocation after updating the credential.
+Reset the password through the pinned image's supported OPAQUE-aware `LLDAP_FORCE_LDAP_USER_PASS_RESET=true` startup path. A fixed `docker exec` shell reads the bounded canonical username and human password from stdin, streams the password directly into a mode-`0600` temporary file on `/tmp` tmpfs, sets only `LLDAP_LDAP_USER_DN` and `LLDAP_LDAP_USER_PASS_FILE` plus the force-reset flag, invokes `/app/lldap run --config-file /dev/null` through the image's BusyBox `timeout` with TERM plus a bounded KILL grace period, discards child output, and trap-removes the file. The inner process deadline expires before the larger host-side timeout, so host timeout remains defense in depth rather than the primary cleanup mechanism. The transition runner never receives the bind password or token. Authentication through the already-running server is the final proof because v0.6.3 intentionally exits the force-reset invocation after updating the credential.
 
-If creation succeeds but the pending-membership mutation fails, delete only the
-row created by that invocation, before any credential was set. That row is not
-working user data: it has no password and no recognized bootstrap membership.
-Attempt the exact deletion once; require manual recovery if it fails. Never
-automatically delete a pre-existing, pending, or otherwise marked identity.
+If creation succeeds but the pending-membership mutation raises, perform exactly
+one bounded fail-closed re-inventory before any deletion. A committed exact
+pending marker means the response was lost: preserve the identity and resume.
+Delete only when that re-inventory proves the exact row created by this
+invocation is still completely unmarked and the deterministic reservation is
+exact. Attempt that exact deletion once. Failed, ambiguous, foreign, Owner-marked,
+or otherwise unexpected inventory requires stable manual recovery without
+deletion. Never automatically delete a pre-existing or marked identity.
 
 Before pending removal, re-inventory and require the exact requested identity
 plus exact singleton Owner and pending memberships. After removal, verify the
@@ -282,12 +285,15 @@ fail rather than reporting success.
 **Pinned force-reset qualification:** An isolated runtime probe against the
 exact v0.6.3 digest created a non-admin user through GraphQL, ran the exact
 force-reset `_FILE` command concurrently inside the running container, and
-then authenticated that user through `/auth/simple/login`. All credentials
-were generated at runtime, the setter's output was discarded, and cleanup
-removed the container and temporary state. The force-reset process reports
-that the server must be restarted and exits after the successful update; the
-fixed shell normalizes that documented one-shot termination, while the
-subsequent login remains the authoritative success check.
+then authenticated that user through `/auth/simple/login`. The same digest was
+also inspected to qualify `/usr/bin/timeout` as BusyBox v1.36.1, and an isolated
+long-child probe proved the TERM/KILL deadline leaves no child and the EXIT trap
+removes the temporary password file. All credentials were generated at runtime,
+the setter's output was discarded, and cleanup removed the container and
+temporary state. The force-reset process reports that the server must be
+restarted and exits after the successful update; the fixed shell normalizes
+that documented one-shot termination, while the subsequent login remains the
+authoritative success check.
 
 The CLI may accept only non-secret username/email/display name as options. Read the human password from bounded stdin or `/dev/tty`; read the mode-`0600` bind secret from a no-follow regular file. Completed reruns must return before asking for the human password.
 

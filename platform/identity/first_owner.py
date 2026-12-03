@@ -77,7 +77,7 @@ DEFAULT_BIND_SECRET_PATH = "/run/wildstone/secrets/current/identity/lldap-bind-p
 PASSWORD_SETTER_ARGV = (
     "docker", "exec", "-i", "wildstone-identity-lldap-1",
     "/bin/sh", "-c",
-    'umask 077; password_file=$(mktemp /tmp/wildstone-owner-password.XXXXXX) || exit 1; trap \'rm -f "$password_file"\' EXIT; trap \'rm -f "$password_file"; exit 1\' HUP INT TERM; IFS= read -r username || exit 1; [ "${#username}" -le 32 ] || exit 1; cat > "$password_file" || exit 1; LLDAP_LDAP_USER_DN="$username" LLDAP_LDAP_USER_PASS_FILE="$password_file" LLDAP_FORCE_LDAP_USER_PASS_RESET=true /app/lldap run --config-file /dev/null >/dev/null 2>&1; exit 0',
+    'umask 077; password_file=$(mktemp /tmp/wildstone-owner-password.XXXXXX) || exit 1; trap \'rm -f "$password_file"\' EXIT; trap \'rm -f "$password_file"; exit 1\' HUP INT TERM; IFS= read -r username || exit 1; [ "${#username}" -le 32 ] || exit 1; cat > "$password_file" || exit 1; LLDAP_LDAP_USER_DN="$username" LLDAP_LDAP_USER_PASS_FILE="$password_file" LLDAP_FORCE_LDAP_USER_PASS_RESET=true /usr/bin/timeout -s TERM -k 2 10 /app/lldap run --config-file /dev/null >/dev/null 2>&1; setter_status=$?; case "$setter_status" in 137|143) exit 1 ;; *) exit 0 ;; esac',
 )
 
 
@@ -454,18 +454,61 @@ def provision_first_owner(
                 try:
                     client.add_user_to_group(canonical.username, PENDING_GROUP)
                 except Exception:
-                    # This row was created by this invocation and has never had a
-                    # password or group membership, so it is not working user data.
-                    # No pre-existing or already-pending identity is ever deleted.
+                    # The membership mutation may have committed before its response
+                    # was lost. Re-inventory exactly once before considering rollback.
                     try:
-                        client.delete_user(canonical.username)
-                    except Exception:
+                        reconciled_users, reconciled_groups = _read_inventory(client)
+                        reconciled = _classify_inventory(
+                            canonical, reconciled_users, reconciled_groups
+                        )
+                    except FirstOwnerError:
                         raise OwnerProvisioningError(
                             "manual recovery required for incomplete bootstrap user"
                         ) from None
-                    raise OwnerProvisioningError(
-                        "Owner pending marker failed; created user rolled back"
-                    ) from None
+                    reconciled_pending = _group_members(
+                        reconciled_groups, PENDING_GROUP
+                    )
+                    if (
+                        reconciled.status == "resumed"
+                        and reconciled_pending == {canonical.username}
+                    ):
+                        state = reconciled
+                    else:
+                        reservation = _reservation_group(canonical)
+                        exact_user = tuple(
+                            user
+                            for user in reconciled_users
+                            if user.username.lower() == canonical.username
+                            and user.email.lower() == canonical.email
+                        )
+                        completely_unmarked = not any(
+                            canonical.username
+                            in {member.lower() for member in group.members}
+                            for group in reconciled_groups
+                        )
+                        reservation_names = {
+                            group.name
+                            for group in reconciled_groups
+                            if group.name.startswith(RESERVATION_PREFIX)
+                        }
+                        if not (
+                            reconciled.status == "resumed"
+                            and len(exact_user) == 1
+                            and completely_unmarked
+                            and reservation_names == {reservation}
+                        ):
+                            raise OwnerProvisioningError(
+                                "manual recovery required for incomplete bootstrap user"
+                            ) from None
+                        try:
+                            client.delete_user(canonical.username)
+                        except Exception:
+                            raise OwnerProvisioningError(
+                                "manual recovery required for incomplete bootstrap user"
+                            ) from None
+                        raise OwnerProvisioningError(
+                            "Owner pending marker failed; created user rolled back"
+                        ) from None
         elif state.status == "resumed" and canonical.username not in pending:
             # A pre-existing exact identity may cross this boundary only when its
             # deterministic pre-creation reservation was validated above.
