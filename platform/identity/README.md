@@ -324,22 +324,25 @@ rollback does not replace LLDAP or Authelia state.
 # identity-rollback-script
 set -Eeuo pipefail
 test -z "$(git -C /srv/wildstone/config status --porcelain)"
-read -r reviewed_prior_commit
-git -C /srv/wildstone/config show --stat --oneline "$reviewed_prior_commit"
-reviewed_prior_commit="$(git -C /srv/wildstone/config rev-parse --verify "$reviewed_prior_commit^{commit}")"
+read -r raw_reviewed_prior_commit
+reviewed_prior_commit="$(git -C /srv/wildstone/config rev-parse \
+  --verify --end-of-options "${raw_reviewed_prior_commit}^{commit}")"
+git -C /srv/wildstone/config show --stat --oneline \
+  --end-of-options "$reviewed_prior_commit"
 for required_path in \
   platform/identity/configuration.yml \
   platform/identity/compose.env \
   secrets/identity.sops.json
 do
-  git -C /srv/wildstone/config cat-file -e \
+  git -C /srv/wildstone/config cat-file -e -- \
     "$reviewed_prior_commit:$required_path"
 done
 git -C /srv/wildstone/config restore --source="$reviewed_prior_commit" -- \
   platform/identity/configuration.yml \
   platform/identity/compose.env \
   secrets/identity.sops.json
-git -C /srv/wildstone/config diff --quiet "$reviewed_prior_commit" -- \
+git -C /srv/wildstone/config diff --quiet --end-of-options \
+  "$reviewed_prior_commit" -- \
   platform/identity/configuration.yml \
   platform/identity/compose.env \
   secrets/identity.sops.json

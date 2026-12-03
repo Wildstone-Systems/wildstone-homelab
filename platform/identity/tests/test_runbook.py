@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
+import subprocess
 import termios
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -127,14 +130,52 @@ def execute_producer(pem_input: str) -> tuple[dict[str, object], list[str], list
 
 def rollback_contract_failures(script: str) -> set[str]:
     failures: set[str] = set()
+    normalized = re.sub(r"\\\n\s*", "", script)
     clean = 'test -z "$(git -C /srv/wildstone/config status --porcelain)"'
     if not script.startswith("set -Eeuo pipefail\n"):
         failures.add("rollback is not fail-fast")
-    if clean not in script or script.index(clean) > script.index("read -r reviewed_prior_commit"):
+    if (
+        clean not in script
+        or "read -r raw_reviewed_prior_commit" not in script
+        or script.index(clean) > script.index("read -r raw_reviewed_prior_commit")
+    ):
         failures.add("dirty starting repository accepted")
-    if 'git -C /srv/wildstone/config rev-parse --verify "$reviewed_prior_commit^{commit}"' not in script:
-        failures.add("reviewed commit not canonicalized")
-    if 'git -C /srv/wildstone/config diff --quiet "$reviewed_prior_commit" --' not in script:
+    selection = "read -r raw_reviewed_prior_commit"
+    canonicalize = (
+        'reviewed_prior_commit="$(git -C /srv/wildstone/config rev-parse '
+        '--verify --end-of-options "${raw_reviewed_prior_commit}^{commit}")"'
+    )
+    inspect = (
+        'git -C /srv/wildstone/config show --stat --oneline '
+        '--end-of-options "$reviewed_prior_commit"'
+    )
+    if selection not in normalized:
+        failures.add("raw reviewed commit selection missing")
+    if canonicalize not in normalized:
+        failures.add("reviewed commit not safely canonicalized")
+    if inspect not in normalized:
+        failures.add("canonical reviewed commit not safely inspected")
+    if (
+        selection in normalized
+        and canonicalize in normalized
+        and inspect in normalized
+        and not normalized.index(selection)
+        < normalized.index(canonicalize)
+        < normalized.index(inspect)
+    ):
+        failures.add("reviewed commit inspected before canonicalization")
+    if 'git -C /srv/wildstone/config cat-file -e --' not in normalized:
+        failures.add("required paths checked without option separator")
+    if (
+        "git -C /srv/wildstone/config restore "
+        '--source="$reviewed_prior_commit" --' not in normalized
+    ):
+        failures.add("restore source or path separator missing")
+    if (
+        "git -C /srv/wildstone/config diff --quiet --end-of-options"
+        not in normalized
+        or '"$reviewed_prior_commit" --' not in normalized
+    ):
         failures.add("restored content compared to wrong source")
     if "git -C /srv/wildstone/config commit" not in script:
         failures.add("rollback commit missing")
@@ -252,7 +293,7 @@ class RunbookContracts(unittest.TestCase):
             "python3 platform/caddy/routes.py check-aliases --routes platform/identity/routes.fixture.json --network wildstone-routing",
         ):
             self.assertIn(command, commands)
-        self.assertIn("read -r reviewed_prior_commit", commands)
+        self.assertIn("read -r raw_reviewed_prior_commit", commands)
         self.assertIn(
             "git -C /srv/wildstone/config restore --source=\"$reviewed_prior_commit\" -- platform/identity/configuration.yml platform/identity/compose.env secrets/identity.sops.json",
             commands,
@@ -532,18 +573,24 @@ class RunbookContracts(unittest.TestCase):
 
     def test_rollback_is_clean_canonical_committed_and_activates_last(self) -> None:
         script = named_shell_block(read_runbook(), "identity-rollback-script")
+        normalized = re.sub(r"\\\n\s*", "", script)
         self.assertEqual(set(), rollback_contract_failures(script))
-        canonicalize = script.index(
+        canonicalize = normalized.index(
             'reviewed_prior_commit="$(git -C /srv/wildstone/config rev-parse '
-            '--verify "$reviewed_prior_commit^{commit}")"'
+            '--verify --end-of-options "${raw_reviewed_prior_commit}^{commit}")"'
         )
-        restore = script.index("git -C /srv/wildstone/config restore")
-        verify = script.index("--runtime /run/wildstone/secrets verify")
-        render = script.index("-f platform/identity/compose.yaml config")
-        commit = script.index("git -C /srv/wildstone/config commit")
-        project = script.index("--runtime /run/wildstone/secrets project identity")
-        recreate = script.index("up -d --force-recreate lldap authelia")
-        self.assertLess(canonicalize, restore)
+        inspect = normalized.index(
+            "git -C /srv/wildstone/config show --stat --oneline "
+            '--end-of-options "$reviewed_prior_commit"'
+        )
+        restore = normalized.index("git -C /srv/wildstone/config restore")
+        verify = normalized.index("--runtime /run/wildstone/secrets verify")
+        render = normalized.index("-f platform/identity/compose.yaml config")
+        commit = normalized.index("git -C /srv/wildstone/config commit")
+        project = normalized.index("--runtime /run/wildstone/secrets project identity")
+        recreate = normalized.index("up -d --force-recreate lldap authelia")
+        self.assertLess(canonicalize, inspect)
+        self.assertLess(inspect, restore)
         self.assertLess(restore, verify)
         self.assertLess(verify, render)
         self.assertLess(render, commit)
@@ -551,15 +598,75 @@ class RunbookContracts(unittest.TestCase):
         self.assertLess(project, recreate)
         self.assertIn("rollback to reviewed source $reviewed_prior_commit", script)
 
+    def test_rollback_rejects_option_selection_before_git_show_side_effects(self) -> None:
+        script = named_shell_block(read_runbook(), "identity-rollback-script")
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            temporary = Path(temporary_directory)
+            git_log = temporary / "git.log"
+            proof = temporary / "proof"
+            fake_git = temporary / "git"
+            fake_git.write_text(
+                """#!/bin/sh
+printf '%s\\n' "$*" >>"$GIT_LOG"
+case "$*" in
+  '-C /srv/wildstone/config status --porcelain') exit 0 ;;
+  '-C /srv/wildstone/config rev-parse --verify --end-of-options '*^{commit}) exit 1 ;;
+  *show*) : >"$PROOF"; exit 97 ;;
+  *) exit 98 ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            fake_git.chmod(0o755)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "GIT_LOG": str(git_log),
+                    "PATH": f"{temporary}{os.pathsep}{environment['PATH']}",
+                    "PROOF": str(proof),
+                }
+            )
+            result = subprocess.run(
+                ["bash", "-c", script],
+                input="--output=/tmp/proof\n",
+                text=True,
+                capture_output=True,
+                env=environment,
+                check=False,
+            )
+
+            self.assertNotEqual(0, result.returncode)
+            self.assertFalse(proof.exists(), msg="git show ran before selection was rejected")
+            commands = git_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                [
+                    "-C /srv/wildstone/config status --porcelain",
+                    "-C /srv/wildstone/config rev-parse --verify --end-of-options "
+                    "--output=/tmp/proof^{commit}",
+                ],
+                commands,
+            )
+
     def test_rollback_sabotage_detects_all_fail_safe_boundaries(self) -> None:
         script = named_shell_block(read_runbook(), "identity-rollback-script")
         clean = 'test -z "$(git -C /srv/wildstone/config status --porcelain)"'
         sabotages = (
             (script.replace("set -Eeuo pipefail\n", "", 1), "rollback is not fail-fast"),
             (script.replace(clean, "true", 1), "dirty starting repository accepted"),
-            (script.replace("rev-parse --verify", "cat-file -e", 1), "reviewed commit not canonicalized"),
             (
-                script.replace('diff --quiet "$reviewed_prior_commit" --', "diff --quiet --", 1),
+                script.replace("read -r raw_reviewed_prior_commit", "read -r reviewed_prior_commit", 1),
+                "raw reviewed commit selection missing",
+            ),
+            (
+                script.replace(" --end-of-options \"${raw_reviewed_prior_commit}^{commit}\"", " \"${raw_reviewed_prior_commit}^{commit}\"", 1),
+                "reviewed commit not safely canonicalized",
+            ),
+            (
+                script.replace(" --end-of-options \"$reviewed_prior_commit\"", " \"$reviewed_prior_commit\"", 1),
+                "canonical reviewed commit not safely inspected",
+            ),
+            (
+                script.replace("diff --quiet --end-of-options", "diff --quiet", 1),
                 "restored content compared to wrong source",
             ),
             (script.replace("git -C /srv/wildstone/config commit", "false #", 1), "rollback commit missing"),
