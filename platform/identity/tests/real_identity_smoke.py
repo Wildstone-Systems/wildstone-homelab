@@ -31,7 +31,7 @@ import sys
 import tempfile
 import time
 from types import SimpleNamespace
-from urllib import error, parse, request
+from urllib import parse
 
 HERE = Path(__file__).resolve().parent
 IDENTITY = HERE.parent
@@ -43,7 +43,7 @@ LLDAP_IMAGE = "docker.io/lldap/lldap:v0.6.3@sha256:90b849059c42ed8f92b95624ae71e
 AUTHELIA_IMAGE = "docker.io/authelia/authelia:4.39.28@sha256:a9931f4443882fcc43bc368bffd40b51ff1867045d46c8dc2e87fb2b03a32178"
 CADDY_IMAGE = "docker.io/library/caddy:2.11.9@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b"
 BROWSER_IMAGE = "docker.io/selenium/standalone-chromium:4.27.0-20250101@sha256:0141009c46764bf8fd4a5235d3a948904285080003feda0d8d13baa9a9b94299"
-BROWSER_PLATFORM = "linux/amd64"
+HELPER_PLATFORM = BROWSER_PLATFORM = "linux/amd64"
 MAX_BODY = 1024 * 1024
 SAFE_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/nonexistent", "DOCKER_CONFIG": os.environ.get("DOCKER_CONFIG", str(Path.home() / ".docker"))}
 CURRENT_STAGE = "initialization"
@@ -71,6 +71,49 @@ class SmokeError(RuntimeError):
     pass
 
 
+_BASE64URL = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def strict_base64url_decode(value, label: str, *, max_bytes: int) -> bytes:
+    """Decode one canonical, unpadded and bounded base64url value."""
+    message = f"{label} validation failed"
+    if (not isinstance(value, str) or not value or len(value) > ((max_bytes + 2) // 3) * 4 or
+            not _BASE64URL.fullmatch(value) or len(value) % 4 == 1):
+        raise SmokeError(message)
+    try:
+        raw = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+    except (ValueError, UnicodeError):
+        raise SmokeError(message) from None
+    canonical = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    if not raw or len(raw) > max_bytes or not hmac.compare_digest(canonical, value):
+        raise SmokeError(message)
+    return raw
+
+
+def parse_strict_json_object(raw, endpoint: str, *, max_bytes=MAX_BODY):
+    """Parse a bounded UTF-8 JSON object while rejecting duplicate members."""
+    message = f"public {endpoint} response invalid"
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) > max_bytes:
+        raise SmokeError(message)
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate")
+            result[key] = value
+        return result
+
+    try:
+        document = json.loads(bytes(raw).decode("utf-8", "strict"), object_pairs_hook=unique_object,
+                              parse_constant=lambda _value: (_ for _ in ()).throw(ValueError("constant")))
+    except Exception:
+        raise SmokeError(message) from None
+    if not isinstance(document, dict):
+        raise SmokeError(message)
+    return document
+
+
 class Isolation:
     __slots__ = ("project", "network", "identity_network", "lldap_container", "authelia_container", "caddy_container", "browser_container", "digest_container", "cleanup_container")
 
@@ -90,13 +133,7 @@ class Isolation:
         return cls("wildstone-identity-smoke-" + secrets.token_hex(8))
 
 
-def allocate_loopback_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def run(argv, *, stdin=None, timeout=120, allowed=(0,), capture=True):
+def run(argv, *, stdin=None, timeout=120, allowed=(0,), capture=True, combined=False):
     """Run bounded fixed argv with a minimal non-sensitive environment."""
     if not isinstance(argv, (tuple, list)) or not argv or any(not isinstance(x, str) or "\x00" in x for x in argv):
         raise SmokeError("invalid subprocess request")
@@ -109,23 +146,32 @@ def run(argv, *, stdin=None, timeout=120, allowed=(0,), capture=True):
         raise SmokeError("subprocess execution failed") from None
     if result.returncode not in allowed:
         raise SmokeError("bounded subprocess failed")
-    return result.stdout
+    return result.stdout + result.stderr if combined else result.stdout
 
 
 def run_helper_container(name: str, create_args: tuple[str, ...], *, timeout=60) -> None:
     """Create, start, and unconditionally remove one exact-named helper."""
     failed = cleanup_failed = False
+    primary_exception = None
     try:
-        run(("docker", "create", "--name", name) + create_args, timeout=timeout)
+        run(("docker", "create", "--name", name, "--platform", HELPER_PLATFORM) + create_args, timeout=timeout)
         run(("docker", "start", "-a", name), timeout=timeout, capture=False)
-    except SmokeError:
+    except BaseException as primary:
+        primary_exception = primary
         failed = True
     finally:
         try:
             run(("docker", "rm", "-f", name), timeout=30, allowed=(0, 1), capture=False)
-        except SmokeError:
+        except BaseException:
             cleanup_failed = True
+            if primary_exception is not None:
+                try:
+                    primary_exception.add_note("isolated cleanup also failed")
+                except BaseException:
+                    pass
     if failed:
+        if not isinstance(primary_exception, Exception):
+            raise primary_exception
         raise SmokeError("helper container failed") from None
     if cleanup_failed:
         raise SmokeError("helper container cleanup failed") from None
@@ -173,7 +219,7 @@ def generate_client_digest(password: str, isolation: Isolation, *, force_failure
     try:
         run(("docker", "create", "--name", isolation.digest_container,
              "--label", "wildstone.identity.smoke=" + isolation.project, "-i", "-t",
-             "--platform", "linux/amd64", "--entrypoint", entrypoint,
+             "--platform", HELPER_PLATFORM, "--entrypoint", entrypoint,
              AUTHELIA_IMAGE, "crypto", "hash", "generate", "argon2", "--no-confirm",
              "--profile", "low-memory"), timeout=60)
         master, slave = pty.openpty()
@@ -204,7 +250,8 @@ def generate_client_digest(password: str, isolation: Isolation, *, force_failure
         if len(matches) != 1 or password.encode() in output: raise SmokeError("client digest generation failed")
         return matches[0] + b"\n"
     finally:
-        primary_active = sys.exc_info()[0] is not None
+        primary_exception = sys.exc_info()[1]
+        primary_active = primary_exception is not None
         if process is not None and process.poll() is None:
             process.kill()
             try: process.wait(timeout=5)
@@ -214,9 +261,14 @@ def generate_client_digest(password: str, isolation: Isolation, *, force_failure
         try:
             run(("docker", "rm", "-f", isolation.digest_container), timeout=30,
                 allowed=(0, 1), capture=False)
-        except SmokeError:
+        except BaseException:
             if not primary_active:
                 raise SmokeError("client digest cleanup failed") from None
+            if primary_exception is not None:
+                try:
+                    primary_exception.add_note("isolated cleanup also failed")
+                except BaseException:
+                    pass
 
 
 def json_request(url: str, *, method="GET", data=None, headers=None, timeout=10, redirects=False, connect_ip=None):
@@ -229,40 +281,53 @@ def json_request(url: str, *, method="GET", data=None, headers=None, timeout=10,
     else:
         if not (address.is_loopback or address.is_private):
             raise SmokeError("non-local HTTP endpoint refused")
-    class NoRedirect(request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, hdrs, newurl):
-            return super().redirect_request(req, fp, code, msg, hdrs, newurl) if redirects else None
-    opener = request.build_opener(request.ProxyHandler({}), NoRedirect(), request.HTTPSHandler(context=ssl._create_unverified_context()))
+    if parsed.scheme not in {"http", "https"} or parsed.username is not None or parsed.password is not None:
+        raise SmokeError("non-local HTTP endpoint refused")
     body = None if data is None else (data if isinstance(data, bytes) else json.dumps(data, separators=(",", ":")).encode())
-    req = request.Request(url, data=body, headers=headers or {}, method=method)
-    original_getaddrinfo = socket.getaddrinfo
-    if connect_ip is not None:
-        try:
-            target = ipaddress.ip_address(connect_ip)
-        except ValueError:
-            raise SmokeError("non-local HTTP endpoint refused") from None
-        if target.is_global:
-            raise SmokeError("non-local HTTP endpoint refused")
-        def isolated_getaddrinfo(host, port, *args, **kwargs):
-            if host == parsed.hostname:
-                host = connect_ip
-            return original_getaddrinfo(host, port, *args, **kwargs)
-        socket.getaddrinfo = isolated_getaddrinfo
+    request_headers = dict(headers or {})
+    path = parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
     try:
-        response = opener.open(req, timeout=timeout)
-    except error.HTTPError as exc:
-        if 300 <= exc.code < 400 and not redirects:
-            return exc.code, dict(exc.headers), b""
-        raise SmokeError("bounded HTTP request failed") from None
-    except Exception:
-        raise SmokeError("bounded HTTP request failed") from None
-    finally:
-        socket.getaddrinfo = original_getaddrinfo
-    with response:
+        if connect_ip is None:
+            target = parsed.hostname
+        else:
+            target_address = ipaddress.ip_address(connect_ip)
+            if target_address.is_global:
+                raise SmokeError("non-local HTTP endpoint refused")
+            target = str(target_address)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if connect_ip is None:
+            connection = (http.client.HTTPSConnection(parsed.hostname, port, timeout=timeout,
+                          context=ssl._create_unverified_context()) if parsed.scheme == "https" else
+                          http.client.HTTPConnection(parsed.hostname, port, timeout=timeout))
+        elif parsed.scheme == "https":
+            class LocalHTTPSConnection(http.client.HTTPSConnection):
+                def connect(self):
+                    raw_socket = socket.create_connection((target, port), self.timeout)
+                    self.sock = self._context.wrap_socket(raw_socket, server_hostname=parsed.hostname)
+            connection = LocalHTTPSConnection(parsed.hostname, port, timeout=timeout,
+                                               context=ssl._create_unverified_context())
+        else:
+            connection = http.client.HTTPConnection(target, port, timeout=timeout)
+        request_headers.setdefault("Host", parsed.netloc)
+        connection.request(method, path, body=body, headers=request_headers)
+        response = connection.getresponse()
+        status, response_headers = response.status, dict(response.headers)
+        if redirects and 300 <= status < 400:
+            raise SmokeError("bounded HTTP request failed")
         raw = response.read(MAX_BODY + 1)
         if len(raw) > MAX_BODY:
             raise SmokeError("HTTP response exceeds limit")
-        return response.status, dict(response.headers), raw
+        return status, response_headers, raw
+    except SmokeError:
+        raise
+    except Exception:
+        raise SmokeError("bounded HTTP request failed") from None
+    finally:
+        if "connection" in locals():
+            try:
+                connection.close()
+            except Exception:
+                pass
 
 
 def docker_ids(filters: tuple[str, ...], kind="container") -> tuple[str, ...]:
@@ -283,6 +348,27 @@ def cleanup_target_evidence(isolation: Isolation, temp: Path):
     }
 
 
+def normalize_state_ownership(isolation: Isolation, temp: Path) -> None:
+    """Normalize each stable mounted state root through its exact running container."""
+    failures = False
+    uid_gid = f"{os.getuid()}:{os.getgid()}"
+    operations = (
+        ("docker", "exec", "--user", "0:0", isolation.lldap_container,
+         "/bin/chown", "-R", uid_gid, "/data"),
+        ("docker", "exec", "--user", "0:0", isolation.authelia_container,
+         "/bin/chown", "-R", uid_gid, "/var/lib/authelia"),
+        ("docker", "exec", "--user", "0:0", isolation.caddy_container,
+         "/bin/chown", "-R", uid_gid, "/data", "/config"),
+    )
+    for argv in operations:
+        try:
+            run(argv, timeout=30, allowed=(0, 1), capture=False)
+        except BaseException:
+            failures = True
+    if failures:
+        raise SmokeError("state ownership normalization failed")
+
+
 class Cleanup:
     def __init__(self, isolation: Isolation, temp: Path):
         self.i, self.temp = isolation, temp
@@ -291,19 +377,21 @@ class Cleanup:
         return self
 
     def __exit__(self, typ, value, trace):
-        # Exact names/project label only; never broad pruning or named volume removal.
+        # Exact names/project label only; every stage runs even after BaseException.
         failed = False
 
         def attempt(operation):
             nonlocal failed
             try:
                 operation()
-            except (SmokeError, OSError):
+            except BaseException:
                 failed = True
 
         names = (self.i.digest_container, self.i.cleanup_container,
                  self.i.browser_container, self.i.caddy_container,
                  self.i.authelia_container, self.i.lldap_container)
+        if self.temp.exists():
+            attempt(lambda: normalize_state_ownership(self.i, self.temp))
         for name in names:
             attempt(lambda name=name: run(("docker", "rm", "-f", name), timeout=30,
                                            allowed=(0, 1), capture=False))
@@ -317,40 +405,41 @@ class Cleanup:
                             allowed=(0, 1), capture=False))
         attempt(lambda: run(("docker", "network", "rm", self.i.identity_network), timeout=30,
                             allowed=(0, 1), capture=False))
-        if self.temp.exists():
-            attempt(lambda: run_helper_container(
-                self.i.cleanup_container,
-                ("--label", "wildstone.identity.smoke=" + self.i.project,
-                 "--user", "0:0", "--entrypoint", "/bin/chown", "-v",
-                 f"{self.temp}:/state", CADDY_IMAGE, "-R",
-                 f"{os.getuid()}:{os.getgid()}", "/state"),
-            ))
-        # The helper's own finally removes it; repeat exact removal for interrupted helpers.
+        # Re-attempt exact helpers in case an interrupted helper lifecycle left one behind.
         for name in (self.i.digest_container, self.i.cleanup_container):
             attempt(lambda name=name: run(("docker", "rm", "-f", name), timeout=30,
                                            allowed=(0, 1), capture=False))
-        shutil.rmtree(self.temp, ignore_errors=True)
+        attempt(lambda: shutil.rmtree(self.temp))
         remaining = ()
         for name in names:
             try:
                 remaining += docker_ids(("name=^" + name + "$",))
-            except SmokeError:
+            except BaseException:
                 failed = True
         try:
             remaining += docker_ids(("label=com.docker.compose.project=" + self.i.project,))
             remaining += docker_ids(("label=wildstone.identity.smoke=" + self.i.project,))
-            networks = (docker_ids(("name=^" + self.i.network + "$",), "network") +
-                        docker_ids(("name=^" + self.i.identity_network + "$",), "network"))
-        except SmokeError:
+        except BaseException:
             failed = True
-            networks = ()
+        networks = ()
+        for network in (self.i.network, self.i.identity_network):
+            try:
+                networks += docker_ids(("name=^" + network + "$",), "network")
+            except BaseException:
+                failed = True
         failed = failed or bool(remaining or networks or self.temp.exists())
-        if failed and typ is None:
-            raise SmokeError("isolated cleanup verification failed")
+        if failed:
+            if typ is None:
+                raise SmokeError("isolated cleanup verification failed")
+            if value is not None:
+                try:
+                    value.add_note("isolated cleanup also failed")
+                except BaseException:
+                    pass
         return False
 
 
-def prepare(i: Isolation, root: Path, lldap_port: int, sabotage=None):
+def prepare(i: Isolation, root: Path, sabotage=None):
     for directory in (root / "lldap", root / "authelia", root / "config", root / "secrets", root / "caddy-data", root / "caddy-config"):
         directory.mkdir(mode=0o700)
     values = {
@@ -376,8 +465,10 @@ def prepare(i: Isolation, root: Path, lldap_port: int, sabotage=None):
     override = f'''services:
   lldap:
     container_name: {i.lldap_container}
+    user: "{os.getuid()}:{os.getgid()}"
   authelia:
     container_name: {i.authelia_container}
+    user: "{os.getuid()}:{os.getgid()}"
 networks:
   identity:
     internal: false
@@ -386,7 +477,7 @@ networks:
 '''
     write_private(root / "override.yaml", override)
     env = {
-        "LLDAP_LOOPBACK_HTTP_PORT": str(lldap_port), "LLDAP_DATA_PATH": str(root / "lldap"),
+        "LLDAP_DATA_PATH": str(root / "lldap"),
         "AUTHELIA_DATA_PATH": str(root / "authelia"), "AUTHELIA_CONFIG_PATH": str(root / "config"),
         "WILDSTONE_ROUTING_NETWORK": i.network, "LLDAP_JWT_SECRET_FILE": str(paths["lldap_jwt"]),
         "LLDAP_KEY_SEED_FILE": str(paths["lldap_seed"]), "LLDAP_BIND_PASSWORD_FILE": str(paths["bind"]),
@@ -394,16 +485,9 @@ networks:
         "AUTHELIA_RESET_PASSWORD_JWT_SECRET_FILE": str(paths["reset"]), "AUTHELIA_OIDC_HMAC_SECRET_FILE": str(paths["hmac"]),
         "AUTHELIA_OIDC_JWKS_FILE": str(key), "HOMARR_OIDC_CLIENT_SECRET_DIGEST_FILE": str(digest),
     }
-    # Compose bind-backed secrets preserve host ownership. Qualify production's
-    # root-owned 0600 custody using the already reviewed pinned Caddy image.
-    run_helper_container(
-        i.cleanup_container,
-        ("--label", "wildstone.identity.smoke=" + i.project,
-         "--user", "0:0", "--entrypoint", "/bin/sh", "-v", f"{root}:/state",
-         CADDY_IMAGE, "-c",
-         "chown -R 0:0 /state/config && chown 0:0 /state/secrets/* /state/lldap /state/authelia /state/caddy-data /state/caddy-config && chmod 0600 /state/secrets/* /state/config/configuration.yml && chmod 0700 /state/config /state/lldap /state/authelia /state/caddy-data /state/caddy-config"),
-        timeout=60,
-    )
+    # Isolated smoke secrets remain caller-owned mode 0600 and the capability-
+    # free services run as that caller UID. Production root-owned custody and
+    # capability-free container root are proved by separate Compose tests.
     return values, env
 
 
@@ -423,9 +507,55 @@ def wait_health(name: str, timeout=180):
     while time.monotonic() < deadline:
         out = run(("docker", "inspect", "--format", "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}", name), timeout=10, allowed=(0, 1)).decode().strip()
         if out == "healthy": return
-        if out in {"exited", "dead", "unhealthy"}: raise SmokeError("service failed health check")
+        if out in {"exited", "dead", "unhealthy"}:
+            logs = run(("docker", "logs", name), timeout=10, allowed=(0, 1), combined=True)
+            if b"Permission denied" in logs or b"permission denied" in logs:
+                if b"/data" in logs:
+                    raise SmokeError("service failed health check: state permission refused")
+                if b"/run/secrets" in logs:
+                    raise SmokeError("service failed health check: secret permission refused")
+                raise SmokeError("service failed health check: permission refused")
+            if b"File must be owned by root" in logs or b"must be owned by root" in logs:
+                raise SmokeError("service failed health check: root custody required")
+            if b"Address already in use" in logs:
+                raise SmokeError("service failed health check: address conflict")
+            if b"Read-only file system" in logs:
+                raise SmokeError("service failed health check: read-only path")
+            if b"No such file" in logs or b"not found" in logs:
+                raise SmokeError("service failed health check: required path missing")
+            if b"Operation not permitted" in logs:
+                raise SmokeError("service failed health check: operation refused")
+            raise SmokeError("service failed health check")
         time.sleep(2)
     raise SmokeError("service health deadline exceeded")
+
+
+def parse_lldap_port_mapping(raw: bytes) -> int:
+    document = parse_strict_json_object(raw, "LLDAP mapping", max_bytes=16384)
+    bindings = document.get("17170/tcp")
+    if not isinstance(bindings, list) or len(bindings) != 1 or not isinstance(bindings[0], dict):
+        raise SmokeError("LLDAP loopback mapping validation failed")
+    binding = bindings[0]
+    if set(binding) != {"HostIp", "HostPort"} or binding.get("HostIp") != "127.0.0.1":
+        raise SmokeError("LLDAP loopback mapping validation failed")
+    port_text = binding.get("HostPort")
+    if not isinstance(port_text, str) or not re.fullmatch(r"[1-9][0-9]{3,4}", port_text):
+        raise SmokeError("LLDAP loopback mapping validation failed")
+    port = int(port_text)
+    if not 1024 < port < 65536:
+        raise SmokeError("LLDAP loopback mapping validation failed")
+    return port
+
+
+def inspect_lldap_port(isolation: Isolation) -> int:
+    try:
+        raw = run(("docker", "inspect", "--format", "{{json .NetworkSettings.Ports}}",
+                   isolation.lldap_container), timeout=30)
+        return parse_lldap_port_mapping(raw)
+    except SmokeError as exc:
+        if str(exc) == "LLDAP loopback mapping validation failed":
+            raise
+        raise SmokeError("LLDAP loopback mapping validation failed") from None
 
 
 def canonical_directory_inventory(client):
@@ -447,6 +577,24 @@ def canonical_directory_inventory(client):
     return canonical_users, canonical_groups
 
 
+def directory_inventory_evidence(inventory):
+    users, groups = inventory
+    encoded = json.dumps([users, groups], ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return {
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+        "user_count": len(users),
+        "group_count": len(groups),
+        "membership_count": sum(len(members) for _, members in groups),
+    }
+
+
+def require_same_directory_inventory(before, after):
+    if not hmac.compare_digest(
+            directory_inventory_evidence(before)["sha256"],
+            directory_inventory_evidence(after)["sha256"]):
+        raise SmokeError("directory recreation persistence failed")
+
+
 def prove_conflict_no_mutation(client, conflict_attempt):
     before = canonical_directory_inventory(client)
     try:
@@ -458,11 +606,7 @@ def prove_conflict_no_mutation(client, conflict_attempt):
     after = canonical_directory_inventory(client)
     if after != before:
         raise SmokeError("Owner conflict mutated directory inventory")
-    return {
-        "user_count": len(after[0]),
-        "users": [{"username": username, "email": email} for username, email in after[0]],
-        "group_count": len(after[1]),
-    }
+    return directory_inventory_evidence(after)
 
 
 def provision_owner(i, root, port, values):
@@ -509,8 +653,9 @@ https://wildstone.home.arpa {
 '''
     write_private(root / "Caddyfile", caddyfile)
     os.chmod(root / "Caddyfile", 0o644)
-    run(("docker", "run", "-d", "--name", i.caddy_container, "--network", i.network, "--network-alias", "auth.wildstone.home.arpa", "--network-alias", "wildstone.home.arpa",
-         "--user", "0:0", "--read-only", "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--cap-add", "NET_BIND_SERVICE", "--tmpfs", "/tmp", "-v", f"{root / 'Caddyfile'}:/etc/caddy/Caddyfile:ro",
+    run(("docker", "run", "-d", "--name", i.caddy_container, "--platform", HELPER_PLATFORM,
+         "--network", i.network, "--network-alias", "auth.wildstone.home.arpa", "--network-alias", "wildstone.home.arpa",
+         "--user", f"{os.getuid()}:{os.getgid()}", "--read-only", "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--cap-add", "NET_BIND_SERVICE", "--tmpfs", "/tmp", "-v", f"{root / 'Caddyfile'}:/etc/caddy/Caddyfile:ro",
          "-v", f"{root / 'caddy-data'}:/data", "-v", f"{root / 'caddy-config'}:/config", CADDY_IMAGE), timeout=120)
     time.sleep(3)
 
@@ -544,6 +689,36 @@ def wd(base, sid, method, suffix, data=None):
     doc = json.loads(raw)
     if status >= 400 or not isinstance(doc, dict) or "value" not in doc: raise SmokeError("browser protocol failed")
     return doc["value"]
+
+
+def validate_callback(callback: str, redirect_uri: str, expected_state: str) -> str:
+    try:
+        parsed = parse.urlsplit(callback)
+        expected = parse.urlsplit(redirect_uri)
+        if (parsed.fragment or parsed.scheme != expected.scheme or parsed.netloc != expected.netloc or
+                parsed.path != expected.path or parsed.query == "" or
+                parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", "")) != redirect_uri):
+            raise ValueError
+        pairs = parse.parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True,
+                                encoding="utf-8", errors="strict")
+        keys = {key for key, _ in pairs}
+        allowed_key_sets = ({"code", "state"}, {"code", "state", "iss"},
+                            {"code", "state", "iss", "scope"})
+        if len(pairs) != len(keys) or len(pairs) not in {2, 3, 4} or keys not in allowed_key_sets:
+            raise ValueError
+        params = dict(pairs)
+        if not params["code"] or not hmac.compare_digest(params["state"], expected_state):
+            raise ValueError
+        if "iss" in params and params["iss"] != "https://auth.wildstone.home.arpa":
+            raise ValueError
+        if "scope" in params and set(params["scope"].split()) != {"openid", "profile", "email", "groups"}:
+            raise ValueError
+        # urllib deliberately leaves malformed percent escapes untouched.
+        if re.search(r"%(?![0-9A-Fa-f]{2})", parsed.query):
+            raise ValueError
+        return params["code"]
+    except (TypeError, ValueError, UnicodeError):
+        raise SmokeError("authorization callback validation failed") from None
 
 
 def browser_authorize(i, values, authorization_endpoint, redirect_uri):
@@ -587,25 +762,13 @@ def browser_authorize(i, values, authorization_endpoint, redirect_uri):
         try: wd(base, sid, "DELETE", "")
         except Exception: pass
         run(("docker", "rm", "-f", i.browser_container), timeout=30, allowed=(0, 1), capture=False)
-    params = parse.parse_qs(parse.urlsplit(callback).query, strict_parsing=True)
-    if params.get("state") != [state] or len(params.get("code", [])) != 1: raise SmokeError("authorization callback validation failed")
-    return params["code"][0], verifier, nonce
-
-
-def decode_segment(value):
-    return json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
+    return validate_callback(callback, redirect_uri, state), verifier, nonce
 
 
 def parse_public_json(status: int, raw: bytes, endpoint: str):
     if status != 200:
         raise SmokeError(f"public {endpoint} request failed")
-    try:
-        document = json.loads(raw)
-    except (TypeError, ValueError):
-        raise SmokeError(f"public {endpoint} response invalid") from None
-    if not isinstance(document, dict):
-        raise SmokeError(f"public {endpoint} response invalid")
-    return document
+    return parse_strict_json_object(raw, endpoint)
 
 
 def parse_discovery_response(status: int, raw: bytes, expected_issuer: str):
@@ -651,48 +814,131 @@ def parse_discovery_response(status: int, raw: bytes, expected_issuer: str):
     return tuple(endpoints)
 
 
+def _exact_identity(document, *, subject=None) -> bool:
+    required_strings = {
+        "preferred_username": "smokeowner",
+        "email": "smokeowner@wildstone.invalid",
+    }
+    actual_subject = document.get("sub")
+    groups = document.get("groups")
+    return (
+        isinstance(actual_subject, str) and bool(actual_subject) and
+        (subject is None or hmac.compare_digest(actual_subject, subject)) and
+        all(isinstance(document.get(key), str) and document.get(key) == expected
+            for key, expected in required_strings.items()) and
+        isinstance(groups, list) and groups == ["wildstone_owners"] and
+        all(isinstance(group, str) and group for group in groups) and
+        len(groups) == len(set(groups))
+    )
+
+
 def validate_id_token_identity(claims) -> None:
-    subject = claims.get("sub")
-    if (not isinstance(subject, str) or not subject or
-            claims.get("preferred_username") != "smokeowner" or
-            claims.get("email") != "smokeowner@wildstone.invalid" or
-            claims.get("groups") != ["wildstone_owners"]):
+    if not isinstance(claims, dict) or not _exact_identity(claims):
         raise SmokeError("ID token identity claims refused")
 
 
 def validate_userinfo(user, claims) -> None:
-    subject = user.get("sub")
-    if (not isinstance(subject, str) or not subject or subject != claims.get("sub") or
-            user.get("preferred_username") != "smokeowner" or
-            user.get("email") != "smokeowner@wildstone.invalid" or
-            user.get("groups") != ["wildstone_owners"]):
+    if (not isinstance(user, dict) or not isinstance(claims, dict) or
+            not _exact_identity(user, subject=claims.get("sub"))):
         raise SmokeError("userinfo identity refused")
 
 
-def verify_id_token(token, jwks, expected, nonce):
-    parts = token.split(".")
-    if len(parts) != 3: raise SmokeError("invalid ID token")
-    header, claims = decode_segment(parts[0]), decode_segment(parts[1])
-    if set(header) < {"alg", "kid"} or header["alg"] != "RS256": raise SmokeError("ID token algorithm refused")
-    keys = [k for k in jwks.get("keys", []) if k.get("kid") == header["kid"] and k.get("kty") == "RSA" and k.get("use") == "sig"]
-    if len(keys) != 1: raise SmokeError("ID token key refused")
-    key = keys[0]; n = int.from_bytes(base64.urlsafe_b64decode(key["n"] + "=" * (-len(key["n"]) % 4)), "big"); e = int.from_bytes(base64.urlsafe_b64decode(key["e"] + "=" * (-len(key["e"]) % 4)), "big")
-    signature = base64.urlsafe_b64decode(parts[2] + "=" * (-len(parts[2]) % 4)); digest = hashlib.sha256((parts[0] + "." + parts[1]).encode()).digest()
-    digest_info = bytes.fromhex("3031300d060960864801650304020105000420") + digest
-    decoded = pow(int.from_bytes(signature, "big"), e, n).to_bytes((n.bit_length()+7)//8, "big")
-    expected_em = b"\x00\x01" + b"\xff" * (len(decoded)-len(digest_info)-3) + b"\x00" + digest_info
-    if not hmac.compare_digest(decoded, expected_em): raise SmokeError("ID token signature refused")
-    now = int(time.time())
-    if claims.get("iss") != expected: raise SmokeError("ID token issuer refused")
+def validate_rsa_jwk(key, expected_kid):
+    if (not isinstance(key, dict) or key.get("kid") != expected_kid or
+            key.get("kty") != "RSA" or key.get("use") != "sig" or key.get("alg") != "RS256"):
+        raise SmokeError("ID token key refused")
+    try:
+        raw_n = strict_base64url_decode(key.get("n"), "ID token key", max_bytes=1024)
+        raw_e = strict_base64url_decode(key.get("e"), "ID token key", max_bytes=8)
+    except SmokeError:
+        raise SmokeError("ID token key refused") from None
+    if raw_n[0] == 0 or raw_e[0] == 0:
+        raise SmokeError("ID token key refused")
+    n, e = int.from_bytes(raw_n, "big"), int.from_bytes(raw_e, "big")
+    if n.bit_length() < 2048 or e < 3 or e > 0xffffffff or e % 2 == 0:
+        raise SmokeError("ID token key refused")
+    return n, e, len(raw_n)
+
+
+def _decode_jwt_object(segment, label):
+    try:
+        raw = strict_base64url_decode(segment, "ID token", max_bytes=16384)
+        return parse_strict_json_object(raw, "ID token", max_bytes=16384)
+    except SmokeError:
+        raise SmokeError("ID token validation failed") from None
+
+
+def validate_id_token_claims(claims, expected, nonce, now):
+    required_strings = ("iss", "sub", "preferred_username", "email", "nonce")
+    if any(not isinstance(claims.get(name), str) or not claims[name] for name in required_strings):
+        raise SmokeError("ID token claims refused")
+    if claims["iss"] != expected:
+        raise SmokeError("ID token issuer refused")
     audience = claims.get("aud")
-    if not (audience == "homarr" or audience == ["homarr"]): raise SmokeError("ID token audience refused")
-    if claims.get("nonce") != nonce: raise SmokeError("ID token nonce refused")
-    if not (now-30 <= claims.get("iat",0) <= now+30): raise SmokeError("ID token issued-at refused")
-    if not (now < claims.get("exp",0) <= now+3700): raise SmokeError("ID token expiry refused")
+    if not (audience == "homarr" or
+            isinstance(audience, list) and audience == ["homarr"] and
+            all(isinstance(item, str) for item in audience)):
+        raise SmokeError("ID token audience refused")
+    if not hmac.compare_digest(claims["nonce"], nonce):
+        raise SmokeError("ID token nonce refused")
+    iat, expiry = claims.get("iat"), claims.get("exp")
+    if (not isinstance(iat, int) or isinstance(iat, bool) or
+            not isinstance(expiry, int) or isinstance(expiry, bool) or
+            not now - 30 <= iat <= now + 30):
+        raise SmokeError("ID token issued-at refused")
+    if not iat < expiry or not now < expiry <= now + 3700:
+        raise SmokeError("ID token expiry refused")
     validate_id_token_identity(claims)
     forbidden = {"arcane", "admin", "infrastructure", "docker", "root"}
-    if forbidden & {str(x).lower() for x in claims.get("groups", [])} or forbidden & {str(x).lower() for x in claims}: raise SmokeError("authority separation failed")
-    return claims
+    groups = claims.get("groups")
+    if (not isinstance(groups, list) or any(not isinstance(group, str) or not group for group in groups) or
+            len(groups) != len(set(groups)) or forbidden & {group.lower() for group in groups} or
+            forbidden & {key.lower() for key in claims}):
+        raise SmokeError("authority separation failed")
+
+
+def verify_id_token(token, jwks, expected, nonce):
+    try:
+        if not isinstance(token, str) or not token or len(token) > 65536:
+            raise SmokeError("invalid ID token")
+        parts = token.split(".")
+        if len(parts) != 3:
+            raise SmokeError("invalid ID token")
+        header, claims = _decode_jwt_object(parts[0], "header"), _decode_jwt_object(parts[1], "claims")
+        if (not {"alg", "kid"} <= set(header) or header.get("alg") != "RS256" or
+                not isinstance(header.get("kid"), str) or not header["kid"]):
+            raise SmokeError("ID token algorithm refused")
+        now = int(time.time())
+        validate_id_token_claims(claims, expected, nonce, now)
+        if not isinstance(jwks, dict) or not isinstance(jwks.get("keys"), list):
+            raise SmokeError("ID token key refused")
+        if not all(isinstance(candidate, dict) for candidate in jwks["keys"]):
+            raise SmokeError("ID token key refused")
+        keys = [candidate for candidate in jwks["keys"] if candidate.get("kid") == header["kid"]]
+        if len(keys) != 1:
+            raise SmokeError("ID token key refused")
+        n, e, modulus_bytes = validate_rsa_jwk(keys[0], header["kid"])
+        try:
+            signature = strict_base64url_decode(parts[2], "ID token signature", max_bytes=1024)
+        except SmokeError:
+            raise SmokeError("ID token signature refused") from None
+        signature_integer = int.from_bytes(signature, "big")
+        if len(signature) != modulus_bytes or not 0 < signature_integer < n:
+            raise SmokeError("ID token signature refused")
+        digest = hashlib.sha256((parts[0] + "." + parts[1]).encode("ascii")).digest()
+        digest_info = bytes.fromhex("3031300d060960864801650304020105000420") + digest
+        decoded = pow(signature_integer, e, n).to_bytes(modulus_bytes, "big")
+        padding_length = modulus_bytes - len(digest_info) - 3
+        if padding_length < 8:
+            raise SmokeError("ID token signature refused")
+        expected_em = b"\x00\x01" + b"\xff" * padding_length + b"\x00" + digest_info
+        if not hmac.compare_digest(decoded, expected_em):
+            raise SmokeError("ID token signature refused")
+        return claims
+    except SmokeError:
+        raise
+    except Exception:
+        raise SmokeError("ID token validation failed") from None
 
 
 def oidc_flow(i, values):
@@ -713,23 +959,19 @@ def oidc_flow(i, values):
     form = parse.urlencode({"grant_type":"authorization_code","code":code,"redirect_uri":redirect_uri,"code_verifier":verifier}).encode()
     status, _, raw = json_request(token_endpoint, method="POST", data=form, headers={"Content-Type":"application/x-www-form-urlencoded","Authorization":"Basic "+auth}, connect_ip=caddy_ip)
     tokens = parse_public_json(status, raw, "token")
-    if set(("id_token","access_token")) - set(tokens): raise SmokeError("public token exchange failed")
+    if any(not isinstance(tokens.get(name), str) or not tokens[name] or len(tokens[name]) > 65536
+           for name in ("id_token", "access_token")):
+        raise SmokeError("public token exchange failed")
     status, _, jwks_raw = json_request(jwks_uri, headers=public_host, connect_ip=caddy_ip)
     jwks = parse_public_json(status, jwks_raw, "JWKS")
     claims = verify_id_token(tokens["id_token"], jwks, issuer, nonce)
     status, _, user_raw = json_request(userinfo_endpoint, headers={"Authorization":"Bearer "+tokens["access_token"]}, connect_ip=caddy_ip)
     user = parse_public_json(status, user_raw, "userinfo")
     validate_userinfo(user, claims)
-    public_identity = tuple(sorted((k.get("kid"), k.get("n"), k.get("e")) for k in jwks.get("keys", [])))
-    return public_identity
-
-
-def image_ids(i):
-    result = {}
-    for service, expected in (("lldap", LLDAP_IMAGE), ("authelia", AUTHELIA_IMAGE)):
-        cid = compose(i, Path(), {}, "ps", "-q", service)  # not used; retained helper guard
-        result[service] = expected
-    return result
+    keys = jwks.get("keys")
+    if not isinstance(keys, list) or not all(isinstance(key, dict) for key in keys):
+        raise SmokeError("public JWKS response invalid")
+    return hashlib.sha256(json.dumps(keys, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def execute(sabotage=None):
@@ -738,17 +980,18 @@ def execute(sabotage=None):
     root = Path(tempfile.mkdtemp(prefix=i.project + "-", dir=os.environ.get("TMPDIR")))
     CURRENT_ISOLATION, CURRENT_TEMP = i, root
     os.chmod(root, 0o700)
-    lldap_port = allocate_loopback_port()
+
     evidence = {"images": {"lldap": LLDAP_IMAGE, "authelia": AUTHELIA_IMAGE, "caddy": CADDY_IMAGE, "browser": BROWSER_IMAGE}, "browser_platform": BROWSER_PLATFORM}
     with Cleanup(i, root):
         CURRENT_STAGE = "preparation"
-        values, env = prepare(i, root, lldap_port, sabotage)
+        values, env = prepare(i, root, sabotage)
         CURRENT_STAGE = "network creation"
         run(("docker", "network", "create", "--label", "wildstone.identity.smoke=" + i.project, i.network), timeout=30)
         CURRENT_STAGE = "identity start"
         compose(i, root, env, "up", "-d", "lldap", timeout=300)
         CURRENT_STAGE = "LLDAP health"
         wait_health(i.lldap_container)
+        lldap_port = inspect_lldap_port(i)
         CURRENT_STAGE = "Authelia start"
         compose(i, root, env, "up", "-d", "authelia", timeout=300)
         CURRENT_STAGE = "initial health"
@@ -768,7 +1011,8 @@ def execute(sabotage=None):
         evidence["authelia_storage_before_recreation"] = probe_authelia_storage_content(
             i, initialize=True
         )
-        pre_users = len(client.list_users()); pre_groups = len(client.list_groups())
+        before_inventory = canonical_directory_inventory(client)
+        inventory_evidence = directory_inventory_evidence(before_inventory)
         CURRENT_STAGE = "recreation"
         extra = None
         base = None
@@ -784,7 +1028,7 @@ def execute(sabotage=None):
         target: /var/lib/authelia
         tmpfs:
           size: 33554432
-          mode: 0700'''
+          mode: 0777'''
             if production.count(storage_bind) != 1:
                 raise SmokeError("persistence sabotage contract drifted")
             write_private(base, production.replace(storage_bind, storage_tmpfs, 1))
@@ -792,6 +1036,7 @@ def execute(sabotage=None):
         compose(i, root, env, "up", "-d", "--force-recreate", "lldap", "authelia",
                 timeout=300, extra=extra, base=base)
         wait_health(i.lldap_container); wait_health(i.authelia_container)
+        lldap_port = inspect_lldap_port(i)
         CURRENT_STAGE = "Authelia storage content after recreation"
         evidence["authelia_storage_after_recreation"] = probe_authelia_storage_content(
             i, initialize=False
@@ -801,10 +1046,21 @@ def execute(sabotage=None):
         persisted = [m for m in mounts if m.get("Destination") == "/var/lib/authelia" and m.get("Source") == str(root / "authelia")]
         if len(persisted) != 1: raise SmokeError("Authelia persistence mount proof failed")
         client2 = first_owner.LLDAPHTTPClient(f"http://127.0.0.1:{lldap_port}"); client2.login_admin("admin", values["bind"])
-        if len(client2.list_users()) != pre_users or len(client2.list_groups()) != pre_groups or not client2.authenticate("smokeowner", values["owner"]): raise SmokeError("directory recreation persistence failed")
+        after_inventory = canonical_directory_inventory(client2)
+        if sabotage == "directory":
+            users, groups = after_inventory
+            after_inventory = (
+                tuple(("sabotaged-" + name, email) for name, email in users),
+                tuple((name, tuple("sabotaged-" + member for member in members))
+                      for name, members in groups),
+            )
+        require_same_directory_inventory(before_inventory, after_inventory)
+        if not client2.authenticate("smokeowner", values["owner"]):
+            raise SmokeError("directory recreation persistence failed")
         CURRENT_STAGE = "second OIDC"
         if oidc_flow(i, values) != signing: raise SmokeError("OIDC signing persistence failed")
-        evidence.update({"recreation_persistence": True, "directory_user_count": pre_users, "directory_group_count": pre_groups, "second_oidc": True, "authority_separation": True})
+        evidence.update({"recreation_persistence": True, "directory_inventory": inventory_evidence,
+                         "second_oidc": True, "authority_separation": True})
         CURRENT_STAGE = "break glass"
         compose(i, root, env, "stop", "authelia", timeout=60)
         wait_health(i.lldap_container, 30)
@@ -821,7 +1077,7 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     sabotage = None
     if argv:
-        if len(argv) != 1 or argv[0] not in {"--sabotage-digest", "--sabotage-oidc", "--sabotage-persistence"}:
+        if len(argv) != 1 or argv[0] not in {"--sabotage-digest", "--sabotage-oidc", "--sabotage-persistence", "--sabotage-directory"}:
             print(json.dumps({"status":"error","message":"invalid command line"}, separators=(",", ":")))
             return 2
         sabotage = argv[0].removeprefix("--sabotage-")
@@ -829,6 +1085,8 @@ def main(argv=None):
         evidence = execute(sabotage)
     except SmokeError as exc:
         report = {"status":"error","stage":CURRENT_STAGE,"message":str(exc)}
+        if "isolated cleanup also failed" in getattr(exc, "__notes__", ()):
+            report["cleanup_status"] = "isolated cleanup also failed"
         if CURRENT_ISOLATION is not None and CURRENT_TEMP is not None:
             report["cleanup_targets"] = {
                 "project": CURRENT_ISOLATION.project,
@@ -836,6 +1094,12 @@ def main(argv=None):
                 "cleanup": CURRENT_ISOLATION.cleanup_container,
                 "temp": str(CURRENT_TEMP),
             }
+        print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+        return 1
+    except Exception as exc:
+        report = {"status":"error", "stage":CURRENT_STAGE, "message":"identity smoke failed"}
+        if "isolated cleanup also failed" in getattr(exc, "__notes__", ()):
+            report["cleanup_status"] = "isolated cleanup also failed"
         print(json.dumps(report, sort_keys=True, separators=(",", ":")))
         return 1
     print(json.dumps({"status":"ok","evidence":evidence}, sort_keys=True, separators=(",", ":")))

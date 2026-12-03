@@ -33,7 +33,7 @@ services:
       - lldap_bind_password
     ports:
       - target: 17170
-        published: "${LLDAP_LOOPBACK_HTTP_PORT:-17170}"
+        published: "0"
         host_ip: 127.0.0.1
         protocol: tcp
     networks:

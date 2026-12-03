@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import os
 from pathlib import Path
@@ -329,10 +330,11 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(evidence["networks"], [isolation.network, isolation.identity_network])
         self.assertEqual(evidence["temp"], str(temp))
 
-    def test_loopback_ports_are_dynamic_and_unprivileged(self) -> None:
-        ports = {smoke.allocate_loopback_port() for _ in range(8)}
-        self.assertGreater(len(ports), 1)
-        self.assertTrue(all(1024 < port < 65536 for port in ports))
+    def test_compose_delegates_loopback_port_selection_to_docker(self) -> None:
+        compose = (DRIVER.parents[1] / "compose.yaml").read_text()
+        self.assertIn('published: "0"', compose)
+        self.assertIn("host_ip: 127.0.0.1", compose)
+        self.assertNotIn("LLDAP_LOOPBACK_HTTP_PORT", compose)
 
     def test_images_are_immutable_and_browser_is_qualified_amd64(self) -> None:
         for image in (smoke.LLDAP_IMAGE, smoke.AUTHELIA_IMAGE, smoke.CADDY_IMAGE, smoke.BROWSER_IMAGE):
@@ -386,6 +388,184 @@ class IsolationTests(unittest.TestCase):
             self.assertEqual(smoke.main([hostile]), 2)
         self.assertNotIn(hostile, output.getvalue())
 
+
+class Task6HardeningTests(unittest.TestCase):
+    def test_strict_base64url_rejects_noncanonical_and_bounds_output(self) -> None:
+        self.assertEqual(smoke.strict_base64url_decode("AQ", "probe", max_bytes=1), b"\x01")
+        for hostile in ("", "AQ=", "AQ==", "+A", "/A", "A Q", "A", "AB"):
+            with self.subTest(hostile=hostile):
+                with self.assertRaisesRegex(smoke.SmokeError, "^probe validation failed$"):
+                    smoke.strict_base64url_decode(hostile, "probe", max_bytes=1)
+        with self.assertRaisesRegex(smoke.SmokeError, "^probe validation failed$"):
+            smoke.strict_base64url_decode("AQI", "probe", max_bytes=1)
+
+    def test_strict_json_object_rejects_duplicates_types_and_invalid_utf8(self) -> None:
+        self.assertEqual(smoke.parse_strict_json_object(b'{"a":1}', "token"), {"a": 1})
+        for hostile in (b'{"a":1,"a":2}', b'[]', b'null', b'{', b'\xff'):
+            with self.subTest(hostile=hostile):
+                with self.assertRaisesRegex(smoke.SmokeError, "^public token response invalid$"):
+                    smoke.parse_strict_json_object(hostile, "token")
+
+    def test_verify_id_token_malformed_remote_values_are_stable_smoke_errors(self) -> None:
+        def segment(value):
+            return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).rstrip(b"=").decode()
+        valid_header = {"alg": "RS256", "kid": "key"}
+        now = int(smoke.time.time())
+        valid_claims = {"iss": "https://auth.wildstone.home.arpa", "sub": "subject",
+                        "preferred_username": "smokeowner", "email": "smokeowner@wildstone.invalid",
+                        "aud": "homarr", "nonce": "nonce", "iat": now, "exp": now + 300,
+                        "groups": ["wildstone_owners"]}
+        cases = (
+            ({"kid": "key"}, valid_claims, {"keys": []}),
+            ({"alg": "RS256", "kid": ""}, valid_claims, {"keys": []}),
+
+            (valid_header, valid_claims, {"keys": "wrong"}),
+            (valid_header, valid_claims, {"keys": [{"kid":"key","kty":"EC","use":"sig","alg":"RS256","n":"AQ","e":"Aw"}]}),
+            (valid_header, valid_claims, {"keys": [{"kid":"key","kty":"RSA","use":"enc","alg":"RS256","n":"AQ","e":"Aw"}]}),
+            (valid_header, valid_claims, {"keys": [{"kid":"key","kty":"RSA","use":"sig","alg":"RS512","n":"AQ","e":"Aw"}]}),
+            (valid_header, dict(valid_claims, iat=True), {"keys": []}),
+            (valid_header, dict(valid_claims, exp=True), {"keys": []}),
+            (valid_header, dict(valid_claims, groups="wildstone_owners"), {"keys": []}),
+            (valid_header, dict(valid_claims, groups=["wildstone_owners", "wildstone_owners"]), {"keys": []}),
+        )
+        for header, claims, jwks in cases:
+            token = f"{segment(header)}.{segment(claims)}.AQ"
+            with self.subTest(header=header, claims=claims, jwks=jwks):
+                with self.assertRaises(smoke.SmokeError):
+                    smoke.verify_id_token(token, jwks, valid_claims["iss"], "nonce")
+
+        duplicate_header = base64.urlsafe_b64encode(b'{"alg":"RS256","alg":"RS256","kid":"key"}').rstrip(b"=").decode()
+        token = f"{duplicate_header}.{segment(valid_claims)}.AQ"
+        with self.assertRaisesRegex(smoke.SmokeError, "^ID token validation failed$"):
+            smoke.verify_id_token(token, {"keys": []}, valid_claims["iss"], "nonce")
+
+    def test_jwk_validation_rejects_weak_or_noncanonical_parameters(self) -> None:
+        modulus = (1 << 2047) | 1
+        canonical_n = base64.urlsafe_b64encode(modulus.to_bytes(256, "big")).rstrip(b"=").decode()
+        key = {"kid":"key", "kty":"RSA", "use":"sig", "alg":"RS256",
+               "n":canonical_n, "e":"AQAB"}
+        self.assertEqual(smoke.validate_rsa_jwk(key, "key")[:2], (modulus, 65537))
+        sabotage = (
+            dict(key, n="AA" + canonical_n),
+            dict(key, n="AQ"),
+            dict(key, e="Ag"),
+            dict(key, e="AQ"),
+            dict(key, e="AQ="),
+        )
+        for candidate in sabotage:
+            with self.subTest(candidate=candidate):
+                with self.assertRaisesRegex(smoke.SmokeError, "^ID token key refused$"):
+                    smoke.validate_rsa_jwk(candidate, "key")
+
+    def test_signature_requires_canonical_exact_modulus_width_and_nonzero_value(self) -> None:
+        now = int(smoke.time.time())
+        def encoded_json(value):
+            return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).rstrip(b"=").decode()
+        modulus = (1 << 2047) | 1
+        key = {"kid":"key", "kty":"RSA", "use":"sig", "alg":"RS256",
+               "n":base64.urlsafe_b64encode(modulus.to_bytes(256, "big")).rstrip(b"=").decode(),
+               "e":"AQAB"}
+        header = encoded_json({"alg":"RS256", "kid":"key"})
+        claims = encoded_json({"iss":"https://auth.wildstone.home.arpa", "sub":"subject",
+                               "preferred_username":"smokeowner", "email":"smokeowner@wildstone.invalid",
+                               "aud":"homarr", "nonce":"nonce", "iat":now, "exp":now + 300,
+                               "groups":["wildstone_owners"]})
+        signatures = (
+            base64.urlsafe_b64encode(b"\x00" * 257).rstrip(b"=").decode(),
+            base64.urlsafe_b64encode(b"\x00" * 256).rstrip(b"=").decode(),
+            base64.urlsafe_b64encode(b"\x01").rstrip(b"=").decode() + "=",
+        )
+        for signature in signatures:
+            with self.subTest(signature_length=len(signature)):
+                with self.assertRaisesRegex(smoke.SmokeError, "^ID token signature refused$"):
+                    smoke.verify_id_token(f"{header}.{claims}.{signature}", {"keys":[key]},
+                                          "https://auth.wildstone.home.arpa", "nonce")
+
+    def test_callback_parser_rejects_errors_fragments_duplicates_and_extra_keys(self) -> None:
+        self.assertEqual(smoke.validate_callback("https://wildstone.home/cb?code=c&state=s", "https://wildstone.home/cb", "s"), "c")
+        hostile = (
+            "https://wildstone.home/cb?error=denied&state=s",
+            "https://wildstone.home/cb?code=c&state=s#fragment",
+            "https://wildstone.home/cb?code=c&code=d&state=s",
+            "https://wildstone.home/cb?code=c&state=s&state=t",
+            "https://wildstone.home/cb?code=c&state=s&extra=x",
+            "https://wildstone.home/cb?code=c&state=s&iss=https%3A%2F%2Fevil.invalid",
+            "https://wildstone.home/cb?code=%ZZ&state=s",
+            "https://wildstone.home/cb?code=&state=s",
+        )
+        for callback in hostile:
+            with self.subTest(callback=callback):
+                with self.assertRaisesRegex(smoke.SmokeError, "^authorization callback validation failed$"):
+                    smoke.validate_callback(callback, "https://wildstone.home/cb", "s")
+
+    def test_lldap_port_parser_requires_one_literal_loopback_unprivileged_binding(self) -> None:
+        valid = {"17170/tcp": [{"HostIp": "127.0.0.1", "HostPort": "49152"}]}
+        self.assertEqual(smoke.parse_lldap_port_mapping(json.dumps(valid).encode()), 49152)
+        hostile = ({}, {"17170/tcp": None}, {"17170/tcp": []},
+                   {"17170/tcp": [{"HostIp":"0.0.0.0","HostPort":"49152"}]},
+                   {"17170/tcp": [{"HostIp":"127.0.0.1","HostPort":"80"}]},
+                   {"17170/tcp": [{"HostIp":"127.0.0.1","HostPort":"abc"}]},
+                   {"17170/tcp": [{"HostIp":"127.0.0.1","HostPort":"49152"}, {"HostIp":"127.0.0.1","HostPort":"49153"}]})
+        for mapping in hostile:
+            with self.subTest(mapping=mapping):
+                with self.assertRaisesRegex(smoke.SmokeError, "^LLDAP loopback mapping validation failed$"):
+                    smoke.parse_lldap_port_mapping(json.dumps(mapping).encode())
+
+    def test_inventory_evidence_is_digest_only_and_detects_same_count_replacement(self) -> None:
+        before = (("admin", "admin@example.invalid"),), (("owners", ("admin",)),)
+        changed = (("other", "other@example.invalid"),), (("owners", ("other",)),)
+        evidence = smoke.directory_inventory_evidence(before)
+        self.assertEqual(set(evidence), {"sha256", "user_count", "group_count", "membership_count"})
+        self.assertNotIn("admin", json.dumps(evidence))
+        with self.assertRaisesRegex(smoke.SmokeError, "^directory recreation persistence failed$"):
+            smoke.require_same_directory_inventory(before, changed)
+
+    def test_cleanup_attempts_every_stage_on_baseexception_and_annotates_primary(self) -> None:
+        isolation = smoke.Isolation("wildstone-identity-smoke-9999999999999999")
+        primary = KeyboardInterrupt("primary")
+        calls = []
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent) / "state"; root.mkdir()
+            (root / "override.yaml").write_text("services: {}")
+            def fail_everything(argv, **kwargs):
+                calls.append(tuple(argv))
+                raise SystemExit("cleanup detail must not leak")
+            with mock.patch.object(smoke, "run", side_effect=fail_everything), \
+                 mock.patch.object(smoke, "normalize_state_ownership", side_effect=KeyboardInterrupt("cleanup detail")), \
+                 mock.patch.object(smoke.shutil, "rmtree", side_effect=SystemExit("cleanup detail")):
+                try:
+                    with smoke.Cleanup(isolation, root):
+                        raise primary
+                except BaseException as caught:
+                    self.assertIs(caught, primary)
+                    self.assertIn("isolated cleanup also failed", caught.__notes__)
+                else:
+                    self.fail("primary was swallowed")
+        removed = {call[-1] for call in calls if call[:3] == ("docker", "rm", "-f")}
+        self.assertTrue({isolation.lldap_container, isolation.authelia_container,
+                         isolation.caddy_container, isolation.browser_container,
+                         isolation.digest_container, isolation.cleanup_container} <= removed)
+
+    def test_json_request_restores_resolver_even_under_baseexception(self) -> None:
+        original = smoke.socket.getaddrinfo
+        with mock.patch.object(smoke.socket, "create_connection", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                smoke.json_request("https://auth.wildstone.home.arpa/path", connect_ip="127.0.0.1")
+        self.assertIs(smoke.socket.getaddrinfo, original)
+
+    def test_replaced_scratch_path_is_never_bound_to_privileged_chown(self) -> None:
+        isolation = smoke.Isolation("wildstone-identity-smoke-aaaaaaaaaaaaaaaa")
+        calls = []
+        with tempfile.TemporaryDirectory() as parent:
+            trusted = Path(parent) / "trusted"; trusted.mkdir()
+            replacement = Path(parent) / "replacement"; replacement.mkdir()
+            trusted.rmdir(); trusted.symlink_to(replacement, target_is_directory=True)
+            with mock.patch.object(smoke, "run", side_effect=lambda argv, **kwargs: calls.append(tuple(argv)) or b""):
+                smoke.normalize_state_ownership(isolation, trusted)
+        self.assertTrue(calls)
+        self.assertFalse(any(str(trusted) in argument or str(replacement) in argument
+                             for call in calls for argument in call))
+        self.assertEqual({call[-1] for call in calls}, {"/data", "/var/lib/authelia", "/config"})
 
 if __name__ == "__main__":
     unittest.main()
