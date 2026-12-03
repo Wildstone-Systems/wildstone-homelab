@@ -87,6 +87,23 @@ def _valid_email(email: str) -> bool:
     )
 
 
+def _valid_display_name(display_name: str) -> bool:
+    if (
+        not display_name
+        or len(display_name) > 128
+        or display_name != display_name.strip()
+        or "  " in display_name
+    ):
+        return False
+    for character in display_name:
+        category = unicodedata.category(character)
+        if category.startswith("C") or category in {"Zl", "Zp"}:
+            return False
+        if character.isspace() and character != " ":
+            return False
+    return True
+
+
 def _bounded(items: Iterable[object]) -> tuple[object, ...]:
     collected = tuple(islice(items, MAX_INVENTORY_ITEMS + 1))
     if len(collected) > MAX_INVENTORY_ITEMS:
@@ -176,6 +193,10 @@ def classify_inventory(
         if group.name == PENDING_GROUP
         for member in group.members
     }
+    if owners & pending:
+        raise OwnerInventoryError("directory inventory is unsafe")
+    if any(member != username for member in owners | pending):
+        raise OwnerConflictError("first Owner conflicts with directory inventory")
     if matching and username in owners:
         return OwnerResult("already-present", username, email)
     if matching and username in pending:
@@ -200,9 +221,7 @@ def classify_first_owner(
         username == "admin"
         or re.fullmatch(r"[a-z][a-z0-9._-]{0,31}", username, re.ASCII) is None
         or not _valid_email(email)
-        or not request.display_name.strip()
-        or len(request.display_name) > 128
-        or any(unicodedata.category(char) == "Cc" for char in request.display_name)
+        or not _valid_display_name(request.display_name)
     ):
         raise OwnerValidationError("invalid first Owner request")
     canonical = OwnerRequest(username, email, request.display_name)

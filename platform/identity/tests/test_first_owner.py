@@ -94,6 +94,19 @@ class FirstOwnerTests(unittest.TestCase):
             OwnerResult("resumed", "mikey", "mikey@example.test"), result
         )
 
+    def test_exact_identity_with_both_markers_fails_closed(self) -> None:
+        with self.assertRaisesRegex(
+            OwnerInventoryError, "^directory inventory is unsafe$"
+        ):
+            classify_inventory(
+                OwnerRequest("mikey", "mikey@example.test", "Mikey"),
+                (DirectoryUser("mikey", "mikey@example.test"),),
+                (
+                    DirectoryGroup(OWNER_GROUP, ("mikey",)),
+                    DirectoryGroup(PENDING_GROUP, ("mikey",)),
+                ),
+            )
+
     def test_only_explicit_household_groups_mark_owner_state(self) -> None:
         self.assertEqual("wildstone_owners", OWNER_GROUP)
         self.assertEqual("wildstone_bootstrap_pending", PENDING_GROUP)
@@ -111,6 +124,19 @@ class FirstOwnerTests(unittest.TestCase):
                 (DirectoryUser("mikey", "mikey@example.test"),),
                 infrastructure_groups,
             )
+
+    def test_fresh_identity_refuses_a_different_marked_bootstrap_identity(self) -> None:
+        for marker in (OWNER_GROUP, PENDING_GROUP):
+            with self.subTest(marker=marker):
+                with self.assertRaisesRegex(
+                    OwnerConflictError,
+                    "^first Owner conflicts with directory inventory$",
+                ):
+                    classify_inventory(
+                        OwnerRequest("newowner", "newowner@example.test", "New Owner"),
+                        (DirectoryUser("existing", "existing@example.test"),),
+                        (DirectoryGroup(marker, ("existing",)),),
+                    )
 
     def test_same_username_with_different_email_is_refused(self) -> None:
         with self.assertRaisesRegex(
@@ -302,6 +328,41 @@ class FirstOwnerTests(unittest.TestCase):
                         client,
                     )
                 self.assertEqual([], client.calls)
+
+    def test_unsafe_or_noncanonical_display_names_make_no_inventory_calls(self) -> None:
+        invalid = (
+            " Mikey",
+            "Mikey ",
+            "Mikey  Hall",
+            "Mikey\u00a0Hall",
+            "Mikey\u202eHall",
+            "Mikey\u200bHall",
+            "Mikey\u2028Hall",
+            "Mikey\u2029Hall",
+            "Mikey\ud800Hall",
+            "Mikey\ue000Hall",
+            "Mikey\u0378Hall",
+        )
+
+        for display_name in invalid:
+            with self.subTest(display_name=display_name.encode("unicode_escape")):
+                client = FakeInventoryClient()
+                with self.assertRaisesRegex(
+                    OwnerValidationError, "^invalid first Owner request$"
+                ):
+                    classify_first_owner(
+                        OwnerRequest("owner", "owner@example.test", display_name),
+                        client,
+                    )
+                self.assertEqual([], client.calls)
+
+        safe_client = FakeInventoryClient()
+        result = classify_first_owner(
+            OwnerRequest("owner", "owner@example.test", "Zoë Nguye\u0302\u0303n"),
+            safe_client,
+        )
+        self.assertEqual("created", result.status)
+        self.assertEqual(["list_users", "list_groups"], safe_client.calls)
 
     def test_non_string_input_makes_no_inventory_calls(self) -> None:
         requests = (
