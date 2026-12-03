@@ -63,16 +63,25 @@ def assert_routing_alias_contract(routes: dict, compose: dict) -> None:
     for service_name, service in compose.get("services", {}).items():
         networks = service.get("networks", {})
         if isinstance(networks, list):
-            if "routing" in networks and service_name in claims:
-                claims[service_name].add(service_name)
+            if "routing" not in networks:
+                continue
+            attachment = {}
+        elif isinstance(networks, dict) and "routing" in networks:
+            attachment = networks.get("routing") or {}
+            if not isinstance(attachment, dict):
+                continue
+        else:
             continue
-        if not isinstance(networks, dict) or "routing" not in networks:
-            continue
-        attachment = networks.get("routing") or {}
-        if not isinstance(attachment, dict):
-            continue
-        aliases = {service_name, *attachment.get("aliases", [])}
-        for alias in aliases:
+
+        service_claims = {service_name, *attachment.get("aliases", [])}
+        if "container_name" in service:
+            container_name = service["container_name"]
+            if not isinstance(container_name, str) or not container_name:
+                raise AssertionError(
+                    f"invalid routing container_name for service {service_name!r}"
+                )
+            service_claims.add(container_name)
+        for alias in service_claims:
             if alias in claims:
                 claims[alias].add(service_name)
 
@@ -331,6 +340,25 @@ class IntegrationContractTests(unittest.TestCase):
         sole_owner["services"].pop("wildstone-auth")
         sole_owner["services"]["wildstone-auth"] = sole_owner["services"].pop("authelia")
         assert_routing_alias_contract(routes, sole_owner)
+
+    def test_routed_container_name_is_an_alias_claim_and_must_be_well_formed(self) -> None:
+        routes = json.loads(ROUTES.read_text(encoding="utf-8"))
+        compose = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+
+        collided = copy.deepcopy(compose)
+        collided["services"]["lldap"]["container_name"] = "wildstone-auth"
+        collided["services"]["lldap"]["networks"] = ["identity", "routing"]
+        with self.assertRaisesRegex(AssertionError, "routing alias collision"):
+            assert_routing_alias_contract(routes, collided)
+
+        for malformed in ("", 42, ["wildstone-auth"]):
+            with self.subTest(container_name=malformed):
+                invalid = copy.deepcopy(compose)
+                invalid["services"]["authelia"]["container_name"] = malformed
+                with self.assertRaisesRegex(
+                    AssertionError, "invalid routing container_name"
+                ):
+                    assert_routing_alias_contract(routes, invalid)
 
     def test_lldap_has_no_route_or_routing_network_attachment(self) -> None:
         routes = json.loads(ROUTES.read_text(encoding="utf-8"))["routes"]

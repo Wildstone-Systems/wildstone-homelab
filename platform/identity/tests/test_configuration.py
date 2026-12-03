@@ -7,7 +7,11 @@ from pathlib import Path
 
 import yaml
 
-from yaml_contract import HOMARR_DIGEST_EXPRESSION, load_strict_authelia_yaml
+from yaml_contract import (
+    HOMARR_DIGEST_EXPRESSION,
+    JWKS_SECRET_EXPRESSION,
+    load_strict_authelia_yaml,
+)
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -69,6 +73,31 @@ class IdentityConfigurationTests(unittest.TestCase):
         for name, sabotaged in sabotages.items():
             with self.subTest(name=name):
                 with self.assertRaisesRegex(ValueError, "template expression allowlist drift"):
+                    load_strict_authelia_yaml(sabotaged)
+
+    def test_strict_yaml_binds_allowlisted_templates_to_exact_fields(self) -> None:
+        source = CONFIG.read_text(encoding="utf-8")
+        swapped = source.replace(JWKS_SECRET_EXPRESSION, "__JWKS__", 1)
+        swapped = swapped.replace(HOMARR_DIGEST_EXPRESSION, JWKS_SECRET_EXPRESSION, 1)
+        swapped = swapped.replace("__JWKS__", HOMARR_DIGEST_EXPRESSION, 1)
+        relocated = source.replace(JWKS_SECRET_EXPRESSION, '"literal-jwks"', 1).replace(
+            "theme: auto\n",
+            f"theme: {JWKS_SECRET_EXPRESSION}\n",
+            1,
+        )
+        hidden_in_comment = source.replace(
+            HOMARR_DIGEST_EXPRESSION,
+            f'"literal-digest" # {HOMARR_DIGEST_EXPRESSION}',
+            1,
+        )
+
+        for name, sabotaged in {
+            "swapped": swapped,
+            "relocated": relocated,
+            "hidden in comment": hidden_in_comment,
+        }.items():
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "template expression location drift"):
                     load_strict_authelia_yaml(sabotaged)
 
     def test_lldap_base_dn_agrees_with_authelia(self) -> None:
