@@ -170,6 +170,9 @@ class IdentityConfigurationTests(unittest.TestCase):
                 "token_endpoint_auth_method": "client_secret_basic",
                 "client_secret_file": "/run/wildstone/secrets/current/identity/homarr-oidc-client-secret",
                 "flow": "authorization_code",
+                "response_type": "code",
+                "require_pkce": True,
+                "pkce_challenge_method": "S256",
                 "callback_url": "https://wildstone.home.arpa/api/auth/callback/oidc",
                 "scopes": ["openid", "profile", "email", "groups"],
                 "claims": {
