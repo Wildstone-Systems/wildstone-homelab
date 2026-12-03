@@ -17,9 +17,9 @@ services:
       - /tmp:size=16m,mode=1777
     environment:
       LLDAP_DATABASE_URL: sqlite:///data/users.db?mode=rwc
-      LLDAP_LDAP_BASE_DN: dc=wildstone,dc=home,dc=arpa
+      LLDAP_LDAP_BASE_DN: dc=wildstone,dc=invalid
       LLDAP_LDAP_USER_DN: admin
-      LLDAP_LDAP_USER_EMAIL: admin@wildstone.home.arpa
+      LLDAP_LDAP_USER_EMAIL: admin@wildstone.invalid
       LLDAP_LDAP_HOST: 0.0.0.0
       LLDAP_LDAP_PORT: "3890"
       LLDAP_HTTP_HOST: 0.0.0.0
@@ -74,6 +74,7 @@ services:
       AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE: /run/secrets/authelia_storage_encryption_key
       AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE: /run/secrets/authelia_reset_password_jwt_secret
       AUTHELIA_IDENTITY_PROVIDERS_OIDC_HMAC_SECRET_FILE: /run/secrets/authelia_oidc_hmac_secret
+      X_AUTHELIA_CONFIG_FILTERS: template
       X_AUTHELIA_HEALTHCHECK: "1"
     secrets:
       - lldap_bind_password
@@ -81,6 +82,10 @@ services:
       - authelia_storage_encryption_key
       - authelia_reset_password_jwt_secret
       - authelia_oidc_hmac_secret
+      - source: authelia_oidc_jwks
+        target: /run/wildstone/secrets/current/identity/authelia-oidc-jwks.pem
+      - source: homarr_oidc_client_secret_digest
+        target: /run/wildstone/secrets/current/identity/homarr-oidc-client-secret-digest
     healthcheck:
       test: ["CMD", "/app/healthcheck.sh"]
       interval: 30s
@@ -127,3 +132,9 @@ secrets:
     file: ${AUTHELIA_RESET_PASSWORD_JWT_SECRET_FILE:?project the Authelia reset-password JWT secret}
   authelia_oidc_hmac_secret:
     file: ${AUTHELIA_OIDC_HMAC_SECRET_FILE:?project the Authelia OIDC HMAC secret}
+  authelia_oidc_jwks:
+    file: ${AUTHELIA_OIDC_JWKS_FILE:?project the Authelia OIDC signing key}
+  homarr_oidc_client_secret_digest:
+    file: ${HOMARR_OIDC_CLIENT_SECRET_DIGEST_FILE:?project the Homarr OIDC client-secret digest}
+  homarr_oidc_client_secret:
+    file: ${HOMARR_OIDC_CLIENT_SECRET_FILE:?project the Homarr OIDC client secret for its future deployment}

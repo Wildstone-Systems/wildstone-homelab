@@ -41,6 +41,14 @@
     {
       "service": "authelia",
       "name": "authelia_oidc_hmac_secret"
+    },
+    {
+      "service": "authelia",
+      "name": "authelia_oidc_jwks"
+    },
+    {
+      "service": "authelia",
+      "name": "homarr_oidc_client_secret_digest"
     }
   ],
   "media": [],

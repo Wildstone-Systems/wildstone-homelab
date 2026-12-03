@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -48,8 +50,9 @@ class IdentityComposeTests(unittest.TestCase):
         detach: bool = False,
         environment: dict[str, str] | None = None,
         mounts: list[tuple[Path, str, bool]] | None = None,
+        network: str = "none",
     ) -> list[str]:
-        command = ["docker", "run", "--network", "none"]
+        command = ["docker", "run", "--network", network]
         if detach:
             command.append("--detach")
         else:
@@ -219,16 +222,31 @@ class IdentityComposeTests(unittest.TestCase):
             },
         }
         self.assertIn("secrets", model)
-        self.assertEqual(set().union(*(set(value.values()) for value in expected.values())), set(model["secrets"]))
+        expected_secret_names = set().union(
+            *(set(value.values()) for value in expected.values())
+        ) | {"authelia_oidc_jwks", "homarr_oidc_client_secret_digest"}
+        self.assertEqual(expected_secret_names, set(model["secrets"]))
         for service_name, variables in expected.items():
             with self.subTest(service=service_name):
                 service = model["services"][service_name]
                 sources = {item["source"] for item in service["secrets"]}
-                self.assertEqual(set(variables.values()), sources)
+                self.assertTrue(set(variables.values()) <= sources)
                 for variable, secret_name in variables.items():
                     self.assertEqual(
                         f"/run/secrets/{secret_name}", service["environment"][variable]
                     )
+        projected = {
+            item["source"]: item["target"]
+            for item in model["services"]["authelia"]["secrets"]
+        }
+        self.assertEqual(
+            "/run/wildstone/secrets/current/identity/authelia-oidc-jwks.pem",
+            projected["authelia_oidc_jwks"],
+        )
+        self.assertEqual(
+            "/run/wildstone/secrets/current/identity/homarr-oidc-client-secret-digest",
+            projected["homarr_oidc_client_secret_digest"],
+        )
         for declaration in model["secrets"].values():
             self.assertEqual("/dev/null", declaration["file"])
 
@@ -497,9 +515,9 @@ class IdentityComposeTests(unittest.TestCase):
                 self.assertEqual(
                     {
                         "LLDAP_DATABASE_URL": "sqlite:///data/users.db?mode=rwc",
-                        "LLDAP_LDAP_BASE_DN": "dc=wildstone,dc=home,dc=arpa",
+                        "LLDAP_LDAP_BASE_DN": "dc=wildstone,dc=invalid",
                         "LLDAP_LDAP_USER_DN": "admin",
-                        "LLDAP_LDAP_USER_EMAIL": "admin@wildstone.home.arpa",
+                        "LLDAP_LDAP_USER_EMAIL": "admin@wildstone.invalid",
                         "LLDAP_LDAP_HOST": "0.0.0.0",
                         "LLDAP_LDAP_PORT": "3890",
                         "LLDAP_HTTP_HOST": "0.0.0.0",
@@ -546,6 +564,279 @@ class IdentityComposeTests(unittest.TestCase):
                     check=False,
                 )
 
+    def test_authelia_validates_and_starts_healthy_with_fresh_lldap(self) -> None:
+        model = self.render_compose()["services"]
+        lldap = model["lldap"]
+        authelia = model["authelia"]
+        suffix = uuid.uuid4().hex[:12]
+        network = f"wildstone-identity-contract-{suffix}"
+        lldap_name = f"wildstone-lldap-contract-{suffix}"
+        authelia_name = f"wildstone-authelia-contract-{suffix}"
+
+        with tempfile.TemporaryDirectory(prefix="wildstone-authelia-contract-") as temporary:
+            root = Path(temporary)
+            lldap_data = root / "lldap"
+            authelia_data = root / "authelia"
+            config = root / "config"
+            secrets = root / "secrets"
+            for directory in (lldap_data, authelia_data, config, secrets):
+                directory.mkdir()
+            shutil.copy2(PROJECT / "config" / "configuration.yml", config / "configuration.yml")
+
+            digest_result = subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--entrypoint",
+                    "/app/authelia",
+                    authelia["image"],
+                    "crypto",
+                    "hash",
+                    "generate",
+                    "pbkdf2",
+                    "--random",
+                    "--random.length",
+                    "48",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            digest_match = re.search(r"^Digest:\s*(\S+)\s*$", digest_result.stdout, re.MULTILINE)
+            self.assertEqual(0, digest_result.returncode, msg="throwaway digest generation failed")
+            self.assertIsNotNone(digest_match, msg="throwaway digest was not returned")
+
+            secret_paths = {
+                "lldap_jwt_secret": secrets / "lldap-jwt",
+                "lldap_key_seed": secrets / "lldap-key-seed",
+                "lldap_bind_password": secrets / "lldap-bind",
+                "authelia_session_secret": secrets / "session",
+                "authelia_storage_encryption_key": secrets / "storage",
+                "authelia_reset_password_jwt_secret": secrets / "reset",
+                "authelia_oidc_hmac_secret": secrets / "hmac",
+                "authelia_oidc_jwks": secrets / "jwks.pem",
+                "homarr_oidc_client_secret_digest": secrets / "homarr-digest",
+            }
+            secret_values = {
+                name: os.urandom(48).hex()
+                for name in secret_paths
+                if name not in {"authelia_oidc_jwks", "homarr_oidc_client_secret_digest"}
+            }
+            for name, value in secret_values.items():
+                secret_paths[name].write_text(value, encoding="ascii")
+            secret_paths["homarr_oidc_client_secret_digest"].write_text(
+                digest_match.group(1), encoding="ascii"
+            )
+            key_result = subprocess.run(
+                [
+                    "openssl",
+                    "genpkey",
+                    "-algorithm",
+                    "RSA",
+                    "-pkeyopt",
+                    "rsa_keygen_bits:2048",
+                    "-out",
+                    str(secret_paths["authelia_oidc_jwks"]),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, key_result.returncode, msg="throwaway signing key generation failed")
+
+            prepare = subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--user",
+                    "0:0",
+                    "--entrypoint",
+                    "/bin/sh",
+                    "--mount",
+                    f"type=bind,source={root},target=/work",
+                    authelia["image"],
+                    "-ec",
+                    "chown -R 0:0 /work/lldap /work/authelia /work/config /work/secrets; "
+                    "chmod 700 /work/lldap /work/authelia; "
+                    "chmod 755 /work/config /work/secrets; chmod 600 /work/secrets/*; "
+                    "chmod 644 /work/config/configuration.yml",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, prepare.returncode, msg="runtime fixture setup failed")
+            for path in secret_paths.values():
+                metadata = path.stat()
+                self.assertEqual(0, metadata.st_uid)
+                self.assertEqual(0o600, metadata.st_mode & 0o777)
+
+            lldap_mounts = [(lldap_data, "/data", False)] + [
+                (secret_paths[name], f"/run/secrets/{name}", True)
+                for name in ("lldap_jwt_secret", "lldap_key_seed", "lldap_bind_password")
+            ]
+            authelia_mounts = [
+                (authelia_data, "/var/lib/authelia", False),
+                (config, "/config", True),
+            ] + [
+                (secret_paths[name], f"/run/secrets/{name}", True)
+                for name in (
+                    "lldap_bind_password",
+                    "authelia_session_secret",
+                    "authelia_storage_encryption_key",
+                    "authelia_reset_password_jwt_secret",
+                    "authelia_oidc_hmac_secret",
+                )
+            ] + [
+                (
+                    secret_paths["authelia_oidc_jwks"],
+                    "/run/wildstone/secrets/current/identity/authelia-oidc-jwks.pem",
+                    True,
+                ),
+                (
+                    secret_paths["homarr_oidc_client_secret_digest"],
+                    "/run/wildstone/secrets/current/identity/homarr-oidc-client-secret-digest",
+                    True,
+                ),
+            ]
+
+            try:
+                network_result = subprocess.run(
+                    ["docker", "network", "create", "--internal", network],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(0, network_result.returncode, msg="isolated network creation failed")
+
+                lldap_command = self.hardened_docker_command(
+                    lldap,
+                    name=lldap_name,
+                    detach=True,
+                    environment=lldap["environment"],
+                    mounts=lldap_mounts,
+                    network=network,
+                )
+                lldap_command[4:4] = ["--network-alias", "lldap"]
+                lldap_command.extend(lldap["command"])
+                started = subprocess.run(
+                    lldap_command, capture_output=True, text=True, check=False
+                )
+                self.assertEqual(0, started.returncode, msg="fresh LLDAP did not start")
+
+                lldap_healthy = False
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    health = subprocess.run(
+                        ["docker", "exec", lldap_name, *lldap["healthcheck"]["test"][1:]],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if health.returncode == 0:
+                        lldap_healthy = True
+                        break
+                    time.sleep(0.5)
+                self.assertTrue(lldap_healthy, msg="fresh LLDAP healthcheck failed")
+
+                validate = self.hardened_docker_command(
+                    authelia,
+                    environment=authelia["environment"],
+                    mounts=authelia_mounts,
+                    network=network,
+                )
+                validate.extend(["config", "validate", "--config", "/config/configuration.yml"])
+                validated = subprocess.run(
+                    validate, capture_output=True, text=True, check=False
+                )
+                self.assertEqual(
+                    0,
+                    validated.returncode,
+                    msg="Authelia configuration validation failed (details redacted)",
+                )
+
+                authelia_command = self.hardened_docker_command(
+                    authelia,
+                    name=authelia_name,
+                    detach=True,
+                    environment=authelia["environment"],
+                    mounts=authelia_mounts,
+                    network=network,
+                )
+                authelia_command.extend(authelia["command"])
+                started = subprocess.run(
+                    authelia_command, capture_output=True, text=True, check=False
+                )
+                self.assertEqual(0, started.returncode, msg="Authelia did not start")
+
+                authelia_healthy = False
+                state = "unknown"
+                deadline = time.monotonic() + 90
+                while time.monotonic() < deadline:
+                    inspected = subprocess.run(
+                        [
+                            "docker",
+                            "inspect",
+                            "--format",
+                            "{{.State.Status}}:{{.State.ExitCode}}",
+                            authelia_name,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    state = inspected.stdout.strip() or "missing"
+                    if not state.startswith("running:"):
+                        break
+                    health = subprocess.run(
+                        ["docker", "exec", authelia_name, *authelia["healthcheck"]["test"][1:]],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if health.returncode == 0:
+                        authelia_healthy = True
+                        break
+                    time.sleep(1)
+                self.assertTrue(
+                    authelia_healthy,
+                    msg=f"Authelia healthcheck failed; state={state} (details redacted)",
+                )
+            finally:
+                subprocess.run(
+                    ["docker", "rm", "--force", authelia_name, lldap_name],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                subprocess.run(
+                    ["docker", "network", "rm", network],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                subprocess.run(
+                    [
+                        "docker",
+                        "run",
+                        "--rm",
+                        "--user",
+                        "0:0",
+                        "--entrypoint",
+                        "/bin/sh",
+                        "--mount",
+                        f"type=bind,source={root},target=/work",
+                        authelia["image"],
+                        "-ec",
+                        f"chown -R {os.getuid()}:{os.getgid()} /work",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
     def test_repository_contract_declares_state_secrets_and_loopback_port(self) -> None:
         self.assertTrue(CONTRACT.is_file())
         contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
@@ -572,6 +863,8 @@ class IdentityComposeTests(unittest.TestCase):
                 ("authelia", "authelia_storage_encryption_key"),
                 ("authelia", "authelia_reset_password_jwt_secret"),
                 ("authelia", "authelia_oidc_hmac_secret"),
+                ("authelia", "authelia_oidc_jwks"),
+                ("authelia", "homarr_oidc_client_secret_digest"),
             },
             {(item["service"], item["name"]) for item in contract["secrets"]},
         )

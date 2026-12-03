@@ -1,0 +1,20 @@
+{
+  "provider": "oidc",
+  "issuer": "https://auth.wildstone.home.arpa",
+  "client_id": "homarr",
+  "client_secret_file": "/run/wildstone/secrets/current/identity/homarr-oidc-client-secret",
+  "flow": "authorization_code",
+  "callback_url": "https://wildstone.home.arpa/api/auth/callback/oidc",
+  "scopes": [
+    "openid",
+    "profile",
+    "email",
+    "groups"
+  ],
+  "claims": {
+    "username": "preferred_username",
+    "email": "email",
+    "groups": "groups"
+  },
+  "authority_boundary": "household_oidc_only"
+}

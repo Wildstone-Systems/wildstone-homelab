@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+import json
+import re
+import unittest
+from pathlib import Path
+
+import yaml
+
+
+PROJECT = Path(__file__).resolve().parents[1]
+CONFIG = PROJECT / "config" / "configuration.yml"
+COMPOSE = PROJECT / "compose.yaml"
+CONTRACT = PROJECT / "compose.contract.json"
+FIXTURE = PROJECT / "homarr.oidc.fixture.json"
+TEMPLATE = PROJECT / "config" / "oidc-jwks.pem.tmpl"
+
+
+def load_configuration() -> dict:
+    source = CONFIG.read_text(encoding="utf-8")
+    parseable = re.sub(r"\{\{[^\n]+\}\}", '"projected-secret"', source)
+    return yaml.safe_load(parseable)
+
+
+class IdentityConfigurationTests(unittest.TestCase):
+    def test_lldap_base_dn_agrees_with_authelia(self) -> None:
+        configuration = load_configuration()
+        compose_source = COMPOSE.read_text(encoding="utf-8")
+        match = re.search(r"^\s*LLDAP_LDAP_BASE_DN:\s*(\S+)\s*$", compose_source, re.MULTILINE)
+
+        self.assertIsNotNone(match)
+        self.assertEqual(
+            match.group(1),
+            configuration["authentication_backend"]["ldap"]["base_dn"],
+        )
+        self.assertEqual("dc=wildstone,dc=invalid", match.group(1))
+
+    def test_authelia_uses_the_builtin_machine_admin_bind(self) -> None:
+        ldap = load_configuration()["authentication_backend"]["ldap"]
+
+        self.assertEqual("lldap", ldap["implementation"])
+        self.assertEqual("ldap://lldap:3890", ldap["address"])
+        self.assertEqual(
+            "uid=admin,ou=people,dc=wildstone,dc=invalid",
+            ldap["user"],
+        )
+        self.assertNotIn("password", ldap)
+
+    def test_default_access_is_denied_and_state_is_persistent(self) -> None:
+        configuration = load_configuration()
+
+        self.assertEqual("deny", configuration["access_control"]["default_policy"])
+        self.assertEqual(
+            "/var/lib/authelia/db.sqlite3",
+            configuration["storage"]["local"]["path"],
+        )
+        self.assertEqual(
+            "/var/lib/authelia/notification.txt",
+            configuration["notifier"]["filesystem"]["filename"],
+        )
+
+    def test_authentication_portal_sets_the_exact_oidc_issuer(self) -> None:
+        configuration = load_configuration()
+        cookie = configuration["session"]["cookies"]
+
+        self.assertEqual(1, len(cookie))
+        self.assertEqual("wildstone.home.arpa", cookie[0]["domain"])
+        self.assertEqual(
+            "https://auth.wildstone.home.arpa",
+            cookie[0]["authelia_url"],
+        )
+
+    def test_homarr_is_the_sole_confidential_code_client(self) -> None:
+        oidc = load_configuration()["identity_providers"]["oidc"]
+        clients = oidc["clients"]
+
+        self.assertEqual(1, len(clients))
+        client = clients[0]
+        self.assertEqual("homarr", client["client_id"])
+        self.assertFalse(client["public"])
+        self.assertEqual("one_factor", client["authorization_policy"])
+        self.assertEqual("homarr", client["claims_policy"])
+        self.assertEqual(["authorization_code"], client["grant_types"])
+        self.assertEqual(["code"], client["response_types"])
+        self.assertTrue(client["require_pkce"])
+        self.assertEqual("S256", client["pkce_challenge_method"])
+        self.assertEqual(
+            ["https://wildstone.home.arpa/api/auth/callback/oidc"],
+            client["redirect_uris"],
+        )
+        self.assertEqual(
+            ["openid", "profile", "email", "groups"],
+            client["scopes"],
+        )
+        self.assertEqual(
+            ["email", "email_verified", "preferred_username", "name", "groups"],
+            oidc["claims_policies"]["homarr"]["id_token"],
+        )
+
+    def test_oidc_list_secrets_use_the_official_template_secret_filter(self) -> None:
+        source = CONFIG.read_text(encoding="utf-8")
+        compose = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+        authelia = compose["services"]["authelia"]
+
+        self.assertEqual("template", authelia["environment"]["X_AUTHELIA_CONFIG_FILTERS"])
+        self.assertIn(
+            '{{ secret "/run/wildstone/secrets/current/identity/authelia-oidc-jwks.pem"',
+            source,
+        )
+        self.assertIn(
+            '{{ secret "/run/wildstone/secrets/current/identity/homarr-oidc-client-secret-digest" }}',
+            source,
+        )
+        targets = {
+            item["source"]: item["target"]
+            for item in authelia["secrets"]
+            if isinstance(item, dict)
+        }
+        self.assertEqual(
+            "/run/wildstone/secrets/current/identity/authelia-oidc-jwks.pem",
+            targets["authelia_oidc_jwks"],
+        )
+        self.assertEqual(
+            "/run/wildstone/secrets/current/identity/homarr-oidc-client-secret-digest",
+            targets["homarr_oidc_client_secret_digest"],
+        )
+        compose_source = COMPOSE.read_text(encoding="utf-8")
+        self.assertIn("homarr_oidc_client_secret:\n", compose_source)
+        self.assertIn("${HOMARR_OIDC_CLIENT_SECRET_FILE:?", compose_source)
+        self.assertNotIn("source: homarr_oidc_client_secret\n", compose_source)
+
+    def test_tracked_configuration_contains_no_literal_secret(self) -> None:
+        tracked_contract = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in (CONFIG, TEMPLATE, COMPOSE, PROJECT / "compose.fixture.env")
+        )
+
+        self.assertNotIn("BEGIN PRIVATE KEY", tracked_contract)
+        self.assertNotIn("BEGIN RSA PRIVATE KEY", tracked_contract)
+        self.assertNotRegex(tracked_contract, r"\$pbkdf2-[^\s]+\$")
+        for line in tracked_contract.splitlines():
+            if re.match(r"^\s*(?:password|client_secret):", line):
+                self.assertIn("{{ secret ", line)
+
+    def test_homarr_fixture_matches_oidc_and_excludes_arcane_authority(self) -> None:
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+
+        self.assertEqual(
+            {
+                "provider": "oidc",
+                "issuer": "https://auth.wildstone.home.arpa",
+                "client_id": "homarr",
+                "client_secret_file": "/run/wildstone/secrets/current/identity/homarr-oidc-client-secret",
+                "flow": "authorization_code",
+                "callback_url": "https://wildstone.home.arpa/api/auth/callback/oidc",
+                "scopes": ["openid", "profile", "email", "groups"],
+                "claims": {
+                    "username": "preferred_username",
+                    "email": "email",
+                    "groups": "groups",
+                },
+                "authority_boundary": "household_oidc_only",
+            },
+            fixture,
+        )
+        tracked = " ".join(
+            path.read_text(encoding="utf-8").lower()
+            for path in (CONFIG, FIXTURE, TEMPLATE)
+        )
+        self.assertNotIn("arcane", tracked)
+        self.assertNotRegex(tracked, r"(?:admin|role)[_-]?claim")
+        self.assertNotIn("wildstone_owners", tracked)
+
+
+if __name__ == "__main__":
+    unittest.main()
