@@ -13,7 +13,7 @@ CONFIG = PROJECT / "config" / "configuration.yml"
 COMPOSE = PROJECT / "compose.yaml"
 CONTRACT = PROJECT / "compose.contract.json"
 FIXTURE = PROJECT / "homarr.oidc.fixture.json"
-TEMPLATE = PROJECT / "config" / "oidc-jwks.pem.tmpl"
+DEAD_JWKS_TEMPLATE = PROJECT / "config" / "oidc-jwks.pem.tmpl"
 PLAN = PROJECT.parents[1] / "docs" / "plans" / "2026-12-03-issue-370-identity-foundation.md"
 
 
@@ -83,6 +83,11 @@ class IdentityConfigurationTests(unittest.TestCase):
         self.assertEqual("homarr", client["claims_policy"])
         self.assertEqual(["authorization_code"], client["grant_types"])
         self.assertEqual(["code"], client["response_types"])
+        self.assertEqual("client_secret_basic", client["token_endpoint_auth_method"])
+        self.assertEqual(
+            client["token_endpoint_auth_method"],
+            json.loads(FIXTURE.read_text(encoding="utf-8"))["token_endpoint_auth_method"],
+        )
         self.assertTrue(client["require_pkce"])
         self.assertEqual("S256", client["pkce_challenge_method"])
         self.assertEqual(
@@ -103,6 +108,7 @@ class IdentityConfigurationTests(unittest.TestCase):
         compose = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
         authelia = compose["services"]["authelia"]
 
+        self.assertFalse(DEAD_JWKS_TEMPLATE.exists(), msg="dead JWKS template artifact is tracked")
         self.assertEqual("template", authelia["environment"]["X_AUTHELIA_CONFIG_FILTERS"])
         self.assertIn(
             '{{ secret "/run/wildstone/secrets/current/identity/authelia-oidc-jwks.pem"',
@@ -126,14 +132,24 @@ class IdentityConfigurationTests(unittest.TestCase):
             targets["homarr_oidc_client_secret_digest"],
         )
         compose_source = COMPOSE.read_text(encoding="utf-8")
-        self.assertIn("homarr_oidc_client_secret:\n", compose_source)
-        self.assertIn("${HOMARR_OIDC_CLIENT_SECRET_FILE:?", compose_source)
-        self.assertNotIn("source: homarr_oidc_client_secret\n", compose_source)
+        fixture_environment = (PROJECT / "compose.fixture.env").read_text(encoding="utf-8")
+        contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
+        self.assertNotIn("homarr_oidc_client_secret:\n", compose_source)
+        self.assertNotIn("HOMARR_OIDC_CLIENT_SECRET_FILE", compose_source)
+        self.assertNotIn("HOMARR_OIDC_CLIENT_SECRET_FILE", fixture_environment)
+        self.assertNotIn(
+            "homarr_oidc_client_secret",
+            {item["name"] for item in contract["secrets"]},
+        )
+        self.assertEqual(
+            "/run/wildstone/secrets/current/identity/homarr-oidc-client-secret",
+            json.loads(FIXTURE.read_text(encoding="utf-8"))["client_secret_file"],
+        )
 
     def test_tracked_configuration_contains_no_literal_secret(self) -> None:
         tracked_contract = "\n".join(
             path.read_text(encoding="utf-8")
-            for path in (CONFIG, TEMPLATE, COMPOSE, PROJECT / "compose.fixture.env")
+            for path in (CONFIG, COMPOSE, PROJECT / "compose.fixture.env")
         )
 
         self.assertNotIn("BEGIN PRIVATE KEY", tracked_contract)
@@ -151,6 +167,7 @@ class IdentityConfigurationTests(unittest.TestCase):
                 "provider": "oidc",
                 "issuer": "https://auth.wildstone.home.arpa",
                 "client_id": "homarr",
+                "token_endpoint_auth_method": "client_secret_basic",
                 "client_secret_file": "/run/wildstone/secrets/current/identity/homarr-oidc-client-secret",
                 "flow": "authorization_code",
                 "callback_url": "https://wildstone.home.arpa/api/auth/callback/oidc",
@@ -166,7 +183,7 @@ class IdentityConfigurationTests(unittest.TestCase):
         )
         tracked = " ".join(
             path.read_text(encoding="utf-8").lower()
-            for path in (CONFIG, FIXTURE, TEMPLATE)
+            for path in (CONFIG, FIXTURE)
         )
         self.assertNotIn("arcane", tracked)
         self.assertNotRegex(tracked, r"(?:admin|role)[_-]?claim")

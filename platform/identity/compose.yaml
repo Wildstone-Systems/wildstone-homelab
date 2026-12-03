@@ -136,5 +136,3 @@ secrets:
     file: ${AUTHELIA_OIDC_JWKS_FILE:?project the Authelia OIDC signing key}
   homarr_oidc_client_secret_digest:
     file: ${HOMARR_OIDC_CLIENT_SECRET_DIGEST_FILE:?project the Homarr OIDC client-secret digest}
-  homarr_oidc_client_secret:
-    file: ${HOMARR_OIDC_CLIENT_SECRET_FILE:?project the Homarr OIDC client secret for its future deployment}

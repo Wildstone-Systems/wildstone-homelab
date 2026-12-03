@@ -95,7 +95,6 @@ git commit -m "feat(identity): define LLDAP and Authelia Compose boundary"
 
 **Files:**
 - Create: `platform/identity/config/configuration.yml`
-- Create: `platform/identity/config/oidc-jwks.pem.tmpl`
 - Create: `platform/identity/homarr.oidc.fixture.json`
 - Create: `platform/identity/tests/test_configuration.py`
 - Modify: `platform/identity/compose.yaml`
@@ -135,7 +134,7 @@ Use Authelia 4.39's current schema:
 - scalar secret values from exact `AUTHELIA_*_FILE` variables;
 - OIDC `jwks` private key loaded from a mounted projected secret through Authelia's template secret filter;
 - one confidential Homarr client with a tracked one-way password digest only;
-- plaintext Homarr client secret projected separately for issue #372.
+- the Homarr fixture records issue #372's future plaintext client-secret path, but this identity Compose project neither declares nor mounts that plaintext secret.
 
 The projected document paths are:
 
