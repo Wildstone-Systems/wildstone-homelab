@@ -22,6 +22,30 @@ and SOPS/age secret custody.
 The published installer under `scripts/install.sh` installs the legacy
 release. The Compose-first setup ships after validation.
 
+### Identity project boundary
+
+`platform/identity` owns one Compose project containing LLDAP and Authelia.
+LLDAP state persists at `/srv/wildstone/platform/identity/lldap`; Authelia state
+persists at `/srv/wildstone/platform/identity/authelia`. Reviewed SOPS
+ciphertext remains in the host-local configuration Git repository, while the
+nine root-owned plaintext files are projected only beneath
+`/run/wildstone/secrets/current/identity` and are regenerated rather than backed
+up as ordinary files.
+
+Authelia alone joins the external routing network with alias `wildstone-auth`.
+Caddy remains the only household HTTP publisher. LLDAP has no Caddy route and
+exposes its administrative UI only on host loopback at `127.0.0.1:17170` for
+bootstrap or an operator-local SSH tunnel. Route installation remains an
+installer-owned reviewed change.
+
+The household Owner controls household OIDC group and application access only;
+it does not grant root, SSH, Docker, Caddy, or Arcane authority. Direct SSH,
+Compose, loopback LLDAP administration, encrypted state backups, local Git SOPS
+ciphertext, and separately escrowed age custody preserve recovery without
+Authelia, Homarr, Arcane, or shared sign-in. The executable procedures and
+restore safety boundary are in
+[`platform/identity/README.md`](../../platform/identity/README.md).
+
 ## Layout
 
 Four roots. Each is created **by the implementation slice that first puts real code in

@@ -1,0 +1,298 @@
+"""Executable and negative contracts for the identity operations runbook."""
+
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[3]
+README = ROOT / "platform" / "identity" / "README.md"
+ARCHITECTURE = ROOT / "docs" / "architecture" / "README.md"
+LEGACY = ROOT / "docs" / "architecture" / "legacy-inventory.md"
+
+
+def read_runbook() -> str:
+    return README.read_text(encoding="utf-8")
+
+
+def shell_blocks(text: str) -> str:
+    blocks = "\n".join(re.findall(r"```(?:bash|sh)\n(.*?)```", text, re.DOTALL))
+    return re.sub(r"\\\n\s*", "", blocks)
+
+
+def contract_failures(text: str) -> set[str]:
+    """Return stable failures for high-risk runbook sabotage."""
+    failures: set[str] = set()
+    commands = shell_blocks(text)
+    if "/run/wildstone/secrets/current/identity/lldap-bind-password" not in text:
+        failures.add("missing projected bind secret path")
+    if re.search(r"(?im)docker compose[^\n]*\bdown\b", commands):
+        failures.add("destructive compose command")
+    if re.search(
+        r"(?im)^\s*(?:export\s+)?[A-Z0-9_]*(?:PASSWORD|SECRET|TOKEN)[A-Z0-9_]*=",
+        commands,
+    ):
+        failures.add("plaintext credential assignment")
+    return failures
+
+
+class RunbookContracts(unittest.TestCase):
+    def test_prerequisites_pin_paths_ownership_modes_network_and_private_port(self) -> None:
+        text = read_runbook()
+        commands = shell_blocks(text)
+        for path in (
+            "/srv/wildstone/platform/identity/lldap",
+            "/srv/wildstone/platform/identity/authelia",
+            "/srv/wildstone/config/platform/identity",
+            "/run/wildstone/secrets",
+        ):
+            self.assertRegex(
+                commands,
+                rf"install -d -o root -g root -m 0700 {re.escape(path)}",
+            )
+        self.assertIn(
+            "install -o root -g root -m 0600 "
+            "platform/identity/config/configuration.yml "
+            "/srv/wildstone/config/platform/identity/configuration.yml",
+            commands,
+        )
+        self.assertIn(
+            "install -o root -g root -m 0600 /dev/null "
+            "/srv/wildstone/config/platform/identity/compose.env",
+            commands,
+        )
+        self.assertIn("/run/wildstone-identity-first-owner.lock", text)
+        self.assertIn("root:root", text)
+        self.assertIn("mode `0600`", text)
+        self.assertIn("mode `0700`", text)
+        self.assertIn("docker network inspect wildstone-routing", commands)
+        self.assertIn("docker network create wildstone-routing", commands)
+        self.assertIn("127.0.0.1:17170", text)
+        self.assertRegex(text, r"LLDAP[^\n]*(?:no|not)[^\n]*(?:public|Caddy) route")
+
+    def test_secret_custody_uses_stdin_ciphertext_review_and_exact_projection(self) -> None:
+        text = read_runbook()
+        commands = shell_blocks(text)
+        common = (
+            "sudo python3 -m bootstrap.secret_custody "
+            "--repo /srv/wildstone/config "
+            "--identity /var/lib/wildstone/custody/age.key "
+            "--runtime /run/wildstone/secrets "
+        )
+        self.assertIn(common + "seal identity", commands)
+        self.assertIn(common + "verify", commands)
+        self.assertIn(common + "project identity", commands)
+        self.assertIn(
+            "git -C /srv/wildstone/config diff -- secrets/identity.sops.json",
+            commands,
+        )
+        self.assertIn(
+            "git -C /srv/wildstone/config add secrets/identity.sops.json",
+            commands,
+        )
+        artifacts = (
+            "lldap-bind-password",
+            "lldap-jwt-secret",
+            "lldap-key-seed",
+            "authelia-session-secret",
+            "authelia-storage-encryption-key",
+            "authelia-reset-password-jwt-secret",
+            "authelia-oidc-hmac-secret",
+            "authelia-oidc-jwks.pem",
+            "homarr-oidc-client-secret-digest",
+        )
+        self.assertEqual(9, len(artifacts))
+        for artifact in artifacts:
+            path = f"/run/wildstone/secrets/current/identity/{artifact}"
+            self.assertIn(path, text)
+        self.assertIn("stat -Lc '%U:%G %a %n'", commands)
+        self.assertRegex(text, r"(?is)age identity.{0,160}(?:offline|escrow)")
+        self.assertRegex(text, r"(?i)(?:never|do not)[^\n]*print[^\n]*secret")
+        self.assertRegex(text, r"(?is)plaintext.{0,200}(?:stdin|standard input)|(?:stdin|standard input).{0,200}plaintext")
+        self.assertNotRegex(commands, r"(?m)^\s*(?:export|env)\s+[^\n]*(?:SECRET|PASSWORD|TOKEN)")
+
+    def test_compose_commands_validate_start_inspect_recreate_and_rollback(self) -> None:
+        text = read_runbook()
+        commands = shell_blocks(text)
+        compose = (
+            "docker compose "
+            "--env-file /srv/wildstone/config/platform/identity/compose.env "
+            "-f platform/identity/compose.yaml "
+        )
+        for suffix in (
+            "config",
+            "pull",
+            "up -d --wait --wait-timeout 180",
+            "ps",
+            "logs --since 10m --tail 200 authelia lldap",
+            "up -d --force-recreate lldap authelia",
+        ):
+            self.assertIn(compose + suffix, commands)
+        for command in (
+            "python3 tools/architecture/check_boundaries.py",
+            "python3 tools/architecture/check_compose.py",
+            "python3 platform/caddy/routes.py validate --routes platform/identity/routes.fixture.json",
+            "python3 platform/caddy/routes.py check-aliases --routes platform/identity/routes.fixture.json --network wildstone-routing",
+        ):
+            self.assertIn(command, commands)
+        self.assertIn("read -r reviewed_prior_commit", commands)
+        self.assertIn(
+            "git -C /srv/wildstone/config restore --source=\"$reviewed_prior_commit\" -- secrets/identity.sops.json platform/identity/configuration.yml",
+            commands,
+        )
+        self.assertRegex(text, r"(?is)rollback.{0,500}(?:persistent data|data directories).{0,100}(?:preserve|unchanged|retain)")
+        self.assertRegex(text, r"(?is)#377.{0,240}(?:no|not|never).{0,100}(?:ad hoc|route edit|reload)")
+        self.assertRegex(text, r"(?is)logs.{0,300}(?:credential|secret).{0,120}(?:do not|never|avoid)")
+
+    def test_first_owner_command_and_state_contract_are_exact(self) -> None:
+        text = read_runbook()
+        commands = shell_blocks(text)
+        invocation = (
+            "sudo python3 platform/identity/first_owner.py "
+            "--base-url http://127.0.0.1:17170 "
+            "--bind-secret-file /run/wildstone/secrets/current/identity/lldap-bind-password "
+            "--username owner "
+            "--email owner@wildstone.invalid "
+            "--display-name 'Household Owner'"
+        )
+        self.assertIn(invocation, commands)
+        self.assertGreaterEqual(commands.count(invocation), 2)
+        for phrase in (
+            "fresh creation",
+            "exact idempotent rerun",
+            "conflict refusal",
+            "pending",
+            "manual recovery",
+            "/run/wildstone-identity-first-owner.lock",
+            "no automatic user deletion",
+            "no plaintext resumable password state",
+            "TTY",
+        ):
+            self.assertIn(phrase.lower(), text.lower())
+        self.assertNotRegex(commands, r"(?i)--password(?:=|\s)")
+
+    def test_backup_scope_is_encrypted_consistent_and_restore_is_non_destructive(self) -> None:
+        text = read_runbook()
+        commands = shell_blocks(text)
+        for required in (
+            "/srv/wildstone/platform/identity/lldap",
+            "/srv/wildstone/platform/identity/lldap/users.db",
+            "/srv/wildstone/platform/identity/authelia",
+            "/srv/wildstone/platform/identity/authelia/db.sqlite3",
+            "/srv/wildstone/config",
+            "secrets/identity.sops.json",
+            "/var/lib/wildstone/custody/age.key",
+            "/media/offline/identity-state.tar.age",
+            "/media/offline/configuration.bundle",
+            "/media/offline/deployment-identity.age",
+        ):
+            self.assertIn(required, text)
+        compose = (
+            "docker compose --env-file /srv/wildstone/config/platform/identity/compose.env "
+            "-f platform/identity/compose.yaml "
+        )
+        self.assertIn(compose + "stop authelia lldap", commands)
+        self.assertIn("tar --create --numeric-owner --acls --xattrs", commands)
+        self.assertIn("age --recipients-file /media/offline/recovery-recipient.txt", commands)
+        self.assertIn("snapshot_repository(", commands)
+        self.assertIn("export_custody(", commands)
+        self.assertIn("age --decrypt --identity /media/offline/recovery.key", commands)
+        self.assertRegex(text, r"(?is)(?:quiesce|stopp).{0,300}(?:SQLite|database-consistent)")
+        self.assertRegex(text, r"(?is)preserve.{0,100}(?:owner|ownership).{0,100}mode")
+        self.assertRegex(text, r"(?is)(?:never|do not).{0,100}/run/wildstone/secrets.{0,160}(?:backup|archive)")
+        self.assertRegex(text, r"(?is)verify.{0,200}(?:before|prior to).{0,120}(?:restore|promotion)")
+        self.assertRegex(text, r"(?is)(?:destructive replacement|fencing).{0,160}user approval")
+        normalized = re.sub(r"\s+", " ", text.lower())
+        self.assertIn("no restore command that writes over live or in-place state", normalized)
+
+    def test_break_glass_and_authority_are_independent_and_loopback_only(self) -> None:
+        text = read_runbook()
+        commands = shell_blocks(text)
+        compose = (
+            "docker compose --env-file /srv/wildstone/config/platform/identity/compose.env "
+            "-f platform/identity/compose.yaml "
+        )
+        for command in (
+            "ssh operator@identity-host.home.arpa",
+            compose + "ps",
+            compose + "stop authelia",
+            "ssh -N -L 127.0.0.1:17170:127.0.0.1:17170 operator@identity-host.home.arpa",
+            "sudo python3 -m bootstrap.secret_custody --repo /srv/wildstone/config --identity /var/lib/wildstone/custody/age.key --runtime /run/wildstone/secrets project identity",
+            compose + "up -d --force-recreate lldap authelia",
+        ):
+            self.assertIn(command, commands)
+        self.assertIn("http://127.0.0.1:17170", text)
+        self.assertRegex(text, r"(?is)tunnel.{0,240}(?:only|solely).{0,100}(?:operator|client).{0,60}localhost")
+        self.assertRegex(text, r"(?is)(?:stopped|failed) Authelia.{0,240}LLDAP")
+        for authority in (
+            "root",
+            "SSH",
+            "Docker",
+            "Caddy",
+            "Arcane administrator",
+            "infrastructure-admin",
+            "backup",
+            "age-key",
+        ):
+            self.assertIn(authority.lower(), text.lower())
+        self.assertRegex(text, r"(?is)Owner.{0,240}(?:only|solely).{0,100}(?:household OIDC|household group)")
+        self.assertRegex(text, r"(?is)Arcane.{0,160}(?:future issue|future client).{0,120}(?:absent|not present)")
+        self.assertRegex(text, r"(?is)break-glass.{0,240}SSH.{0,100}host authority.{0,160}(?:not|independent).{0,100}(?:shared sign-in|OIDC)")
+
+    def test_negative_command_contract_rejects_destructive_or_leaking_examples(self) -> None:
+        text = read_runbook()
+        commands = shell_blocks(text)
+        forbidden = {
+            "compose down": r"(?im)docker compose[^\n]*\bdown\b",
+            "volume deletion": r"(?im)\bdown\s+-v\b|\bvolume\s+(?:rm|prune)\b",
+            "recursive deletion": r"(?im)\brm\s+-rf\b",
+            "prune": r"(?im)\b(?:docker\s+(?:system|container|image|network)|system)\s+prune\b",
+            "reset or wipe": r"(?im)^\s*(?:sudo\s+)?(?:reset|wipe)\b",
+            "plaintext assignment": r"(?im)^\s*(?:export\s+)?[A-Z0-9_]*(?:PASSWORD|SECRET|TOKEN)[A-Z0-9_]*=",
+            "password option": r"(?im)--password(?:=|\s)",
+            "live extraction": r"(?im)^\s*(?:sudo\s+)?tar\s+(?:--extract|-x(?:\s|$))[^\n]*/srv/wildstone/platform/identity",
+        }
+        for label, pattern in forbidden.items():
+            with self.subTest(label=label):
+                self.assertNotRegex(commands, pattern)
+        self.assertRegex(text, r"(?is)(?:no|not).{0,100}(?:Homarr|Arcane).{0,160}(?:required|dependency|depend)")
+        self.assertRegex(text, r"(?is)(?:does not|do not|not).{0,120}(?:authorize|deploy).{0,80}live")
+        self.assertNotIn(".lan", text)
+
+    def test_architecture_docs_record_identity_boundary_and_legacy_rederivation(self) -> None:
+        architecture = ARCHITECTURE.read_text(encoding="utf-8")
+        legacy = LEGACY.read_text(encoding="utf-8")
+        for value in (
+            "platform/identity",
+            "/srv/wildstone/platform/identity/lldap",
+            "/srv/wildstone/platform/identity/authelia",
+            "/run/wildstone/secrets/current/identity",
+            "wildstone-auth",
+            "127.0.0.1:17170",
+            "household Owner",
+            "root, SSH, Docker, Caddy, or Arcane",
+        ):
+            self.assertIn(value, architecture)
+        for fixture in ("testing/fixtures/authelia", "testing/fixtures/lldap"):
+            row = next(line for line in legacy.splitlines() if f"`{fixture}`" in line)
+            self.assertIn("Re-derived", row)
+            self.assertIn("historical", row.lower())
+            self.assertIn("not a runtime dependency", row)
+
+    def test_sabotage_detects_omitted_contract_and_unsafe_commands(self) -> None:
+        text = read_runbook()
+        required_path = "/run/wildstone/secrets/current/identity/lldap-bind-password"
+        omitted = text.replace(required_path, "")
+        self.assertIn("missing projected bind secret path", contract_failures(omitted))
+
+        destructive = text + "\n```bash\ndocker compose down -v\n```\n"
+        self.assertIn("destructive compose command", contract_failures(destructive))
+
+        leaking = text + "\n```bash\nOWNER_PASSWORD=example\n```\n"
+        self.assertIn("plaintext credential assignment", contract_failures(leaking))
+
+
+if __name__ == "__main__":
+    unittest.main()
