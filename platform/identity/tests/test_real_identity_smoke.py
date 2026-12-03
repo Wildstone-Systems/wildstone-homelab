@@ -352,7 +352,9 @@ class IsolationTests(unittest.TestCase):
             isolation.authelia_container, isolation.lldap_container,
         ])
         self.assertEqual(evidence["networks"], [isolation.network, isolation.identity_network])
-        self.assertEqual(evidence["temp"], str(temp))
+        self.assertIn("isolation", evidence)
+        self.assertEqual(evidence["isolation"], temp.name)
+        self.assertNotIn(str(temp.parent), json.dumps(evidence))
 
     def test_smoke_overrides_production_loopback_port_with_docker_assignment(self) -> None:
         compose = (DRIVER.parents[1] / "compose.yaml").read_text()
@@ -406,7 +408,9 @@ class IsolationTests(unittest.TestCase):
         report = json.loads(output.getvalue())
         self.assertEqual(report["cleanup_targets"]["digest"], isolation.digest_container)
         self.assertEqual(report["cleanup_targets"]["cleanup"], isolation.cleanup_container)
-        self.assertEqual(report["cleanup_targets"]["temp"], str(temp))
+        self.assertIn("isolation", report["cleanup_targets"])
+        self.assertEqual(report["cleanup_targets"]["isolation"], temp.name)
+        self.assertNotIn(str(temp.parent), output.getvalue())
         self.assertNotIn(secret, output.getvalue())
 
     def test_invalid_cli_is_stable_and_does_not_echo_input(self) -> None:

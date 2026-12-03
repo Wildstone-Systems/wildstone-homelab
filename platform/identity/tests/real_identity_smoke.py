@@ -344,7 +344,7 @@ def cleanup_target_evidence(isolation: Isolation, temp: Path):
                        isolation.browser_container, isolation.caddy_container,
                        isolation.authelia_container, isolation.lldap_container],
         "networks": [isolation.network, isolation.identity_network],
-        "temp": str(temp),
+        "isolation": temp.name,
     }
 
 
@@ -1095,7 +1095,7 @@ def main(argv=None):
                 "project": CURRENT_ISOLATION.project,
                 "digest": CURRENT_ISOLATION.digest_container,
                 "cleanup": CURRENT_ISOLATION.cleanup_container,
-                "temp": str(CURRENT_TEMP),
+                "isolation": CURRENT_TEMP.name,
             }
         print(json.dumps(report, sort_keys=True, separators=(",", ":")))
         return 1
