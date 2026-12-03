@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "certificate_mode": "internal",
+  "routes": [
+    {
+      "name": "auth",
+      "host": "auth.wildstone.home.arpa",
+      "upstream": "wildstone-auth:9091"
+    }
+  ]
+}

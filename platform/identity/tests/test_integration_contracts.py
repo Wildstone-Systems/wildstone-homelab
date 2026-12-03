@@ -1,0 +1,356 @@
+from __future__ import annotations
+
+import copy
+import json
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path, PurePosixPath
+
+import yaml
+
+
+PROJECT = Path(__file__).resolve().parents[1]
+REPOSITORY = PROJECT.parents[1]
+ROUTES = PROJECT / "routes.fixture.json"
+COMPOSE = PROJECT / "compose.yaml"
+CONFIG = PROJECT / "config" / "configuration.yml"
+HOMARR = PROJECT / "homarr.oidc.fixture.json"
+CADDY_ROUTES = REPOSITORY / "platform" / "caddy" / "routes.py"
+
+
+def load_authelia_configuration() -> dict:
+    source = CONFIG.read_text(encoding="utf-8")
+    return yaml.safe_load(re.sub(r"\{\{[^\n]+\}\}", '"projected-secret"', source))
+
+
+def assert_routing_alias_contract(routes: dict, compose: dict) -> None:
+    routing = compose.get("networks", {}).get("routing", {})
+    if routing.get("external") is not True:
+        raise AssertionError("routing network must remain external")
+
+    required = {route["upstream"].rsplit(":", 1)[0] for route in routes["routes"]}
+    claims: dict[str, list[str]] = {alias: [] for alias in required}
+    for service_name, service in compose.get("services", {}).items():
+        networks = service.get("networks", {})
+        if not isinstance(networks, dict):
+            continue
+        attachment = networks.get("routing", {})
+        if not isinstance(attachment, dict):
+            continue
+        for alias in attachment.get("aliases", []):
+            if alias in claims:
+                claims[alias].append(service_name)
+
+    for alias, owners in claims.items():
+        if not owners:
+            raise AssertionError(f"routing alias drift: {alias!r} is not claimed")
+        if len(owners) != 1:
+            raise AssertionError(
+                f"routing alias collision: {alias!r} is claimed by {', '.join(sorted(owners))}"
+            )
+
+
+def assert_homarr_secret_contract(homarr: dict, compose: dict) -> None:
+    root = PurePosixPath("/run/wildstone/secrets/current/identity")
+    projected = {
+        key: value
+        for key, value in homarr.items()
+        if key.endswith("_file") and isinstance(value, str)
+    }
+    if not projected:
+        raise AssertionError("Homarr contract documents no projected secret path")
+    for key, value in projected.items():
+        path = PurePosixPath(value)
+        try:
+            relative = path.relative_to(root)
+        except ValueError as error:
+            raise AssertionError(
+                f"secret path escapes identity subtree: {key}={value}"
+            ) from error
+        if not relative.parts:
+            raise AssertionError(f"secret path must name a file beneath identity: {key}")
+
+    forbidden = "homarr_oidc_client_secret"
+    declared = set(compose.get("secrets", {}))
+    mounted = {
+        item if isinstance(item, str) else item.get("source")
+        for service in compose.get("services", {}).values()
+        for item in service.get("secrets", [])
+    }
+    if forbidden in declared or forbidden in mounted:
+        raise AssertionError("identity Compose must not own Homarr's plaintext secret")
+
+
+def assert_no_infrastructure_authority(
+    routes: dict, configuration: dict, homarr: dict
+) -> None:
+    oidc = configuration["identity_providers"]["oidc"]
+    inspected = json.dumps(
+        {"routes": routes, "oidc": oidc, "homarr": homarr}, sort_keys=True
+    ).lower()
+    if "arcane" in inspected:
+        raise AssertionError("Arcane leakage: identity and routing contracts must exclude Arcane")
+    if {client["client_id"] for client in oidc["clients"]} != {"homarr"}:
+        raise AssertionError("infrastructure authority: unexpected OIDC client")
+    claim_tokens = {
+        token.lower()
+        for token in (
+            list(homarr.get("claims", {}).keys())
+            + list(homarr.get("claims", {}).values())
+        )
+    }
+    if claim_tokens & {"admin", "is_admin", "role", "roles", "owner", "wildstone_owners"}:
+        raise AssertionError("infrastructure authority: admin or role claim is forbidden")
+    if homarr.get("authority_boundary") != "household_oidc_only":
+        raise AssertionError("infrastructure authority: Homarr authority boundary widened")
+
+
+def assert_oidc_client_contract(configuration: dict, homarr: dict) -> None:
+    oidc = configuration["identity_providers"]["oidc"]
+    clients = oidc["clients"]
+    if len(clients) != 1:
+        raise AssertionError("client drift: Homarr must be the sole OIDC client")
+    client = clients[0]
+    if homarr.get("client_id") != client.get("client_id"):
+        raise AssertionError("client drift: Homarr and Authelia client IDs differ")
+    if [homarr.get("callback_url")] != client.get("redirect_uris"):
+        raise AssertionError("callback drift: Homarr callback and Authelia redirect differ")
+    if homarr.get("scopes") != client.get("scopes"):
+        raise AssertionError("scope drift: Homarr and Authelia scopes differ")
+    if homarr.get("token_endpoint_auth_method") != client.get(
+        "token_endpoint_auth_method"
+    ):
+        raise AssertionError("auth-method drift: token endpoint methods differ")
+    if [homarr.get("flow")] != client.get("grant_types"):
+        raise AssertionError("flow drift: Homarr and Authelia grant types differ")
+    if client.get("response_types") != ["code"]:
+        raise AssertionError("flow drift: Authelia must return an authorization code")
+
+    claims = homarr.get("claims")
+    expected_claims = {
+        "username": "preferred_username",
+        "email": "email",
+        "groups": "groups",
+    }
+    if isinstance(claims, dict) and claims.get("groups") != "groups":
+        raise AssertionError("group attribute drift: Homarr must consume the groups claim")
+    if claims != expected_claims:
+        raise AssertionError("claim drift: Homarr contains an unsupported or missing claim")
+    policy_name = client.get("claims_policy")
+    issued_claims = oidc["claims_policies"][policy_name]["id_token"]
+    expected_issued_claims = [
+        "email",
+        "email_verified",
+        "preferred_username",
+        "name",
+        "groups",
+    ]
+    if issued_claims != expected_issued_claims or not set(claims.values()) <= set(
+        issued_claims
+    ):
+        raise AssertionError("claim drift: Homarr claims are not issued by Authelia")
+
+
+def assert_issuer_contract(routes: dict, configuration: dict, homarr: dict) -> None:
+    auth_routes = [
+        route for route in routes["routes"] if route["upstream"] == "wildstone-auth:9091"
+    ]
+    if len(auth_routes) != 1:
+        raise AssertionError("issuer drift: expected exactly one Authelia route")
+    route_issuer = f"https://{auth_routes[0]['host']}"
+    cookie_issuers = {
+        cookie["authelia_url"] for cookie in configuration["session"]["cookies"]
+    }
+    if cookie_issuers != {route_issuer} or homarr.get("issuer") != route_issuer:
+        raise AssertionError(
+            "issuer drift: the Caddy route, Authelia URL, and Homarr issuer must match"
+        )
+
+
+class IntegrationContractTests(unittest.TestCase):
+    def test_route_fixture_passes_the_real_caddy_validator(self) -> None:
+        result = subprocess.run(
+            ["python3", str(CADDY_ROUTES), "validate", "--routes", str(ROUTES)],
+            cwd=REPOSITORY,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(
+            0,
+            result.returncode,
+            msg=f"Caddy rejected the identity route fixture: {result.stderr or result.stdout}",
+        )
+
+        sabotaged = json.loads(ROUTES.read_text(encoding="utf-8"))
+        sabotaged["routes"].append(
+            {
+                "name": "collision",
+                "host": sabotaged["routes"][0]["host"],
+                "upstream": "collision:9091",
+            }
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            collision = Path(temporary) / "routes.json"
+            collision.write_text(json.dumps(sabotaged), encoding="utf-8")
+            rejected = subprocess.run(
+                ["python3", str(CADDY_ROUTES), "validate", "--routes", str(collision)],
+                cwd=REPOSITORY,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertNotEqual(0, rejected.returncode, msg="route collision was accepted")
+        self.assertIn("duplicate route host", rejected.stderr)
+
+    def test_auth_route_has_the_exact_private_upstream(self) -> None:
+        document = json.loads(ROUTES.read_text(encoding="utf-8"))
+
+        self.assertEqual(
+            [
+                {
+                    "name": "auth",
+                    "host": "auth.wildstone.home.arpa",
+                    "upstream": "wildstone-auth:9091",
+                }
+            ],
+            document["routes"],
+            msg="identity routing must contain only the explicit Authelia route",
+        )
+
+    def test_every_route_alias_has_one_owner_on_the_external_routing_network(self) -> None:
+        routes = json.loads(ROUTES.read_text(encoding="utf-8"))
+        compose = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+
+        assert_routing_alias_contract(routes, compose)
+        self.assertEqual(
+            ["wildstone-auth"],
+            compose["services"]["authelia"]["networks"]["routing"]["aliases"],
+        )
+
+        drifted = copy.deepcopy(compose)
+        drifted["services"]["authelia"]["networks"]["routing"]["aliases"] = []
+        with self.assertRaisesRegex(AssertionError, "routing alias drift"):
+            assert_routing_alias_contract(routes, drifted)
+
+        collided = copy.deepcopy(compose)
+        collided["services"]["lldap"]["networks"] = {
+            "identity": {},
+            "routing": {"aliases": ["wildstone-auth"]},
+        }
+        with self.assertRaisesRegex(AssertionError, "routing alias collision"):
+            assert_routing_alias_contract(routes, collided)
+
+    def test_lldap_has_no_route_or_routing_network_alias(self) -> None:
+        routes = json.loads(ROUTES.read_text(encoding="utf-8"))["routes"]
+        compose = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+        lldap = compose["services"]["lldap"]
+
+        self.assertNotIn("routing", lldap["networks"])
+        self.assertFalse(
+            any("lldap" in route["upstream"].rsplit(":", 1)[0] for route in routes),
+            msg="LLDAP must never be exposed through Caddy",
+        )
+        self.assertFalse(
+            any(
+                alias
+                for attachment in (
+                    lldap["networks"].values()
+                    if isinstance(lldap["networks"], dict)
+                    else []
+                )
+                if isinstance(attachment, dict)
+                for alias in attachment.get("aliases", [])
+            ),
+            msg="LLDAP must not claim a routing alias",
+        )
+
+    def test_homarr_issuer_equals_the_authelia_route(self) -> None:
+        routes = json.loads(ROUTES.read_text(encoding="utf-8"))
+        configuration = load_authelia_configuration()
+        homarr = json.loads(HOMARR.read_text(encoding="utf-8"))
+
+        assert_issuer_contract(routes, configuration, homarr)
+
+        drifted = copy.deepcopy(homarr)
+        drifted["issuer"] = "https://drifted.wildstone.home.arpa"
+        with self.assertRaisesRegex(AssertionError, "issuer drift"):
+            assert_issuer_contract(routes, configuration, drifted)
+
+    def test_homarr_client_callback_scopes_auth_method_and_claims_match(self) -> None:
+        configuration = load_authelia_configuration()
+        homarr = json.loads(HOMARR.read_text(encoding="utf-8"))
+
+        assert_oidc_client_contract(configuration, homarr)
+
+        sabotages = (
+            ("callback drift", "callback_url", "https://drifted.wildstone.home.arpa/callback"),
+            ("scope drift", "scopes", ["openid", "profile"]),
+            ("auth-method drift", "token_endpoint_auth_method", "client_secret_post"),
+        )
+        for message, field, value in sabotages:
+            with self.subTest(field=field):
+                drifted = copy.deepcopy(homarr)
+                drifted[field] = value
+                with self.assertRaisesRegex(AssertionError, message):
+                    assert_oidc_client_contract(configuration, drifted)
+
+        invented = copy.deepcopy(homarr)
+        invented["claims"]["admin"] = "is_admin"
+        with self.assertRaisesRegex(AssertionError, "claim drift"):
+            assert_oidc_client_contract(configuration, invented)
+
+        wrong_group = copy.deepcopy(homarr)
+        wrong_group["claims"]["groups"] = "roles"
+        with self.assertRaisesRegex(AssertionError, "group attribute drift"):
+            assert_oidc_client_contract(configuration, wrong_group)
+
+    def test_arcane_and_infrastructure_authority_are_absent(self) -> None:
+        routes = json.loads(ROUTES.read_text(encoding="utf-8"))
+        configuration = load_authelia_configuration()
+        homarr = json.loads(HOMARR.read_text(encoding="utf-8"))
+
+        assert_no_infrastructure_authority(routes, configuration, homarr)
+
+        leaked = copy.deepcopy(routes)
+        leaked["routes"].append(
+            {
+                "name": "arcane",
+                "host": "arcane.wildstone.home.arpa",
+                "upstream": "arcane:3552",
+            }
+        )
+        with self.assertRaisesRegex(AssertionError, "Arcane leakage"):
+            assert_no_infrastructure_authority(leaked, configuration, homarr)
+
+        widened = copy.deepcopy(homarr)
+        widened["claims"]["admin"] = "is_admin"
+        with self.assertRaisesRegex(AssertionError, "admin or role claim"):
+            assert_no_infrastructure_authority(routes, configuration, widened)
+
+    def test_homarr_secret_paths_stay_beneath_identity_and_out_of_compose(self) -> None:
+        homarr = json.loads(HOMARR.read_text(encoding="utf-8"))
+        compose = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+
+        assert_homarr_secret_contract(homarr, compose)
+
+        escaped = copy.deepcopy(homarr)
+        escaped["client_secret_file"] = (
+            "/run/wildstone/secrets/current/identity-escape/homarr-secret"
+        )
+        with self.assertRaisesRegex(AssertionError, "secret path escapes identity subtree"):
+            assert_homarr_secret_contract(escaped, compose)
+
+        plaintext_owned = copy.deepcopy(compose)
+        plaintext_owned["secrets"]["homarr_oidc_client_secret"] = {
+            "file": "/dev/null"
+        }
+        with self.assertRaisesRegex(AssertionError, "must not own Homarr's plaintext secret"):
+            assert_homarr_secret_contract(homarr, plaintext_owned)
+
+
+if __name__ == "__main__":
+    unittest.main()
