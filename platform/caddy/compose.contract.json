@@ -1,0 +1,26 @@
+{
+  "persistence": [
+    {
+      "service": "caddy",
+      "target": "/data"
+    },
+    {
+      "service": "caddy",
+      "target": "/config"
+    }
+  ],
+  "secrets": [],
+  "media": [],
+  "published_ports": [
+    {
+      "service": "caddy",
+      "target": 80,
+      "protocol": "tcp"
+    },
+    {
+      "service": "caddy",
+      "target": 443,
+      "protocol": "tcp"
+    }
+  ]
+}

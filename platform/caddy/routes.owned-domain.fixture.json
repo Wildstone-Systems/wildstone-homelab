@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "certificate_mode": "internal",
+  "routes": [
+    {
+      "name": "household",
+      "host": "home.example.invalid",
+      "upstream": "household-hub:7575"
+    },
+    {
+      "name": "books",
+      "host": "books.example.invalid",
+      "upstream": "books-app:8080"
+    }
+  ]
+}

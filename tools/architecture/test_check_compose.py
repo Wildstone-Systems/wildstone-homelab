@@ -64,6 +64,7 @@ secrets:
                     "persistence": [{"service": "fixture", "target": "/var/lib/fixture"}],
                     "secrets": [{"service": "fixture", "name": "fixture_token"}],
                     "media": [{"service": "fixture", "target": "/media"}],
+                    "published_ports": [],
                 }
             ),
             encoding="utf-8",
@@ -71,6 +72,60 @@ secrets:
 
 
 class ComposeValidationTests(unittest.TestCase):
+    def test_exactly_allowlisted_published_port_is_allowed(self):
+        fixture = Fixture(self)
+        fixture.write_project()
+        compose = fixture.project / "compose.yaml"
+        compose.write_text(
+            compose.read_text(encoding="utf-8").replace(
+                "    command: [\"sleep\", \"infinity\"]\n",
+                "    command: [\"sleep\", \"infinity\"]\n    ports: [\"127.0.0.1:18080:8080/tcp\"]\n",
+            ),
+            encoding="utf-8",
+        )
+        contract = fixture.project / "compose.contract.json"
+        value = json.loads(contract.read_text(encoding="utf-8"))
+        value["published_ports"] = [{"service": "fixture", "target": 8080, "protocol": "tcp"}]
+        contract.write_text(json.dumps(value), encoding="utf-8")
+
+        self.assertEqual(cc.check_repository(fixture.root), [])
+
+    def test_undeclared_published_port_is_rejected(self):
+        fixture = Fixture(self)
+        fixture.write_project()
+        compose = fixture.project / "compose.yaml"
+        compose.write_text(
+            compose.read_text(encoding="utf-8").replace(
+                "    command: [\"sleep\", \"infinity\"]\n",
+                "    command: [\"sleep\", \"infinity\"]\n    ports: [\"127.0.0.1:18080:8080/tcp\"]\n",
+            ),
+            encoding="utf-8",
+        )
+
+        found = [str(v) for v in cc.check_repository(fixture.root)]
+
+        self.assertTrue(any("undeclared published port" in value for value in found), found)
+
+    def test_published_port_protocol_must_match_allowlist(self):
+        fixture = Fixture(self)
+        fixture.write_project()
+        compose = fixture.project / "compose.yaml"
+        compose.write_text(
+            compose.read_text(encoding="utf-8").replace(
+                "    command: [\"sleep\", \"infinity\"]\n",
+                "    command: [\"sleep\", \"infinity\"]\n    ports: [\"127.0.0.1:18080:8080/tcp\"]\n",
+            ),
+            encoding="utf-8",
+        )
+        contract = fixture.project / "compose.contract.json"
+        value = json.loads(contract.read_text(encoding="utf-8"))
+        value["published_ports"] = [{"service": "fixture", "target": 8080, "protocol": "udp"}]
+        contract.write_text(json.dumps(value), encoding="utf-8")
+
+        found = [str(v) for v in cc.check_repository(fixture.root)]
+
+        self.assertTrue(any("undeclared published port" in value for value in found), found)
+
     def test_alternate_compose_filenames_are_rejected(self):
         fixture = Fixture(self)
         for index, filename in enumerate(("compose.yml", "docker-compose.yaml", "docker-compose.yml")):
@@ -367,6 +422,25 @@ class ComposeValidationTests(unittest.TestCase):
 
         found = [str(v) for v in cc.check_repository(fixture.root)]
         self.assertTrue(any("invalid compose.contract.json" in value for value in found), found)
+
+    def test_published_port_protocol_container_types_are_rejected_without_crashing(self):
+        for protocol in (["tcp"], {"name": "tcp"}):
+            with self.subTest(protocol=protocol):
+                fixture = Fixture(self)
+                fixture.write_project()
+                contract = fixture.project / "compose.contract.json"
+                value = json.loads(contract.read_text(encoding="utf-8"))
+                value["published_ports"] = [
+                    {"service": "fixture", "target": 8080, "protocol": protocol}
+                ]
+                contract.write_text(json.dumps(value), encoding="utf-8")
+
+                found = [str(v) for v in cc.check_repository(fixture.root)]
+
+                self.assertTrue(
+                    any("invalid compose.contract.json published_ports entry" in item for item in found),
+                    found,
+                )
 
     def test_missing_fixture_environment_is_reported(self):
         fixture = Fixture(self)

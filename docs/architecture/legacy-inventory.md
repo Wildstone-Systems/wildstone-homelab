@@ -59,6 +59,7 @@ detailed storage audit behind the `deploy/` and `scripts/engine-*` rows.
 | `installer` | Retire | Placeholder README pointing at `scripts/install.sh`. `bootstrap/` replaces it. | #341 | `bootstrap/` exists (delete in that PR). |
 | `keystone` | Retire | 1,373 files; control plane, Plans, Statefile, publisher, backup/recovery engines. Sub-rows below list what is worth re-deriving. | #341–#347 | Keystone gate. |
 | `packages` | Retire | Legacy Docker app catalog. Per-app data/OIDC knowledge is reference input for #345/#346, re-derived as upstream Helm values. | #343, #346 | Catalog gate. |
+| `platform` | Retain | Compose-first mandatory platform projects; Caddy private routing is the first implemented foundation slice. | #369 | — |
 | `packaging` | Retire | Management image + `wardstoned` unit. `host-logging/` row below. | retirement PR | Keystone + Wardstone gates. |
 | `proto` | Retire | gRPC contract between Keystone, Wardstone and `wild`. | retirement PR | Keystone + Wardstone gates. |
 | `recovery` | Retain | Compose-first independent configuration snapshot and age-identity escrow recovery. | #368 | — |

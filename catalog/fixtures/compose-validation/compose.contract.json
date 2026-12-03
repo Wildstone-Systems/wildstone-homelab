@@ -16,5 +16,6 @@
       "service": "fixture",
       "target": "/media"
     }
-  ]
+  ],
+  "published_ports": []
 }
