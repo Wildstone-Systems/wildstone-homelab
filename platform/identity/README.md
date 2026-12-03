@@ -97,7 +97,9 @@ python3 - <<'PY' | python3 -m bootstrap.secret_custody \
   --runtime /run/wildstone/secrets seal identity
 import getpass
 import json
+import re
 import sys
+import termios
 
 ARTIFACTS = (
     "identity/lldap-bind-password",
@@ -110,10 +112,63 @@ ARTIFACTS = (
     "identity/authelia-oidc-jwks.pem",
     "identity/homarr-oidc-client-secret-digest",
 )
+JWKS_PATH = "identity/authelia-oidc-jwks.pem"
+PEM_BEGIN = "-----BEGIN PRIVATE KEY-----"
+PEM_END = "-----END PRIVATE KEY-----"
+MAX_PEM_BYTES = 16 * 1024
+MAX_PEM_LINES = 256
+MAX_PEM_LINE_BYTES = 128
+PEM_BODY = re.compile(
+    r"(?:(?:[A-Za-z0-9+/]{4}){1,32}|"
+    r"(?:[A-Za-z0-9+/]{4}){0,31}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=))"
+)
+
+
+def read_private_key(tty):
+    original = termios.tcgetattr(tty.fileno())
+    private = original.copy()
+    private[3] &= ~termios.ECHO
+    print(f"{JWKS_PATH} (paste PEM):", file=tty, flush=True)
+    termios.tcsetattr(tty.fileno(), termios.TCSAFLUSH, private)
+    try:
+        lines = []
+        total_bytes = 0
+        for line_number in range(MAX_PEM_LINES):
+            line = tty.readline(MAX_PEM_LINE_BYTES + 2)
+            if not line or not line.endswith("\n"):
+                raise ValueError("private key must end each line with a newline")
+            try:
+                line_bytes = len(line.encode("ascii"))
+            except UnicodeEncodeError as error:
+                raise ValueError("private key must be ASCII") from error
+            total_bytes += line_bytes
+            if total_bytes > MAX_PEM_BYTES or line_bytes > MAX_PEM_LINE_BYTES + 1:
+                raise ValueError("private key exceeds conservative bounds")
+            value = line[:-1]
+            if line_number == 0:
+                if value != PEM_BEGIN:
+                    raise ValueError("private key has an invalid begin marker")
+            elif value == PEM_END:
+                if len(lines) < 2:
+                    raise ValueError("private key needs a nonempty body")
+                lines.append(line)
+                return "".join(lines)
+            elif not PEM_BODY.fullmatch(value):
+                raise ValueError("private key body is invalid")
+            lines.append(line)
+        raise ValueError("private key exceeds the line limit")
+    finally:
+        termios.tcsetattr(tty.fileno(), termios.TCSAFLUSH, original)
+        print(file=tty, flush=True)
+
+
 files = []
 with open("/dev/tty", "r+", encoding="utf-8", buffering=1) as tty:
     for path in ARTIFACTS:
-        value = getpass.getpass(f"{path}: ", stream=tty)
+        if path == JWKS_PATH:
+            value = read_private_key(tty)
+        else:
+            value = getpass.getpass(f"{path}: ", stream=tty)
         if not value:
             print("all nine identity artifacts must be nonempty", file=sys.stderr)
             raise SystemExit(1)
@@ -266,36 +321,48 @@ standard input. The persistent data directories remain unchanged and preserved;
 rollback does not replace LLDAP or Authelia state.
 
 ```bash
+# identity-rollback-script
+set -Eeuo pipefail
+test -z "$(git -C /srv/wildstone/config status --porcelain)"
 read -r reviewed_prior_commit
-git -C /srv/wildstone/config cat-file -e "$reviewed_prior_commit^{commit}"
 git -C /srv/wildstone/config show --stat --oneline "$reviewed_prior_commit"
+reviewed_prior_commit="$(git -C /srv/wildstone/config rev-parse --verify "$reviewed_prior_commit^{commit}")"
 for required_path in \
   platform/identity/configuration.yml \
   platform/identity/compose.env \
   secrets/identity.sops.json
 do
-  git -C /srv/wildstone/config ls-tree -r --name-only \
-    "$reviewed_prior_commit" -- "$required_path" | grep -Fx -- "$required_path"
+  git -C /srv/wildstone/config cat-file -e \
+    "$reviewed_prior_commit:$required_path"
 done
 git -C /srv/wildstone/config restore --source="$reviewed_prior_commit" -- \
   platform/identity/configuration.yml \
   platform/identity/compose.env \
   secrets/identity.sops.json
-test -z "$(git -C /srv/wildstone/config diff -- \
+git -C /srv/wildstone/config diff --quiet "$reviewed_prior_commit" -- \
   platform/identity/configuration.yml \
   platform/identity/compose.env \
-  secrets/identity.sops.json)"
+  secrets/identity.sops.json
 python3 -m bootstrap.secret_custody \
   --repo /srv/wildstone/config \
   --identity /var/lib/wildstone/custody/age.key \
   --runtime /run/wildstone/secrets verify
+docker compose \
+  --env-file /srv/wildstone/config/platform/identity/compose.env \
+  -f platform/identity/compose.yaml config
+git -C /srv/wildstone/config add -- \
+  platform/identity/configuration.yml \
+  platform/identity/compose.env \
+  secrets/identity.sops.json
+git -C /srv/wildstone/config diff --cached --quiet --exit-code && \
+  { printf 'selected rollback is already current; no rollback commit created\n' >&2; exit 1; }
+git -C /srv/wildstone/config commit \
+  -m "ops(identity): rollback to reviewed source $reviewed_prior_commit"
+test -z "$(git -C /srv/wildstone/config status --porcelain)"
 python3 -m bootstrap.secret_custody \
   --repo /srv/wildstone/config \
   --identity /var/lib/wildstone/custody/age.key \
   --runtime /run/wildstone/secrets project identity
-docker compose \
-  --env-file /srv/wildstone/config/platform/identity/compose.env \
-  -f platform/identity/compose.yaml config
 docker compose \
   --env-file /srv/wildstone/config/platform/identity/compose.env \
   -f platform/identity/compose.yaml up -d --force-recreate lldap authelia
@@ -474,21 +541,34 @@ It accepts only an absent or empty destination, clones the Git bundle, restores
 the encrypted custody artifact, derives its recipient, and verifies every SOPS
 ciphertext before atomically publishing the staging destination.
 
-Select a reviewed published generation, then restore configuration and custody
-only into staging:
+Select a reviewed published generation, validate it as one canonical direct child of
+the trusted backup root, then restore configuration, custody, and state only into
+separate staging roots. The exact UTC basename rule rejects slashes, absolute
+paths, dots, and traversal before any artifact is read; a symlink generation is
+also rejected:
 
 ```bash
+# identity-staged-restore-script
+set -Eeuo pipefail
+backup_root=/media/offline/identity-backups
 read -r reviewed_generation
-test -d "/media/offline/identity-backups/$reviewed_generation"
+[[ "$reviewed_generation" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]
+candidate_generation="$backup_root/$reviewed_generation"
+test ! -L "$candidate_generation"
+test -d "$candidate_generation"
+canonical_backup_root="$(realpath -e -- "$backup_root")"
+canonical_generation="$(realpath -e -- "$candidate_generation")"
+test "$(dirname -- "$canonical_generation")" = "$canonical_backup_root"
+test "$(basename -- "$canonical_generation")" = "$reviewed_generation"
 install -d -o root -g root -m 0700 /srv/wildstone-recovery
 test ! -e /srv/wildstone-recovery/staged-config || \
   test -z "$(find /srv/wildstone-recovery/staged-config -mindepth 1 -maxdepth 1 -print -quit)"
-python3 - "$reviewed_generation" <<'PY'
+python3 - "$canonical_generation" <<'PY'
 from pathlib import Path
 import sys
 from recovery.secret_custody import RecoveryRunner, restore
 
-generation = Path("/media/offline/identity-backups") / sys.argv[1]
+generation = Path(sys.argv[1])
 restore(
     generation / "configuration.bundle",
     generation / "deployment-identity.age",
@@ -497,17 +577,11 @@ restore(
     RecoveryRunner(),
 )
 PY
-```
-
-Decrypt and extract state into a different absent or empty staging root. Numeric
-owners, modes, ACLs, and xattrs are preserved:
-
-```bash
 test ! -e /srv/wildstone-recovery/staged-state || \
   test -z "$(find /srv/wildstone-recovery/staged-state -mindepth 1 -maxdepth 1 -print -quit)"
 install -d -o root -g root -m 0700 /srv/wildstone-recovery/staged-state
 age --decrypt --identity /media/offline/recovery.key \
-  "/media/offline/identity-backups/$reviewed_generation/identity-state.tar.age" | \
+  "$canonical_generation/identity-state.tar.age" | \
   tar --extract --numeric-owner --same-owner --acls --xattrs \
     --directory /srv/wildstone-recovery/staged-state
 ```
@@ -557,11 +631,15 @@ checks.
 ## Break-glass recovery without shared sign-in
 
 Break-glass depends on pre-existing SSH and host authority, not Authelia, Homarr,
-Arcane, OIDC, or shared sign-in. SSH to the designated host and inspect the
-project directly:
+Arcane, OIDC, or shared sign-in. From the unprivileged operator client, open SSH.
+Immediately inside that remote session, enter the audited root shell and change
+to the product checkout before any Compose or custody command:
 
 ```bash
+# identity-break-glass-remote
+# Client command; the following lines run in the resulting remote session.
 ssh operator@identity-host.home.arpa
+sudo -i
 cd /srv/wildstone
 docker compose \
   --env-file /srv/wildstone/config/platform/identity/compose.env \
@@ -578,6 +656,7 @@ Stopped or failed Authelia does not prevent host-loopback LLDAP administration.
 From a separate operator client terminal, create this exact SSH tunnel:
 
 ```bash
+# identity-break-glass-client-tunnel
 ssh -N -L 127.0.0.1:17170:127.0.0.1:17170 \
   operator@identity-host.home.arpa
 ```
@@ -589,9 +668,11 @@ The Owner CLI also uses the same loopback URL and bind-secret file: completed
 state is read-only and pending state follows the safe resume/manual-recovery
 behavior documented above.
 
-If secret projection is the recovery action, verify ciphertext, project the
-complete generation, inspect owner/mode metadata, and deliberately recreate the
-consumers. These commands run on the identity host:
+If secret projection is the recovery action, return to the still-open audited
+root shell in the remote SSH session. Verify ciphertext, project the complete
+generation, inspect owner/mode metadata, and deliberately recreate the
+consumers. Every command in this block runs remotely in that root shell; none
+runs after exiting SSH:
 
 ```bash
 cd /srv/wildstone

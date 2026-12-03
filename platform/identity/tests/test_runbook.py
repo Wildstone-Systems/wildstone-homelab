@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import io
+import json
 import re
+import termios
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -52,6 +57,105 @@ def backup_contract_failures(script: str) -> set[str]:
         failures.add("atomic publish missing")
     if "rm -rf" in script:
         failures.add("broad cleanup")
+    return failures
+
+
+def named_shell_block(text: str, marker: str) -> str:
+    match = re.search(
+        rf"```bash\n# {re.escape(marker)}\n(.*?)```", text, re.DOTALL
+    )
+    if match is None:
+        raise AssertionError(f"missing shell block: {marker}")
+    return match.group(1)
+
+
+def producer_python(text: str) -> str:
+    block = named_shell_block(text, "identity-secret-producer")
+    match = re.search(r"seal identity\n(.*?)\nPY\n", block, re.DOTALL)
+    if match is None:
+        raise AssertionError("missing executable producer Python")
+    return match.group(1)
+
+
+class PrivateTTY(io.StringIO):
+    def fileno(self) -> int:
+        return 37
+
+    def write(self, value: str) -> int:
+        return len(value)
+
+    def flush(self) -> None:
+        return None
+
+    def __enter__(self) -> "PrivateTTY":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def execute_producer(pem_input: str) -> tuple[dict[str, object], list[str], list[tuple[object, ...]]]:
+    tty = PrivateTTY(pem_input)
+    prompts: list[str] = []
+    tcsetattr_calls: list[tuple[object, ...]] = []
+
+    def fake_getpass(prompt: str, stream: object) -> str:
+        if stream is not tty:
+            raise AssertionError("getpass did not use the private TTY")
+        prompts.append(prompt)
+        return f"single-line-{len(prompts)}"
+
+    def fake_open(*args: object, **kwargs: object) -> PrivateTTY:
+        if args[0] != "/dev/tty":
+            raise AssertionError("producer opened a path other than /dev/tty")
+        return tty
+
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    attributes = [0, 0, 0, termios.ECHO | 1, 0, 0, []]
+    with (
+        mock.patch("builtins.open", fake_open),
+        mock.patch("getpass.getpass", fake_getpass),
+        mock.patch("termios.tcgetattr", return_value=attributes),
+        mock.patch("termios.tcsetattr", side_effect=lambda *args: tcsetattr_calls.append(args)),
+        redirect_stdout(stdout),
+        redirect_stderr(stderr),
+    ):
+        exec(compile(producer_python(read_runbook()), "<identity-secret-producer>", "exec"), {})
+    return json.loads(stdout.getvalue()), prompts, tcsetattr_calls
+
+
+def rollback_contract_failures(script: str) -> set[str]:
+    failures: set[str] = set()
+    clean = 'test -z "$(git -C /srv/wildstone/config status --porcelain)"'
+    if not script.startswith("set -Eeuo pipefail\n"):
+        failures.add("rollback is not fail-fast")
+    if clean not in script or script.index(clean) > script.index("read -r reviewed_prior_commit"):
+        failures.add("dirty starting repository accepted")
+    if 'git -C /srv/wildstone/config rev-parse --verify "$reviewed_prior_commit^{commit}"' not in script:
+        failures.add("reviewed commit not canonicalized")
+    if 'git -C /srv/wildstone/config diff --quiet "$reviewed_prior_commit" --' not in script:
+        failures.add("restored content compared to wrong source")
+    if "git -C /srv/wildstone/config commit" not in script:
+        failures.add("rollback commit missing")
+    project = script.find("project identity")
+    if project < 0 or script.rfind(clean, 0, project) < script.find("git -C /srv/wildstone/config commit"):
+        failures.add("clean rollback commit not asserted")
+    return failures
+
+
+def restore_selector_failures(script: str) -> set[str]:
+    failures: set[str] = set()
+    if "^[0-9]{8}T[0-9]{6}Z$" not in script:
+        failures.add("generation basename not validated")
+    if 'test ! -L "$candidate_generation"' not in script:
+        failures.add("symlink generation accepted")
+    if 'realpath -e -- "$backup_root"' not in script or 'realpath -e -- "$candidate_generation"' not in script:
+        failures.add("generation not canonicalized")
+    if 'dirname -- "$canonical_generation"' not in script:
+        failures.add("generation is not constrained to direct child")
+    if "Path(sys.argv[1])" not in script or '"$canonical_generation/identity-state.tar.age"' not in script:
+        failures.add("raw generation reused")
     return failures
 
 
@@ -252,6 +356,22 @@ class RunbookContracts(unittest.TestCase):
         self.assertRegex(text, r"(?is)Arcane.{0,160}(?:future issue|future client).{0,120}(?:absent|not present)")
         self.assertRegex(text, r"(?is)break-glass.{0,240}SSH.{0,100}host authority.{0,160}(?:not|independent).{0,100}(?:shared sign-in|OIDC)")
 
+    def test_break_glass_enters_remote_root_before_remote_commands(self) -> None:
+        script = named_shell_block(read_runbook(), "identity-break-glass-remote")
+        ssh = script.index("ssh operator@identity-host.home.arpa")
+        root = script.index("sudo -i")
+        cd = script.index("cd /srv/wildstone")
+        compose = script.index("docker compose")
+        self.assertLess(ssh, root)
+        self.assertLess(root, cd)
+        self.assertLess(cd, compose)
+        between = script[ssh:compose]
+        self.assertNotRegex(between, r"(?m)^exit\b|^logout\b")
+        self.assertNotIn("ssh -N -L", script)
+        tunnel = named_shell_block(read_runbook(), "identity-break-glass-client-tunnel")
+        self.assertIn("ssh -N -L", tunnel)
+        self.assertNotIn("sudo", tunnel)
+
     def test_negative_command_contract_rejects_destructive_or_leaking_examples(self) -> None:
         text = read_runbook()
         commands = shell_blocks(text)
@@ -306,7 +426,11 @@ class RunbookContracts(unittest.TestCase):
             "all operational git, compose, backup, and recovery commands",
             text.lower(),
         )
-        self.assertNotRegex(commands[boundary + len("sudo -i\ncd /srv/wildstone"):], r"(?m)^sudo ")
+        break_glass = commands.index("# identity-break-glass-remote")
+        self.assertNotRegex(
+            commands[boundary + len("sudo -i\ncd /srv/wildstone"):break_glass],
+            r"(?m)^sudo ",
+        )
 
     def test_secret_producer_emits_exact_v1_nine_file_allowlist(self) -> None:
         text = read_runbook()
@@ -333,6 +457,62 @@ class RunbookContracts(unittest.TestCase):
         self.assertIn("file=sys.stderr", producer.group(1))
         self.assertIn("| python3 -m bootstrap.secret_custody", shell_blocks(text))
 
+    def test_secret_producer_preserves_multiline_pem_and_restores_echo(self) -> None:
+        key_type = "PRIVATE" + " KEY"
+        pem_begin = f"-----BEGIN {key_type}-----"
+        pem_end = f"-----END {key_type}-----"
+        pem = "\n".join(
+            (
+                pem_begin,
+                "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+                "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=",
+                pem_end,
+                "",
+            )
+        )
+        document, prompts, tcsetattr_calls = execute_producer(pem)
+        files = document["files"]
+        jwks = next(item for item in files if item["path"].endswith("jwks.pem"))
+        self.assertEqual(pem, jwks["content"])
+        self.assertEqual(8, len(prompts), msg="only single-line artifacts use getpass")
+        self.assertEqual(2, len(tcsetattr_calls))
+        self.assertEqual(termios.TCSAFLUSH, tcsetattr_calls[0][1])
+        self.assertEqual(termios.TCSAFLUSH, tcsetattr_calls[1][1])
+        self.assertEqual(0, tcsetattr_calls[0][2][3] & termios.ECHO)
+        self.assertNotEqual(0, tcsetattr_calls[1][2][3] & termios.ECHO)
+
+    def test_secret_producer_rejects_bad_or_unbounded_pem_and_restores_echo(self) -> None:
+        source = producer_python(read_runbook())
+        self.assertIn("MAX_PEM_BYTES", source)
+        self.assertIn("MAX_PEM_LINES", source)
+        key_type = "PRIVATE" + " KEY"
+        pem_begin = f"-----BEGIN {key_type}-----"
+        pem_end = f"-----END {key_type}-----"
+        rsa_pem_end = f"-----END RSA {key_type}-----"
+        for pem in (
+            f"not-a-private-key\n{pem_end}\n",
+            f"{pem_begin}\n{pem_end}\n",
+            f"{pem_begin}\nnot base64!\n{pem_end}\n",
+            f"{pem_begin}\nQUJD\n{rsa_pem_end}\n",
+            f"{pem_begin}\n" + ("A" * 129) + f"\n{pem_end}\n",
+        ):
+            with self.subTest(pem=pem.splitlines()[0]):
+                calls: list[tuple[object, ...]] = []
+                tty = PrivateTTY(pem)
+                attrs = [0, 0, 0, termios.ECHO, 0, 0, []]
+                with (
+                    mock.patch("builtins.open", return_value=tty),
+                    mock.patch("getpass.getpass", return_value="single"),
+                    mock.patch("termios.tcgetattr", return_value=attrs),
+                    mock.patch("termios.tcsetattr", side_effect=lambda *args: calls.append(args)),
+                    redirect_stdout(io.StringIO()),
+                    redirect_stderr(io.StringIO()),
+                    self.assertRaises((SystemExit, ValueError)),
+                ):
+                    exec(compile(source, "<identity-secret-producer>", "exec"), {})
+                if calls:
+                    self.assertNotEqual(0, calls[-1][2][3] & termios.ECHO)
+
     def test_local_config_commit_and_rollback_are_three_path_atomic(self) -> None:
         commands = shell_blocks(read_runbook())
         paths = (
@@ -344,11 +524,50 @@ class RunbookContracts(unittest.TestCase):
         self.assertIn("test -z \"$(git -C /srv/wildstone/config status --porcelain)\"", commands)
         for path in paths:
             self.assertIn(path, commands)
-        self.assertIn("git -C /srv/wildstone/config ls-tree -r --name-only", commands)
+        self.assertIn("git -C /srv/wildstone/config cat-file -e", commands)
         restore = re.search(r"git -C /srv/wildstone/config restore[^\n]*\\\n(?:.*\n){1,4}", read_runbook())
         self.assertIsNotNone(restore)
         for path in paths:
             self.assertIn(path, restore.group(0))
+
+    def test_rollback_is_clean_canonical_committed_and_activates_last(self) -> None:
+        script = named_shell_block(read_runbook(), "identity-rollback-script")
+        self.assertEqual(set(), rollback_contract_failures(script))
+        canonicalize = script.index(
+            'reviewed_prior_commit="$(git -C /srv/wildstone/config rev-parse '
+            '--verify "$reviewed_prior_commit^{commit}")"'
+        )
+        restore = script.index("git -C /srv/wildstone/config restore")
+        verify = script.index("--runtime /run/wildstone/secrets verify")
+        render = script.index("-f platform/identity/compose.yaml config")
+        commit = script.index("git -C /srv/wildstone/config commit")
+        project = script.index("--runtime /run/wildstone/secrets project identity")
+        recreate = script.index("up -d --force-recreate lldap authelia")
+        self.assertLess(canonicalize, restore)
+        self.assertLess(restore, verify)
+        self.assertLess(verify, render)
+        self.assertLess(render, commit)
+        self.assertLess(commit, project)
+        self.assertLess(project, recreate)
+        self.assertIn("rollback to reviewed source $reviewed_prior_commit", script)
+
+    def test_rollback_sabotage_detects_all_fail_safe_boundaries(self) -> None:
+        script = named_shell_block(read_runbook(), "identity-rollback-script")
+        clean = 'test -z "$(git -C /srv/wildstone/config status --porcelain)"'
+        sabotages = (
+            (script.replace("set -Eeuo pipefail\n", "", 1), "rollback is not fail-fast"),
+            (script.replace(clean, "true", 1), "dirty starting repository accepted"),
+            (script.replace("rev-parse --verify", "cat-file -e", 1), "reviewed commit not canonicalized"),
+            (
+                script.replace('diff --quiet "$reviewed_prior_commit" --', "diff --quiet --", 1),
+                "restored content compared to wrong source",
+            ),
+            (script.replace("git -C /srv/wildstone/config commit", "false #", 1), "rollback commit missing"),
+            (script.replace(clean, "true"), "clean rollback commit not asserted"),
+        )
+        for sabotaged, expected in sabotages:
+            with self.subTest(expected=expected):
+                self.assertIn(expected, rollback_contract_failures(sabotaged))
 
     def test_backup_is_trapped_pipefail_and_atomically_published(self) -> None:
         text = read_runbook()
@@ -413,6 +632,33 @@ class RunbookContracts(unittest.TestCase):
         self.assertIn("/srv/wildstone-recovery/staged-state", commands)
         self.assertNotRegex(commands, r"tar[^\n]*(?:--directory|-C) /srv/wildstone/platform/identity[^\n]*(?:--extract|-x)")
         self.assertRegex(text.lower(), r"explicit user\s+approval")
+
+    def test_restore_selector_is_canonical_direct_child_only(self) -> None:
+        script = named_shell_block(read_runbook(), "identity-staged-restore-script")
+        self.assertEqual(set(), restore_selector_failures(script))
+        selection = script.index("read -r reviewed_generation")
+        validation = script.index('[[ "$reviewed_generation" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]')
+        first_artifact = script.index("configuration.bundle")
+        self.assertLess(selection, validation)
+        self.assertLess(validation, first_artifact)
+        generation_pattern = re.compile(r"^[0-9]{8}T[0-9]{6}Z$")
+        self.assertIsNotNone(generation_pattern.fullmatch("20261203T010203Z"))
+        for unsafe in ("..", "20261203T010203Z/child", "/20261203T010203Z", ".20261203T010203Z"):
+            with self.subTest(unsafe=unsafe):
+                self.assertIsNone(generation_pattern.fullmatch(unsafe))
+
+    def test_restore_selector_sabotage_detects_traversal_symlink_and_parent_gaps(self) -> None:
+        script = named_shell_block(read_runbook(), "identity-staged-restore-script")
+        sabotages = (
+            (script.replace("^[0-9]{8}T[0-9]{6}Z$", ".*", 1), "generation basename not validated"),
+            (script.replace('test ! -L "$candidate_generation"', "true", 1), "symlink generation accepted"),
+            (script.replace('realpath -e -- "$candidate_generation"', 'printf %s "$candidate_generation"', 1), "generation not canonicalized"),
+            (script.replace('dirname -- "$canonical_generation"', 'dirname -- "$backup_root"', 1), "generation is not constrained to direct child"),
+            (script.replace("Path(sys.argv[1])", 'Path("/media/offline/identity-backups") / sys.argv[1]', 1), "raw generation reused"),
+        )
+        for sabotaged, expected in sabotages:
+            with self.subTest(expected=expected):
+                self.assertIn(expected, restore_selector_failures(sabotaged))
 
     def test_owner_password_is_documented_as_dev_tty_only_without_stdin_fallback(self) -> None:
         text = read_runbook().lower()
