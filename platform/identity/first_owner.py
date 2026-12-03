@@ -17,6 +17,10 @@ OwnerStatus = Literal["created", "already-present", "resumed"]
 OWNER_GROUP = "wildstone_owners"
 PENDING_GROUP = "wildstone_bootstrap_pending"
 MAX_INVENTORY_ITEMS = 1_000
+# Household bootstrap should never approach this many group memberships. The
+# aggregate cap prevents a valid-width user/group cross product from becoming
+# computationally expensive even when every individual list is bounded.
+MAX_TOTAL_MEMBERSHIPS = 4_000
 
 
 class FirstOwnerError(Exception):
@@ -37,6 +41,13 @@ class OwnerInventoryError(FirstOwnerError):
 
 @dataclass(frozen=True)
 class OwnerRequest:
+    username: str
+    email: str
+    display_name: str
+
+
+@dataclass(frozen=True)
+class _ValidatedOwnerRequest:
     username: str
     email: str
     display_name: str
@@ -104,11 +115,30 @@ def _valid_display_name(display_name: str) -> bool:
     return True
 
 
+def _validate_request(request: OwnerRequest) -> _ValidatedOwnerRequest:
+    if not isinstance(request, OwnerRequest) or not all(
+        isinstance(value, str)
+        for value in (request.username, request.email, request.display_name)
+    ):
+        raise OwnerValidationError("invalid first Owner request")
+    username = request.username.lower()
+    email = request.email.lower()
+    if (
+        username == "admin"
+        or re.fullmatch(r"[a-z][a-z0-9._-]{0,31}", username, re.ASCII) is None
+        or not _valid_email(email)
+        or not _valid_display_name(request.display_name)
+    ):
+        raise OwnerValidationError("invalid first Owner request")
+    return _ValidatedOwnerRequest(
+        username,
+        email,
+        unicodedata.normalize("NFC", request.display_name),
+    )
+
+
 def _bounded(items: Iterable[object]) -> tuple[object, ...]:
-    collected = tuple(islice(items, MAX_INVENTORY_ITEMS + 1))
-    if len(collected) > MAX_INVENTORY_ITEMS:
-        raise OwnerInventoryError("directory inventory is unsafe")
-    return collected
+    return tuple(islice(items, MAX_INVENTORY_ITEMS + 1))
 
 
 def classify_inventory(
@@ -116,11 +146,26 @@ def classify_inventory(
     users: Iterable[DirectoryUser],
     groups: Iterable[DirectoryGroup],
 ) -> OwnerResult:
-    """Purely classify a canonical identity against a complete inventory."""
-    username = request.username.lower()
-    email = request.email.lower()
-    users = _bounded(users)
-    groups = _bounded(groups)
+    """Validate and classify a complete inventory without mutation."""
+    canonical = _validate_request(request)
+    try:
+        materialized_users = _bounded(users)
+        materialized_groups = _bounded(groups)
+    except Exception:
+        raise OwnerInventoryError("directory inventory is unavailable") from None
+    return _classify_inventory(canonical, materialized_users, materialized_groups)
+
+
+def _classify_inventory(
+    request: _ValidatedOwnerRequest,
+    users: tuple[DirectoryUser, ...],
+    groups: tuple[DirectoryGroup, ...],
+) -> OwnerResult:
+    """Classify a validated request against materialized inventory."""
+    username = request.username
+    email = request.email
+    if len(users) > MAX_INVENTORY_ITEMS or len(groups) > MAX_INVENTORY_ITEMS:
+        raise OwnerInventoryError("directory inventory is unsafe")
     valid_inventory = all(
         isinstance(user, DirectoryUser)
         and isinstance(user.username, str)
@@ -136,24 +181,28 @@ def classify_inventory(
         and isinstance(group.name, str)
         and 0 < len(group.name) <= 128
         and isinstance(group.members, tuple)
-        and all(
-            isinstance(member, str)
-            and re.fullmatch(
-                r"[a-z][a-z0-9._-]{0,31}", member.lower(), re.ASCII
-            )
-            is not None
-            for member in group.members
-        )
         for group in groups
     )
     if not valid_inventory:
         raise OwnerInventoryError("directory inventory is unsafe")
-    if any(len(group.members) > MAX_INVENTORY_ITEMS for group in groups):
+    if (
+        any(len(group.members) > MAX_INVENTORY_ITEMS for group in groups)
+        or sum(len(group.members) for group in groups) > MAX_TOTAL_MEMBERSHIPS
+    ):
+        raise OwnerInventoryError("directory inventory is unsafe")
+    if not all(
+        isinstance(member, str)
+        and re.fullmatch(r"[a-z][a-z0-9._-]{0,31}", member.lower(), re.ASCII)
+        is not None
+        for group in groups
+        for member in group.members
+    ):
         raise OwnerInventoryError("directory inventory is unsafe")
     usernames = [user.username.lower() for user in users]
+    username_set = set(usernames)
     emails = [user.email.lower() for user in users]
     if any(
-        member.lower() not in usernames
+        member.lower() not in username_set
         for group in groups
         for member in group.members
     ):
@@ -210,26 +259,12 @@ def classify_first_owner(
     request: OwnerRequest, client: LLDAPInventoryClient
 ) -> OwnerResult:
     """Validate a request, inventory LLDAP, and classify without mutation."""
-    if not all(
-        isinstance(value, str)
-        for value in (request.username, request.email, request.display_name)
-    ):
-        raise OwnerValidationError("invalid first Owner request")
-    username = request.username.lower()
-    email = request.email.lower()
-    if (
-        username == "admin"
-        or re.fullmatch(r"[a-z][a-z0-9._-]{0,31}", username, re.ASCII) is None
-        or not _valid_email(email)
-        or not _valid_display_name(request.display_name)
-    ):
-        raise OwnerValidationError("invalid first Owner request")
-    canonical = OwnerRequest(username, email, request.display_name)
+    canonical = _validate_request(request)
     try:
-        users = client.list_users()
-        groups = client.list_groups()
-        return classify_inventory(canonical, users, groups)
-    except FirstOwnerError:
-        raise
+        raw_users = client.list_users()
+        raw_groups = client.list_groups()
+        users = _bounded(raw_users)
+        groups = _bounded(raw_groups)
     except Exception:
         raise OwnerInventoryError("directory inventory is unavailable") from None
+    return _classify_inventory(canonical, users, groups)
