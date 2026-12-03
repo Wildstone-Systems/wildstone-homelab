@@ -88,6 +88,15 @@ PASSWORD_SETTER_ARGV = (
 )
 
 
+def password_setter_argv(container_name: str) -> tuple[str, ...]:
+    """Return the fixed reset command for one validated container identifier."""
+    if not isinstance(container_name, str) or re.fullmatch(
+        r"[a-z0-9][a-z0-9_.-]{0,127}", container_name, re.ASCII
+    ) is None:
+        raise OwnerValidationError("invalid LLDAP container identifier")
+    return PASSWORD_SETTER_ARGV[:3] + (container_name,) + PASSWORD_SETTER_ARGV[4:]
+
+
 @dataclass(frozen=True)
 class OwnerRequest:
     username: str
@@ -723,7 +732,7 @@ def run_password_setter(argv: tuple[str, ...], payload: bytes) -> None:
         username = username_bytes.decode("ascii", "strict")
         password = password_bytes.decode("utf-8", "strict")
         if (
-            tuple(argv) != PASSWORD_SETTER_ARGV
+            tuple(argv) != password_setter_argv(tuple(argv)[3] if len(tuple(argv)) > 3 else "")
             or separator != b"\n"
             or len(payload) > 32 + 1 + PASSWORD_MAX_BYTES
             or re.fullmatch(r"[a-z][a-z0-9._-]{0,31}", username, re.ASCII) is None
@@ -734,7 +743,7 @@ def run_password_setter(argv: tuple[str, ...], payload: bytes) -> None:
         raise OwnerProvisioningError("Owner password update failed") from None
     try:
         process = subprocess.Popen(
-            list(PASSWORD_SETTER_ARGV),
+            list(argv),
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

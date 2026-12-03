@@ -31,6 +31,7 @@ from first_owner import (  # noqa: E402
     OwnerValidationError,
     MAX_TOTAL_MEMBERSHIPS,
     PASSWORD_SETTER_ARGV,
+    password_setter_argv,
     LLDAPHTTPClient,
     build_parser,
     main,
@@ -559,6 +560,16 @@ class FailingProvisioningClient(ProvisioningClient):
 
 
 class FirstOwnerProvisioningTests(unittest.TestCase):
+    def test_password_setter_allows_one_valid_isolated_container_name(self) -> None:
+        argv = password_setter_argv("wildstone-identity-smoke-0123456789abcdef-lldap")
+        self.assertEqual(argv[:3], ("docker", "exec", "-i"))
+        self.assertEqual(argv[3], "wildstone-identity-smoke-0123456789abcdef-lldap")
+        self.assertEqual(argv[4:], PASSWORD_SETTER_ARGV[4:])
+        for invalid in ("", "-bad", "bad/name", "bad name", "a" * 129):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(OwnerValidationError):
+                    password_setter_argv(invalid)
+
     def setUp(self) -> None:
         patcher = mock.patch(
             "first_owner._owner_transition_lock",
