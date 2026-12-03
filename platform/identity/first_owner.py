@@ -1,16 +1,28 @@
-"""First household Owner validation and directory-state classification.
+"""Crash-safe first household Owner provisioning for LLDAP.
 
-This module deliberately performs no directory mutation. Task 4 extends the
-orchestration seam after this module has classified the complete inventory.
+The pure classifier rejects every ambiguous inventory, including simultaneous
+pending and Owner markers.  Only :func:`provision_first_owner` recognizes that
+exact dual-marker state as the deterministic crash window after Owner was
+verified but before pending removal; it re-proves password authentication and
+exact Owner membership before removing pending.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import islice
+import argparse
+import json
+import os
 import re
-from typing import Iterable, Literal, Protocol
+import stat
+import subprocess
+import sys
+import termios
+from typing import Callable, Iterable, Literal, Protocol
 import unicodedata
+from urllib import request as urllib_request
+from urllib.parse import urlsplit
 
 
 OwnerStatus = Literal["created", "already-present", "resumed"]
@@ -37,6 +49,22 @@ class OwnerConflictError(FirstOwnerError):
 
 class OwnerInventoryError(FirstOwnerError):
     """The directory inventory cannot be classified safely."""
+
+
+class OwnerProvisioningError(FirstOwnerError):
+    """A redacted provisioning transition failed."""
+
+
+PASSWORD_MAX_BYTES = 1024
+BIND_SECRET_MAX_BYTES = 4096
+HTTP_RESPONSE_MAX_BYTES = 262144
+DEFAULT_BASE_URL = "http://127.0.0.1:17170"
+DEFAULT_BIND_SECRET_PATH = "/run/wildstone/secrets/current/identity/lldap-bind-password"
+PASSWORD_SETTER_ARGV = (
+    "docker", "exec", "-i", "wildstone-identity-lldap-1",
+    "/bin/sh", "-c",
+    'IFS= read -r username && IFS= read -r admin_password && IFS= read -r password && exec /app/lldap_set_password --base-url http://127.0.0.1:17170 --admin-username admin --admin-password "$admin_password" --username "$username" --password "$password"',
+)
 
 
 @dataclass(frozen=True)
@@ -268,3 +296,397 @@ def classify_first_owner(
     except Exception:
         raise OwnerInventoryError("directory inventory is unavailable") from None
     return _classify_inventory(canonical, users, groups)
+
+
+def _read_inventory(client: LLDAPInventoryClient) -> tuple[tuple[DirectoryUser, ...], tuple[DirectoryGroup, ...]]:
+    try:
+        users = _bounded(client.list_users())
+        groups = _bounded(client.list_groups())
+    except Exception:
+        raise OwnerInventoryError("directory inventory is unavailable") from None
+    return users, groups
+
+
+def _validated_password(reader: Callable[[], str]) -> str:
+    try:
+        password = reader()
+    except Exception:
+        raise OwnerProvisioningError("Owner password is unavailable") from None
+    if not isinstance(password, str):
+        raise OwnerProvisioningError("Owner password is invalid")
+    try:
+        encoded = password.encode("utf-8", "strict")
+    except UnicodeError:
+        raise OwnerProvisioningError("Owner password is invalid") from None
+    if (
+        not encoded
+        or len(encoded) > PASSWORD_MAX_BYTES
+        or any(ord(character) < 32 or ord(character) == 127 for character in password)
+    ):
+        raise OwnerProvisioningError("Owner password is invalid")
+    return password
+
+
+def _group_members(groups: Iterable[DirectoryGroup], name: str) -> set[str]:
+    return {
+        member.lower()
+        for group in groups
+        if group.name == name
+        for member in group.members
+    }
+
+
+def provision_first_owner(
+    request: OwnerRequest,
+    client,
+    password_reader: Callable[[], str],
+    command_runner: Callable[[tuple[str, ...], bytes], object],
+    bind_password_reader: Callable[[], str],
+) -> OwnerResult:
+    """Provision or resume the first Owner using explicit crash markers."""
+    canonical = _validate_request(request)
+    users, groups = _read_inventory(client)
+    owners = _group_members(groups, OWNER_GROUP)
+    pending = _group_members(groups, PENDING_GROUP)
+    dual = canonical.username in owners and canonical.username in pending
+    if dual:
+        # The classifier intentionally rejects this state. Only this orchestrator
+        # may reconcile the narrow crash window after Owner add/verification.
+        reduced = tuple(
+            DirectoryGroup(group.name, tuple(m for m in group.members if not (
+                group.name == OWNER_GROUP and m.lower() == canonical.username
+            )))
+            for group in groups
+        )
+        state = _classify_inventory(canonical, users, reduced)
+    else:
+        state = _classify_inventory(canonical, users, groups)
+    if state.status == "already-present":
+        return state
+
+    try:
+        if state.status == "created":
+            existing_names = {group.name for group in groups}
+            if OWNER_GROUP not in existing_names:
+                client.create_group(OWNER_GROUP)
+            if PENDING_GROUP not in existing_names:
+                client.create_group(PENDING_GROUP)
+            try:
+                client.create_user(canonical)
+            except Exception:
+                # One bounded reconciliation handles only a duplicate-create race.
+                raced_users, raced_groups = _read_inventory(client)
+                raced = _classify_inventory(canonical, raced_users, raced_groups)
+                if raced.status != "resumed":
+                    raise OwnerProvisioningError("Owner creation failed") from None
+                state = raced
+            else:
+                client.add_user_to_group(canonical.username, PENDING_GROUP)
+
+        password = _validated_password(password_reader)
+        if not dual:
+            try:
+                bind_password = bind_password_reader()
+            except Exception:
+                raise OwnerProvisioningError("bind secret is unavailable") from None
+            if not isinstance(bind_password, str) or not bind_password:
+                raise OwnerProvisioningError("bind secret is unavailable")
+            stdin = (canonical.username + "\n" + bind_password + "\n" + password + "\n").encode("utf-8")
+            outcome = command_runner(PASSWORD_SETTER_ARGV, stdin)
+            if getattr(outcome, "returncode", 0) != 0:
+                raise OwnerProvisioningError("Owner password update failed")
+        if not client.authenticate(canonical.username, password):
+            raise OwnerProvisioningError("Owner authentication failed")
+        if not dual:
+            client.add_user_to_group(canonical.username, OWNER_GROUP)
+        verify_users, verify_groups = _read_inventory(client)
+        verified = _group_members(verify_groups, OWNER_GROUP)
+        if verified != {canonical.username}:
+            raise OwnerProvisioningError("Owner membership verification failed")
+        client.remove_user_from_group(canonical.username, PENDING_GROUP)
+        final_users, final_groups = _read_inventory(client)
+        final = _classify_inventory(canonical, final_users, final_groups)
+        if final.status != "already-present":
+            raise OwnerProvisioningError("Owner final verification failed")
+    except FirstOwnerError:
+        raise
+    except Exception:
+        raise OwnerProvisioningError("Owner provisioning failed") from None
+    return OwnerResult("resumed" if state.status == "resumed" or dual else "created", canonical.username, canonical.email)
+
+
+def read_bind_secret(path: str | os.PathLike[str], *, expected_uid: int = 0) -> str:
+    """Read one root-owned regular secret through one no-follow descriptor."""
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise OwnerProvisioningError("bind secret file is unsafe")
+    flags |= os.O_NOFOLLOW
+    descriptor = -1
+    try:
+        descriptor = os.open(os.fspath(path), flags)
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+            or metadata.st_uid != expected_uid
+            or metadata.st_nlink != 1
+            or metadata.st_size < 1
+            or metadata.st_size > BIND_SECRET_MAX_BYTES
+        ):
+            raise OwnerProvisioningError("bind secret file is unsafe")
+        payload = os.read(descriptor, BIND_SECRET_MAX_BYTES + 1)
+        if len(payload) != metadata.st_size or len(payload) > BIND_SECRET_MAX_BYTES:
+            raise OwnerProvisioningError("bind secret file is unsafe")
+        try:
+            value = payload.decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            raise OwnerProvisioningError("bind secret file is unsafe") from None
+        if value.endswith("\n"):
+            value = value[:-1]
+        if not value or any(ord(character) < 32 or ord(character) == 127 for character in value):
+            raise OwnerProvisioningError("bind secret file is unsafe")
+        return value
+    except OwnerProvisioningError:
+        raise
+    except (OSError, ValueError):
+        raise OwnerProvisioningError("bind secret file is unsafe") from None
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+def run_password_setter(argv: tuple[str, ...], payload: bytes) -> None:
+    """Run only the reviewed password helper shape; discard all child output."""
+    if tuple(argv) != PASSWORD_SETTER_ARGV or len(payload) > BIND_SECRET_MAX_BYTES + PASSWORD_MAX_BYTES + 64:
+        raise OwnerProvisioningError("Owner password update failed")
+    try:
+        process = subprocess.Popen(
+            list(PASSWORD_SETTER_ARGV),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env={"PATH": "/usr/bin:/bin"},
+            close_fds=True,
+        )
+        process.communicate(input=payload, timeout=15)
+        if process.returncode != 0:
+            raise OwnerProvisioningError("Owner password update failed")
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate(timeout=5)
+        raise OwnerProvisioningError("Owner password update failed") from None
+    except OwnerProvisioningError:
+        raise
+    except Exception:
+        raise OwnerProvisioningError("Owner password update failed") from None
+
+
+class _NoRedirect(urllib_request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _safe_opener():
+    return urllib_request.build_opener(urllib_request.ProxyHandler({}), _NoRedirect()).open
+
+
+class LLDAPHTTPClient:
+    """Bounded, fail-closed LLDAP HTTP/GraphQL adapter."""
+
+    def __init__(self, base_url: str = DEFAULT_BASE_URL, *, opener=None, token: str | None = None):
+        parsed = urlsplit(base_url)
+        if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"} or parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+            raise OwnerValidationError("invalid LLDAP endpoint")
+        self._base_url = base_url.rstrip("/")
+        self._open = opener or _safe_opener()
+        self._token = token
+        self._group_ids: dict[str, int] = {}
+
+    def _json(self, path: str, payload: dict, *, auth: bool = True) -> dict:
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if auth:
+            if not isinstance(self._token, str) or not self._token:
+                raise OwnerInventoryError("LLDAP request failed")
+            headers["Authorization"] = "Bearer " + self._token
+        req = urllib_request.Request(
+            self._base_url + path,
+            data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with self._open(req, timeout=5) as response:
+                if getattr(response, "status", 200) != 200:
+                    raise ValueError
+                raw = response.read(HTTP_RESPONSE_MAX_BYTES + 1)
+            if len(raw) > HTTP_RESPONSE_MAX_BYTES:
+                raise ValueError
+            document = json.loads(raw.decode("utf-8", "strict"))
+            if not isinstance(document, dict):
+                raise ValueError
+            return document
+        except Exception:
+            raise OwnerInventoryError("LLDAP request failed") from None
+
+    def login_admin(self, username: str, password: str) -> None:
+        document = self._json("/auth/simple/login", {"username": username, "password": password}, auth=False)
+        token = document.get("token")
+        if not isinstance(token, str) or not token or len(token) > 16384:
+            raise OwnerInventoryError("LLDAP request failed")
+        self._token = token
+
+    def _graphql(self, query: str, variables: dict | None = None) -> dict:
+        document = self._json("/api/graphql", {"query": query, "variables": variables or {}})
+        if "errors" in document or set(document) != {"data"} or not isinstance(document["data"], dict):
+            raise OwnerInventoryError("LLDAP request failed")
+        return document["data"]
+
+    def list_users(self) -> tuple[DirectoryUser, ...]:
+        data = self._graphql("query InventoryUsers { users { id email } }")
+        users = data.get("users")
+        if set(data) != {"users"} or not isinstance(users, list) or len(users) > MAX_INVENTORY_ITEMS:
+            raise OwnerInventoryError("LLDAP request failed")
+        try:
+            if not all(isinstance(item, dict) and set(item) == {"id", "email"} for item in users):
+                raise ValueError
+            return tuple(DirectoryUser(item["id"], item["email"]) for item in users)
+        except Exception:
+            raise OwnerInventoryError("LLDAP request failed") from None
+
+    def list_groups(self) -> tuple[DirectoryGroup, ...]:
+        data = self._graphql("query InventoryGroups { groups { id displayName users { id } } }")
+        groups = data.get("groups")
+        if not isinstance(groups, list) or len(groups) > MAX_INVENTORY_ITEMS:
+            raise OwnerInventoryError("LLDAP request failed")
+        result = []
+        try:
+            for item in groups:
+                if not isinstance(item, dict) or set(item) < {"id", "displayName", "users"} or not isinstance(item["id"], int) or not isinstance(item["users"], list):
+                    raise ValueError
+                members = tuple(member["id"] for member in item["users"] if isinstance(member, dict) and set(member) == {"id"})
+                if len(members) != len(item["users"]):
+                    raise ValueError
+                self._group_ids[item["displayName"]] = item["id"]
+                result.append(DirectoryGroup(item["displayName"], members))
+            return tuple(result)
+        except Exception:
+            raise OwnerInventoryError("LLDAP request failed") from None
+
+    def create_group(self, name: str) -> None:
+        data = self._graphql("mutation CreateGroup($name:String!){ createGroup(name:$name){ id } }", {"name": name})
+        created = data.get("createGroup")
+        if not isinstance(created, dict) or not isinstance(created.get("id"), int):
+            raise OwnerProvisioningError("Owner provisioning failed")
+        self._group_ids[name] = created["id"]
+
+    def create_user(self, owner: _ValidatedOwnerRequest) -> None:
+        data = self._graphql("mutation CreateUser($user:CreateUserInput!){ createUser(user:$user){ id } }", {"user": {"id": owner.username, "email": owner.email, "displayName": owner.display_name}})
+        created = data.get("createUser")
+        if not isinstance(created, dict) or created.get("id") != owner.username:
+            raise OwnerProvisioningError("Owner creation failed")
+
+    def _membership(self, operation: str, username: str, group: str) -> None:
+        group_id = self._group_ids.get(group)
+        if not isinstance(group_id, int):
+            self.list_groups()
+            group_id = self._group_ids.get(group)
+        if not isinstance(group_id, int):
+            raise OwnerProvisioningError("Owner provisioning failed")
+        field = "addUserToGroup" if operation == "add" else "removeUserFromGroup"
+        data = self._graphql(f"mutation Membership($user:String!,$group:Int!){{ {field}(userId:$user,groupId:$group){{ ok }} }}", {"user": username, "group": group_id})
+        result = data.get(field)
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            raise OwnerProvisioningError("Owner provisioning failed")
+
+    def add_user_to_group(self, username: str, group: str) -> None:
+        self._membership("add", username, group)
+
+    def remove_user_from_group(self, username: str, group: str) -> None:
+        self._membership("remove", username, group)
+
+    def authenticate(self, username: str, password: str) -> bool:
+        try:
+            document = self._json("/auth/simple/login", {"username": username, "password": password}, auth=False)
+            return isinstance(document.get("token"), str) and bool(document["token"])
+        except OwnerInventoryError:
+            return False
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Provision the first household Owner")
+    parser.add_argument("--username", required=True)
+    parser.add_argument("--email", required=True)
+    parser.add_argument("--display-name", required=True)
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    parser.add_argument("--bind-secret-file", default=DEFAULT_BIND_SECRET_PATH)
+    return parser
+
+
+def _decode_password_line(payload: bytes) -> str:
+    if payload.endswith(b"\n"):
+        payload = payload[:-1]
+    if payload.endswith(b"\r"):
+        payload = payload[:-1]
+    try:
+        return payload.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        raise OwnerProvisioningError("Owner password is invalid") from None
+
+
+def _tty_password_reader() -> str:
+    descriptor = -1
+    previous = None
+    try:
+        descriptor = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC | os.O_NOCTTY)
+        previous = termios.tcgetattr(descriptor)
+        hidden = previous.copy()
+        hidden[3] &= ~termios.ECHO
+        termios.tcsetattr(descriptor, termios.TCSANOW, hidden)
+        os.write(descriptor, b"Owner password: ")
+        payload = bytearray()
+        while len(payload) <= PASSWORD_MAX_BYTES:
+            character = os.read(descriptor, 1)
+            if not character or character == b"\n":
+                break
+            payload.extend(character)
+        os.write(descriptor, b"\n")
+        return _decode_password_line(bytes(payload))
+    except OSError:
+        payload = sys.stdin.buffer.readline(PASSWORD_MAX_BYTES + 2)
+        return _decode_password_line(payload)
+    finally:
+        if descriptor >= 0:
+            if previous is not None:
+                termios.tcsetattr(descriptor, termios.TCSANOW, previous)
+            os.close(descriptor)
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = build_parser().parse_args(argv)
+    try:
+        request = OwnerRequest(arguments.username, arguments.email, arguments.display_name)
+        _validate_request(request)
+        client = LLDAPHTTPClient(arguments.base_url)
+        bind_cache: list[str] = []
+
+        def bind_reader() -> str:
+            if not bind_cache:
+                bind_cache.append(read_bind_secret(arguments.bind_secret_file))
+                client.login_admin("admin", bind_cache[0])
+            return bind_cache[0]
+
+        # Login is needed for initial inventory. The Owner password remains
+        # unread until the orchestrator proves the inventory is not complete.
+        bind_reader()
+        result = provision_first_owner(
+            request, client, _tty_password_reader, run_password_setter, bind_reader
+        )
+    except FirstOwnerError as exc:
+        print(json.dumps({"status": "error", "message": str(exc)}, separators=(",", ":")))
+        return 1
+    print(json.dumps({"status": result.status, "username": result.username, "email": result.email}, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
