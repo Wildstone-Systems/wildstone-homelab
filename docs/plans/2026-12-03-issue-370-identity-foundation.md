@@ -147,8 +147,11 @@ identity/authelia-storage-encryption-key
 identity/authelia-reset-password-jwt-secret
 identity/authelia-oidc-hmac-secret
 identity/authelia-oidc-jwks.pem
-identity/homarr-oidc-client-secret
+identity/homarr-oidc-client-secret-digest
 ```
+
+The digest is the only value consumed by this identity project; the plaintext
+client secret belongs to the future Homarr work tracked by issue #372.
 
 The Owner password is transient user input and must never be included in this document.
 
