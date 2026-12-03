@@ -216,7 +216,7 @@ class IdentityComposeTests(unittest.TestCase):
                 {
                     "mode": "ingress",
                     "target": 17170,
-                    "published": "0",
+                    "published": "17170",
                     "protocol": "tcp",
                     "host_ip": "127.0.0.1",
                 }

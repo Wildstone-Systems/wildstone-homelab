@@ -330,11 +330,14 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(evidence["networks"], [isolation.network, isolation.identity_network])
         self.assertEqual(evidence["temp"], str(temp))
 
-    def test_compose_delegates_loopback_port_selection_to_docker(self) -> None:
+    def test_smoke_overrides_production_loopback_port_with_docker_assignment(self) -> None:
         compose = (DRIVER.parents[1] / "compose.yaml").read_text()
-        self.assertIn('published: "0"', compose)
+        fixture = (DRIVER.parents[1] / "compose.fixture.env").read_text()
+        self.assertIn('published: "${LLDAP_LOOPBACK_HTTP_PORT:-17170}"', compose)
         self.assertIn("host_ip: 127.0.0.1", compose)
-        self.assertNotIn("LLDAP_LOOPBACK_HTTP_PORT", compose)
+        self.assertIn("LLDAP_LOOPBACK_HTTP_PORT=17170", fixture)
+        source = DRIVER.read_text()
+        self.assertIn('"LLDAP_LOOPBACK_HTTP_PORT": "0"', source)
 
     def test_images_are_immutable_and_browser_is_qualified_amd64(self) -> None:
         for image in (smoke.LLDAP_IMAGE, smoke.AUTHELIA_IMAGE, smoke.CADDY_IMAGE, smoke.BROWSER_IMAGE):

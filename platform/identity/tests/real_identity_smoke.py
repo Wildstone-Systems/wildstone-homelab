@@ -477,6 +477,7 @@ networks:
 '''
     write_private(root / "override.yaml", override)
     env = {
+        "LLDAP_LOOPBACK_HTTP_PORT": "0",
         "LLDAP_DATA_PATH": str(root / "lldap"),
         "AUTHELIA_DATA_PATH": str(root / "authelia"), "AUTHELIA_CONFIG_PATH": str(root / "config"),
         "WILDSTONE_ROUTING_NETWORK": i.network, "LLDAP_JWT_SECRET_FILE": str(paths["lldap_jwt"]),
