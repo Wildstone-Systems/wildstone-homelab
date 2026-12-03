@@ -242,6 +242,86 @@ class IdentityComposeTests(unittest.TestCase):
                         self.assertTrue(key.endswith("_FILE"))
                         self.assertTrue(value.startswith("/run/secrets/"))
 
+    def test_direct_entrypoints_execute_under_declared_hardening(self) -> None:
+        model = self.render_compose()
+        expected = {
+            "lldap": {
+                "user": "1000:1000",
+                "entrypoint": ["tini", "--", "/app/lldap"],
+                "command": ["run", "--config-file", "/data/lldap_config.toml"],
+            },
+            "authelia": {
+                "user": "1000:1000",
+                "entrypoint": ["/app/authelia"],
+                "command": ["--config", "/config/configuration.yml"],
+            },
+        }
+
+        for service_name, contract in expected.items():
+            with self.subTest(service=service_name):
+                service = model["services"][service_name]
+                entrypoint = service.get("entrypoint") or []
+                command = [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--network",
+                    "none",
+                    "--platform",
+                    service["platform"],
+                    "--user",
+                    service.get("user", contract["user"]),
+                ]
+                if service.get("read_only"):
+                    command.append("--read-only")
+                for capability in service.get("cap_drop", []):
+                    command.extend(["--cap-drop", capability])
+                for option in service.get("security_opt", []):
+                    command.extend(["--security-opt", option])
+                for tmpfs in service.get("tmpfs", []):
+                    command.extend(["--tmpfs", tmpfs])
+                if entrypoint:
+                    command.extend(["--entrypoint", entrypoint[0]])
+                command.append(service["image"])
+                command.extend(entrypoint[1:])
+                command.append("--help")
+
+                result = subprocess.run(
+                    command, capture_output=True, text=True, check=False
+                )
+                self.assertEqual(
+                    0,
+                    result.returncode,
+                    msg=f"{service_name} direct entrypoint failed: {result.stderr}{result.stdout}",
+                )
+                self.assertEqual(contract["user"], service.get("user"))
+                self.assertTrue(all(int(value) > 0 for value in service["user"].split(":")))
+                self.assertEqual(contract["entrypoint"], entrypoint)
+                self.assertEqual(contract["command"], service["command"])
+
+        fixture = dict(
+            line.split("=", 1)
+            for line in FIXTURE.read_text(encoding="utf-8").splitlines()
+            if line and not line.startswith("#")
+        )
+        self.assertEqual(
+            {
+                "LLDAP_UID": "1000",
+                "LLDAP_GID": "1000",
+                "AUTHELIA_UID": "1000",
+                "AUTHELIA_GID": "1000",
+            },
+            {
+                key: fixture.get(key)
+                for key in (
+                    "LLDAP_UID",
+                    "LLDAP_GID",
+                    "AUTHELIA_UID",
+                    "AUTHELIA_GID",
+                )
+            },
+        )
+
     def test_repository_contract_declares_state_secrets_and_loopback_port(self) -> None:
         self.assertTrue(CONTRACT.is_file())
         contract = json.loads(CONTRACT.read_text(encoding="utf-8"))

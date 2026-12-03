@@ -4,6 +4,9 @@ services:
   lldap:
     image: docker.io/lldap/lldap:v0.6.3@sha256:90b849059c42ed8f92b95624ae71e38ca137a994736c68fb25dd167f2bbc9808
     platform: linux/amd64
+    user: "${LLDAP_UID:?set the owner of the LLDAP state path}:${LLDAP_GID:?set the group of the LLDAP state path}"
+    entrypoint: ["tini", "--", "/app/lldap"]
+    command: ["run", "--config-file", "/data/lldap_config.toml"]
     restart: unless-stopped
     read_only: true
     security_opt:
@@ -43,6 +46,9 @@ services:
   authelia:
     image: docker.io/authelia/authelia:4.39.28@sha256:a9931f4443882fcc43bc368bffd40b51ff1867045d46c8dc2e87fb2b03a32178
     platform: linux/amd64
+    user: "${AUTHELIA_UID:?set the owner of the Authelia state path}:${AUTHELIA_GID:?set the group of the Authelia state path}"
+    entrypoint: ["/app/authelia"]
+    command: ["--config", "/config/configuration.yml"]
     restart: unless-stopped
     read_only: true
     security_opt:
