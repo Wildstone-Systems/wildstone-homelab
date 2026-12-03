@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import dataclasses
+import contextlib
 import inspect
+import io
 import json
 import os
 import sys
@@ -29,6 +31,7 @@ from first_owner import (  # noqa: E402
     PASSWORD_SETTER_ARGV,
     LLDAPHTTPClient,
     build_parser,
+    main,
     read_bind_secret,
     run_password_setter,
     OWNER_GROUP,
@@ -508,6 +511,10 @@ class ProvisioningClient(FakeInventoryClient):
             for item in self.groups
         ]
 
+    def delete_user(self, username):
+        self.calls.append(f"delete_user:{username}")
+        self.users = [item for item in self.users if item.username != username]
+
     def authenticate(self, username, password):
         self.calls.append(f"authenticate:{username}")
         return True
@@ -538,6 +545,10 @@ class FailingProvisioningClient(ProvisioningClient):
     def remove_user_from_group(self, username, group):
         self._fail(f"remove:{group}")
         return super().remove_user_from_group(username, group)
+
+    def delete_user(self, username):
+        self._fail("delete_user")
+        return super().delete_user(username)
 
     def authenticate(self, username, password):
         self.calls.append(f"authenticate:{username}")
@@ -643,6 +654,36 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
             provision_first_owner(OwnerRequest("mikey", "mikey@example.test", "Mikey"), client, lambda: "pw", lambda a, d: None, lambda: "bind")
         self.assertEqual([], client.users)
 
+    def test_pending_add_failure_rolls_back_only_just_created_user(self) -> None:
+        client = FailingProvisioningClient(fail_at=f"add:{PENDING_GROUP}")
+        with self.assertRaisesRegex(OwnerProvisioningError, "^Owner pending marker failed; created user rolled back$"):
+            provision_first_owner(
+                OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
+                lambda: self.fail("password read"), lambda a, d: self.fail("setter ran"),
+                lambda: self.fail("bind read"),
+            )
+        self.assertEqual([], client.users)
+        self.assertEqual(1, client.calls.count("delete_user:mikey"))
+
+    def test_pending_add_and_rollback_failure_requires_manual_recovery(self) -> None:
+        class RollbackFailureClient(FailingProvisioningClient):
+            def delete_user(self, username):
+                self.calls.append(f"delete_user:{username}")
+                raise RuntimeError("hostile response")
+
+        client = RollbackFailureClient(fail_at=f"add:{PENDING_GROUP}")
+        with self.assertRaisesRegex(
+            OwnerProvisioningError,
+            "^manual recovery required for incomplete bootstrap user$",
+        ):
+            provision_first_owner(
+                OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
+                lambda: self.fail("password read"), lambda a, d: self.fail("setter ran"),
+                lambda: self.fail("bind read"),
+            )
+        self.assertEqual([DirectoryUser("mikey", "mikey@example.test")], client.users)
+        self.assertNotIn("authenticate:mikey", client.calls)
+
     def test_password_and_auth_failures_leave_pending_and_never_add_owner(self) -> None:
         for stage in ("password", "authenticate"):
             with self.subTest(stage=stage):
@@ -669,6 +710,49 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
             provision_first_owner(OwnerRequest("mikey", "mikey@example.test", "Mikey"), client, lambda: "pw", lambda a, d: None, lambda: "bind")
         self.assertIn("mikey", next(g.members for g in client.groups if g.name == PENDING_GROUP))
         self.assertIn("mikey", next(g.members for g in client.groups if g.name == OWNER_GROUP))
+
+    def test_pre_remove_race_validates_exact_identity_and_both_markers(self) -> None:
+        class PreRemoveRaceClient(ProvisioningClient):
+            def __init__(self):
+                super().__init__()
+                self.user_reads = 0
+            def list_users(self):
+                self.user_reads += 1
+                if self.user_reads == 2:
+                    self.users = [DirectoryUser("mikey", "raced@example.test")]
+                return super().list_users()
+
+        client = PreRemoveRaceClient()
+        with self.assertRaisesRegex(
+            OwnerProvisioningError, "^Owner transition verification failed$"
+        ):
+            provision_first_owner(
+                OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
+                lambda: "pw", lambda a, d: None, lambda: "bind",
+            )
+        self.assertNotIn(f"remove:{PENDING_GROUP}", client.calls)
+
+    def test_final_race_readds_pending_before_stable_failure(self) -> None:
+        class FinalRaceClient(ProvisioningClient):
+            def __init__(self):
+                super().__init__()
+                self.user_reads = 0
+            def list_users(self):
+                self.user_reads += 1
+                if self.user_reads == 3:
+                    self.users = [DirectoryUser("mikey", "raced@example.test")]
+                return super().list_users()
+
+        client = FinalRaceClient()
+        with self.assertRaisesRegex(
+            OwnerProvisioningError, "^Owner final verification failed; pending restored$"
+        ):
+            provision_first_owner(
+                OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
+                lambda: "pw", lambda a, d: None, lambda: "bind",
+            )
+        self.assertEqual(2, client.calls.count(f"add:{PENDING_GROUP}"))
+        self.assertIn("mikey", next(g.members for g in client.groups if g.name == PENDING_GROUP))
 
     def test_duplicate_create_race_gets_one_bounded_reconciliation(self) -> None:
         class RaceClient(ProvisioningClient):
@@ -758,9 +842,24 @@ class FirstOwnerSecretBoundaryTests(unittest.TestCase):
         self.assertEqual(b"mikey\nbind-secret\nhuman-password\n", process.communicate.call_args.kwargs["input"])
         self.assertNotIn("-e", argv)
 
+    def test_cli_parse_errors_are_fixed_redacted_and_quiet(self) -> None:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            status = main([
+                "--username", "mikey", "--email", "m@example.test",
+                "--display-name", "Mikey", "--password", "TOPSECRET",
+            ])
+        combined = stdout.getvalue() + stderr.getvalue()
+        self.assertEqual(2, status)
+        self.assertEqual("", stdout.getvalue())
+        self.assertEqual("invalid command line\n", stderr.getvalue())
+        self.assertNotIn("TOPSECRET", combined)
+        self.assertNotIn("--password", combined)
+
     def test_cli_has_no_password_argument_env_or_resume_state(self) -> None:
         parser = build_parser()
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(Exception):
             parser.parse_args(["--username", "mikey", "--email", "m@example.test", "--display-name", "M", "--password", "secret"])
         action_names = {option for action in parser._actions for option in action.option_strings}
         self.assertNotIn("--password", action_names)

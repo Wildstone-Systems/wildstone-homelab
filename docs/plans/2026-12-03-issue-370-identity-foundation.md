@@ -266,6 +266,27 @@ Run the exact new test with `python3 -m unittest ... -v` and confirm the asserti
 
 Use LLDAP's login and GraphQL interfaces for inventory/user/group mutation. Use the pinned image's OPAQUE-aware `/app/lldap_set_password` helper for password changes. Pass credentials through bounded stdin to a fixed command shape; never use host command arguments, inherited environment, Docker container configuration, or resumable state.
 
+If creation succeeds but the pending-membership mutation fails, delete only the
+row created by that invocation, before any credential was set. That row is not
+working user data: it has no password and no recognized bootstrap membership.
+Attempt the exact deletion once; require manual recovery if it fails. Never
+automatically delete a pre-existing, pending, or otherwise marked identity.
+
+Before pending removal, re-inventory and require the exact requested identity
+plus exact singleton Owner and pending memberships. After removal, verify the
+full completed inventory. On final mismatch, best-effort restore pending and
+fail rather than reporting success.
+
+**Pinned-helper qualification:** v0.6.3 supports `LLDAP_USER_PASSWORD` for the
+new password, but its source and released binary expose no environment or file
+interface for the admin password or token. A runtime probe with
+`LLDAP_ADMIN_PASSWORD` fails with `Either the token or the admin password is
+required`. Therefore v0.6.3 cannot satisfy a requirement that neither admin
+password nor token appear in the helper's in-container argv. Do not invent an
+unsupported environment variable; changing the image pin or providing a
+separately reviewed helper is required before that stricter interface can be
+implemented.
+
 The CLI may accept only non-secret username/email/display name as options. Read the human password from bounded stdin or `/dev/tty`; read the mode-`0600` bind secret from a no-follow regular file. Completed reruns must return before asking for the human password.
 
 **Step 4: Verify GREEN and sabotage the tests**

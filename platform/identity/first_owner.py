@@ -55,6 +55,15 @@ class OwnerProvisioningError(FirstOwnerError):
     """A redacted provisioning transition failed."""
 
 
+class CLIUsageError(Exception):
+    """Command-line input was invalid; details are intentionally discarded."""
+
+
+class RedactedArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise CLIUsageError from None
+
+
 PASSWORD_MAX_BYTES = 1024
 BIND_SECRET_MAX_BYTES = 4096
 HTTP_RESPONSE_MAX_BYTES = 262144
@@ -336,6 +345,37 @@ def _group_members(groups: Iterable[DirectoryGroup], name: str) -> set[str]:
     }
 
 
+def _exact_transition_inventory(
+    request: _ValidatedOwnerRequest,
+    users: tuple[DirectoryUser, ...],
+    groups: tuple[DirectoryGroup, ...],
+) -> bool:
+    """Validate the sole allowed dual-marker transition in full."""
+    if (
+        _group_members(groups, OWNER_GROUP) != {request.username}
+        or _group_members(groups, PENDING_GROUP) != {request.username}
+    ):
+        return False
+    reduced = tuple(
+        DirectoryGroup(
+            group.name,
+            tuple(
+                member
+                for member in group.members
+                if not (
+                    group.name == OWNER_GROUP
+                    and member.lower() == request.username
+                )
+            ),
+        )
+        for group in groups
+    )
+    try:
+        return _classify_inventory(request, users, reduced).status == "resumed"
+    except FirstOwnerError:
+        return False
+
+
 def provision_first_owner(
     request: OwnerRequest,
     client,
@@ -381,7 +421,21 @@ def provision_first_owner(
                     raise OwnerProvisioningError("Owner creation failed") from None
                 state = raced
             else:
-                client.add_user_to_group(canonical.username, PENDING_GROUP)
+                try:
+                    client.add_user_to_group(canonical.username, PENDING_GROUP)
+                except Exception:
+                    # This row was created by this invocation and has never had a
+                    # password or group membership, so it is not working user data.
+                    # No pre-existing or already-pending identity is ever deleted.
+                    try:
+                        client.delete_user(canonical.username)
+                    except Exception:
+                        raise OwnerProvisioningError(
+                            "manual recovery required for incomplete bootstrap user"
+                        ) from None
+                    raise OwnerProvisioningError(
+                        "Owner pending marker failed; created user rolled back"
+                    ) from None
 
         password = _validated_password(password_reader)
         if not dual:
@@ -399,15 +453,28 @@ def provision_first_owner(
             raise OwnerProvisioningError("Owner authentication failed")
         if not dual:
             client.add_user_to_group(canonical.username, OWNER_GROUP)
-        verify_users, verify_groups = _read_inventory(client)
-        verified = _group_members(verify_groups, OWNER_GROUP)
-        if verified != {canonical.username}:
-            raise OwnerProvisioningError("Owner membership verification failed")
+        try:
+            verify_users, verify_groups = _read_inventory(client)
+        except FirstOwnerError:
+            raise OwnerProvisioningError("Owner transition verification failed") from None
+        if not _exact_transition_inventory(canonical, verify_users, verify_groups):
+            raise OwnerProvisioningError("Owner transition verification failed")
         client.remove_user_from_group(canonical.username, PENDING_GROUP)
-        final_users, final_groups = _read_inventory(client)
-        final = _classify_inventory(canonical, final_users, final_groups)
-        if final.status != "already-present":
-            raise OwnerProvisioningError("Owner final verification failed")
+        try:
+            final_users, final_groups = _read_inventory(client)
+            final = _classify_inventory(canonical, final_users, final_groups)
+            if final.status != "already-present":
+                raise OwnerProvisioningError("Owner final verification failed")
+        except FirstOwnerError:
+            try:
+                client.add_user_to_group(canonical.username, PENDING_GROUP)
+            except Exception:
+                raise OwnerProvisioningError(
+                    "manual recovery required after final verification failure"
+                ) from None
+            raise OwnerProvisioningError(
+                "Owner final verification failed; pending restored"
+            ) from None
     except FirstOwnerError:
         raise
     except Exception:
@@ -585,6 +652,15 @@ class LLDAPHTTPClient:
         if not isinstance(created, dict) or created.get("id") != owner.username:
             raise OwnerProvisioningError("Owner creation failed")
 
+    def delete_user(self, username: str) -> None:
+        data = self._graphql(
+            "mutation DeleteUser($user:String!){ deleteUser(userId:$user){ ok } }",
+            {"user": username},
+        )
+        deleted = data.get("deleteUser")
+        if not isinstance(deleted, dict) or deleted.get("ok") is not True:
+            raise OwnerProvisioningError("Owner provisioning failed")
+
     def _membership(self, operation: str, username: str, group: str) -> None:
         group_id = self._group_ids.get(group)
         if not isinstance(group_id, int):
@@ -613,7 +689,7 @@ class LLDAPHTTPClient:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Provision the first household Owner")
+    parser = RedactedArgumentParser(description="Provision the first household Owner")
     parser.add_argument("--username", required=True)
     parser.add_argument("--email", required=True)
     parser.add_argument("--display-name", required=True)
@@ -662,7 +738,11 @@ def _tty_password_reader() -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    arguments = build_parser().parse_args(argv)
+    try:
+        arguments = build_parser().parse_args(argv)
+    except CLIUsageError:
+        print("invalid command line", file=sys.stderr)
+        return 2
     try:
         request = OwnerRequest(arguments.username, arguments.email, arguments.display_name)
         _validate_request(request)
