@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from itertools import islice
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -28,6 +29,7 @@ from urllib.parse import urlsplit
 OwnerStatus = Literal["created", "already-present", "resumed"]
 OWNER_GROUP = "wildstone_owners"
 PENDING_GROUP = "wildstone_bootstrap_pending"
+RESERVATION_PREFIX = "wildstone_bootstrap_reservation_"
 MAX_INVENTORY_ITEMS = 1_000
 # Household bootstrap should never approach this many group memberships. The
 # aggregate cap prevents a valid-width user/group cross product from becoming
@@ -69,10 +71,13 @@ BIND_SECRET_MAX_BYTES = 4096
 HTTP_RESPONSE_MAX_BYTES = 262144
 DEFAULT_BASE_URL = "http://127.0.0.1:17170"
 DEFAULT_BIND_SECRET_PATH = "/run/wildstone/secrets/current/identity/lldap-bind-password"
+# v0.6.3 deliberately exits non-zero after completing a forced one-shot reset.
+# Normalize that terminal status in-container; the API login below is the
+# authoritative success check. Earlier shell/setup failures still exit non-zero.
 PASSWORD_SETTER_ARGV = (
     "docker", "exec", "-i", "wildstone-identity-lldap-1",
     "/bin/sh", "-c",
-    'IFS= read -r username && IFS= read -r admin_password && IFS= read -r password && exec /app/lldap_set_password --base-url http://127.0.0.1:17170 --admin-username admin --admin-password "$admin_password" --username "$username" --password "$password"',
+    'umask 077; password_file=$(mktemp /tmp/wildstone-owner-password.XXXXXX) || exit 1; trap \'rm -f "$password_file"\' EXIT; trap \'rm -f "$password_file"; exit 1\' HUP INT TERM; IFS= read -r username || exit 1; [ "${#username}" -le 32 ] || exit 1; cat > "$password_file" || exit 1; LLDAP_LDAP_USER_DN="$username" LLDAP_LDAP_USER_PASS_FILE="$password_file" LLDAP_FORCE_LDAP_USER_PASS_RESET=true /app/lldap run --config-file /dev/null >/dev/null 2>&1; exit 0',
 )
 
 
@@ -279,6 +284,22 @@ def _classify_inventory(
         if group.name == PENDING_GROUP
         for member in group.members
     }
+    reservation_names = {
+        group.name for group in groups if group.name.startswith(RESERVATION_PREFIX)
+    }
+    if any(
+        group.members
+        or re.fullmatch(
+            re.escape(RESERVATION_PREFIX) + r"[0-9a-f]{64}", group.name, re.ASCII
+        )
+        is None
+        for group in groups
+        if group.name.startswith(RESERVATION_PREFIX)
+    ):
+        raise OwnerInventoryError("directory inventory is unsafe")
+    expected_reservation = _reservation_group(request)
+    if reservation_names - {expected_reservation}:
+        raise OwnerConflictError("first Owner conflicts with directory inventory")
     if owners & pending:
         raise OwnerInventoryError("directory inventory is unsafe")
     if any(member != username for member in owners | pending):
@@ -286,6 +307,8 @@ def _classify_inventory(
     if matching and username in owners:
         return OwnerResult("already-present", username, email)
     if matching and username in pending:
+        return OwnerResult("resumed", username, email)
+    if matching and expected_reservation in reservation_names:
         return OwnerResult("resumed", username, email)
     if matching:
         raise OwnerConflictError("first Owner conflicts with directory inventory")
@@ -345,6 +368,11 @@ def _group_members(groups: Iterable[DirectoryGroup], name: str) -> set[str]:
     }
 
 
+def _reservation_group(request: _ValidatedOwnerRequest) -> str:
+    identity = f"{request.username}\0{request.email}".encode("utf-8")
+    return RESERVATION_PREFIX + hashlib.sha256(identity).hexdigest()
+
+
 def _exact_transition_inventory(
     request: _ValidatedOwnerRequest,
     users: tuple[DirectoryUser, ...],
@@ -381,7 +409,6 @@ def provision_first_owner(
     client,
     password_reader: Callable[[], str],
     command_runner: Callable[[tuple[str, ...], bytes], object],
-    bind_password_reader: Callable[[], str],
 ) -> OwnerResult:
     """Provision or resume the first Owner using explicit crash markers."""
     canonical = _validate_request(request)
@@ -411,6 +438,9 @@ def provision_first_owner(
                 client.create_group(OWNER_GROUP)
             if PENDING_GROUP not in existing_names:
                 client.create_group(PENDING_GROUP)
+            reservation = _reservation_group(canonical)
+            if reservation not in existing_names:
+                client.create_group(reservation)
             try:
                 client.create_user(canonical)
             except Exception:
@@ -436,16 +466,17 @@ def provision_first_owner(
                     raise OwnerProvisioningError(
                         "Owner pending marker failed; created user rolled back"
                     ) from None
+        elif state.status == "resumed" and canonical.username not in pending:
+            # A pre-existing exact identity may cross this boundary only when its
+            # deterministic pre-creation reservation was validated above.
+            try:
+                client.add_user_to_group(canonical.username, PENDING_GROUP)
+            except Exception:
+                raise OwnerProvisioningError("Owner pending marker failed") from None
 
         password = _validated_password(password_reader)
         if not dual:
-            try:
-                bind_password = bind_password_reader()
-            except Exception:
-                raise OwnerProvisioningError("bind secret is unavailable") from None
-            if not isinstance(bind_password, str) or not bind_password:
-                raise OwnerProvisioningError("bind secret is unavailable")
-            stdin = (canonical.username + "\n" + bind_password + "\n" + password + "\n").encode("utf-8")
+            stdin = (canonical.username + "\n" + password).encode("utf-8")
             outcome = command_runner(PASSWORD_SETTER_ARGV, stdin)
             if getattr(outcome, "returncode", 0) != 0:
                 raise OwnerProvisioningError("Owner password update failed")
@@ -523,9 +554,21 @@ def read_bind_secret(path: str | os.PathLike[str], *, expected_uid: int = 0) -> 
 
 
 def run_password_setter(argv: tuple[str, ...], payload: bytes) -> None:
-    """Run only the reviewed password helper shape; discard all child output."""
-    if tuple(argv) != PASSWORD_SETTER_ARGV or len(payload) > BIND_SECRET_MAX_BYTES + PASSWORD_MAX_BYTES + 64:
-        raise OwnerProvisioningError("Owner password update failed")
+    """Run only the reviewed password reset shape; discard all child output."""
+    try:
+        username_bytes, separator, password_bytes = payload.partition(b"\n")
+        username = username_bytes.decode("ascii", "strict")
+        password = password_bytes.decode("utf-8", "strict")
+        if (
+            tuple(argv) != PASSWORD_SETTER_ARGV
+            or separator != b"\n"
+            or len(payload) > 32 + 1 + PASSWORD_MAX_BYTES
+            or re.fullmatch(r"[a-z][a-z0-9._-]{0,31}", username, re.ASCII) is None
+        ):
+            raise ValueError
+        _validated_password(lambda: password)
+    except Exception:
+        raise OwnerProvisioningError("Owner password update failed") from None
     try:
         process = subprocess.Popen(
             list(PASSWORD_SETTER_ARGV),
@@ -759,7 +802,7 @@ def main(argv: list[str] | None = None) -> int:
         # unread until the orchestrator proves the inventory is not complete.
         bind_reader()
         result = provision_first_owner(
-            request, client, _tty_password_reader, run_password_setter, bind_reader
+            request, client, _tty_password_reader, run_password_setter
         )
     except FirstOwnerError as exc:
         print(json.dumps({"status": "error", "message": str(exc)}, separators=(",", ":")))

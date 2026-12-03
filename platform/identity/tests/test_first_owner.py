@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import dataclasses
 import contextlib
+import hashlib
 import inspect
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unicodedata
@@ -557,6 +559,91 @@ class FailingProvisioningClient(ProvisioningClient):
 
 
 class FirstOwnerProvisioningTests(unittest.TestCase):
+    def test_reservation_is_created_before_user(self) -> None:
+        client = ProvisioningClient()
+        digest = hashlib.sha256(b"mikey\0mikey@example.test").hexdigest()
+        reservation = f"wildstone_bootstrap_reservation_{digest}"
+
+        provision_first_owner(
+            OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
+            lambda: "pw", lambda argv, data: None,
+        )
+
+        self.assertLess(
+            client.calls.index(f"create_group:{reservation}"),
+            client.calls.index("create_user:mikey"),
+        )
+
+    def test_process_death_after_create_resumes_reserved_identity(self) -> None:
+        digest = hashlib.sha256(b"mikey\0mikey@example.test").hexdigest()
+        reservation = f"wildstone_bootstrap_reservation_{digest}"
+        client = ProvisioningClient(
+            (DirectoryUser("mikey", "mikey@example.test"),),
+            (
+                DirectoryGroup(OWNER_GROUP, ()),
+                DirectoryGroup(PENDING_GROUP, ()),
+                DirectoryGroup(reservation, ()),
+            ),
+        )
+
+        result = provision_first_owner(
+            OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
+            lambda: "pw", lambda argv, data: None,
+        )
+
+        self.assertEqual("resumed", result.status)
+        self.assertNotIn("create_user:mikey", client.calls)
+        self.assertIn(f"add:{PENDING_GROUP}", client.calls)
+        self.assertNotIn("delete_user:mikey", client.calls)
+
+    def test_foreign_or_multiple_reservations_refuse_before_mutation(self) -> None:
+        expected = "wildstone_bootstrap_reservation_" + hashlib.sha256(
+            b"mikey\0mikey@example.test"
+        ).hexdigest()
+        foreign = "wildstone_bootstrap_reservation_" + hashlib.sha256(
+            b"other\0other@example.test"
+        ).hexdigest()
+        for reservations in ((foreign,), (expected, foreign)):
+            with self.subTest(count=len(reservations)):
+                client = ProvisioningClient(
+                    (), tuple(DirectoryGroup(name, ()) for name in reservations)
+                )
+                with self.assertRaises(OwnerConflictError):
+                    provision_first_owner(
+                        OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
+                        lambda: self.fail("password read"),
+                        lambda argv, data: self.fail("setter ran"),
+                    )
+                self.assertEqual(["list_users", "list_groups"], client.calls)
+
+    def test_reserved_rerun_pending_failure_never_deletes_preexisting_user(self) -> None:
+        reservation = "wildstone_bootstrap_reservation_" + hashlib.sha256(
+            b"mikey\0mikey@example.test"
+        ).hexdigest()
+        client = FailingProvisioningClient(
+            (DirectoryUser("mikey", "mikey@example.test"),),
+            (
+                DirectoryGroup(OWNER_GROUP, ()),
+                DirectoryGroup(PENDING_GROUP, ()),
+                DirectoryGroup(reservation, ()),
+            ),
+            fail_at=f"add:{PENDING_GROUP}",
+        )
+
+        with self.assertRaisesRegex(
+            OwnerProvisioningError, "^Owner pending marker failed$"
+        ):
+            provision_first_owner(
+                OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
+                lambda: self.fail("password read"),
+                lambda argv, data: self.fail("setter ran"),
+            )
+
+        self.assertEqual(
+            [DirectoryUser("mikey", "mikey@example.test")], client.users
+        )
+        self.assertNotIn("delete_user:mikey", client.calls)
+
     def test_fresh_creation_finishes_with_exact_owner_state(self) -> None:
         client = ProvisioningClient()
         password_reads = []
@@ -567,7 +654,6 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
             client,
             lambda: password_reads.append(True) or "human-password",
             lambda argv, data: commands.append((argv, data)),
-            lambda: "bind-password",
         )
 
         self.assertEqual(OwnerResult("created", "mikey", "mikey@example.test"), result)
@@ -577,12 +663,28 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
             [
                 "list_users", "list_groups",
                 f"create_group:{OWNER_GROUP}", f"create_group:{PENDING_GROUP}",
+                "create_group:wildstone_bootstrap_reservation_"
+                + hashlib.sha256(b"mikey\0mikey@example.test").hexdigest(),
                 "create_user:mikey", f"add:{PENDING_GROUP}",
                 "authenticate:mikey", f"add:{OWNER_GROUP}",
                 "list_users", "list_groups", f"remove:{PENDING_GROUP}",
                 "list_users", "list_groups",
             ],
             client.calls,
+        )
+
+    def test_password_reset_payload_contains_only_username_and_human_password(self) -> None:
+        client = ProvisioningClient()
+        commands = []
+
+        provision_first_owner(
+            OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
+            lambda: "human-password",
+            lambda argv, data: commands.append((argv, data)),
+        )
+
+        self.assertEqual(
+            [(PASSWORD_SETTER_ARGV, b"mikey\nhuman-password")], commands
         )
 
     def test_completed_rerun_is_zero_mutation_and_never_reads_password(self) -> None:
@@ -594,7 +696,6 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
             OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
             lambda: self.fail("password was read"),
             lambda argv, data: self.fail("command ran"),
-            lambda: self.fail("bind secret was read"),
         )
         self.assertEqual("already-present", result.status)
         self.assertEqual(["list_users", "list_groups"], client.calls)
@@ -606,7 +707,7 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
         )
         result = provision_first_owner(
             OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
-            lambda: "pw", lambda argv, data: None, lambda: "bind",
+            lambda: "pw", lambda argv, data: None,
         )
         self.assertEqual("resumed", result.status)
         self.assertNotIn("create_user:mikey", client.calls)
@@ -619,7 +720,6 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
         result = provision_first_owner(
             OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
             lambda: "pw", lambda argv, data: self.fail("password reset repeated"),
-            lambda: self.fail("bind read repeated"),
         )
         self.assertEqual("resumed", result.status)
         self.assertLess(client.calls.index("authenticate:mikey"), client.calls.index(f"remove:{PENDING_GROUP}"))
@@ -637,21 +737,20 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
                     provision_first_owner(
                         OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
                         lambda: self.fail("password read"), lambda a, d: self.fail("command"),
-                        lambda: self.fail("bind read"),
                     )
                 self.assertEqual(["list_users", "list_groups"], client.calls)
 
     def test_group_failure_happens_before_user_creation(self) -> None:
         client = FailingProvisioningClient(fail_at=f"create_group:{PENDING_GROUP}")
         with self.assertRaises(OwnerProvisioningError):
-            provision_first_owner(OwnerRequest("mikey", "mikey@example.test", "Mikey"), client, lambda: "pw", lambda a, d: None, lambda: "bind")
+            provision_first_owner(OwnerRequest("mikey", "mikey@example.test", "Mikey"), client, lambda: "pw", lambda a, d: None)
         self.assertNotIn("create_user:mikey", client.calls)
         self.assertEqual([], client.users)
 
     def test_create_failure_never_reports_success(self) -> None:
         client = FailingProvisioningClient(fail_at="create_user")
         with self.assertRaisesRegex(OwnerProvisioningError, "^Owner creation failed$"):
-            provision_first_owner(OwnerRequest("mikey", "mikey@example.test", "Mikey"), client, lambda: "pw", lambda a, d: None, lambda: "bind")
+            provision_first_owner(OwnerRequest("mikey", "mikey@example.test", "Mikey"), client, lambda: "pw", lambda a, d: None)
         self.assertEqual([], client.users)
 
     def test_pending_add_failure_rolls_back_only_just_created_user(self) -> None:
@@ -660,7 +759,6 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
             provision_first_owner(
                 OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
                 lambda: self.fail("password read"), lambda a, d: self.fail("setter ran"),
-                lambda: self.fail("bind read"),
             )
         self.assertEqual([], client.users)
         self.assertEqual(1, client.calls.count("delete_user:mikey"))
@@ -679,7 +777,6 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
             provision_first_owner(
                 OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
                 lambda: self.fail("password read"), lambda a, d: self.fail("setter ran"),
-                lambda: self.fail("bind read"),
             )
         self.assertEqual([DirectoryUser("mikey", "mikey@example.test")], client.users)
         self.assertNotIn("authenticate:mikey", client.calls)
@@ -692,7 +789,7 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
                 if stage == "authenticate":
                     client.auth_result = False
                 with self.assertRaises(OwnerProvisioningError) as raised:
-                    provision_first_owner(OwnerRequest("mikey", "mikey@example.test", "Mikey"), client, lambda: "pw", runner, lambda: "bind")
+                    provision_first_owner(OwnerRequest("mikey", "mikey@example.test", "Mikey"), client, lambda: "pw", runner)
                 self.assertNotIn("password secret", str(raised.exception))
                 self.assertNotIn(f"add:{OWNER_GROUP}", client.calls)
                 self.assertIn("mikey", next(g.members for g in client.groups if g.name == PENDING_GROUP))
@@ -700,14 +797,14 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
     def test_owner_add_failure_remains_pending(self) -> None:
         client = FailingProvisioningClient(fail_at=f"add:{OWNER_GROUP}")
         with self.assertRaises(OwnerProvisioningError):
-            provision_first_owner(OwnerRequest("mikey", "mikey@example.test", "Mikey"), client, lambda: "pw", lambda a, d: None, lambda: "bind")
+            provision_first_owner(OwnerRequest("mikey", "mikey@example.test", "Mikey"), client, lambda: "pw", lambda a, d: None)
         self.assertIn("mikey", next(g.members for g in client.groups if g.name == PENDING_GROUP))
         self.assertNotIn(f"remove:{PENDING_GROUP}", client.calls)
 
     def test_remove_failure_leaves_dual_marker_resumable(self) -> None:
         client = FailingProvisioningClient(fail_at=f"remove:{PENDING_GROUP}")
         with self.assertRaises(OwnerProvisioningError):
-            provision_first_owner(OwnerRequest("mikey", "mikey@example.test", "Mikey"), client, lambda: "pw", lambda a, d: None, lambda: "bind")
+            provision_first_owner(OwnerRequest("mikey", "mikey@example.test", "Mikey"), client, lambda: "pw", lambda a, d: None)
         self.assertIn("mikey", next(g.members for g in client.groups if g.name == PENDING_GROUP))
         self.assertIn("mikey", next(g.members for g in client.groups if g.name == OWNER_GROUP))
 
@@ -728,7 +825,7 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
         ):
             provision_first_owner(
                 OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
-                lambda: "pw", lambda a, d: None, lambda: "bind",
+                lambda: "pw", lambda a, d: None,
             )
         self.assertNotIn(f"remove:{PENDING_GROUP}", client.calls)
 
@@ -749,7 +846,7 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
         ):
             provision_first_owner(
                 OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
-                lambda: "pw", lambda a, d: None, lambda: "bind",
+                lambda: "pw", lambda a, d: None,
             )
         self.assertEqual(2, client.calls.count(f"add:{PENDING_GROUP}"))
         self.assertIn("mikey", next(g.members for g in client.groups if g.name == PENDING_GROUP))
@@ -761,7 +858,7 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
                 super().add_user_to_group(owner.username, PENDING_GROUP)
                 raise RuntimeError("duplicate")
         client = RaceClient()
-        result = provision_first_owner(OwnerRequest("mikey", "mikey@example.test", "Mikey"), client, lambda: "pw", lambda a, d: None, lambda: "bind")
+        result = provision_first_owner(OwnerRequest("mikey", "mikey@example.test", "Mikey"), client, lambda: "pw", lambda a, d: None)
         self.assertEqual("resumed", result.status)
         self.assertEqual(1, sum(call == "create_user:mikey" for call in client.calls))
         self.assertEqual(4, sum(call in {"list_users", "list_groups"} for call in client.calls[:9]))
@@ -821,26 +918,89 @@ class FirstOwnerSecretBoundaryTests(unittest.TestCase):
                     provision_first_owner(
                         OwnerRequest("mikey", "mikey@example.test", "Mikey"), client,
                         lambda password=password: password,
-                        lambda argv, data: commands.append((argv, data)), lambda: "bind",
+                        lambda argv, data: commands.append((argv, data)),
                     )
                 self.assertEqual([], commands)
                 self.assertNotIn(f"add:{OWNER_GROUP}", client.calls)
 
-    def test_password_setter_argv_is_fixed_and_contains_no_sensitive_data(self) -> None:
-        captured = []
+    def test_password_setter_uses_force_reset_file_contract(self) -> None:
         with mock.patch("first_owner.subprocess.Popen") as popen:
             process = popen.return_value
-            process.communicate.return_value = (b"hostile password bearer", b"secret error")
+            process.communicate.return_value = (
+                b"hostile password bearer", b"secret error"
+            )
             process.returncode = 0
-            run_password_setter(PASSWORD_SETTER_ARGV, b"mikey\nbind-secret\nhuman-password\n")
-            captured.append(popen.call_args)
-        argv = captured[0].args[0]
+            run_password_setter(
+                PASSWORD_SETTER_ARGV, b"mikey\nhuman-password"
+            )
+
+        argv = tuple(popen.call_args.args[0])
         rendered = " ".join(argv)
-        for secret in ("bind-secret", "human-password", "bearer"):
-            self.assertNotIn(secret, rendered)
-        self.assertEqual(PASSWORD_SETTER_ARGV, tuple(argv))
-        self.assertEqual(b"mikey\nbind-secret\nhuman-password\n", process.communicate.call_args.kwargs["input"])
-        self.assertNotIn("-e", argv)
+        inner_shell = argv[-1]
+        self.assertEqual(PASSWORD_SETTER_ARGV, argv)
+        self.assertIn("/app/lldap run --config-file /dev/null", inner_shell)
+        self.assertIn("LLDAP_FORCE_LDAP_USER_PASS_RESET=true", inner_shell)
+        self.assertIn("LLDAP_LDAP_USER_DN=", inner_shell)
+        self.assertIn("LLDAP_LDAP_USER_PASS_FILE=", inner_shell)
+        self.assertIn("mktemp /tmp/", inner_shell)
+        self.assertIn("umask 077", inner_shell)
+        self.assertIn("trap", inner_shell)
+        self.assertIn("rm -f", inner_shell)
+        self.assertIn("cat >", inner_shell)
+        self.assertTrue(inner_shell.endswith(">/dev/null 2>&1; exit 0"))
+        for forbidden in (
+            "/app/lldap_set_password", "--password", "--admin-password",
+            "bind-secret", "human-password", "/data/", "/run/secrets/",
+        ):
+            self.assertNotIn(forbidden, rendered)
+        self.assertEqual(
+            b"mikey\nhuman-password", process.communicate.call_args.kwargs["input"]
+        )
+        self.assertEqual(
+            {"PATH": "/usr/bin:/bin"}, popen.call_args.kwargs["env"]
+        )
+        self.assertEqual(subprocess.DEVNULL, popen.call_args.kwargs["stdout"])
+        self.assertEqual(subprocess.DEVNULL, popen.call_args.kwargs["stderr"])
+
+    def test_password_setter_hostile_failures_are_redacted(self) -> None:
+        hostile = "hostile bearer password response"
+        failures = (RuntimeError(hostile), None)
+        for failure in failures:
+            with self.subTest(kind=type(failure).__name__), mock.patch(
+                "first_owner.subprocess.Popen"
+            ) as popen:
+                process = popen.return_value
+                if failure is None:
+                    process.communicate.return_value = (
+                        hostile.encode(), hostile.encode()
+                    )
+                    process.returncode = 7
+                else:
+                    process.communicate.side_effect = failure
+                with self.assertRaisesRegex(
+                    OwnerProvisioningError, "^Owner password update failed$"
+                ) as raised:
+                    run_password_setter(
+                        PASSWORD_SETTER_ARGV, b"mikey\nhuman-password"
+                    )
+                self.assertNotIn(hostile, str(raised.exception))
+
+    def test_password_setter_rejects_noncontract_payload_before_docker(self) -> None:
+        payloads = (
+            b"mikey\nbind-secret\nhuman-password",
+            b"bad username\nhuman-password",
+            b"mikey\n",
+            b"mikey\nline\nbreak",
+            b"mikey\n" + b"x" * 1025,
+        )
+        for payload in payloads:
+            with self.subTest(size=len(payload)), mock.patch(
+                "first_owner.subprocess.Popen"
+            ) as popen, self.assertRaisesRegex(
+                OwnerProvisioningError, "^Owner password update failed$"
+            ):
+                run_password_setter(PASSWORD_SETTER_ARGV, payload)
+            popen.assert_not_called()
 
     def test_cli_parse_errors_are_fixed_redacted_and_quiet(self) -> None:
         stdout = io.StringIO()

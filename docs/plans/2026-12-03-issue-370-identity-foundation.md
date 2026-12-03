@@ -264,7 +264,9 @@ Run the exact new test with `python3 -m unittest ... -v` and confirm the asserti
 
 **Step 3: Implement minimal state transitions**
 
-Use LLDAP's login and GraphQL interfaces for inventory/user/group mutation. Use the pinned image's OPAQUE-aware `/app/lldap_set_password` helper for password changes. Pass credentials through bounded stdin to a fixed command shape; never use host command arguments, inherited environment, Docker container configuration, or resumable state.
+Use LLDAP's login and GraphQL interfaces for inventory/user/group mutation. Before user creation, create a deterministic non-secret reservation group whose name is a fixed prefix plus SHA-256 of the canonical username and email. Keep it as an audit/recovery marker. An exact unmarked identity may transition to pending only with exactly its expected reservation and no foreign reservation; legacy pending identities remain resumable. Never store a password or token in the marker.
+
+Reset the password through the pinned image's supported OPAQUE-aware `LLDAP_FORCE_LDAP_USER_PASS_RESET=true` startup path. A fixed `docker exec` shell reads the bounded canonical username and human password from stdin, streams the password directly into a mode-`0600` temporary file on `/tmp` tmpfs, sets only `LLDAP_LDAP_USER_DN` and `LLDAP_LDAP_USER_PASS_FILE` plus the force-reset flag, invokes `/app/lldap run --config-file /dev/null`, discards child output, and trap-removes the file. The transition runner never receives the bind password or token. Authentication through the already-running server is the final proof because v0.6.3 intentionally exits the force-reset invocation after updating the credential.
 
 If creation succeeds but the pending-membership mutation fails, delete only the
 row created by that invocation, before any credential was set. That row is not
@@ -277,15 +279,15 @@ plus exact singleton Owner and pending memberships. After removal, verify the
 full completed inventory. On final mismatch, best-effort restore pending and
 fail rather than reporting success.
 
-**Pinned-helper qualification:** v0.6.3 supports `LLDAP_USER_PASSWORD` for the
-new password, but its source and released binary expose no environment or file
-interface for the admin password or token. A runtime probe with
-`LLDAP_ADMIN_PASSWORD` fails with `Either the token or the admin password is
-required`. Therefore v0.6.3 cannot satisfy a requirement that neither admin
-password nor token appear in the helper's in-container argv. Do not invent an
-unsupported environment variable; changing the image pin or providing a
-separately reviewed helper is required before that stricter interface can be
-implemented.
+**Pinned force-reset qualification:** An isolated runtime probe against the
+exact v0.6.3 digest created a non-admin user through GraphQL, ran the exact
+force-reset `_FILE` command concurrently inside the running container, and
+then authenticated that user through `/auth/simple/login`. All credentials
+were generated at runtime, the setter's output was discarded, and cleanup
+removed the container and temporary state. The force-reset process reports
+that the server must be restarted and exits after the successful update; the
+fixed shell normalizes that documented one-shot termination, while the
+subsequent login remains the authoritative success check.
 
 The CLI may accept only non-secret username/email/display name as options. Read the human password from bounded stdin or `/dev/tty`; read the mode-`0600` bind secret from a no-follow regular file. Completed reruns must return before asking for the human password.
 
