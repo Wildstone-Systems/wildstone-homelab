@@ -84,8 +84,9 @@ input and is never part of this document.
 The accepted v1 shape is exactly
 `{"schema_version":1,"files":[{"path":"identity/<artifact>","content":"<nonempty private value>"}]}`:
 only `schema_version` and `files` exist at the top level, and every file object
-has only `path` and `content`. The following executable producer opens the
-controlling `/dev/tty`, prompts privately with echo disabled by `getpass`,
+has only `path` and `content`. The following executable producer opens separate
+non-seeking read and write handles on the controlling `/dev/tty`, prompts
+privately with echo disabled by `getpass`,
 rejects any empty value, and emits JSON only to the custody command's stdin.
 Plaintext is never placed in argv, environment, a disk file, or logs. Never print secret values.
 
@@ -124,17 +125,17 @@ PEM_BODY = re.compile(
 )
 
 
-def read_private_key(tty):
-    original = termios.tcgetattr(tty.fileno())
+def read_private_key(tty_input, tty_output):
+    original = termios.tcgetattr(tty_input.fileno())
     private = original.copy()
     private[3] &= ~termios.ECHO
-    print(f"{JWKS_PATH} (paste PEM):", file=tty, flush=True)
-    termios.tcsetattr(tty.fileno(), termios.TCSAFLUSH, private)
+    print(f"{JWKS_PATH} (paste PEM):", file=tty_output, flush=True)
+    termios.tcsetattr(tty_input.fileno(), termios.TCSAFLUSH, private)
     try:
         lines = []
         total_bytes = 0
         for line_number in range(MAX_PEM_LINES):
-            line = tty.readline(MAX_PEM_LINE_BYTES + 2)
+            line = tty_input.readline(MAX_PEM_LINE_BYTES + 2)
             if not line or not line.endswith("\n"):
                 raise ValueError("private key must end each line with a newline")
             try:
@@ -158,17 +159,20 @@ def read_private_key(tty):
             lines.append(line)
         raise ValueError("private key exceeds the line limit")
     finally:
-        termios.tcsetattr(tty.fileno(), termios.TCSAFLUSH, original)
-        print(file=tty, flush=True)
+        termios.tcsetattr(tty_input.fileno(), termios.TCSAFLUSH, original)
+        print(file=tty_output, flush=True)
 
 
 files = []
-with open("/dev/tty", "r+", encoding="utf-8", buffering=1) as tty:
+with (
+    open("/dev/tty", "r", encoding="utf-8", newline="\n") as tty_input,
+    open("/dev/tty", "w", encoding="utf-8", newline="\n", buffering=1) as tty_output,
+):
     for path in ARTIFACTS:
         if path == JWKS_PATH:
-            value = read_private_key(tty)
+            value = read_private_key(tty_input, tty_output)
         else:
-            value = getpass.getpass(f"{path}: ", stream=tty)
+            value = getpass.getpass(f"{path}: ", stream=tty_output)
         if not value:
             print("all nine identity artifacts must be nonempty", file=sys.stderr)
             raise SystemExit(1)

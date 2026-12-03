@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import base64
+import errno
+import fcntl
 import io
 import json
 import os
+import pty
 import re
+import select
 import subprocess
+import sys
 import termios
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -98,20 +105,27 @@ class PrivateTTY(io.StringIO):
 
 
 def execute_producer(pem_input: str) -> tuple[dict[str, object], list[str], list[tuple[object, ...]]]:
-    tty = PrivateTTY(pem_input)
+    tty_input = PrivateTTY(pem_input)
+    tty_output = PrivateTTY()
     prompts: list[str] = []
     tcsetattr_calls: list[tuple[object, ...]] = []
 
     def fake_getpass(prompt: str, stream: object) -> str:
-        if stream is not tty:
-            raise AssertionError("getpass did not use the private TTY")
+        if stream is not tty_output:
+            raise AssertionError("getpass did not use the private TTY output")
         prompts.append(prompt)
         return f"single-line-{len(prompts)}"
 
     def fake_open(*args: object, **kwargs: object) -> PrivateTTY:
         if args[0] != "/dev/tty":
             raise AssertionError("producer opened a path other than /dev/tty")
-        return tty
+        if kwargs.get("encoding") != "utf-8" or kwargs.get("newline") != "\n":
+            raise AssertionError("producer did not set explicit TTY text handling")
+        if args[1] == "r":
+            return tty_input
+        if args[1] == "w":
+            return tty_output
+        raise AssertionError("producer did not use separate non-seeking TTY handles")
 
     stdout = io.StringIO()
     stderr = io.StringIO()
@@ -497,6 +511,128 @@ class RunbookContracts(unittest.TestCase):
         self.assertIn("getpass.getpass", producer.group(1))
         self.assertIn("file=sys.stderr", producer.group(1))
         self.assertIn("| python3 -m bootstrap.secret_custody", shell_blocks(text))
+
+    def test_secret_producer_runs_on_real_nonseekable_controlling_pty(self) -> None:
+        source = producer_python(read_runbook())
+        single_line_values = [f"pty-single-line-{index}" for index in range(1, 9)]
+        key_type = "PRIVATE" + " KEY"
+        pem_begin = f"-----BEGIN {key_type}-----"
+        pem_end = f"-----END {key_type}-----"
+        seed = os.urandom(32)
+        pkcs8_der = bytes.fromhex("302e020100300506032b657004220420") + seed
+        encoded = base64.b64encode(pkcs8_der).decode("ascii")
+        pem = "\n".join((pem_begin, encoded[:32], encoded[32:], pem_end, ""))
+
+        master_fd, slave_fd = pty.openpty()
+
+        def make_controlling_tty() -> None:
+            os.setsid()
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+
+        process = subprocess.Popen(
+            [sys.executable, "-c", source],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            pass_fds=(slave_fd,),
+            preexec_fn=make_controlling_tty,
+        )
+        os.close(slave_fd)
+        transcript = bytearray()
+        prompts = [path for path in (
+            "identity/lldap-bind-password",
+            "identity/lldap-jwt-secret",
+            "identity/lldap-key-seed",
+            "identity/authelia-session-secret",
+            "identity/authelia-storage-encryption-key",
+            "identity/authelia-reset-password-jwt-secret",
+            "identity/authelia-oidc-hmac-secret",
+            "identity/authelia-oidc-jwks.pem",
+            "identity/homarr-oidc-client-secret-digest",
+        )]
+        responses = [
+            *(value + "\n" for value in single_line_values[:7]),
+            pem,
+            single_line_values[7] + "\n",
+        ]
+        deadline = time.monotonic() + 5
+        try:
+            for prompt, response in zip(prompts, responses, strict=True):
+                prompt_bytes = prompt.encode("ascii")
+                while prompt_bytes not in transcript:
+                    remaining = deadline - time.monotonic()
+                    self.assertGreater(remaining, 0, msg=f"producer did not prompt for {prompt}")
+                    readable, _, _ = select.select([master_fd], [], [], min(remaining, 0.25))
+                    if not readable:
+                        self.assertIsNone(process.poll(), msg=f"producer exited before {prompt}")
+                        continue
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError as error:
+                        if error.errno != errno.EIO:
+                            raise
+                        chunk = b""
+                    if not chunk:
+                        _, early_stderr = process.communicate(timeout=1)
+                        self.fail(
+                            f"controlling PTY closed before {prompt}: "
+                            f"{early_stderr.decode('utf-8', 'replace')}"
+                        )
+                    transcript.extend(chunk)
+                    self.assertLessEqual(len(transcript), 32 * 1024)
+                os.write(master_fd, response.encode("ascii"))
+            stdout, stderr = process.communicate(timeout=max(0.1, deadline - time.monotonic()))
+            while True:
+                readable, _, _ = select.select([master_fd], [], [], 0.1)
+                if not readable:
+                    break
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    break
+                if not chunk:
+                    break
+                transcript.extend(chunk)
+                self.assertLessEqual(len(transcript), 32 * 1024)
+        finally:
+            os.close(master_fd)
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=1)
+            for pipe in (process.stdout, process.stderr):
+                if pipe is not None and not pipe.closed:
+                    pipe.close()
+
+        self.assertEqual(0, process.returncode, msg=stderr.decode("utf-8", "replace"))
+        self.assertLessEqual(len(stdout), 32 * 1024)
+        self.assertLessEqual(len(stderr), 32 * 1024)
+        expected_files = []
+        value_index = 0
+        for path in prompts:
+            if path.endswith("jwks.pem"):
+                value = pem
+            else:
+                value = single_line_values[value_index]
+                value_index += 1
+            expected_files.append({"path": path, "content": value})
+        expected = {"schema_version": 1, "files": expected_files}
+        self.assertEqual(expected, json.loads(stdout))
+        self.assertEqual(
+            json.dumps(expected, separators=(",", ":")).encode("utf-8"),
+            stdout,
+            msg="stdout must contain only the bounded JSON document",
+        )
+        diagnostics = bytes(transcript) + stderr
+        for secret in (
+            *single_line_values,
+            pem_begin,
+            encoded[:32],
+            encoded[32:],
+            pem_end,
+        ):
+            self.assertNotIn(secret.encode("ascii"), diagnostics)
 
     def test_secret_producer_preserves_multiline_pem_and_restores_echo(self) -> None:
         key_type = "PRIVATE" + " KEY"
