@@ -7,6 +7,8 @@ from pathlib import Path
 
 import yaml
 
+from yaml_contract import HOMARR_DIGEST_EXPRESSION, load_strict_authelia_yaml
+
 
 PROJECT = Path(__file__).resolve().parents[1]
 CONFIG = PROJECT / "config" / "configuration.yml"
@@ -18,12 +20,57 @@ PLAN = PROJECT.parents[1] / "docs" / "plans" / "2026-12-03-issue-370-identity-fo
 
 
 def load_configuration() -> dict:
-    source = CONFIG.read_text(encoding="utf-8")
-    parseable = re.sub(r"\{\{[^\n]+\}\}", '"projected-secret"', source)
-    return yaml.safe_load(parseable)
+    return load_strict_authelia_yaml(CONFIG.read_text(encoding="utf-8"))
 
 
 class IdentityConfigurationTests(unittest.TestCase):
+    def test_strict_yaml_rejects_duplicate_clients_keys(self) -> None:
+        source = CONFIG.read_text(encoding="utf-8")
+        sabotaged = source.replace(
+            "    clients:\n",
+            "    clients: []\n    clients:\n",
+            1,
+        )
+
+        with self.assertRaisesRegex(ValueError, "duplicate YAML mapping key: 'clients'"):
+            load_strict_authelia_yaml(sabotaged)
+
+    def test_strict_yaml_rejects_hidden_duplicate_contract_fields(self) -> None:
+        source = CONFIG.read_text(encoding="utf-8")
+        sabotages = {
+            "hidden Arcane clients": source.replace(
+                "    clients:\n",
+                "    clients:\n      - client_id: arcane\n    clients:\n",
+                1,
+            ),
+            "claims policies": source.replace(
+                "    claims_policies:\n",
+                "    claims_policies: {}\n    claims_policies:\n",
+                1,
+            ),
+            "client field": source.replace(
+                "      - client_id: homarr\n",
+                "      - client_id: arcane\n        client_id: homarr\n",
+                1,
+            ),
+        }
+        for name, sabotaged in sabotages.items():
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "duplicate YAML mapping key"):
+                    load_strict_authelia_yaml(sabotaged)
+
+    def test_strict_yaml_rejects_template_allowlist_drift(self) -> None:
+        source = CONFIG.read_text(encoding="utf-8")
+        sabotages = {
+            "missing": source.replace(HOMARR_DIGEST_EXPRESSION, '"literal"', 1),
+            "extra": source + '\nunknown: {{ secret "/unknown" }}\n',
+            "altered filter": source.replace("mindent 10", "mindent 8", 1),
+        }
+        for name, sabotaged in sabotages.items():
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "template expression allowlist drift"):
+                    load_strict_authelia_yaml(sabotaged)
+
     def test_lldap_base_dn_agrees_with_authelia(self) -> None:
         configuration = load_configuration()
         compose_source = COMPOSE.read_text(encoding="utf-8")
