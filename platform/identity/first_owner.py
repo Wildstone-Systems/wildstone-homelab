@@ -9,10 +9,14 @@ exact Owner membership before removing pending.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
 import argparse
+import errno
+import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -71,6 +75,9 @@ BIND_SECRET_MAX_BYTES = 4096
 HTTP_RESPONSE_MAX_BYTES = 262144
 DEFAULT_BASE_URL = "http://127.0.0.1:17170"
 DEFAULT_BIND_SECRET_PATH = "/run/wildstone/secrets/current/identity/lldap-bind-password"
+# Fixed under a trusted root-owned runtime directory; the CLI has no override.
+OWNER_LOCK_RUNTIME_DIR = "/run/wildstone/identity"
+OWNER_LOCK_FILENAME = "first-owner.lock"
 # v0.6.3 deliberately exits non-zero after completing a forced one-shot reset.
 # Normalize that terminal status in-container; the API login below is the
 # authoritative success check. Earlier shell/setup failures still exit non-zero.
@@ -404,7 +411,97 @@ def _exact_transition_inventory(
         return False
 
 
-def provision_first_owner(
+@contextmanager
+def _owner_transition_lock_at(runtime_dir, *, expected_uid: int):
+    """Hold a safe nonblocking host lock for one complete transition."""
+    directory_descriptor = -1
+    lock_descriptor = -1
+    locked = False
+    try:
+        if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+            raise OwnerProvisioningError("Owner transition lock is unsafe")
+        directory_descriptor = os.open(
+            os.fspath(runtime_dir),
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_DIRECTORY,
+        )
+        directory_metadata = os.fstat(directory_descriptor)
+        if (
+            not stat.S_ISDIR(directory_metadata.st_mode)
+            or directory_metadata.st_uid != expected_uid
+            or stat.S_IMODE(directory_metadata.st_mode) & 0o022
+        ):
+            raise OwnerProvisioningError("Owner transition lock is unsafe")
+        lock_descriptor = os.open(
+            OWNER_LOCK_FILENAME,
+            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory_descriptor,
+        )
+        lock_metadata = os.fstat(lock_descriptor)
+        if (
+            not stat.S_ISREG(lock_metadata.st_mode)
+            or stat.S_IMODE(lock_metadata.st_mode) != 0o600
+            or lock_metadata.st_uid != expected_uid
+            or lock_metadata.st_nlink != 1
+        ):
+            raise OwnerProvisioningError("Owner transition lock is unsafe")
+        try:
+            fcntl.flock(lock_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in {errno.EACCES, errno.EAGAIN}:
+                raise OwnerProvisioningError(
+                    "Owner provisioning is already in progress"
+                ) from None
+            raise OwnerProvisioningError("Owner transition lock is unsafe") from None
+        locked = True
+        yield
+    except OwnerProvisioningError:
+        raise
+    except (OSError, ValueError):
+        raise OwnerProvisioningError("Owner transition lock is unsafe") from None
+    finally:
+        if locked:
+            try:
+                fcntl.flock(lock_descriptor, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        if lock_descriptor >= 0:
+            os.close(lock_descriptor)
+        if directory_descriptor >= 0:
+            os.close(directory_descriptor)
+
+
+def _owner_transition_lock():
+    return _owner_transition_lock_at(OWNER_LOCK_RUNTIME_DIR, expected_uid=0)
+
+
+def _add_and_verify_pending(
+    request: _ValidatedOwnerRequest, client
+) -> tuple[OwnerResult, bool]:
+    """Add pending and reconcile one possibly lost mutation response."""
+    response_lost = False
+    try:
+        client.add_user_to_group(request.username, PENDING_GROUP)
+    except Exception:
+        response_lost = True
+    try:
+        users, groups = _read_inventory(client)
+        state = _classify_inventory(request, users, groups)
+    except FirstOwnerError:
+        raise OwnerProvisioningError(
+            "manual recovery required for incomplete bootstrap user"
+        ) from None
+    if (
+        state.status != "resumed"
+        or _group_members(groups, PENDING_GROUP) != {request.username}
+    ):
+        raise OwnerProvisioningError(
+            "manual recovery required for incomplete bootstrap user"
+        )
+    return state, response_lost
+
+
+def _provision_first_owner_unlocked(
     request: OwnerRequest,
     client,
     password_reader: Callable[[], str],
@@ -430,6 +527,7 @@ def provision_first_owner(
         state = _classify_inventory(canonical, users, groups)
     if state.status == "already-present":
         return state
+    resumed_transition = state.status == "resumed" or dual
 
     try:
         if state.status == "created":
@@ -441,81 +539,44 @@ def provision_first_owner(
             reservation = _reservation_group(canonical)
             if reservation not in existing_names:
                 client.create_group(reservation)
+            reserved_users, reserved_groups = _read_inventory(client)
+            reserved_state = _classify_inventory(
+                canonical, reserved_users, reserved_groups
+            )
+            reservation_names = {
+                group.name
+                for group in reserved_groups
+                if group.name.startswith(RESERVATION_PREFIX)
+            }
+            if (
+                reserved_state.status != "created"
+                or reservation_names != {reservation}
+                or _group_members(reserved_groups, OWNER_GROUP)
+                or _group_members(reserved_groups, PENDING_GROUP)
+            ):
+                raise OwnerProvisioningError(
+                    "Owner reservation verification failed"
+                )
+            pending_verified = False
             try:
                 client.create_user(canonical)
             except Exception:
-                # One bounded reconciliation handles only a duplicate-create race.
+                # One bounded reconciliation handles a committed create response.
                 raced_users, raced_groups = _read_inventory(client)
                 raced = _classify_inventory(canonical, raced_users, raced_groups)
                 if raced.status != "resumed":
                     raise OwnerProvisioningError("Owner creation failed") from None
                 state = raced
-            else:
-                try:
-                    client.add_user_to_group(canonical.username, PENDING_GROUP)
-                except Exception:
-                    # The membership mutation may have committed before its response
-                    # was lost. Re-inventory exactly once before considering rollback.
-                    try:
-                        reconciled_users, reconciled_groups = _read_inventory(client)
-                        reconciled = _classify_inventory(
-                            canonical, reconciled_users, reconciled_groups
-                        )
-                    except FirstOwnerError:
-                        raise OwnerProvisioningError(
-                            "manual recovery required for incomplete bootstrap user"
-                        ) from None
-                    reconciled_pending = _group_members(
-                        reconciled_groups, PENDING_GROUP
-                    )
-                    if (
-                        reconciled.status == "resumed"
-                        and reconciled_pending == {canonical.username}
-                    ):
-                        state = reconciled
-                    else:
-                        reservation = _reservation_group(canonical)
-                        exact_user = tuple(
-                            user
-                            for user in reconciled_users
-                            if user.username.lower() == canonical.username
-                            and user.email.lower() == canonical.email
-                        )
-                        completely_unmarked = not any(
-                            canonical.username
-                            in {member.lower() for member in group.members}
-                            for group in reconciled_groups
-                        )
-                        reservation_names = {
-                            group.name
-                            for group in reconciled_groups
-                            if group.name.startswith(RESERVATION_PREFIX)
-                        }
-                        if not (
-                            reconciled.status == "resumed"
-                            and len(exact_user) == 1
-                            and completely_unmarked
-                            and reservation_names == {reservation}
-                        ):
-                            raise OwnerProvisioningError(
-                                "manual recovery required for incomplete bootstrap user"
-                            ) from None
-                        try:
-                            client.delete_user(canonical.username)
-                        except Exception:
-                            raise OwnerProvisioningError(
-                                "manual recovery required for incomplete bootstrap user"
-                            ) from None
-                        raise OwnerProvisioningError(
-                            "Owner pending marker failed; created user rolled back"
-                        ) from None
+                resumed_transition = True
+                pending_verified = (
+                    _group_members(raced_groups, PENDING_GROUP)
+                    == {canonical.username}
+                )
+            if not pending_verified:
+                state, response_lost = _add_and_verify_pending(canonical, client)
+                resumed_transition = resumed_transition or response_lost
         elif state.status == "resumed" and canonical.username not in pending:
-            # A pre-existing exact identity may cross this boundary only when its
-            # deterministic pre-creation reservation was validated above.
-            try:
-                client.add_user_to_group(canonical.username, PENDING_GROUP)
-            except Exception:
-                raise OwnerProvisioningError("Owner pending marker failed") from None
+            state, _ = _add_and_verify_pending(canonical, client)
 
         password = _validated_password(password_reader)
         if not dual:
@@ -541,6 +602,30 @@ def provision_first_owner(
                 raise OwnerProvisioningError("Owner final verification failed")
         except FirstOwnerError:
             try:
+                recovery_users, recovery_groups = _read_inventory(client)
+                recovery = _classify_inventory(
+                    canonical, recovery_users, recovery_groups
+                )
+                reservation_names = {
+                    group.name
+                    for group in recovery_groups
+                    if group.name.startswith(RESERVATION_PREFIX)
+                }
+                if (
+                    recovery.status != "already-present"
+                    or _group_members(recovery_groups, OWNER_GROUP)
+                    != {canonical.username}
+                    or _group_members(recovery_groups, PENDING_GROUP)
+                    or reservation_names != {_reservation_group(canonical)}
+                ):
+                    raise OwnerProvisioningError(
+                        "manual recovery required after final verification failure"
+                    )
+            except FirstOwnerError:
+                raise OwnerProvisioningError(
+                    "manual recovery required after final verification failure"
+                ) from None
+            try:
                 client.add_user_to_group(canonical.username, PENDING_GROUP)
             except Exception:
                 raise OwnerProvisioningError(
@@ -553,7 +638,20 @@ def provision_first_owner(
         raise
     except Exception:
         raise OwnerProvisioningError("Owner provisioning failed") from None
-    return OwnerResult("resumed" if state.status == "resumed" or dual else "created", canonical.username, canonical.email)
+    return OwnerResult("resumed" if resumed_transition else "created", canonical.username, canonical.email)
+
+
+def provision_first_owner(
+    request: OwnerRequest,
+    client,
+    password_reader: Callable[[], str],
+    command_runner: Callable[[tuple[str, ...], bytes], object],
+) -> OwnerResult:
+    """Serialize and provision or resume the first household Owner."""
+    with _owner_transition_lock():
+        return _provision_first_owner_unlocked(
+            request, client, password_reader, command_runner
+        )
 
 
 def read_bind_secret(path: str | os.PathLike[str], *, expected_uid: int = 0) -> str:
@@ -625,8 +723,14 @@ def run_password_setter(argv: tuple[str, ...], payload: bytes) -> None:
         if process.returncode != 0:
             raise OwnerProvisioningError("Owner password update failed")
     except subprocess.TimeoutExpired:
-        process.kill()
-        process.communicate(timeout=5)
+        try:
+            process.kill()
+        except Exception:
+            pass
+        try:
+            process.communicate(timeout=5)
+        except Exception:
+            pass
         raise OwnerProvisioningError("Owner password update failed") from None
     except OwnerProvisioningError:
         raise
@@ -647,8 +751,24 @@ class LLDAPHTTPClient:
     """Bounded, fail-closed LLDAP HTTP/GraphQL adapter."""
 
     def __init__(self, base_url: str = DEFAULT_BASE_URL, *, opener=None, token: str | None = None):
-        parsed = urlsplit(base_url)
-        if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"} or parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        try:
+            parsed = urlsplit(base_url)
+            address = ipaddress.ip_address(parsed.hostname or "")
+            port = parsed.port
+        except (TypeError, ValueError):
+            raise OwnerValidationError("invalid LLDAP endpoint") from None
+        if (
+            parsed.scheme != "http"
+            or not address.is_loopback
+            or "%" in (parsed.hostname or "")
+            or parsed.username is not None
+            or parsed.password is not None
+            or port is None
+            or port == 0
+            or parsed.path not in {"", "/"}
+            or parsed.query
+            or parsed.fragment
+        ):
             raise OwnerValidationError("invalid LLDAP endpoint")
         self._base_url = base_url.rstrip("/")
         self._open = opener or _safe_opener()
@@ -709,18 +829,20 @@ class LLDAPHTTPClient:
     def list_groups(self) -> tuple[DirectoryGroup, ...]:
         data = self._graphql("query InventoryGroups { groups { id displayName users { id } } }")
         groups = data.get("groups")
-        if not isinstance(groups, list) or len(groups) > MAX_INVENTORY_ITEMS:
+        if set(data) != {"groups"} or not isinstance(groups, list) or len(groups) > MAX_INVENTORY_ITEMS:
             raise OwnerInventoryError("LLDAP request failed")
         result = []
+        group_ids: dict[str, int] = {}
         try:
             for item in groups:
-                if not isinstance(item, dict) or set(item) < {"id", "displayName", "users"} or not isinstance(item["id"], int) or not isinstance(item["users"], list):
+                if not isinstance(item, dict) or set(item) != {"id", "displayName", "users"} or not isinstance(item["id"], int) or not isinstance(item["users"], list):
                     raise ValueError
                 members = tuple(member["id"] for member in item["users"] if isinstance(member, dict) and set(member) == {"id"})
                 if len(members) != len(item["users"]):
                     raise ValueError
-                self._group_ids[item["displayName"]] = item["id"]
+                group_ids[item["displayName"]] = item["id"]
                 result.append(DirectoryGroup(item["displayName"], members))
+            self._group_ids = group_ids
             return tuple(result)
         except Exception:
             raise OwnerInventoryError("LLDAP request failed") from None
@@ -737,15 +859,6 @@ class LLDAPHTTPClient:
         created = data.get("createUser")
         if not isinstance(created, dict) or created.get("id") != owner.username:
             raise OwnerProvisioningError("Owner creation failed")
-
-    def delete_user(self, username: str) -> None:
-        data = self._graphql(
-            "mutation DeleteUser($user:String!){ deleteUser(userId:$user){ ok } }",
-            {"user": username},
-        )
-        deleted = data.get("deleteUser")
-        if not isinstance(deleted, dict) or deleted.get("ok") is not True:
-            raise OwnerProvisioningError("Owner provisioning failed")
 
     def _membership(self, operation: str, username: str, group: str) -> None:
         group_id = self._group_ids.get(group)

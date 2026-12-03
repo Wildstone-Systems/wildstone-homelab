@@ -264,23 +264,27 @@ Run the exact new test with `python3 -m unittest ... -v` and confirm the asserti
 
 **Step 3: Implement minimal state transitions**
 
-Use LLDAP's login and GraphQL interfaces for inventory/user/group mutation. Before user creation, create a deterministic non-secret reservation group whose name is a fixed prefix plus SHA-256 of the canonical username and email. Keep it as an audit/recovery marker. An exact unmarked identity may transition to pending only with exactly its expected reservation and no foreign reservation; legacy pending identities remain resumable. Never store a password or token in the marker.
+Use LLDAP's login and GraphQL interfaces for inventory/user/group mutation. Serialize the entire inventory-to-final-verification transition with an exclusive, nonblocking host file lock at `/run/wildstone/identity/first-owner.lock`. The root-owned runtime directory must already exist and must not be group/world writable. Open both directory and lock with no-follow/close-on-exec safeguards and require a root-owned, single-link, mode-`0600` regular lock file; concurrent identical or different requests fail stably before inventory or mutation. The CLI exposes no lock-path override.
+
+Before user creation, create a deterministic non-secret reservation group whose name is a fixed prefix plus SHA-256 of the canonical username and email. Keep it as an audit/recovery marker. Immediately re-inventory after reservation creation and require exactly the expected reservation, no foreign marker, and no Owner/pending membership before creating the user. An exact unmarked identity may transition to pending only with exactly its expected reservation and no foreign reservation; legacy pending identities remain resumable. Never store a password or token in the marker.
 
 Reset the password through the pinned image's supported OPAQUE-aware `LLDAP_FORCE_LDAP_USER_PASS_RESET=true` startup path. A fixed `docker exec` shell reads the bounded canonical username and human password from stdin, streams the password directly into a mode-`0600` temporary file on `/tmp` tmpfs, sets only `LLDAP_LDAP_USER_DN` and `LLDAP_LDAP_USER_PASS_FILE` plus the force-reset flag, invokes `/app/lldap run --config-file /dev/null` through the image's BusyBox `timeout` with TERM plus a bounded KILL grace period, discards child output, and trap-removes the file. The inner process deadline expires before the larger host-side timeout, so host timeout remains defense in depth rather than the primary cleanup mechanism. The transition runner never receives the bind password or token. Authentication through the already-running server is the final proof because v0.6.3 intentionally exits the force-reset invocation after updating the credential.
 
 If creation succeeds but the pending-membership mutation raises, perform exactly
-one bounded fail-closed re-inventory before any deletion. A committed exact
-pending marker means the response was lost: preserve the identity and resume.
-Delete only when that re-inventory proves the exact row created by this
-invocation is still completely unmarked and the deterministic reservation is
-exact. Attempt that exact deletion once. Failed, ambiguous, foreign, Owner-marked,
-or otherwise unexpected inventory requires stable manual recovery without
-deletion. Never automatically delete a pre-existing or marked identity.
+one bounded fail-closed re-inventory. A committed exact singleton pending marker
+means the response was lost: preserve the identity and resume. Otherwise preserve
+the user and reservation and return the stable manual-recovery error; an exact
+reserved rerun may add pending. Never automatically delete a user record because
+LLDAP exposes no immutable row-generation identifier with which to prove that a
+same-username/email row was not replaced.
 
 Before pending removal, re-inventory and require the exact requested identity
 plus exact singleton Owner and pending memberships. After removal, verify the
-full completed inventory. On final mismatch, best-effort restore pending and
-fail rather than reporting success.
+full completed inventory. On final mismatch, re-inventory once and restore
+pending only when that fresh inventory proves the exact username/email, exact
+singleton Owner, pending absent, exactly the expected reservation, and no
+foreign or ambiguous state. Changed identity, failed recovery inventory, or any
+unprovable state receives no mutation and returns stable manual recovery.
 
 **Pinned force-reset qualification:** An isolated runtime probe against the
 exact v0.6.3 digest created a non-admin user through GraphQL, ran the exact
@@ -295,7 +299,7 @@ restarted and exits after the successful update; the fixed shell normalizes
 that documented one-shot termination, while the subsequent login remains the
 authoritative success check.
 
-The CLI may accept only non-secret username/email/display name as options. Read the human password from bounded stdin or `/dev/tty`; read the mode-`0600` bind secret from a no-follow regular file. Completed reruns must return before asking for the human password.
+The CLI may accept only non-secret username/email/display name as options. The LLDAP endpoint must be plain HTTP to a literal loopback IP address (`127.0.0.0/8` or `::1`) with an explicit valid nonzero port; reject hostnames (including `localhost`), userinfo, query, fragment, and malformed or non-loopback addresses before network access. Proxies and redirects remain disabled. Read the human password from bounded stdin or `/dev/tty`; read the mode-`0600` bind secret from a no-follow regular file. Completed reruns must return before asking for the human password. Host-timeout cleanup is bounded and best effort: discard kill/reap exception text and always return the fixed redacted password-update error.
 
 **Step 4: Verify GREEN and sabotage the tests**
 
