@@ -75,9 +75,9 @@ BIND_SECRET_MAX_BYTES = 4096
 HTTP_RESPONSE_MAX_BYTES = 262144
 DEFAULT_BASE_URL = "http://127.0.0.1:17170"
 DEFAULT_BIND_SECRET_PATH = "/run/wildstone/secrets/current/identity/lldap-bind-password"
-# Fixed under a trusted root-owned runtime directory; the CLI has no override.
-OWNER_LOCK_RUNTIME_DIR = "/run/wildstone/identity"
-OWNER_LOCK_FILENAME = "first-owner.lock"
+# Fixed directly below the trusted root-owned /run anchor; the CLI has no override.
+OWNER_LOCK_RUNTIME_DIR = "/run"
+OWNER_LOCK_FILENAME = "wildstone-identity-first-owner.lock"
 # v0.6.3 deliberately exits non-zero after completing a forced one-shot reset.
 # Normalize that terminal status in-container; the API login below is the
 # authoritative success check. Earlier shell/setup failures still exit non-zero.
@@ -454,6 +454,27 @@ def _owner_transition_lock_at(runtime_dir, *, expected_uid: int):
                 ) from None
             raise OwnerProvisioningError("Owner transition lock is unsafe") from None
         locked = True
+        verification_descriptor = -1
+        try:
+            verification_descriptor = os.open(
+                OWNER_LOCK_FILENAME,
+                os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW,
+                dir_fd=directory_descriptor,
+            )
+            locked_metadata = os.fstat(lock_descriptor)
+            named_metadata = os.fstat(verification_descriptor)
+            if (
+                (named_metadata.st_dev, named_metadata.st_ino)
+                != (locked_metadata.st_dev, locked_metadata.st_ino)
+                or not stat.S_ISREG(named_metadata.st_mode)
+                or stat.S_IMODE(named_metadata.st_mode) != 0o600
+                or named_metadata.st_uid != expected_uid
+                or named_metadata.st_nlink != 1
+            ):
+                raise OwnerProvisioningError("Owner transition lock is unsafe")
+        finally:
+            if verification_descriptor >= 0:
+                os.close(verification_descriptor)
         yield
     except OwnerProvisioningError:
         raise
@@ -502,13 +523,13 @@ def _add_and_verify_pending(
 
 
 def _provision_first_owner_unlocked(
-    request: OwnerRequest,
+    request: _ValidatedOwnerRequest,
     client,
     password_reader: Callable[[], str],
     command_runner: Callable[[tuple[str, ...], bytes], object],
 ) -> OwnerResult:
     """Provision or resume the first Owner using explicit crash markers."""
-    canonical = _validate_request(request)
+    canonical = request
     users, groups = _read_inventory(client)
     owners = _group_members(groups, OWNER_GROUP)
     pending = _group_members(groups, PENDING_GROUP)
@@ -648,9 +669,10 @@ def provision_first_owner(
     command_runner: Callable[[tuple[str, ...], bytes], object],
 ) -> OwnerResult:
     """Serialize and provision or resume the first household Owner."""
+    canonical = _validate_request(request)
     with _owner_transition_lock():
         return _provision_first_owner_unlocked(
-            request, client, password_reader, command_runner
+            canonical, client, password_reader, command_runner
         )
 
 

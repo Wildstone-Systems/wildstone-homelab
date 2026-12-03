@@ -567,6 +567,27 @@ class FirstOwnerProvisioningTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_invalid_direct_request_has_no_lock_or_external_side_effects(self) -> None:
+        client = mock.Mock()
+        password_reader = mock.Mock()
+        command_runner = mock.Mock()
+        with mock.patch("first_owner._owner_transition_lock") as transition_lock:
+            with self.assertRaisesRegex(
+                OwnerValidationError, "^invalid first Owner request$"
+            ):
+                provision_first_owner(
+                    OwnerRequest("bad username", "owner@example.test", "Owner"),
+                    client,
+                    password_reader,
+                    command_runner,
+                )
+
+        transition_lock.assert_not_called()
+        client.assert_not_called()
+        self.assertEqual([], client.mock_calls)
+        password_reader.assert_not_called()
+        command_runner.assert_not_called()
+
     def test_reservation_is_created_before_user(self) -> None:
         client = ProvisioningClient()
         digest = hashlib.sha256(b"mikey\0mikey@example.test").hexdigest()
@@ -1106,6 +1127,74 @@ class FirstOwnerSecretBoundaryTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_direct_anchor_lock_survives_old_directory_replacement_pattern(self) -> None:
+        self.assertEqual("/run", first_owner_module.OWNER_LOCK_RUNTIME_DIR)
+        self.assertEqual(
+            "wildstone-identity-first-owner.lock",
+            first_owner_module.OWNER_LOCK_FILENAME,
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            anchor = Path(raw)
+            anchor.chmod(0o755)
+            old_runtime = anchor / "wildstone" / "identity"
+            old_runtime.mkdir(parents=True)
+
+            with first_owner_module._owner_transition_lock_at(
+                anchor, expected_uid=os.getuid()
+            ):
+                (anchor / "wildstone").rename(anchor / "wildstone-replaced")
+                old_runtime.mkdir(parents=True)
+                script = (
+                    "import os, sys; sys.path.insert(0, sys.argv[1]); "
+                    "import first_owner; "
+                    "ctx=first_owner._owner_transition_lock_at(sys.argv[2], expected_uid=os.getuid()); "
+                    "ctx.__enter__()"
+                )
+                outcome = subprocess.run(
+                    [sys.executable, "-c", script, str(PROJECT), str(anchor)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=5,
+                    check=False,
+                )
+
+                self.assertTrue(
+                    (anchor / "wildstone-identity-first-owner.lock").is_file()
+                )
+                self.assertFalse((old_runtime / "first-owner.lock").exists())
+                self.assertNotEqual(0, outcome.returncode)
+                self.assertIn(
+                    b"Owner provisioning is already in progress", outcome.stderr
+                )
+
+    def test_lock_name_replacement_at_acquire_boundary_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            anchor = Path(raw)
+            anchor.chmod(0o755)
+            lock_path = anchor / first_owner_module.OWNER_LOCK_FILENAME
+            real_flock = first_owner_module.fcntl.flock
+            replaced = False
+
+            def replace_after_lock(descriptor, operation):
+                nonlocal replaced
+                result = real_flock(descriptor, operation)
+                if operation & first_owner_module.fcntl.LOCK_EX and not replaced:
+                    replaced = True
+                    lock_path.unlink()
+                    lock_path.write_bytes(b"replacement")
+                    lock_path.chmod(0o600)
+                return result
+
+            with mock.patch(
+                "first_owner.fcntl.flock", side_effect=replace_after_lock
+            ), self.assertRaisesRegex(
+                OwnerProvisioningError, "^Owner transition lock is unsafe$"
+            ):
+                with first_owner_module._owner_transition_lock_at(
+                    anchor, expected_uid=os.getuid()
+                ):
+                    self.fail("replacement boundary was accepted")
+
     def test_transition_lock_creates_restrictive_single_link_regular_file(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             runtime = Path(raw)
@@ -1113,11 +1202,194 @@ class FirstOwnerSecretBoundaryTests(unittest.TestCase):
             with first_owner_module._owner_transition_lock_at(
                 runtime, expected_uid=os.getuid()
             ):
-                metadata = (runtime / "first-owner.lock").stat()
+                metadata = (runtime / first_owner_module.OWNER_LOCK_FILENAME).stat()
                 self.assertEqual(0o600, metadata.st_mode & 0o777)
                 self.assertEqual(os.getuid(), metadata.st_uid)
                 self.assertEqual(1, metadata.st_nlink)
-                self.assertTrue((runtime / "first-owner.lock").is_file())
+                self.assertTrue(
+                    (runtime / first_owner_module.OWNER_LOCK_FILENAME).is_file()
+                )
+
+    def test_transition_lock_rejects_unsafe_anchor_and_lock_objects(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            safe_anchor = root / "safe"
+            safe_anchor.mkdir(mode=0o755)
+            unsafe_anchor = root / "unsafe"
+            unsafe_anchor.mkdir(mode=0o777)
+            unsafe_anchor.chmod(0o777)
+            anchor_link = root / "anchor-link"
+            anchor_link.symlink_to(safe_anchor, target_is_directory=True)
+            anchor_file = root / "anchor-file"
+            anchor_file.write_text("not a directory")
+
+            for anchor, expected_uid in (
+                (unsafe_anchor, os.getuid()),
+                (anchor_link, os.getuid()),
+                (anchor_file, os.getuid()),
+                (safe_anchor, os.getuid() + 1),
+            ):
+                with self.subTest(anchor=anchor.name), self.assertRaisesRegex(
+                    OwnerProvisioningError, "^Owner transition lock is unsafe$"
+                ):
+                    with first_owner_module._owner_transition_lock_at(
+                        anchor, expected_uid=expected_uid
+                    ):
+                        self.fail("unsafe anchor accepted")
+
+            lock_path = safe_anchor / first_owner_module.OWNER_LOCK_FILENAME
+            target = root / "target"
+            target.write_bytes(b"")
+            target.chmod(0o600)
+            lock_path.symlink_to(target)
+            with self.assertRaisesRegex(
+                OwnerProvisioningError, "^Owner transition lock is unsafe$"
+            ):
+                with first_owner_module._owner_transition_lock_at(
+                    safe_anchor, expected_uid=os.getuid()
+                ):
+                    self.fail("symlink lock accepted")
+            lock_path.unlink()
+
+            os.mkfifo(lock_path, 0o600)
+            with self.assertRaisesRegex(
+                OwnerProvisioningError, "^Owner transition lock is unsafe$"
+            ):
+                with first_owner_module._owner_transition_lock_at(
+                    safe_anchor, expected_uid=os.getuid()
+                ):
+                    self.fail("nonregular lock accepted")
+            lock_path.unlink()
+
+            lock_path.write_bytes(b"")
+            lock_path.chmod(0o640)
+            with self.assertRaisesRegex(
+                OwnerProvisioningError, "^Owner transition lock is unsafe$"
+            ):
+                with first_owner_module._owner_transition_lock_at(
+                    safe_anchor, expected_uid=os.getuid()
+                ):
+                    self.fail("wrong-mode lock accepted")
+            lock_path.unlink()
+
+            lock_path.write_bytes(b"")
+            lock_path.chmod(0o600)
+            hardlink = root / "hardlink"
+            os.link(lock_path, hardlink)
+            with self.assertRaisesRegex(
+                OwnerProvisioningError, "^Owner transition lock is unsafe$"
+            ):
+                with first_owner_module._owner_transition_lock_at(
+                    safe_anchor, expected_uid=os.getuid()
+                ):
+                    self.fail("hardlinked lock accepted")
+
+    def test_transition_lock_rejects_wrong_lock_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            anchor = Path(raw)
+            anchor.chmod(0o755)
+            real_fstat = os.fstat
+            calls = 0
+
+            def wrong_lock_owner(descriptor):
+                nonlocal calls
+                calls += 1
+                metadata = real_fstat(descriptor)
+                if calls == 2:
+                    values = list(metadata)
+                    values[4] = os.getuid() + 1
+                    return os.stat_result(values)
+                return metadata
+
+            with mock.patch("first_owner.os.fstat", side_effect=wrong_lock_owner), \
+                    self.assertRaisesRegex(
+                        OwnerProvisioningError,
+                        "^Owner transition lock is unsafe$",
+                    ):
+                with first_owner_module._owner_transition_lock_at(
+                    anchor, expected_uid=os.getuid()
+                ):
+                    self.fail("wrong-owner lock accepted")
+
+    def test_transition_lock_closes_descriptors_on_success_and_failure(self) -> None:
+        if not Path("/proc/self/fd").is_dir():
+            self.skipTest("descriptor accounting requires procfs")
+        with tempfile.TemporaryDirectory() as raw:
+            anchor = Path(raw)
+            anchor.chmod(0o755)
+            baseline = len(tuple(Path("/proc/self/fd").iterdir()))
+            for _ in range(20):
+                with first_owner_module._owner_transition_lock_at(
+                    anchor, expected_uid=os.getuid()
+                ):
+                    pass
+            self.assertEqual(
+                baseline, len(tuple(Path("/proc/self/fd").iterdir()))
+            )
+
+            lock_path = anchor / first_owner_module.OWNER_LOCK_FILENAME
+            lock_path.chmod(0o640)
+            for _ in range(20):
+                with self.assertRaises(OwnerProvisioningError):
+                    with first_owner_module._owner_transition_lock_at(
+                        anchor, expected_uid=os.getuid()
+                    ):
+                        self.fail("unsafe lock accepted")
+            self.assertEqual(
+                baseline, len(tuple(Path("/proc/self/fd").iterdir()))
+            )
+
+    def test_real_second_process_waits_until_password_transition_releases(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            anchor = Path(raw)
+            anchor.chmod(0o755)
+            client = ProvisioningClient()
+            attempts = []
+            script = (
+                "import os, sys; sys.path.insert(0, sys.argv[1]); "
+                "import first_owner; "
+                "ctx=first_owner._owner_transition_lock_at(sys.argv[2], expected_uid=os.getuid()); "
+                "ctx.__enter__()"
+            )
+
+            @contextlib.contextmanager
+            def injected_lock():
+                with first_owner_module._owner_transition_lock_at(
+                    anchor, expected_uid=os.getuid()
+                ):
+                    yield
+
+            def paused_password_runner(argv, payload):
+                self.assertIn(f"add:{PENDING_GROUP}", client.calls)
+                attempts.append(subprocess.run(
+                    [sys.executable, "-c", script, str(PROJECT), str(anchor)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=5,
+                    check=False,
+                ))
+
+            with mock.patch("first_owner._owner_transition_lock", new=injected_lock):
+                provision_first_owner(
+                    OwnerRequest("mikey", "mikey@example.test", "Mikey"),
+                    client,
+                    lambda: "pw",
+                    paused_password_runner,
+                )
+
+            after_release = subprocess.run(
+                [sys.executable, "-c", script, str(PROJECT), str(anchor)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+                check=False,
+            )
+            self.assertEqual(1, len(attempts))
+            self.assertNotEqual(0, attempts[0].returncode)
+            self.assertIn(
+                b"Owner provisioning is already in progress", attempts[0].stderr
+            )
+            self.assertEqual(0, after_release.returncode, after_release.stderr)
 
     def test_transition_lock_rejects_concurrent_process_with_stable_error(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
