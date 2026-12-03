@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import tempfile
+import time
 import unittest
+import uuid
 from pathlib import Path
 
 
@@ -35,6 +39,45 @@ class IdentityComposeTests(unittest.TestCase):
         if result.returncode:
             raise AssertionError(result.stderr or result.stdout)
         return json.loads(result.stdout)
+
+    @staticmethod
+    def hardened_docker_command(
+        service: dict,
+        *,
+        name: str | None = None,
+        detach: bool = False,
+        environment: dict[str, str] | None = None,
+        mounts: list[tuple[Path, str, bool]] | None = None,
+    ) -> list[str]:
+        command = ["docker", "run", "--network", "none"]
+        if detach:
+            command.append("--detach")
+        else:
+            command.append("--rm")
+        if name is not None:
+            command.extend(["--name", name])
+        command.extend(["--platform", service["platform"], "--user", service["user"]])
+        if service.get("read_only"):
+            command.append("--read-only")
+        for capability in service.get("cap_drop", []):
+            command.extend(["--cap-drop", capability])
+        for option in service.get("security_opt", []):
+            command.extend(["--security-opt", option])
+        for tmpfs in service.get("tmpfs", []):
+            command.extend(["--tmpfs", tmpfs])
+        for key, value in sorted((environment or {}).items()):
+            command.extend(["--env", f"{key}={value}"])
+        for source, target, read_only in mounts or []:
+            specification = f"type=bind,source={source},target={target}"
+            if read_only:
+                specification += ",readonly"
+            command.extend(["--mount", specification])
+        entrypoint = service.get("entrypoint") or []
+        if entrypoint:
+            command.extend(["--entrypoint", entrypoint[0]])
+        command.append(service["image"])
+        command.extend(entrypoint[1:])
+        return command
 
     def test_images_are_immutable_and_platform_pinned(self) -> None:
         model = self.render_compose()
@@ -145,7 +188,7 @@ class IdentityComposeTests(unittest.TestCase):
                 "/app/lldap",
                 "healthcheck",
                 "--config-file",
-                "/data/lldap_config.toml",
+                "/dev/null",
             ],
             lldap["healthcheck"]["test"],
         )
@@ -246,12 +289,12 @@ class IdentityComposeTests(unittest.TestCase):
         model = self.render_compose()
         expected = {
             "lldap": {
-                "user": "1000:1000",
+                "user": "0:0",
                 "entrypoint": ["tini", "--", "/app/lldap"],
-                "command": ["run", "--config-file", "/data/lldap_config.toml"],
+                "command": ["run", "--config-file", "/dev/null"],
             },
             "authelia": {
-                "user": "1000:1000",
+                "user": "0:0",
                 "entrypoint": ["/app/authelia"],
                 "command": ["--config", "/config/configuration.yml"],
             },
@@ -261,29 +304,7 @@ class IdentityComposeTests(unittest.TestCase):
             with self.subTest(service=service_name):
                 service = model["services"][service_name]
                 entrypoint = service.get("entrypoint") or []
-                command = [
-                    "docker",
-                    "run",
-                    "--rm",
-                    "--network",
-                    "none",
-                    "--platform",
-                    service["platform"],
-                    "--user",
-                    service.get("user", contract["user"]),
-                ]
-                if service.get("read_only"):
-                    command.append("--read-only")
-                for capability in service.get("cap_drop", []):
-                    command.extend(["--cap-drop", capability])
-                for option in service.get("security_opt", []):
-                    command.extend(["--security-opt", option])
-                for tmpfs in service.get("tmpfs", []):
-                    command.extend(["--tmpfs", tmpfs])
-                if entrypoint:
-                    command.extend(["--entrypoint", entrypoint[0]])
-                command.append(service["image"])
-                command.extend(entrypoint[1:])
+                command = self.hardened_docker_command(service)
                 command.append("--help")
 
                 result = subprocess.run(
@@ -295,7 +316,6 @@ class IdentityComposeTests(unittest.TestCase):
                     msg=f"{service_name} direct entrypoint failed: {result.stderr}{result.stdout}",
                 )
                 self.assertEqual(contract["user"], service.get("user"))
-                self.assertTrue(all(int(value) > 0 for value in service["user"].split(":")))
                 self.assertEqual(contract["entrypoint"], entrypoint)
                 self.assertEqual(contract["command"], service["command"])
 
@@ -304,23 +324,227 @@ class IdentityComposeTests(unittest.TestCase):
             for line in FIXTURE.read_text(encoding="utf-8").splitlines()
             if line and not line.startswith("#")
         )
-        self.assertEqual(
+        self.assertFalse(
             {
-                "LLDAP_UID": "1000",
-                "LLDAP_GID": "1000",
-                "AUTHELIA_UID": "1000",
-                "AUTHELIA_GID": "1000",
-            },
-            {
-                key: fixture.get(key)
-                for key in (
-                    "LLDAP_UID",
-                    "LLDAP_GID",
-                    "AUTHELIA_UID",
-                    "AUTHELIA_GID",
-                )
-            },
+                "LLDAP_UID",
+                "LLDAP_GID",
+                "AUTHELIA_UID",
+                "AUTHELIA_GID",
+            }
+            & fixture.keys()
         )
+
+    def test_lldap_starts_fresh_with_root_owned_projected_secrets(self) -> None:
+        service = self.render_compose()["services"]["lldap"]
+        container_name = f"wildstone-lldap-contract-{uuid.uuid4().hex[:12]}"
+
+        with tempfile.TemporaryDirectory(prefix="wildstone-lldap-contract-") as temporary:
+            root = Path(temporary)
+            data = root / "data"
+            secrets = root / "secrets"
+            data.mkdir()
+            secrets.mkdir()
+            secret_paths = {
+                "lldap_jwt_secret": secrets / "jwt",
+                "lldap_key_seed": secrets / "key-seed",
+                "lldap_bind_password": secrets / "bind-password",
+            }
+            secret_paths["lldap_jwt_secret"].write_bytes(
+                os.urandom(32).hex().encode("ascii")
+            )
+            secret_paths["lldap_key_seed"].write_bytes(
+                os.urandom(32).hex().encode("ascii")
+            )
+            secret_paths["lldap_bind_password"].write_bytes(
+                os.urandom(24).hex().encode("ascii")
+            )
+
+            prepare = subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--user",
+                    "0:0",
+                    "--entrypoint",
+                    "/bin/sh",
+                    "--mount",
+                    f"type=bind,source={root},target=/work",
+                    service["image"],
+                    "-ec",
+                    "chown -R 0:0 /work/data /work/secrets; "
+                    "chmod 700 /work/data; chmod 755 /work/secrets; "
+                    "chmod 600 /work/secrets/*",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, prepare.returncode, msg="secret fixture setup failed")
+            for path in secret_paths.values():
+                metadata = path.stat()
+                self.assertEqual(0, metadata.st_uid)
+                self.assertEqual(0o600, metadata.st_mode & 0o777)
+
+            mounts = [(data, "/data", False)] + [
+                (path, f"/run/secrets/{name}", True)
+                for name, path in secret_paths.items()
+            ]
+            command = self.hardened_docker_command(
+                service,
+                name=container_name,
+                detach=True,
+                environment=service["environment"],
+                mounts=mounts,
+            )
+            command.extend(service["command"])
+
+            try:
+                started = subprocess.run(
+                    command, capture_output=True, text=True, check=False
+                )
+                self.assertEqual(
+                    0,
+                    started.returncode,
+                    msg="LLDAP container did not start with the rendered command",
+                )
+
+                healthy = False
+                state = "unknown"
+                deadline = time.monotonic() + 30
+                health_command = service["healthcheck"]["test"][1:]
+                while time.monotonic() < deadline:
+                    inspected = subprocess.run(
+                        [
+                            "docker",
+                            "inspect",
+                            "--format",
+                            "{{.State.Status}}:{{.State.ExitCode}}",
+                            container_name,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    state = inspected.stdout.strip() or "missing"
+                    if not state.startswith("running:"):
+                        break
+                    health = subprocess.run(
+                        ["docker", "exec", container_name, *health_command],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if health.returncode == 0:
+                        healthy = True
+                        break
+                    time.sleep(0.5)
+                self.assertTrue(healthy, msg=f"LLDAP healthcheck failed; state={state}")
+
+                readable = subprocess.run(
+                    [
+                        "docker",
+                        "exec",
+                        "--user",
+                        service["user"],
+                        container_name,
+                        "/bin/sh",
+                        "-ec",
+                        "test -r /run/secrets/lldap_jwt_secret && "
+                        "test -r /run/secrets/lldap_key_seed && "
+                        "test -r /run/secrets/lldap_bind_password && "
+                        "test -f /data/users.db",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    0,
+                    readable.returncode,
+                    msg="declared runtime could not read projected secrets or state",
+                )
+                non_root_read = subprocess.run(
+                    [
+                        "docker",
+                        "exec",
+                        "--user",
+                        "1000:1000",
+                        container_name,
+                        "/bin/sh",
+                        "-ec",
+                        "test -r /run/secrets/lldap_jwt_secret || exit 23",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(23, non_root_read.returncode)
+
+                self.assertEqual(
+                    ["run", "--config-file", "/dev/null"], service["command"]
+                )
+                self.assertEqual(
+                    [
+                        "CMD",
+                        "/app/lldap",
+                        "healthcheck",
+                        "--config-file",
+                        "/dev/null",
+                    ],
+                    service["healthcheck"]["test"],
+                )
+                self.assertEqual(
+                    {
+                        "LLDAP_DATABASE_URL": "sqlite:///data/users.db?mode=rwc",
+                        "LLDAP_LDAP_BASE_DN": "dc=wildstone,dc=home,dc=arpa",
+                        "LLDAP_LDAP_USER_DN": "admin",
+                        "LLDAP_LDAP_USER_EMAIL": "admin@wildstone.home.arpa",
+                        "LLDAP_LDAP_HOST": "0.0.0.0",
+                        "LLDAP_LDAP_PORT": "3890",
+                        "LLDAP_HTTP_HOST": "0.0.0.0",
+                        "LLDAP_HTTP_PORT": "17170",
+                    },
+                    {
+                        key: service["environment"][key]
+                        for key in (
+                            "LLDAP_DATABASE_URL",
+                            "LLDAP_LDAP_BASE_DN",
+                            "LLDAP_LDAP_USER_DN",
+                            "LLDAP_LDAP_USER_EMAIL",
+                            "LLDAP_LDAP_HOST",
+                            "LLDAP_LDAP_PORT",
+                            "LLDAP_HTTP_HOST",
+                            "LLDAP_HTTP_PORT",
+                        )
+                    },
+                )
+            finally:
+                subprocess.run(
+                    ["docker", "rm", "--force", container_name],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                subprocess.run(
+                    [
+                        "docker",
+                        "run",
+                        "--rm",
+                        "--user",
+                        "0:0",
+                        "--entrypoint",
+                        "/bin/sh",
+                        "--mount",
+                        f"type=bind,source={root},target=/work",
+                        service["image"],
+                        "-ec",
+                        f"chown -R {os.getuid()}:{os.getgid()} /work",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
 
     def test_repository_contract_declares_state_secrets_and_loopback_port(self) -> None:
         self.assertTrue(CONTRACT.is_file())
