@@ -74,9 +74,34 @@ class IdentityComposeTests(unittest.TestCase):
                     mount = mounts[service_name][target]
                     self.assertEqual("bind", mount["type"])
                     self.assertEqual(read_only, mount.get("read_only", False))
-                    self.assertIsNot(
-                        True, mount.get("bind", {}).get("create_host_path", False)
-                    )
+
+    def test_required_bind_mounts_explicitly_disable_host_path_creation(self) -> None:
+        source = COMPOSE.read_text(encoding="utf-8")
+
+        required_blocks = [
+            """      - type: bind
+        source: ${LLDAP_DATA_PATH:-/srv/wildstone/platform/identity/lldap}
+        target: /data
+        bind:
+          create_host_path: false
+""",
+            """      - type: bind
+        source: ${AUTHELIA_DATA_PATH:-/srv/wildstone/platform/identity/authelia}
+        target: /var/lib/authelia
+        bind:
+          create_host_path: false
+""",
+            """      - type: bind
+        source: ${AUTHELIA_CONFIG_PATH:-/srv/wildstone/config/platform/identity}
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
+""",
+        ]
+        for block in required_blocks:
+            with self.subTest(target=block.split("target: ", 1)[1].splitlines()[0]):
+                self.assertIn(block, source)
 
     def test_network_and_publication_boundary_is_private_by_default(self) -> None:
         model = self.render_compose()
@@ -166,6 +191,30 @@ class IdentityComposeTests(unittest.TestCase):
 
     def test_services_are_hardened_without_host_authority(self) -> None:
         model = self.render_compose()
+        allowed_mounts = {
+            "lldap": {
+                (
+                    "bind",
+                    "/tmp/wildstone-identity-fixture/lldap",
+                    "/data",
+                    False,
+                )
+            },
+            "authelia": {
+                (
+                    "bind",
+                    "/tmp/wildstone-identity-fixture/authelia",
+                    "/var/lib/authelia",
+                    False,
+                ),
+                (
+                    "bind",
+                    "/tmp/wildstone-identity-fixture/config",
+                    "/config",
+                    True,
+                ),
+            },
+        }
 
         for service_name, service in model["services"].items():
             with self.subTest(service=service_name):
@@ -176,8 +225,18 @@ class IdentityComposeTests(unittest.TestCase):
                 self.assertFalse(service.get("privileged", False))
                 self.assertNotEqual("host", service.get("network_mode"))
                 self.assertEqual(["/tmp:size=16m,mode=1777"], service.get("tmpfs"))
-                for mount in service.get("volumes", []):
-                    self.assertNotEqual("/var/run/docker.sock", mount.get("source"))
+                self.assertEqual(
+                    allowed_mounts[service_name],
+                    {
+                        (
+                            mount["type"],
+                            mount["source"],
+                            mount["target"],
+                            mount.get("read_only", False),
+                        )
+                        for mount in service.get("volumes", [])
+                    },
+                )
                 for key, value in service.get("environment", {}).items():
                     if any(token in key.upper() for token in ("PASSWORD", "SECRET")):
                         self.assertTrue(key.endswith("_FILE"))
