@@ -49,6 +49,22 @@ SAFE_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bi
 CURRENT_STAGE = "initialization"
 CURRENT_ISOLATION = None
 CURRENT_TEMP = None
+STORAGE_PROBE_SCRIPT = r'''set -eu
+root=$1
+sentinel="$root/.wildstone-persistence-sentinel"
+database="$root/db.sqlite3"
+if [ "$2" = initialize ]; then
+  umask 077
+  printf %s 'wildstone-authelia-storage-v1' > "$sentinel"
+  chmod 0600 "$sentinel"
+fi
+test -f "$sentinel"
+test "$(stat -c %a "$sentinel")" = 600
+test "$(cat "$sentinel")" = 'wildstone-authelia-storage-v1'
+test "$(sha256sum "$sentinel" | cut -d ' ' -f 1)" = '19168771d43c11a0fbe013cb6d3dff1d4c84dd8788fe41fa63479450880a3e7e'
+test -f "$database"
+test -s "$database"
+'''
 
 
 class SmokeError(RuntimeError):
@@ -113,6 +129,30 @@ def run_helper_container(name: str, create_args: tuple[str, ...], *, timeout=60)
         raise SmokeError("helper container failed") from None
     if cleanup_failed:
         raise SmokeError("helper container cleanup failed") from None
+
+
+def _run_storage_content_probe(prefix: tuple[str, ...], storage_root: str, *, initialize: bool):
+    mode = "initialize" if initialize else "verify"
+    try:
+        run(prefix + ("/bin/sh", "-c", STORAGE_PROBE_SCRIPT, "storage-probe", storage_root, mode),
+            timeout=30, capture=False)
+    except SmokeError:
+        raise SmokeError("Authelia storage content proof failed") from None
+    return {
+        "sentinel_content_verified": True,
+        "sentinel_hash_verified": True,
+        "sentinel_mode_0600": True,
+        "database_exists": True,
+        "database_nonempty": True,
+    }
+
+
+def probe_authelia_storage_content(isolation: Isolation, *, initialize: bool):
+    return _run_storage_content_probe(
+        ("docker", "exec", isolation.authelia_container),
+        "/var/lib/authelia",
+        initialize=initialize,
+    )
 
 
 def write_private(path: Path, data: bytes | str) -> None:
@@ -367,8 +407,9 @@ networks:
     return values, env
 
 
-def compose(i, root, env, *args, timeout=180, extra=None):
-    argv = ("docker", "compose", "-p", i.project, "-f", str(IDENTITY / "compose.yaml"), "-f", str(root / "override.yaml"))
+def compose(i, root, env, *args, timeout=180, extra=None, base=None):
+    base = IDENTITY / "compose.yaml" if base is None else base
+    argv = ("docker", "compose", "-p", i.project, "-f", str(base), "-f", str(root / "override.yaml"))
     if extra is not None:
         argv += ("-f", str(extra))
     envfile = root / "compose.env"
@@ -385,6 +426,43 @@ def wait_health(name: str, timeout=180):
         if out in {"exited", "dead", "unhealthy"}: raise SmokeError("service failed health check")
         time.sleep(2)
     raise SmokeError("service health deadline exceeded")
+
+
+def canonical_directory_inventory(client):
+    """Return one bounded canonical user/group snapshot for exact comparison."""
+    try:
+        users, groups = first_owner._read_inventory(client)
+        canonical_users = tuple(sorted(
+            (user.username.lower(), user.email.lower()) for user in users
+            if isinstance(user, first_owner.DirectoryUser)
+        ))
+        canonical_groups = tuple(sorted(
+            (group.name, tuple(sorted(member.lower() for member in group.members)))
+            for group in groups if isinstance(group, first_owner.DirectoryGroup)
+        ))
+    except Exception:
+        raise SmokeError("directory inventory proof failed") from None
+    if len(canonical_users) != len(users) or len(canonical_groups) != len(groups):
+        raise SmokeError("directory inventory proof failed")
+    return canonical_users, canonical_groups
+
+
+def prove_conflict_no_mutation(client, conflict_attempt):
+    before = canonical_directory_inventory(client)
+    try:
+        conflict_attempt()
+    except first_owner.OwnerConflictError:
+        pass
+    else:
+        raise SmokeError("Owner conflict was accepted")
+    after = canonical_directory_inventory(client)
+    if after != before:
+        raise SmokeError("Owner conflict mutated directory inventory")
+    return {
+        "user_count": len(after[0]),
+        "users": [{"username": username, "email": email} for username, email in after[0]],
+        "group_count": len(after[1]),
+    }
 
 
 def provision_owner(i, root, port, values):
@@ -408,14 +486,12 @@ def provision_owner(i, root, port, values):
         result2 = first_owner._provision_first_owner_unlocked(first_owner._validate_request(owner), client, lambda: (_ for _ in ()).throw(AssertionError()), lambda *_: (_ for _ in ()).throw(AssertionError()))
     if result2.status != "already-present" or not client.authenticate("smokeowner", values["owner"]):
         raise SmokeError("Owner rerun proof failed")
-    try:
+    def conflict_attempt():
         with first_owner._owner_transition_lock_at(root, expected_uid=os.getuid()):
             first_owner._provision_first_owner_unlocked(first_owner._validate_request(first_owner.OwnerRequest("other", owner.email, "Other")), client, lambda: "x", lambda *_: None)
-    except first_owner.OwnerConflictError:
-        pass
-    else:
-        raise SmokeError("Owner conflict was accepted")
-    return client
+
+    conflict_inventory = prove_conflict_no_mutation(client, conflict_attempt)
+    return client, conflict_inventory
 
 
 def start_caddy(i, root):
@@ -470,13 +546,13 @@ def wd(base, sid, method, suffix, data=None):
     return doc["value"]
 
 
-def browser_authorize(i, values, issuer, redirect_uri):
+def browser_authorize(i, values, authorization_endpoint, redirect_uri):
     verifier = secrets.token_urlsafe(48); state = secrets.token_urlsafe(24); nonce = secrets.token_urlsafe(24)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     query = parse.urlencode({"client_id":"homarr","redirect_uri":redirect_uri,"response_type":"code","scope":"openid profile email groups","state":state,"nonce":nonce,"code_challenge":challenge,"code_challenge_method":"S256"})
     base, sid = webdriver(i)
     try:
-        wd(base, sid, "POST", "/url", {"url": issuer + "/api/oidc/authorization?" + query})
+        wd(base, sid, "POST", "/url", {"url": authorization_endpoint + "?" + query})
         deadline = time.monotonic() + 45
         for selector, text in (("#username-textfield", "smokeowner"), ("#password-textfield", values["owner"])):
             while time.monotonic() < deadline:
@@ -532,6 +608,49 @@ def parse_public_json(status: int, raw: bytes, endpoint: str):
     return document
 
 
+def parse_discovery_response(status: int, raw: bytes, expected_issuer: str):
+    """Strictly parse and trust-bound the public OIDC discovery document."""
+    if status != 200:
+        raise SmokeError("public discovery request failed")
+
+    def unique_object(pairs):
+        document = {}
+        for key, value in pairs:
+            if key in document:
+                raise ValueError("duplicate JSON member")
+            document[key] = value
+        return document
+
+    try:
+        discovery = json.loads(raw, object_pairs_hook=unique_object)
+    except (TypeError, ValueError, UnicodeError):
+        raise SmokeError("discovery validation failed") from None
+    if (not isinstance(discovery, dict) or discovery.get("issuer") != expected_issuer or
+            not isinstance(discovery.get("code_challenge_methods_supported"), list) or
+            "S256" not in discovery["code_challenge_methods_supported"]):
+        raise SmokeError("discovery validation failed")
+    names = ("authorization_endpoint", "token_endpoint", "jwks_uri", "userinfo_endpoint")
+    endpoints = []
+    for name in names:
+        value = discovery.get(name)
+        if not isinstance(value, str):
+            raise SmokeError("discovery validation failed")
+        try:
+            endpoint = parse.urlsplit(value)
+            port = endpoint.port
+        except ValueError:
+            raise SmokeError("discovery validation failed") from None
+        if (endpoint.geturl() != value or endpoint.scheme != "https" or
+                endpoint.netloc != "auth.wildstone.home.arpa" or
+                endpoint.hostname != "auth.wildstone.home.arpa" or port is not None or
+                endpoint.username is not None or endpoint.password is not None or
+                not endpoint.path.startswith("/") or endpoint.path in {"", "/"} or
+                endpoint.path.startswith("//") or endpoint.query or endpoint.fragment):
+            raise SmokeError("discovery validation failed")
+        endpoints.append(value)
+    return tuple(endpoints)
+
+
 def validate_id_token_identity(claims) -> None:
     subject = claims.get("sub")
     if (not isinstance(subject, str) or not subject or
@@ -585,19 +704,20 @@ def oidc_flow(i, values):
     public_host = {}
     CURRENT_STAGE = "OIDC discovery"
     status, _, raw = json_request(host_issuer + "/.well-known/openid-configuration", headers=public_host, connect_ip=caddy_ip)
-    discovery = parse_public_json(status, raw, "discovery")
-    if discovery.get("issuer") != issuer or "S256" not in discovery.get("code_challenge_methods_supported", []): raise SmokeError("discovery validation failed")
+    authorization_endpoint, token_endpoint, jwks_uri, userinfo_endpoint = parse_discovery_response(
+        status, raw, issuer
+    )
     CURRENT_STAGE = "browser authorization"
-    code, verifier, nonce = browser_authorize(i, values, issuer, redirect_uri)
+    code, verifier, nonce = browser_authorize(i, values, authorization_endpoint, redirect_uri)
     auth = base64.b64encode(("homarr:" + values["client"]).encode()).decode()
     form = parse.urlencode({"grant_type":"authorization_code","code":code,"redirect_uri":redirect_uri,"code_verifier":verifier}).encode()
-    status, _, raw = json_request(host_issuer + "/api/oidc/token", method="POST", data=form, headers={"Content-Type":"application/x-www-form-urlencoded","Authorization":"Basic "+auth}, connect_ip=caddy_ip)
+    status, _, raw = json_request(token_endpoint, method="POST", data=form, headers={"Content-Type":"application/x-www-form-urlencoded","Authorization":"Basic "+auth}, connect_ip=caddy_ip)
     tokens = parse_public_json(status, raw, "token")
     if set(("id_token","access_token")) - set(tokens): raise SmokeError("public token exchange failed")
-    status, _, jwks_raw = json_request(host_issuer + "/jwks.json", headers=public_host, connect_ip=caddy_ip)
+    status, _, jwks_raw = json_request(jwks_uri, headers=public_host, connect_ip=caddy_ip)
     jwks = parse_public_json(status, jwks_raw, "JWKS")
     claims = verify_id_token(tokens["id_token"], jwks, issuer, nonce)
-    status, _, user_raw = json_request(host_issuer + "/api/oidc/userinfo", headers={"Authorization":"Bearer "+tokens["access_token"]}, connect_ip=caddy_ip)
+    status, _, user_raw = json_request(userinfo_endpoint, headers={"Authorization":"Bearer "+tokens["access_token"]}, connect_ip=caddy_ip)
     user = parse_public_json(status, user_raw, "userinfo")
     validate_userinfo(user, claims)
     public_identity = tuple(sorted((k.get("kid"), k.get("n"), k.get("e")) for k in jwks.get("keys", [])))
@@ -635,30 +755,48 @@ def execute(sabotage=None):
         wait_health(i.authelia_container)
         evidence["initial_health"] = True
         CURRENT_STAGE = "owner provisioning"
-        client = provision_owner(i, root, lldap_port, values)
-        evidence.update({"owner_created": True, "conflict_refused": True, "rerun_zero_mutation": True})
+        client, conflict_inventory = provision_owner(i, root, lldap_port, values)
+        evidence.update({"owner_created": True, "conflict_refused": True,
+                         "conflict_inventory_unchanged": conflict_inventory,
+                         "rerun_zero_mutation": True})
         CURRENT_STAGE = "caddy start"
         start_caddy(i, root)
         CURRENT_STAGE = "first OIDC"
         signing = oidc_flow(i, values)
         evidence["first_oidc"] = True
+        CURRENT_STAGE = "Authelia storage content before recreation"
+        evidence["authelia_storage_before_recreation"] = probe_authelia_storage_content(
+            i, initialize=True
+        )
         pre_users = len(client.list_users()); pre_groups = len(client.list_groups())
         CURRENT_STAGE = "recreation"
         extra = None
+        base = None
         if sabotage == "persistence":
-            extra = root / "sabotage.yaml"
-            write_private(extra, f'''services:
-  authelia:
-    volumes: !reset
-      - type: bind
-        source: {root / "config"}
-        target: /config
-        read_only: true
-    tmpfs:
-      - /var/lib/authelia:size=32m,mode=0700
-''')
-        compose(i, root, env, "up", "-d", "--force-recreate", "lldap", "authelia", timeout=300, extra=extra)
+            base = root / "sabotage-compose.yaml"
+            production = (IDENTITY / "compose.yaml").read_text(encoding="utf-8")
+            storage_bind = '''      - type: bind
+        source: ${AUTHELIA_DATA_PATH:-/srv/wildstone/platform/identity/authelia}
+        target: /var/lib/authelia
+        bind:
+          create_host_path: false'''
+            storage_tmpfs = '''      - type: tmpfs
+        target: /var/lib/authelia
+        tmpfs:
+          size: 33554432
+          mode: 0700'''
+            if production.count(storage_bind) != 1:
+                raise SmokeError("persistence sabotage contract drifted")
+            write_private(base, production.replace(storage_bind, storage_tmpfs, 1))
+            run(("docker", "rm", "-f", i.authelia_container), timeout=30, capture=False)
+        compose(i, root, env, "up", "-d", "--force-recreate", "lldap", "authelia",
+                timeout=300, extra=extra, base=base)
         wait_health(i.lldap_container); wait_health(i.authelia_container)
+        CURRENT_STAGE = "Authelia storage content after recreation"
+        evidence["authelia_storage_after_recreation"] = probe_authelia_storage_content(
+            i, initialize=False
+        )
+        CURRENT_STAGE = "Authelia persistence mount"
         mounts = json.loads(run(("docker", "inspect", "--format", "{{json .Mounts}}", i.authelia_container), timeout=30))
         persisted = [m for m in mounts if m.get("Destination") == "/var/lib/authelia" and m.get("Source") == str(root / "authelia")]
         if len(persisted) != 1: raise SmokeError("Authelia persistence mount proof failed")

@@ -178,6 +178,127 @@ class IsolationTests(unittest.TestCase):
                     smoke.parse_public_json(503, b'{"plausible":true}', endpoint)
                 loads.assert_not_called()
 
+    def test_discovery_rejects_hostile_endpoint_metadata(self) -> None:
+        issuer = "https://auth.wildstone.home.arpa"
+        valid = {
+            "issuer": issuer,
+            "authorization_endpoint": issuer + "/alternate/authorize",
+            "token_endpoint": issuer + "/alternate/token",
+            "jwks_uri": issuer + "/alternate/jwks",
+            "userinfo_endpoint": issuer + "/alternate/userinfo",
+            "code_challenge_methods_supported": ["S256"],
+        }
+        expected = tuple(valid[name] for name in (
+            "authorization_endpoint", "token_endpoint", "jwks_uri", "userinfo_endpoint"
+        ))
+        self.assertEqual(
+            smoke.parse_discovery_response(200, json.dumps(valid).encode(), issuer),
+            expected,
+        )
+        hostile_values = (
+            ("authorization_endpoint", None),
+            ("token_endpoint", "http://auth.wildstone.home.arpa/token"),
+            ("jwks_uri", "https://other.wildstone.home.arpa/jwks"),
+            ("userinfo_endpoint", "https://auth.wildstone.home.arpa:443/userinfo"),
+            ("authorization_endpoint", "https://user@auth.wildstone.home.arpa/authorize"),
+            ("token_endpoint", "https://auth.wildstone.home.arpa/token?route=wrong"),
+            ("jwks_uri", "https://auth.wildstone.home.arpa/jwks#fragment"),
+            ("userinfo_endpoint", "https://auth.wildstone.home.arpa"),
+        )
+        for field, value in hostile_values:
+            document = dict(valid, **{field: value})
+            with self.subTest(field=field, value=value):
+                with self.assertRaisesRegex(smoke.SmokeError, "^discovery validation failed$"):
+                    smoke.parse_discovery_response(200, json.dumps(document).encode(), issuer)
+        for field in ("authorization_endpoint", "token_endpoint", "jwks_uri", "userinfo_endpoint"):
+            document = dict(valid)
+            del document[field]
+            with self.subTest(missing=field):
+                with self.assertRaisesRegex(smoke.SmokeError, "^discovery validation failed$"):
+                    smoke.parse_discovery_response(200, json.dumps(document).encode(), issuer)
+        for document in (
+            dict(valid, issuer="https://other.wildstone.home.arpa"),
+            dict(valid, code_challenge_methods_supported=["plain"]),
+        ):
+            with self.assertRaisesRegex(smoke.SmokeError, "^discovery validation failed$"):
+                smoke.parse_discovery_response(200, json.dumps(document).encode(), issuer)
+        for duplicate_value in ('"https://auth.wildstone.home.arpa/wrong"', "null"):
+            duplicate = json.dumps(valid)[:-1] + ',"token_endpoint":' + duplicate_value + "}"
+            with self.assertRaisesRegex(smoke.SmokeError, "^discovery validation failed$"):
+                smoke.parse_discovery_response(200, duplicate.encode(), issuer)
+
+    def test_oidc_flow_uses_every_discovered_alternate_endpoint(self) -> None:
+        issuer = "https://auth.wildstone.home.arpa"
+        endpoints = {
+            "authorization_endpoint": issuer + "/alternate/authorize",
+            "token_endpoint": issuer + "/alternate/token",
+            "jwks_uri": issuer + "/alternate/jwks",
+            "userinfo_endpoint": issuer + "/alternate/userinfo",
+        }
+        discovery = dict(
+            endpoints,
+            issuer=issuer,
+            code_challenge_methods_supported=["S256"],
+        )
+        requests = []
+
+        def fake_request(url, **kwargs):
+            requests.append((url, kwargs))
+            if url.endswith("/.well-known/openid-configuration"):
+                return 200, {}, json.dumps(discovery).encode()
+            if url == endpoints["token_endpoint"]:
+                return 200, {}, b'{"id_token":"id","access_token":"access"}'
+            if url == endpoints["jwks_uri"]:
+                return 200, {}, b'{"keys":[{"kid":"key","n":"n","e":"e"}]}'
+            if url == endpoints["userinfo_endpoint"]:
+                return 200, {}, b'{"sub":"subject","preferred_username":"smokeowner","email":"smokeowner@wildstone.invalid","groups":["wildstone_owners"]}'
+            self.fail("request used an undiscovered endpoint")
+
+        isolation = smoke.Isolation("wildstone-identity-smoke-8888888888888888")
+        with mock.patch.object(smoke, "run", return_value=b"172.20.0.2\n"), \
+             mock.patch.object(smoke, "json_request", side_effect=fake_request), \
+             mock.patch.object(smoke, "browser_authorize", return_value=("code", "verifier", "nonce")) as browser, \
+             mock.patch.object(smoke, "verify_id_token", return_value={"sub": "subject"}), \
+             mock.patch.object(smoke, "validate_userinfo"):
+            smoke.oidc_flow(isolation, {"client": "opaque"})
+
+        browser.assert_called_once_with(
+            isolation,
+            {"client": "opaque"},
+            endpoints["authorization_endpoint"],
+            "https://wildstone.home.arpa/api/auth/callback/oidc",
+        )
+        self.assertEqual(
+            [url for url, _ in requests[1:]],
+            [endpoints["token_endpoint"], endpoints["jwks_uri"], endpoints["userinfo_endpoint"]],
+        )
+
+    def test_conflict_proof_rejects_a_client_that_creates_an_extra_user_then_raises(self) -> None:
+        class SabotageClient:
+            def __init__(self):
+                self.users = [smoke.first_owner.DirectoryUser("admin", "admin@wildstone.invalid")]
+                self.groups = [smoke.first_owner.DirectoryGroup("wildstone_owners", ())]
+
+            def list_users(self):
+                return list(self.users)
+
+            def list_groups(self):
+                return list(self.groups)
+
+        client = SabotageClient()
+
+        def mutate_then_conflict():
+            client.users.append(smoke.first_owner.DirectoryUser("other", "other@wildstone.invalid"))
+            raise smoke.first_owner.OwnerConflictError("redacted conflict")
+
+        with self.assertRaisesRegex(smoke.SmokeError, "^Owner conflict mutated directory inventory$"):
+            smoke.prove_conflict_no_mutation(client, mutate_then_conflict)
+
+    def test_fresh_empty_authelia_storage_cannot_pass_content_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(smoke.SmokeError, "^Authelia storage content proof failed$"):
+                smoke._run_storage_content_probe((), directory, initialize=False)
+
     def test_userinfo_requires_exact_identity_groups_and_matching_subject(self) -> None:
         claims = {"sub": "subject-1", "preferred_username": "smokeowner",
                   "email": "smokeowner@wildstone.invalid", "groups": ["wildstone_owners"]}
