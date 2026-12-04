@@ -92,6 +92,42 @@ class SchemaPositiveTests(unittest.TestCase):
                     fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
                 )
                 self.assertEqual(metadata.project_name, "example-app")
+
+    def test_accepts_external_secret_references_with_sibling_environment_entries_in_any_order(self):
+        environments = (
+            {"FEATURE_FLAG": "enabled", "PASSWORD": "${PASSWORD}", "OPTIONAL": None},
+            {"OPTIONAL": None, "PASSWORD": "${PASSWORD}", "FEATURE_FLAG": "enabled"},
+            ["FEATURE_FLAG=enabled", "PASSWORD=${PASSWORD}", "OPTIONAL"],
+            ["OPTIONAL", "PASSWORD=${PASSWORD}", "FEATURE_FLAG=enabled"],
+        )
+        for environment in environments:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                model_path = project / "compose.rendered.json"
+                model = json.loads(model_path.read_text(encoding="utf-8"))
+                model["services"]["app"]["environment"] = environment
+                model_path.write_text(json.dumps(model), encoding="utf-8")
+                metadata = ProjectMetadata.from_json(
+                    fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                )
+                self.assertEqual(metadata.project_name, "example-app")
+
+    def test_generic_json_secret_scanning_is_structural_and_order_independent(self):
+        documents = (
+            {"FEATURE_FLAG": "enabled", "PASSWORD": "${PASSWORD}", "OPTIONAL": None},
+            {"OPTIONAL": None, "PASSWORD": "${PASSWORD}", "FEATURE_FLAG": "enabled"},
+        )
+        for document in documents:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                (project / "settings.json").write_text(json.dumps(document), encoding="utf-8")
+                metadata = ProjectMetadata.from_json(
+                    fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                )
+                self.assertEqual(metadata.project_name, "example-app")
+
     def test_secret_environment_name_classifier_accepts_noncredential_suffixes(self):
         environments = (
             {"TOKEN_EXPIRY": "3600"},
@@ -415,6 +451,75 @@ class SchemaNegativeTests(unittest.TestCase):
                         )
                     self.assertIn("projected plaintext", str(raised.exception))
                     self.assertNotIn("literal-value", str(raised.exception))
+
+    def test_rejects_structured_rendered_credential_scalars_outside_environment(self):
+        values = (
+            "redis://fixture-user:***@cache.invalid/0",
+            "host=db.invalid password=projected-value",
+        )
+        for value in values:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                model_path = project / "compose.rendered.json"
+                model = json.loads(model_path.read_text(encoding="utf-8"))
+                model["services"]["app"]["labels"] = {"connection": value}
+                model_path.write_text(json.dumps(model), encoding="utf-8")
+                with self.assertRaises(ValidationError) as raised:
+                    ProjectMetadata.from_json(
+                        fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                    )
+                message = str(raised.exception)
+                self.assertIn("projected plaintext", message)
+                self.assertNotIn("projected-value", message)
+                self.assertNotIn("fixture-user", message)
+
+    def test_rejects_structured_generic_json_credentials_in_any_order(self):
+        documents = (
+            {"FEATURE_FLAG": "enabled", "PASSWORD": "projected-value", "OPTIONAL": None},
+            {"OPTIONAL": None, "DB_PASS": "projected-value", "FEATURE_FLAG": "enabled"},
+            {"FEATURE_FLAG": "enabled", "ACCESS_KEY": "projected-value", "OPTIONAL": None},
+            {"OPTIONAL": None, "PWD": "projected-value", "FEATURE_FLAG": "enabled"},
+            {"CONNECTION": "redis://fixture-user:***@cache.invalid/0", "OPTIONAL": None},
+            {"OPTIONAL": None, "CONNECTION": "host=db.invalid password=projected-value"},
+        )
+        for document in documents:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                (project / "settings.json").write_text(json.dumps(document), encoding="utf-8")
+                with self.assertRaises(ValidationError) as raised:
+                    ProjectMetadata.from_json(
+                        fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                    )
+                message = str(raised.exception)
+                self.assertIn("projected plaintext", message)
+                self.assertNotIn("projected-value", message)
+                self.assertNotIn("fixture-user", message)
+
+    def test_rejects_multi_entry_literal_secret_environments_in_any_order(self):
+        for name in ("PASSWORD", "DB_PASS", "ACCESS_KEY", "PWD"):
+            environments = (
+                {"FEATURE_FLAG": "enabled", name: "projected-value", "OPTIONAL": None},
+                {"OPTIONAL": None, name: "projected-value", "FEATURE_FLAG": "enabled"},
+                ["FEATURE_FLAG=enabled", f"{name}=projected-value", "OPTIONAL"],
+                ["OPTIONAL", f"{name}=projected-value", "FEATURE_FLAG=enabled"],
+            )
+            for environment in environments:
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    project = write_project(root)
+                    model_path = project / "compose.rendered.json"
+                    model = json.loads(model_path.read_text(encoding="utf-8"))
+                    model["services"]["app"]["environment"] = environment
+                    model_path.write_text(json.dumps(model), encoding="utf-8")
+                    with self.subTest(name=name, kind=type(environment).__name__):
+                        with self.assertRaises(ValidationError) as raised:
+                            ProjectMetadata.from_json(
+                                fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                            )
+                        self.assertIn("projected plaintext", str(raised.exception))
+                        self.assertNotIn("projected-value", str(raised.exception))
 
     def test_rejects_rendered_plaintext_environment_and_credential_urls(self):
         environments = (

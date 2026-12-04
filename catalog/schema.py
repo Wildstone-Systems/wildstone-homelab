@@ -440,6 +440,60 @@ def _contains_projected_plaintext(content: bytes, deadline: float) -> bool:
     return False
 
 
+def _contains_structured_plaintext(value: Any, deadline: float) -> bool:
+    reference = re.compile(r"(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})")
+    credential_url = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@]*:[^\s/@]+@")
+    credential_dsn = re.compile(r"(?:^|[;\s])(?:password|passwd|pwd)\s*=\s*[^;\s]+", re.IGNORECASE)
+    string_assignment = re.compile(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*(.*?)\s*")
+
+    def entry_contains_plaintext(name: str, item: Any) -> bool:
+        is_credential_name = _is_credential_environment_name(name)
+        is_credential_file = _is_credential_file_environment_name(name)
+        if not is_credential_name and not is_credential_file:
+            return False
+        if item is None or item == "":
+            return False
+        if not isinstance(item, str):
+            return True
+        if reference.fullmatch(item) is not None:
+            return False
+        has_credential_value = credential_url.search(item) is not None or credential_dsn.search(item) is not None
+        if is_credential_file:
+            return has_credential_value or not _valid_secret_file_reference(item)
+        return True
+
+    def scan(item: Any) -> bool:
+        _check_deadline(deadline)
+        if isinstance(item, str):
+            if "-----BEGIN " in item:
+                return True
+            for line in item.splitlines():
+                match = string_assignment.fullmatch(line)
+                if match is not None:
+                    name, assigned = match.groups()
+                    assigned = assigned.strip("'\"")
+                    if _is_credential_environment_name(name) or _is_credential_file_environment_name(name):
+                        if entry_contains_plaintext(name, assigned):
+                            return True
+                        continue
+                if credential_url.search(line) is not None or credential_dsn.search(line) is not None:
+                    return True
+            return False
+        if isinstance(item, list):
+            return any(scan(child) for child in item)
+        if isinstance(item, dict):
+            for name, child in item.items():
+                if entry_contains_plaintext(name, child) or scan(name) or scan(child):
+                    return True
+        return False
+
+    return scan(value)
+
+
+def _contains_structured_json_plaintext(content: bytes, deadline: float) -> bool:
+    return _contains_structured_plaintext(_load(content, deadline), deadline)
+
+
 def _validate_project_entry_name(relative: str) -> None:
     _safe_relative_path(relative, "project inventory path")
     parts = {part.casefold() for part in Path(relative).parts}
@@ -587,7 +641,13 @@ def _inventory_project(root: Path, budget: _ValidationBudget) -> dict[str, bytes
                     content = _read_regular_file(child_fd, observed, deadline)
                     digests[relative] = hashlib.sha256(content).digest()
                     total_bytes += len(content)
-                    if _contains_projected_plaintext(content, deadline):
+                    contains_plaintext = False
+                    if relative != "compose.rendered.json":
+                        if relative.casefold().endswith(".json"):
+                            contains_plaintext = _contains_structured_json_plaintext(content, deadline)
+                        else:
+                            contains_plaintext = _contains_projected_plaintext(content, deadline)
+                    if contains_plaintext:
                         raise ValidationError("projected plaintext is forbidden")
                     inventory[relative] = content
                 else:
@@ -957,6 +1017,8 @@ class ProjectMetadata:
         forbidden_runtime_paths = {secret.runtime_path for secret in secrets}
         if _contains_forbidden_text(model, forbidden_runtime_paths):
             raise ValidationError("secret runtime paths must not enter rendered files")
+        if _contains_structured_plaintext(model, deadline):
+            raise ValidationError("projected plaintext is forbidden")
         _check_deadline(deadline)
         compose_services = model["services"]
         service_names = list(compose_services)
