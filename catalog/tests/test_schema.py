@@ -158,6 +158,28 @@ class SchemaPositiveTests(unittest.TestCase):
                 )
                 self.assertEqual(metadata.project_name, "example-app")
 
+    def test_source_compose_block_style_allows_quoted_flow_characters_and_comments(self):
+        source = """services:
+  app:
+    image: pinned
+    environment:
+      PASSWORD: ${PASSWORD}
+      FEATURE_FLAG: enabled
+      OPTIONAL:
+    labels:
+      note: "ordinary {braces} [brackets]"
+      alternate: 'ordinary [brackets] {braces}'
+      # ignored flow examples: {PASSWORD: literal} [PWD=literal]
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            (project / "compose.yaml").write_text(source, encoding="utf-8")
+            metadata = ProjectMetadata.from_json(
+                fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+            )
+            self.assertEqual(metadata.project_name, "example-app")
+
     def test_generic_json_secret_scanning_is_structural_and_order_independent(self):
         documents = (
             {"FEATURE_FLAG": "enabled", "PASSWORD": "${PASSWORD}", "OPTIONAL": None},
@@ -525,6 +547,26 @@ class SchemaNegativeTests(unittest.TestCase):
                     )
                 message = str(raised.exception)
                 self.assertEqual(message, "projected plaintext is forbidden")
+                self.assertNotIn("projected-value", message)
+                self.assertNotIn("fixture-user", message)
+
+    def test_rejects_source_compose_flow_style_collections(self):
+        sources = (
+            "services:\n  app:\n    image: pinned\n    environment: {PASSWORD: projected-value, FEATURE_FLAG: enabled}\n",
+            'services:\n  app:\n    image: pinned\n    environment: ["ACCESS_KEY=projected-value", "FEATURE_FLAG=enabled"]\n',
+            "services:\n  app:\n    image: pinned\n    labels: {connection: redis://fixture-user:***@cache.invalid/0}\n",
+        )
+        for source in sources:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                (project / "compose.yaml").write_text(source, encoding="utf-8")
+                with self.assertRaises(ValidationError) as raised:
+                    ProjectMetadata.from_json(
+                        fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                    )
+                message = str(raised.exception)
+                self.assertEqual(message, "flow-style YAML collections are forbidden")
                 self.assertNotIn("projected-value", message)
                 self.assertNotIn("fixture-user", message)
 

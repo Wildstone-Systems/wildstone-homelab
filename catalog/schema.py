@@ -518,6 +518,43 @@ def _parse_source_assignment(line: str) -> tuple[str, str | None, bool] | None:
     return name, assigned or None, balanced
 
 
+def _contains_unquoted_yaml_flow(content: bytes, deadline: float) -> bool:
+    if not any(delimiter in content for delimiter in (b"{", b"}", b"[", b"]")):
+        return False
+    text = content.decode("utf-8", errors="ignore")
+    for line in text.splitlines():
+        _check_deadline(deadline)
+        uncommented, _ = _strip_yaml_comment(line)
+        quote: str | None = None
+        index = 0
+        while index < len(uncommented):
+            if index % 4096 == 0:
+                _check_deadline(deadline)
+            character = uncommented[index]
+            if quote == '"' and character == "\\" and index + 1 < len(uncommented):
+                index += 2
+                continue
+            if quote == "'" and character == "'" and index + 1 < len(uncommented) and uncommented[index + 1] == "'":
+                index += 2
+                continue
+            if character in "'\"":
+                if quote is None:
+                    quote = character
+                elif quote == character:
+                    quote = None
+                index += 1
+                continue
+            if quote is None and character == "$" and uncommented.startswith("${", index):
+                reference = _ENV_REFERENCE.match(uncommented, index)
+                if reference is not None and reference.group(0).startswith("${"):
+                    index = reference.end()
+                    continue
+            if quote is None and character in "{}[]":
+                return True
+            index += 1
+    return False
+
+
 def _contains_projected_plaintext(content: bytes, deadline: float) -> bool:
     _check_deadline(deadline)
     if b"-----BEGIN " in content:
@@ -734,6 +771,10 @@ def _inventory_project(root: Path, budget: _ValidationBudget) -> dict[str, bytes
                     digests[relative] = hashlib.sha256(content).digest()
                     total_bytes += len(content)
                     contains_plaintext = False
+                    if relative.casefold() in {"compose.yaml", "compose.yml"} and _contains_unquoted_yaml_flow(
+                        content, deadline
+                    ):
+                        raise ValidationError("flow-style YAML collections are forbidden")
                     if relative != "compose.rendered.json":
                         if relative.casefold().endswith(".json"):
                             contains_plaintext = _contains_structured_json_plaintext(content, deadline)
