@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import selectors
 import shutil
 import signal
 import socket
@@ -34,36 +35,128 @@ class SmokeError(RuntimeError):
     pass
 
 
+def redacted_failure(stage: str, error: BaseException) -> str:
+    if isinstance(error, SmokeError):
+        return f"{stage}: {error}"
+    return f"{stage}: operation failed [REDACTED]"
+
+
 def run(
     argv: list[str], *, timeout: int = 180, allowed: tuple[int, ...] = (0,), input_bytes: bytes | None = None,
 ) -> str:
-    process = subprocess.Popen(
-        argv, stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=False, start_new_session=True, close_fds=True,
-        env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-             "DOCKER_CONFIG": os.environ.get("DOCKER_CONFIG", str(Path.home() / ".docker"))},
-    )
+    if input_bytes is not None and len(input_bytes) > MAX_OUTPUT:
+        raise SmokeError("bounded subprocess input exceeded limit [REDACTED]")
     try:
-        stdout, stderr = process.communicate(input=input_bytes, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.communicate(timeout=5)
-        raise SmokeError("bounded subprocess timed out") from None
-    finally:
+        process = subprocess.Popen(
+            argv, stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=False, start_new_session=True, close_fds=True,
+            env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                 "DOCKER_CONFIG": os.environ.get("DOCKER_CONFIG", str(Path.home() / ".docker"))},
+        )
+    except OSError:
+        raise SmokeError("bounded subprocess launch failed [REDACTED]") from None
+    selector = selectors.DefaultSelector()
+    stdout = bytearray()
+    stderr = bytearray()
+    deadline = time.monotonic() + timeout
+    parent_exited_at: float | None = None
+
+    def kill_group(sig: signal.Signals) -> None:
         try:
-            os.killpg(process.pid, signal.SIGTERM)
+            os.killpg(process.pid, sig)
         except ProcessLookupError:
             pass
-    if len(stdout) > MAX_OUTPUT or len(stderr) > MAX_OUTPUT:
-        raise SmokeError("bounded subprocess output exceeded limit")
+
+    def kill_and_reap() -> None:
+        kill_group(signal.SIGKILL)
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+    try:
+        if process.stdin is not None:
+            try:
+                process.stdin.write(input_bytes or b"")
+                process.stdin.flush()
+            except BrokenPipeError:
+                pass
+            finally:
+                process.stdin.close()
+        assert process.stdout is not None and process.stderr is not None
+        selector.register(process.stdout, selectors.EVENT_READ, stdout)
+        selector.register(process.stderr, selectors.EVENT_READ, stderr)
+
+        while selector.get_map():
+            now = time.monotonic()
+            if now >= deadline:
+                kill_and_reap()
+                raise SmokeError("bounded subprocess timed out [REDACTED]")
+            events = selector.select(min(0.1, deadline - now))
+            for key, _mask in events:
+                remaining = MAX_OUTPUT - len(stdout) - len(stderr)
+                chunk = os.read(key.fd, min(65536, remaining + 1))
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                    continue
+                if len(chunk) > remaining:
+                    kill_and_reap()
+                    raise SmokeError("bounded subprocess output exceeded limit [REDACTED]")
+                key.data.extend(chunk)
+
+            if process.poll() is not None and selector.get_map():
+                if parent_exited_at is None:
+                    parent_exited_at = time.monotonic()
+                    kill_group(signal.SIGTERM)
+                elif time.monotonic() - parent_exited_at >= 0.5:
+                    kill_group(signal.SIGKILL)
+
+        remaining_time = deadline - time.monotonic()
+        if remaining_time <= 0:
+            kill_and_reap()
+            raise SmokeError("bounded subprocess timed out [REDACTED]")
+        try:
+            process.wait(timeout=remaining_time)
+        except subprocess.TimeoutExpired:
+            kill_and_reap()
+            raise SmokeError("bounded subprocess timed out [REDACTED]") from None
+    finally:
+        selector.close()
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+        if process.poll() is None:
+            kill_and_reap()
+        else:
+            kill_group(signal.SIGTERM)
     if process.returncode not in allowed:
-        raise SmokeError("bounded subprocess failed")
-    return stdout.decode("utf-8", "replace")
+        raise SmokeError("bounded subprocess failed [REDACTED]")
+    return bytes(stdout).decode("utf-8", "replace")
 
 
 def b64url(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
+def remember_sensitive(target: set[str], *values: str) -> None:
+    target.update(value for value in values if value)
+
+
+def private_key_sensitive_values(private_key: bytes) -> set[str]:
+    text = private_key.decode("ascii")
+    body_lines = [line for line in text.splitlines() if line and not line.startswith("-----")]
+    values = {
+        text,
+        base64.b64encode(private_key).decode("ascii"),
+        b64url(private_key),
+        private_key.hex(),
+        json.dumps(text)[1:-1],
+        "".join(body_lines),
+        *body_lines,
+    }
+    return {value for value in values if value}
 
 
 def https_request(port: int, host: str, path: str, *, authorization: str | None = None) -> tuple[int, bytes]:
@@ -98,7 +191,7 @@ def wait_https(port: int, host: str, path: str, expected: int = 200, timeout: in
         except (OSError, ssl.SSLError, http.client.HTTPException):
             pass
         time.sleep(1)
-    raise SmokeError(f"HTTPS route did not become ready: {host}")
+    raise SmokeError("HTTPS route did not become ready [REDACTED]")
 
 
 def published_port(container: str, container_port: str) -> int:
@@ -189,6 +282,12 @@ class OidcHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/authorize":
             query = parse_qs(parsed.query)
+            remember_sensitive(
+                type(self).generated_sensitive_values,
+                query.get("state", [""])[0],
+                query.get("nonce", [""])[0],
+                query.get("code_challenge", [""])[0],
+            )
             required = {
                 "client_id": ["homarr"], "response_type": ["code"], "code_challenge_method": ["S256"],
                 "redirect_uri": ["https://wildstone.home.arpa/api/auth/callback/oidc"],
@@ -237,6 +336,7 @@ class OidcHandler(BaseHTTPRequestHandler):
         code = form.get("code", [""])[0]
         record = self.codes.pop(code, None)
         verifier = form.get("code_verifier", [""])[0]
+        remember_sensitive(type(self).generated_sensitive_values, verifier)
         if not hmac.compare_digest(authorization, expected_basic) or not record:
             self._json(401, {"error": "invalid_client"})
             return
@@ -244,6 +344,7 @@ class OidcHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": "invalid_request"})
             return
         challenge = b64url(hashlib.sha256(verifier.encode("ascii")).digest())
+        remember_sensitive(type(self).generated_sensitive_values, challenge, record["challenge"], record["nonce"])
         if not verifier or not hmac.compare_digest(challenge, record["challenge"]):
             self._json(400, {"error": "pkce_failed"})
             return
@@ -306,6 +407,7 @@ class Browser:
         self.session = value.get("sessionId") or response.get("sessionId")
         if not isinstance(self.session, str):
             raise SmokeError("browser session creation failed")
+        self.sensitive_values: set[str] = set()
 
     def _request(self, method: str, path: str, payload: object | None = None) -> dict:
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
@@ -319,7 +421,12 @@ class Browser:
             parsed = json.loads(data or b"{}")
             response_value = parsed.get("value")
             if response.status >= 400 or (isinstance(response_value, dict) and response_value.get("error")):
-                raise SmokeError("WebDriver command failed")
+                error_kind = response_value.get("error") if isinstance(response_value, dict) else None
+                if error_kind == "javascript error":
+                    raise SmokeError("WebDriver JavaScript command failed [REDACTED]")
+                if error_kind == "script timeout":
+                    raise SmokeError("WebDriver asynchronous script timed out [REDACTED]")
+                raise SmokeError("WebDriver command failed [REDACTED]")
             return parsed
         finally:
             connection.close()
@@ -380,14 +487,14 @@ class Browser:
     def trpc(self, procedure: str, value: object | None = None, *, expect: int = 200) -> object:
         result = self.fetch(f"/api/trpc/{procedure}", method="POST", value={"json": value})
         if result.get("status") != expect:
-            raise SmokeError(f"tRPC procedure failed: {procedure}")
+            raise SmokeError("tRPC procedure failed [REDACTED]")
         document = json.loads(str(result.get("body", "{}")))
         return document.get("result", {}).get("data", {}).get("json")
 
     def trpc_void(self, procedure: str, *, expect: int = 200) -> object:
         result = self.fetch(f"/api/trpc/{procedure}", method="GET")
         if result.get("status") != expect:
-            raise SmokeError(f"tRPC void procedure failed: {procedure}")
+            raise SmokeError("tRPC void procedure failed [REDACTED]")
         document = json.loads(str(result.get("body", "{}")))
         return document.get("result", {}).get("data", {}).get("json")
 
@@ -395,18 +502,22 @@ class Browser:
         result = self.execute(
             """
             const done = arguments[0];
-            fetch('/api/auth/csrf').then(r => r.json()).then(({csrfToken}) =>
-              fetch('/api/auth/signin/oidc', {method: 'POST', headers: {
+            fetch('/api/auth/csrf').then(r => r.json()).then(({csrfToken}) => {
+              return fetch('/api/auth/signin/oidc', {method: 'POST', headers: {
                   'Content-Type': 'application/x-www-form-urlencoded', 'X-Auth-Return-Redirect': '1'},
                 redirect: 'manual',
-                body: new URLSearchParams({csrfToken, callbackUrl: 'https://wildstone.home.arpa/'})}))
-              .then(async r => ({status: r.status, location: r.headers.get('location'), body: await r.text()}))
+                body: new URLSearchParams({csrfToken, callbackUrl: 'https://wildstone.home.arpa/'})})
+                .then(async r => ({status: r.status, location: r.headers.get('location'), body: await r.text(), csrfToken}));
+            })
               .then(result => { let target = result.location; if (!target) { try { target = JSON.parse(result.body).url; } catch {} }
-                done({status: result.status, target}); }).catch(() => done({status: 0, target: ''}));
+                done({status: result.status, target, csrfToken: result.csrfToken}); })
+              .catch(() => done({status: 0, target: ''}));
             """, asynchronous=True,
         )
+        if isinstance(result, dict) and isinstance(result.get("csrfToken"), str) and result["csrfToken"]:
+            self.sensitive_values.add(result["csrfToken"])
         if not isinstance(result, dict) or not result.get("target"):
-            raise SmokeError("browser OIDC sign-in initiation failed")
+            raise SmokeError("browser OIDC sign-in initiation failed [REDACTED]")
         self.navigate(str(result["target"]))
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
@@ -419,20 +530,25 @@ class Browser:
                 if isinstance(document, dict) and document.get("user"):
                     return document
             time.sleep(0.5)
-        raise SmokeError(f"browser did not obtain an authenticated Homarr session at {self.current_url()}; observations={OidcHandler.observations}")
+        raise SmokeError("browser did not obtain an authenticated Homarr session [REDACTED]")
 
     def logout(self) -> None:
         result = self.execute(
             """
             const done = arguments[0];
-            fetch('/api/auth/csrf').then(r => r.json()).then(({csrfToken}) =>
-              fetch('/api/auth/signout', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                body: new URLSearchParams({csrfToken, callbackUrl: 'https://wildstone.home.arpa/auth/login'})}))
-              .then(async r => done({status: r.status, body: await r.text()})).catch(() => done({status: 0, body: ''}));
+            fetch('/api/auth/csrf').then(r => r.json()).then(({csrfToken}) => {
+              return fetch('/api/auth/signout', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+                body: new URLSearchParams({csrfToken, callbackUrl: 'https://wildstone.home.arpa/auth/login'})})
+                .then(async r => ({status: r.status, body: await r.text(), csrfToken}));
+            })
+              .then(result => done(result))
+              .catch(() => done({status: 0, body: ''}));
             """, asynchronous=True,
         )
+        if isinstance(result, dict) and isinstance(result.get("csrfToken"), str) and result["csrfToken"]:
+            self.sensitive_values.add(result["csrfToken"])
         if not isinstance(result, dict) or result.get("status") not in (200, 302, 303):
-            raise SmokeError("Homarr local logout request failed")
+            raise SmokeError("Homarr local logout request failed [REDACTED]")
 
 
 def start_container(argv: list[str], name: str, created: list[str], *, timeout: int = 300) -> None:
@@ -485,7 +601,7 @@ def find_named(values: object, name: str) -> dict:
         raise SmokeError("expected list response")
     match = next((item for item in values if isinstance(item, dict) and item.get("name") == name), None)
     if not isinstance(match, dict):
-        raise SmokeError(f"required named object absent: {name}")
+        raise SmokeError("required named object absent [REDACTED]")
     return match
 
 
@@ -504,9 +620,7 @@ def assert_sensitive_values_absent(logs: dict[str, str], sensitive_values: dict[
         for value in values_to_scan:
             leaking_log = next((name for name, log in logs.items() if value and value in log), None)
             if leaking_log is not None:
-                raise SmokeError(
-                    f"generated credential appeared in runtime logs [REDACTED] category={category} source={leaking_log}"
-                )
+                raise SmokeError("generated credential appeared in runtime logs [REDACTED]")
 
 
 def main() -> int:
@@ -530,6 +644,7 @@ def main() -> int:
         },
         "recovery-auth": {runtime_basic_username, runtime_basic_password},
         "oidc": set(),
+        "oidc-private-key": set(),
         "browser-session": set(),
     }
     created: list[str] = []
@@ -566,6 +681,7 @@ def main() -> int:
             f"networks:\n  {network}:\n    external: true\n",
             encoding="utf-8",
         )
+        stage = "runtime recovery verifier generation"
         basic_verifier = run(
             ["docker", "run", "--rm", "-i", CADDY_IMAGE, "caddy", "hash-password", "--algorithm", "bcrypt"],
             input_bytes=(runtime_basic_password + "\n").encode("ascii"),
@@ -584,9 +700,12 @@ def main() -> int:
             "}\n", encoding="ascii",
         )
         root.chmod(0o711)
+        stage = "runtime fixture ownership preparation"
         run(["docker", "run", "--rm", "-v", f"{root}:/out", FIXTURE_IMAGE, "sh", "-c",
              "chown -R 0:0 /out/appdata /out/oidc /out/auth /out/encryption; chmod 700 /out/appdata; chmod 600 /out/oidc /out/auth /out/encryption"])
+        stage = "OIDC signing key generation"
         private_key, jwk = create_oidc_key(provider_root)
+        generated_sensitive_values["oidc-private-key"].update(private_key_sensitive_values(private_key.read_bytes()))
         oidc_server = ThreadingHTTPServer(("0.0.0.0", 0), OidcHandler)
         issuer = f"http://host.docker.internal:{oidc_server.server_address[1]}"
         OidcHandler.issuer = issuer
@@ -600,16 +719,22 @@ def main() -> int:
         oidc_thread = threading.Thread(target=oidc_server.serve_forever, daemon=True)
         oidc_thread.start()
 
+        stage = "isolated network and service startup"
         run(["docker", "network", "create", "--label", f"wildstone.homarr.smoke={isolation}", network])
+        stage = "recovery fixture Compose startup"
         run(["docker", "compose", "-p", compose_project, "-f", str(compose_file), "up", "-d"], timeout=120)  # docker compose up
+        stage = "Homarr container startup"
         start_homarr(homarr, network, root, issuer, created)
+        stage = "Homarr health readiness"
         wait_container_health(homarr)
+        stage = "pinned runtime inspection"
         homarr_inspect = json.loads(run(["docker", "inspect", homarr], timeout=15))[0]
         image_inspect = json.loads(run(["docker", "image", "inspect", IMAGE], timeout=15))[0]
         if homarr_inspect.get("Config", {}).get("Image") != IMAGE or homarr_inspect.get("Platform") != "linux":
             raise SmokeError("exact pinned Homarr image runtime inspection failed")
         if image_inspect.get("Architecture") != "amd64" or image_inspect.get("Os") != "linux":
             raise SmokeError("pinned Homarr image architecture inspection failed")
+        stage = "Caddy container startup"
         start_container([
             "docker", "run", "-d", "--name", caddy, "--platform", PLATFORM, "--network", network,
             "--network-alias", "wildstone.home.arpa", "--network-alias", "app.wildstone.home.arpa",
@@ -617,6 +742,7 @@ def main() -> int:
             "-p", "127.0.0.1::443", "-v", f"{caddyfile}:/etc/caddy/Caddyfile:ro", CADDY_IMAGE,
         ], caddy, created)
         caddy_port = published_port(caddy, "443/tcp")
+        stage = "Caddy route readiness"
         wait_https(caddy_port, "wildstone.home.arpa", "/api/health/live")
         provider_status, provider_body = https_request(caddy_port, "wildstone.home.arpa", "/api/auth/providers")
         provider_document = json.loads(provider_body)
@@ -625,6 +751,7 @@ def main() -> int:
         if wait_https(caddy_port, "app.wildstone.home.arpa", "/") != b"Caddy-routed independent app":
             raise SmokeError("independent Caddy route body mismatch")
 
+        stage = "browser container startup"
         start_container([
             "docker", "run", "-d", "--name", browser_name, "--platform", PLATFORM, "--network", network,
             "--add-host", "host.docker.internal:host-gateway", "--label", f"wildstone.homarr.smoke={isolation}",
@@ -632,6 +759,7 @@ def main() -> int:
             "--shm-size", "2g", "-p", "127.0.0.1::4444", BROWSER_IMAGE,
         ], browser_name, created)
         webdriver_port = published_port(browser_name, "4444/tcp")
+        stage = "browser readiness"
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             try:
@@ -647,8 +775,10 @@ def main() -> int:
         else:
             raise SmokeError("browser did not become ready")
 
+        stage = "administrator browser session creation"
         admin = Browser(webdriver_port)
         browsers.append(admin)
+        stage = "supported onboarding claim"
         admin.navigate("https://wildstone.home.arpa/init")
         claim = admin.fetch("/api/onboarding/claim", method="POST")
         if claim.get("status") != 200:
@@ -656,13 +786,16 @@ def main() -> int:
         admin.trpc("onboard.nextStep")
         admin.trpc("group.createInitialExternalGroup", {"name": "wildstone_owners"})
 
+        stage = "administrator OIDC login"
         OidcHandler.selected_user = "admin"
         admin_session = admin.login()
+        stage = "administrator session secret inventory"
         generated_sensitive_values["browser-session"].update(admin.cookie_values())
         permissions = admin_session.get("user", {}).get("permissions", [])
         if "admin" not in permissions or admin_session.get("user", {}).get("name") != "smokeowner":
             raise SmokeError("first external administrator login did not receive admin authority and claims")
 
+        stage = "supported onboarding completion"
         setup = admin.trpc("onboard.completeSetup", {
             "server": {"defaultLocale": "en", "defaultColorScheme": "dark", "themeId": "default", "analyticsEnabled": False},
             "board": {"name": "household", "layoutPreset": "balanced", "leftSidebar": False, "rightSidebar": False},
@@ -814,6 +947,7 @@ def main() -> int:
         stage = "runtime credential log scan"
         for browser in browsers:
             generated_sensitive_values["browser-session"].update(browser.cookie_values())
+            generated_sensitive_values["browser-session"].update(browser.sensitive_values)
         generated_sensitive_values["oidc"].update(OidcHandler.generated_sensitive_values)
         runtime_logs = {
             name: run(["docker", "logs", "--tail", "10000", name], timeout=30)
@@ -840,7 +974,7 @@ def main() -> int:
         }
         assert_sensitive_values_absent({"evidence": json.dumps(evidence, sort_keys=True)}, generated_sensitive_values)
     except (SmokeError, OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, ssl.SSLError) as error:
-        failure = f"{stage}: {error}"
+        failure = redacted_failure(stage, error)
     finally:
         for browser in reversed(browsers):
             browser.close()

@@ -1,10 +1,155 @@
 from __future__ import annotations
 
+import importlib.util
 import re
+import sys
+import tempfile
+import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("real_homarr_smoke.py")
+SPEC = importlib.util.spec_from_file_location("wildstone_real_homarr_smoke", SCRIPT)
+assert SPEC is not None and SPEC.loader is not None
+SMOKE = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = SMOKE
+SPEC.loader.exec_module(SMOKE)
+
+
+class BrowserFailureRedactionTests(unittest.TestCase):
+    def test_login_initiation_failure_collects_csrf_before_redacted_error(self) -> None:
+        csrf = "REPLACED-FAILED-LOGIN-CSRF"
+        browser = object.__new__(SMOKE.Browser)
+        browser.sensitive_values = set()
+        browser.execute = lambda *_args, **_kwargs: {
+            "status": 500, "target": "", "body": "REPLACED-LOGIN-BODY", "csrfToken": csrf,
+        }
+        with self.assertRaises(SMOKE.SmokeError) as raised:
+            browser.login()
+        self.assertEqual(str(raised.exception), "browser OIDC sign-in initiation failed [REDACTED]")
+        self.assertIn(csrf, browser.sensitive_values)
+        self.assertNotIn("REPLACED-LOGIN-BODY", str(raised.exception))
+
+    def test_login_timeout_never_exposes_callback_query_credentials(self) -> None:
+        code = "REPLACED-CODE"
+        state = "REPLACED-STATE"
+        callback = f"https://wildstone.home.arpa/api/auth/callback/oidc?code={code}&state={state}"
+        browser = object.__new__(SMOKE.Browser)
+        browser.execute = lambda *_args, **_kwargs: {"target": callback, "csrfToken": "REPLACED-CSRF"}
+        browser.navigate = lambda _url: None
+        browser.current_url = lambda: callback
+        browser.fetch = lambda *_args, **_kwargs: {"status": 503, "body": "REPLACED-BODY"}
+        browser.sensitive_values = set()
+
+        with mock.patch.object(SMOKE.time, "monotonic", side_effect=(0.0, 21.0)):
+            with self.assertRaises(SMOKE.SmokeError) as raised:
+                browser.login()
+
+        message = str(raised.exception)
+        self.assertEqual(message, "browser did not obtain an authenticated Homarr session [REDACTED]")
+        self.assertIn("REPLACED-CSRF", browser.sensitive_values)
+        for forbidden in (code, state, "REPLACED-CSRF", "REPLACED-BODY", "?", "observations"):
+            self.assertNotIn(forbidden, message)
+
+    def test_top_level_failure_context_never_formats_untrusted_exception(self) -> None:
+        secret = "REPLACED-PROVIDER-PAYLOAD"
+        message = SMOKE.redacted_failure("OIDC exchange", ValueError(secret))
+        self.assertEqual(message, "OIDC exchange: operation failed [REDACTED]")
+        self.assertNotIn(secret, message)
+
+    def test_top_level_failure_preserves_only_audited_smoke_context(self) -> None:
+        message = SMOKE.redacted_failure("OIDC exchange", SMOKE.SmokeError("token exchange failed [REDACTED]"))
+        self.assertEqual(message, "OIDC exchange: token exchange failed [REDACTED]")
+
+    def test_logout_collects_csrf_without_exposing_failed_response(self) -> None:
+        csrf = "REPLACED-LOGOUT-CSRF"
+        browser = object.__new__(SMOKE.Browser)
+        browser.sensitive_values = set()
+        browser.execute = lambda *_args, **_kwargs: {
+            "status": 500, "body": "REPLACED-LOGOUT-BODY", "csrfToken": csrf,
+        }
+        with self.assertRaises(SMOKE.SmokeError) as raised:
+            browser.logout()
+        self.assertEqual(str(raised.exception), "Homarr local logout request failed [REDACTED]")
+        self.assertIn(csrf, browser.sensitive_values)
+        self.assertNotIn("REPLACED-LOGOUT-BODY", str(raised.exception))
+
+
+class SensitiveValueInventoryTests(unittest.TestCase):
+    def test_private_key_inventory_covers_plain_encoded_body_and_json_forms(self) -> None:
+        private_key = b"-----BEGIN PRIVATE KEY-----\nREPLACED-PRIVATE-BODY\n-----END PRIVATE KEY-----\n"
+        values = SMOKE.private_key_sensitive_values(private_key)
+        self.assertIn(private_key.decode("ascii"), values)
+        self.assertIn("REPLACED-PRIVATE-BODY", values)
+        self.assertIn(SMOKE.b64url(private_key), values)
+        self.assertIn("\\n", next(value for value in values if "BEGIN PRIVATE KEY" in value and "\\n" in value))
+
+    def test_oidc_transient_inventory_includes_state_nonce_challenge_and_verifier(self) -> None:
+        values: set[str] = set()
+        SMOKE.remember_sensitive(values, "REPLACED-STATE", "REPLACED-NONCE", "REPLACED-CHALLENGE", "REPLACED-VERIFIER", "")
+        self.assertEqual(values, {
+            "REPLACED-STATE", "REPLACED-NONCE", "REPLACED-CHALLENGE", "REPLACED-VERIFIER",
+        })
+
+
+class StreamingSubprocessTests(unittest.TestCase):
+    def test_bounded_stdin_is_delivered_and_closed(self) -> None:
+        output = SMOKE.run([
+            sys.executable, "-c", "import sys; data=sys.stdin.buffer.read(); print(len(data))",
+        ], input_bytes=b"REPLACED-STANDARD-INPUT")
+        self.assertEqual(output, "23\n")
+
+    def test_launch_failure_does_not_echo_sensitive_argv(self) -> None:
+        secret = "REPLACED-SECRET-EXECUTABLE"
+        with self.assertRaises(SMOKE.SmokeError) as raised:
+            SMOKE.run([secret])
+        self.assertEqual(str(raised.exception), "bounded subprocess launch failed [REDACTED]")
+        self.assertNotIn(secret, str(raised.exception))
+
+    def test_output_overflow_is_stopped_while_streaming_and_redacted(self) -> None:
+        marker = "REPLACED-OVERSIZED-OUTPUT"
+        started = time.monotonic()
+        with mock.patch.object(SMOKE, "MAX_OUTPUT", 4096):
+            with self.assertRaises(SMOKE.SmokeError) as raised:
+                SMOKE.run([
+                    sys.executable,
+                    "-c",
+                    "import os,time; chunk=b'REPLACED-OVERSIZED-OUTPUT'*512; "
+                    "os.write(1,chunk); os.write(2,chunk); time.sleep(30)",
+                ], timeout=10)
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(str(raised.exception), "bounded subprocess output exceeded limit [REDACTED]")
+        self.assertNotIn(marker, str(raised.exception))
+        self.assertLess(elapsed, 5)
+
+    def test_timeout_kills_and_reaps_the_process_group_without_output(self) -> None:
+        marker = "REPLACED-TIMEOUT-OUTPUT"
+        with self.assertRaises(SMOKE.SmokeError) as raised:
+            SMOKE.run([
+                sys.executable,
+                "-c",
+                "import os,time; os.write(1,b'REPLACED-TIMEOUT-OUTPUT'); time.sleep(30)",
+            ], timeout=0.1)
+        self.assertEqual(str(raised.exception), "bounded subprocess timed out [REDACTED]")
+        self.assertNotIn(marker, str(raised.exception))
+
+    def test_timeout_retires_descendant_in_the_same_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "descendant.pid"
+            script = (
+                "import pathlib,subprocess,sys,time; "
+                "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); "
+                "pathlib.Path(sys.argv[1]).write_text(str(child.pid)); time.sleep(30)"
+            )
+            with self.assertRaises(SMOKE.SmokeError):
+                SMOKE.run([sys.executable, "-c", script, str(pid_file)], timeout=0.3)
+            descendant_pid = int(pid_file.read_text())
+            deadline = time.monotonic() + 2
+            while Path(f"/proc/{descendant_pid}").exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(Path(f"/proc/{descendant_pid}").exists())
 
 
 class RealSmokeHarnessContract(unittest.TestCase):
@@ -36,6 +181,7 @@ class RealSmokeHarnessContract(unittest.TestCase):
         ):
             self.assertIn(phrase, source)
         self.assertNotIn("failure +=", source)
+        self.assertNotIn("raise SmokeError(f", source)
 
     def test_harness_is_bounded_isolated_and_exactly_cleaned(self) -> None:
         source = SCRIPT.read_text()
