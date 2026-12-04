@@ -124,6 +124,34 @@ class HostileValidationTests(unittest.TestCase):
                     )
             self.assertTrue(rewritten)
 
+    def test_rejects_file_mutation_during_rendered_model_semantic_load(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            target = project / "compose.rendered.json"
+            original_load = schema._load
+            calls = 0
+            rewritten = False
+
+            def rewrite_after_second_load(raw, deadline=None):
+                nonlocal calls, rewritten
+                result = original_load(raw, deadline)
+                calls += 1
+                if calls == 2:
+                    original = target.read_bytes()
+                    changed = original.replace(b"8080", b"9999")
+                    self.assertEqual(len(changed), len(original))
+                    target.write_bytes(changed)
+                    rewritten = True
+                return result
+
+            with patch("catalog.schema._load", side_effect=rewrite_after_second_load):
+                with self.assertRaisesRegex(ValidationError, "project file changed"):
+                    ProjectMetadata.from_json(
+                        fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                    )
+            self.assertTrue(rewritten)
+
     def test_rejects_post_read_namespace_replacement_without_fd_leaks(self):
         fd_root = Path("/proc/self/fd")
         baseline = len(tuple(fd_root.iterdir()))
@@ -184,7 +212,7 @@ class HostileValidationTests(unittest.TestCase):
             "projects": [],
         })
         with self.assertRaisesRegex(ValidationError, "JSON input exceeds v1 bounds"):
-            BundledCatalog.from_json(production + " " * (schema.MAX_RAW_JSON_BYTES + 1), Path("."))
+            BundledCatalog.from_json(production + " " * (schema.MAX_RAW_JSON_BYTES + 1), Path.cwd())
 
         over_collection = json.dumps({
             "schema_version": 1,
@@ -193,7 +221,7 @@ class HostileValidationTests(unittest.TestCase):
             "projects": [None] * (schema.MAX_COLLECTION_ITEMS + 1),
         })
         with self.assertRaisesRegex(ValidationError, "JSON document exceeds v1 bounds"):
-            BundledCatalog.from_json(over_collection, Path("."))
+            BundledCatalog.from_json(over_collection, Path.cwd())
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -233,7 +261,7 @@ class HostileValidationTests(unittest.TestCase):
             "unknown": nested,
         })
         with self.assertRaisesRegex(ValidationError, "JSON document exceeds v1 bounds"):
-            BundledCatalog.from_json(deeply_nested, Path("."))
+            BundledCatalog.from_json(deeply_nested, Path.cwd())
 
     def test_accepts_two_individually_valid_129_file_projects(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -411,7 +439,7 @@ class HostileValidationTests(unittest.TestCase):
             side_effect=(0.0, schema.VALIDATION_DEADLINE_SECONDS + 1.0),
         ):
             with self.assertRaisesRegex(ValidationError, "work budget"):
-                BundledCatalog.from_json(raw, Path("."))
+                BundledCatalog.from_json(raw, Path.cwd())
 
     def test_rejects_additional_credential_content_without_leaking(self):
         contents = (
@@ -451,7 +479,7 @@ class HostileValidationTests(unittest.TestCase):
         for kind, raw in cases:
             with self.subTest(kind=kind):
                 with self.assertRaises(ValidationError) as raised:
-                    BundledCatalog.from_json(raw, Path("."))
+                    BundledCatalog.from_json(raw, Path.cwd())
                 message = str(raised.exception)
                 self.assertNotIn(hostile, message)
                 self.assertNotIn("literal-value", message)

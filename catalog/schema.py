@@ -397,18 +397,23 @@ def _validated_compose_ports(service: dict[str, Any]) -> set[int]:
     return result
 
 
-def _canonical_project_root(value: str | Path) -> Path:
+def _canonical_absolute_root(value: str | Path, field: str) -> Path:
+    message = f"{field} must use canonical absolute POSIX spelling"
     try:
         spelling = os.fspath(value)
     except TypeError as exc:
-        raise ValidationError("project_root must use canonical absolute POSIX spelling") from exc
+        raise ValidationError(message) from exc
     if not isinstance(spelling, str):
-        raise ValidationError("project_root must use canonical absolute POSIX spelling")
+        raise ValidationError(message)
     try:
-        _safe_absolute_path(spelling, "project root")
+        _safe_absolute_path(spelling, field.replace("_", " "))
     except ValidationError as exc:
-        raise ValidationError("project_root must use canonical absolute POSIX spelling") from exc
+        raise ValidationError(message) from exc
     return Path(spelling)
+
+
+def _canonical_project_root(value: str | Path) -> Path:
+    return _canonical_absolute_root(value, "project_root")
 
 
 def _open_real_directory(path: Path) -> int:
@@ -519,6 +524,50 @@ def _parse_source_assignment(line: str) -> tuple[str, str | None, bool] | None:
             return malformed.group(1), None, False
         return None
     return name, assigned or None, balanced
+
+
+def _contains_unsupported_yaml_syntax(content: bytes, deadline: float) -> bool:
+    text = content.decode("utf-8", errors="ignore")
+    for line in text.splitlines():
+        _check_deadline(deadline)
+        quote: str | None = None
+        index = 0
+        while index < len(line):
+            if index % 4096 == 0:
+                _check_deadline(deadline)
+            character = line[index]
+            if quote is not None:
+                # The v1 scanner does not interpret YAML escapes. Reject them
+                # instead of validating a spelling different from YAML's value.
+                if character == "\\":
+                    return True
+                if quote == "'" and character == "'" and index + 1 < len(line) and line[index + 1] == "'":
+                    return True
+                if character == quote:
+                    quote = None
+                index += 1
+                continue
+            if character == "#":
+                break
+            if character in "'\"":
+                quote = character
+                index += 1
+                continue
+            token_start = index == 0 or line[index - 1].isspace() or line[index - 1] in ":,-?"
+            if token_start and character in "&*":
+                if index + 1 < len(line) and (line[index + 1].isalnum() or line[index + 1] in "_-"):
+                    return True
+            if token_start and character == "!":
+                if index + 1 < len(line) and not line[index + 1].isspace():
+                    return True
+            if token_start and line.startswith("<<", index):
+                cursor = index + 2
+                while cursor < len(line) and line[cursor].isspace():
+                    cursor += 1
+                if cursor < len(line) and line[cursor] == ":":
+                    return True
+            index += 1
+    return False
 
 
 def _contains_unquoted_yaml_flow(content: bytes, deadline: float) -> bool:
@@ -717,7 +766,39 @@ def _revalidate_project_namespace(
     verify(root_fd, ())
 
 
-def _inventory_project(root: Path, budget: _ValidationBudget) -> dict[str, bytes]:
+@dataclass(frozen=True)
+class _ProjectInventory:
+    files: dict[str, bytes]
+    root: Path
+    root_identity: os.stat_result
+    snapshots: dict[str, os.stat_result]
+    digests: dict[str, bytes]
+    children: dict[tuple[str, ...], tuple[str, ...]]
+
+    def __getitem__(self, relative: str) -> bytes:
+        return self.files[relative]
+
+    def revalidate(self, budget: _ValidationBudget) -> None:
+        budget.charge_object()
+        root_fd = _open_real_directory(self.root)
+        try:
+            if not _same_project_object(os.fstat(root_fd), self.root_identity):
+                raise ValidationError("project root changed during validation")
+            _revalidate_project_namespace(root_fd, self.snapshots, self.digests, self.children, budget)
+            if not _same_project_object(os.fstat(root_fd), self.root_identity):
+                raise ValidationError("project root changed during validation")
+            budget.charge_object()
+            reopened_fd = _open_real_directory(self.root)
+            try:
+                if not _same_project_object(os.fstat(reopened_fd), self.root_identity):
+                    raise ValidationError("project root changed during validation")
+            finally:
+                os.close(reopened_fd)
+        finally:
+            os.close(root_fd)
+
+
+def _inventory_project(root: Path, budget: _ValidationBudget) -> _ProjectInventory:
     deadline = budget.deadline
     budget.charge_object()
     root_fd = _open_real_directory(root)
@@ -775,8 +856,11 @@ def _inventory_project(root: Path, budget: _ValidationBudget) -> dict[str, bytes
                     total_bytes += len(content)
                     contains_plaintext = False
                     suffix = Path(relative).suffix.casefold()
-                    if suffix in _YAML_DEFINITION_SUFFIXES and _contains_unquoted_yaml_flow(content, deadline):
-                        raise ValidationError("flow-style YAML collections are forbidden")
+                    if suffix in _YAML_DEFINITION_SUFFIXES:
+                        if _contains_unsupported_yaml_syntax(content, deadline):
+                            raise ValidationError("unsupported YAML syntax is forbidden")
+                        if _contains_unquoted_yaml_flow(content, deadline):
+                            raise ValidationError("flow-style YAML collections are forbidden")
                     if relative != "compose.rendered.json":
                         if suffix == ".json":
                             contains_plaintext = _contains_structured_json_plaintext(content, deadline)
@@ -802,7 +886,7 @@ def _inventory_project(root: Path, budget: _ValidationBudget) -> dict[str, bytes
                 raise ValidationError("project root changed during validation")
         finally:
             os.close(reopened_fd)
-        return inventory
+        return _ProjectInventory(inventory, root, root_identity, snapshots, digests, children)
     finally:
         os.close(root_fd)
 
@@ -825,6 +909,7 @@ class BundledCatalog:
 
     @classmethod
     def from_json(cls, raw: str | bytes, source_root: str | Path) -> "BundledCatalog":
+        source = _canonical_absolute_root(source_root, "catalog source_root")
         deadline = time.monotonic() + VALIDATION_DEADLINE_SECONDS
         budget = _ValidationBudget(deadline)
         document = _object(_load(raw, deadline), {"schema_version", "catalog_id", "catalog_version", "projects"}, "catalog")
@@ -860,7 +945,6 @@ class BundledCatalog:
             for right in paths[left_index + 1:]:
                 if left.startswith(right + "/") or right.startswith(left + "/"):
                     raise ValidationError("overlapping template roots")
-        source = Path(source_root)
         for project in projects:
             _check_deadline(deadline)
             template = source.joinpath(*project.template_root.split("/"))
@@ -1262,6 +1346,10 @@ class ProjectMetadata:
                         raise ValidationError("conflicting route hostname")
 
         _check_deadline(deadline)
+        # Semantic validation may execute attacker-controlled hooks or simply take
+        # time. Re-open and revalidate the complete snapshot at the last possible
+        # point so the returned metadata describes the bytes that are still on disk.
+        inventory.revalidate(budget)
         return cls(
             _schema_version(document["schema_version"]),
             service_id,

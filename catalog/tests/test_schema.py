@@ -183,9 +183,9 @@ class SchemaPositiveTests(unittest.TestCase):
     def test_all_inventoried_yaml_definitions_allow_block_style_and_quoted_delimiters(self):
         definitions = {
             "compose.override.yaml": "services:\n  app:\n    environment:\n      PASSWORD: ${PASSWORD}\n",
-            "compose.override.yml": "services:\n  app:\n    labels:\n      note: \"ordinary {braces} [brackets]\"\n",
+            "compose.override.yml": "services:\n  app:\n    labels:\n      note: \"ordinary {braces} [brackets] !tag &anchor *alias <<:\"\n",
             "reviewed/config.yaml": "credentials:\n  DB_PASS: ${DB_PASS}\n",
-            "reviewed/config.yml": "note: 'ordinary [brackets] {braces}'\n# ignored: {PWD: literal}\n",
+            "reviewed/config.yml": "note: 'ordinary [brackets] {braces} !tag &anchor *alias <<:'\n# ignored: &anchor *alias !tag <<: {PWD: literal}\n",
         }
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -244,6 +244,19 @@ class SchemaPositiveTests(unittest.TestCase):
 
 
 class SchemaNegativeTests(unittest.TestCase):
+    def test_catalog_source_root_requires_exact_canonical_absolute_spelling(self):
+        raw = json.dumps(
+            {"schema_version": 1, "catalog_id": "wildstone-bundled", "catalog_version": "1", "projects": []}
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            traversal = root.parent / root.name / ".." / root.name
+            for source_root in (Path("."), traversal):
+                with self.subTest(source_root=source_root), self.assertRaisesRegex(
+                    ValidationError, "catalog source_root must use canonical absolute"
+                ):
+                    BundledCatalog.from_json(raw, source_root)
+
     def test_rejects_unknown_duplicate_or_unsupported_fields_and_versions(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -588,6 +601,27 @@ class SchemaNegativeTests(unittest.TestCase):
                 self.assertEqual(message, "flow-style YAML collections are forbidden")
                 self.assertNotIn("projected-value", message)
                 self.assertNotIn("fixture-user", message)
+
+    def test_rejects_unsupported_yaml_escape_alias_anchor_tag_and_merge_syntax(self):
+        definitions = {
+            "escaped-name.yaml": 'environment:\n  "PASS\\u0057ORD": literal\n',
+            "escaped-runtime.yml": 'runtime_path: "cu\\x72rent"\n',
+            "anchor.yaml": "defaults: &defaults value\n",
+            "alias.yml": "value: *defaults\n",
+            "tag.yaml": "value: !secret literal\n",
+            "merge.yml": "value:\n  <<: defaults\n",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for relative, content in definitions.items():
+                with self.subTest(relative=relative):
+                    project = write_project(root / relative.replace("/", "-"))
+                    definition = project / relative
+                    definition.write_text(content, encoding="utf-8")
+                    with self.assertRaisesRegex(ValidationError, "unsupported YAML syntax"):
+                        ProjectMetadata.from_json(
+                            fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                        )
 
     def test_rejects_flow_collections_in_all_inventoried_yaml_definitions(self):
         definitions = (
