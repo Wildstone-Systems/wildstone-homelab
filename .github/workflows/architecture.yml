@@ -161,3 +161,32 @@ jobs:
         run: python3 -m unittest discover -s platform/identity/tests -p 'test_*.py' -v
       - name: Real identity qualification smoke
         run: python3 platform/identity/tests/real_identity_smoke.py
+
+  arcane:
+    name: Arcane manager qualification
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned Docker Compose
+        run: |
+          set -euo pipefail
+          v=v2.40.3
+          binary="$HOME/.docker/cli-plugins/docker-compose"
+          mkdir -p "$(dirname "$binary")"
+          curl -fsSL -o "$binary" \
+            "https://github.com/docker/compose/releases/download/$v/docker-compose-linux-x86_64"
+          echo "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372  $binary" | sha256sum -c -
+          chmod +x "$binary"
+          docker compose version
+      - name: Install pinned Arcane YAML parser
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check --no-deps 'PyYAML==6.0.3'
+          python3 -c "import yaml; assert yaml.__version__ == '6.0.3'"
+      - name: Arcane static and unit suite
+        run: python3 -m unittest discover -s platform/arcane/tests -p 'test_*.py' -v
+      - name: Real isolated Arcane qualification smoke
+        run: python3 platform/arcane/tests/real_arcane_smoke.py

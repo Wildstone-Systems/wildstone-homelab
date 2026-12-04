@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "managed_root": "projects/managed",
+  "arcane_local_root": "/srv/wildstone/platform/arcane/projects",
+  "projects": [
+    {
+      "name": "managed-fixture",
+      "relative_path": "managed-fixture",
+      "designated_host": "primary.example.invalid",
+      "baseline_sha256": "ffa340598c6f90123406eddfb70d2ec2b916752200041c75940e9fc29ab6dd6a"
+    }
+  ]
+}

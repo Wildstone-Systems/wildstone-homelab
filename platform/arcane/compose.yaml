@@ -1,0 +1,75 @@
+name: wildstone-arcane
+
+x-wildstone-authority:
+  arcane_administration: host-root-equivalent
+  direct_docker_socket: host-root-equivalent
+  socket_is_containment: false
+  socket_is_read_only: false
+
+services:
+  arcane:
+    image: ghcr.io/getarcaneapp/manager:v3.2.1@sha256:32475495d2ce4088fa2cc19757f8b749ffd3ec8d8f14bcbc236a8bbaf88578da
+    platform: linux/amd64
+    restart: unless-stopped
+    stop_grace_period: 15s
+    cgroup: host
+    healthcheck:
+      test: ["CMD", "./arcane", "health", "--timeout", "2s"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    environment:
+      ARCANE_APP_URL: https://arcane.wildstone.home.arpa
+      ARCANE_ENCRYPTION_KEY_FILE: /run/secrets/arcane_encryption_key
+      ARCANE_DEFAULT_ADMIN_USERNAME: ${ARCANE_DEFAULT_ADMIN_USERNAME:-wildstone-operator}
+      ARCANE_DEFAULT_ADMIN_PASSWORD_FILE: /run/secrets/arcane_admin_password
+      ARCANE_AUTH_LOCAL_ENABLED: "true"
+      ARCANE_OIDC_ENABLED: "false"
+      ARCANE_AUTO_UPDATE: "false"
+      ARCANE_UPDATE_CHECK_ENABLED: "false"
+      ARCANE_UI_CONFIGURATION_DISABLED: "true"
+      ARCANE_TRUSTED_PROXIES: ${ARCANE_TRUSTED_PROXIES:?set the exact routing subnet or Caddy address in CIDR form}
+      ARCANE_PROJECTS_DIRECTORY: /srv/wildstone/platform/arcane/projects
+      ARCANE_PROJECTS_DIRECTORIES: '[{"path":"/srv/wildstone/config/projects/managed","enabled":true}]'
+      PUID: ${PUID:?set the owner of the Arcane data and project paths}
+      PGID: ${PGID:?set the group of the Arcane data and project paths}
+    secrets:
+      - arcane_encryption_key
+      - arcane_admin_password
+    volumes:
+      - type: bind
+        source: ${ARCANE_DATA_PATH:-/srv/wildstone/platform/arcane/data}
+        target: /app/data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/wildstone/config/projects/managed
+        target: /srv/wildstone/config/projects/managed
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/wildstone/platform/arcane/projects
+        target: /srv/wildstone/platform/arcane/projects
+        bind:
+          create_host_path: false
+    networks:
+      routing:
+        aliases:
+          - wildstone-arcane
+
+networks:
+  routing:
+    name: ${WILDSTONE_ROUTING_NETWORK:-wildstone-routing}
+    external: true
+
+secrets:
+  arcane_encryption_key:
+    file: ${ARCANE_ENCRYPTION_KEY_FILE:-/run/wildstone/secrets/current/arcane/encryption-key}
+  arcane_admin_password:
+    file: ${ARCANE_ADMIN_PASSWORD_FILE:-/run/wildstone/secrets/current/arcane/initial-admin-password}
