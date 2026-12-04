@@ -483,6 +483,12 @@ reporter derives these states:
 - `pending`: a validated canonical project exists without verified HEAD
   publication. It has no automatic backup or recovery promise.
 
+The reporter provides a bounded point-in-time observation, not writer fencing. It
+uses descriptor-relative forward and reverse content traversals, then a final
+metadata/namespace sweep before rechecking pinned HEAD and index evidence and
+classifying protected states. Publication must separately fence writers for its
+entire transaction; a clean status report is not a publication lock.
+
 Run status before and after every managed edit or deployment review. Exit 0 is
 clean, 1 is modified, and 2 is invalid or unsafe:
 

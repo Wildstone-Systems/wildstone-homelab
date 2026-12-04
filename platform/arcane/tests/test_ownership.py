@@ -784,6 +784,98 @@ class OwnershipReportTests(unittest.TestCase):
         self.assertEqual(2, exit_code)
         self.assert_invalid_record(report)
 
+    def test_final_metadata_sweep_detects_reverse_scan_mutation(self) -> None:
+        target = self.project / "project.metadata.json"
+        trigger = self.project / "compose.yaml"
+        replacement = target.read_bytes() + b"\n"
+        target_identity = (target.stat().st_dev, target.stat().st_ino)
+        trigger_identity = (trigger.stat().st_dev, trigger.stat().st_ino)
+        real_inventory = ownership._worktree_inventory_fd
+        real_read = os.read
+        calls = 0
+        final_scan = False
+        target_seen = False
+        mutated = False
+
+        def inventory(root_fd, budget):
+            nonlocal calls, final_scan, target_seen
+            calls += 1
+            final_scan = calls == 2
+            target_seen = False
+            return real_inventory(root_fd, budget)
+
+        def mutate_after_last_observation(descriptor, size):
+            nonlocal target_seen, mutated
+            if final_scan:
+                info = os.fstat(descriptor)
+                identity = (info.st_dev, info.st_ino)
+                if identity == target_identity:
+                    target_seen = True
+                elif target_seen and not mutated and identity == trigger_identity:
+                    target.write_bytes(replacement)
+                    mutated = True
+            return real_read(descriptor, size)
+
+        with mock.patch.object(ownership, "_worktree_inventory_fd", side_effect=inventory), \
+             mock.patch.object(
+                 ownership.os, "read", side_effect=mutate_after_last_observation
+             ):
+            report, exit_code = self.status()
+
+        self.assertTrue(mutated)
+        self.assertEqual(2, exit_code)
+        self.assert_invalid_record(report)
+
+    def test_final_metadata_sweep_detects_reverse_scan_mutate_and_restore(self) -> None:
+        target = self.project / "project.metadata.json"
+        trigger = self.project / "compose.yaml"
+        original = target.read_bytes()
+        replacement = bytes(
+            (byte ^ 1) if index == 0 else byte
+            for index, byte in enumerate(original)
+        )
+        target_identity = (target.stat().st_dev, target.stat().st_ino)
+        trigger_identity = (trigger.stat().st_dev, trigger.stat().st_ino)
+        real_inventory = ownership._worktree_inventory_fd
+        real_read = os.read
+        calls = 0
+        final_scan = False
+        target_seen = False
+        mutated = False
+
+        def inventory(root_fd, budget):
+            nonlocal calls, final_scan, target_seen
+            calls += 1
+            final_scan = calls == 2
+            target_seen = False
+            return real_inventory(root_fd, budget)
+
+        def mutate_and_restore(descriptor, size):
+            nonlocal target_seen, mutated
+            if final_scan:
+                info = os.fstat(descriptor)
+                identity = (info.st_dev, info.st_ino)
+                if identity == target_identity:
+                    target_seen = True
+                elif target_seen and not mutated and identity == trigger_identity:
+                    with target.open("r+b") as stream:
+                        stream.write(replacement)
+                        stream.seek(0)
+                        stream.write(original)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    mutated = True
+            return real_read(descriptor, size)
+
+        with mock.patch.object(ownership, "_worktree_inventory_fd", side_effect=inventory), \
+             mock.patch.object(ownership.os, "read", side_effect=mutate_and_restore):
+            report, exit_code = self.status()
+
+        self.assertTrue(mutated)
+        self.assertEqual(original, target.read_bytes())
+        self.assertEqual(2, exit_code)
+        self.assert_invalid_record(report)
+
     def test_project_namespace_replacement_during_final_rescan_is_invalid(self) -> None:
         real_inventory = ownership._worktree_inventory_fd
         calls = 0

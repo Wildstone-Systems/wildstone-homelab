@@ -324,6 +324,7 @@ def _head_inventory(
 def _worktree_inventory_fd(
     root_fd: int, budget: FsBudget
 ) -> list[tuple[str, bool, bytes]]:
+    """Capture a bounded point-in-time observation without fencing writers."""
     total_bytes = 0
 
     def file_identity(info: os.stat_result) -> tuple[int, ...]:
@@ -489,6 +490,100 @@ def _worktree_inventory_fd(
         or sorted(forward) != sorted(reverse_inventory)
         or forward_files != reverse_files
         or forward_directories != reverse_directories
+    ):
+        raise OwnershipError("managed project changed during scan")
+
+    swept_files: dict[str, tuple[int, ...]] = {}
+    swept_directories: dict[str, tuple[int, ...]] = {}
+
+    def metadata_sweep(
+        directory_fd: int, relative_dir: PurePosixPath, depth: int
+    ) -> None:
+        budget.remaining()
+        if depth > MAX_DEPTH:
+            raise OwnershipError("managed project traversal limit exceeded")
+        try:
+            entries = []
+            with os.scandir(directory_fd) as iterator:
+                for entry in iterator:
+                    budget.add_entry()
+                    entries.append(entry)
+            entries.sort(key=lambda entry: os.fsencode(entry.name))
+        except OSError as error:
+            raise OwnershipError("unsafe managed project") from error
+        for entry in entries:
+            budget.remaining()
+            try:
+                name = os.fsdecode(os.fsencode(entry.name))
+                name.encode("utf-8")
+                relative = relative_dir / name
+                _relative_path(relative.as_posix())
+                info = entry.stat(follow_symlinks=False)
+            except (OSError, UnicodeError, ValueError) as error:
+                raise OwnershipError("unsafe managed project") from error
+            path = relative.as_posix()
+            if stat.S_ISDIR(info.st_mode):
+                child_fd: int | None = None
+                try:
+                    child_fd = os.open(
+                        name,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=directory_fd,
+                    )
+                    opened = os.fstat(child_fd)
+                    expected = reverse_directories.get(path)
+                    if (
+                        expected is None
+                        or directory_identity(info) != expected
+                        or directory_identity(opened) != expected
+                    ):
+                        raise OwnershipError("managed project changed during scan")
+                    swept_directories[path] = directory_identity(opened)
+                    metadata_sweep(child_fd, relative, depth + 1)
+                    current = os.stat(
+                        name, dir_fd=directory_fd, follow_symlinks=False
+                    )
+                    if (
+                        directory_identity(os.fstat(child_fd)) != expected
+                        or directory_identity(current) != expected
+                    ):
+                        raise OwnershipError("managed project changed during scan")
+                except OSError as error:
+                    raise OwnershipError("unsafe managed project") from error
+                finally:
+                    if child_fd is not None:
+                        os.close(child_fd)
+            elif stat.S_ISREG(info.st_mode):
+                budget.add_file()
+                descriptor: int | None = None
+                try:
+                    descriptor = os.open(
+                        name,
+                        os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
+                        dir_fd=directory_fd,
+                    )
+                    opened = os.fstat(descriptor)
+                    expected = reverse_files.get(path)
+                    if (
+                        expected is None
+                        or file_identity(info) != expected
+                        or file_identity(opened) != expected
+                    ):
+                        raise OwnershipError("managed project changed during scan")
+                    swept_files[path] = file_identity(opened)
+                except OSError as error:
+                    raise OwnershipError("unsafe managed project") from error
+                finally:
+                    if descriptor is not None:
+                        os.close(descriptor)
+            else:
+                raise OwnershipError("unsafe managed project object")
+
+    metadata_sweep(root_fd, PurePosixPath(), 0)
+    if (
+        directory_identity(os.fstat(root_fd)) != root_identity
+        or swept_files != reverse_files
+        or swept_directories != reverse_directories
     ):
         raise OwnershipError("managed project changed during scan")
     return forward
