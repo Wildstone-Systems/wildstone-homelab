@@ -18,6 +18,7 @@ import tempfile
 import time
 import unicodedata
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -1250,172 +1251,303 @@ def _renameat2(
         raise OSError(error, os.strerror(error))
 
 
-def _retain_previous_inventory(plan: PublicationPlan, inventory) -> None:
-    session_fd = plan._session.session_fd
-    os.fchmod(session_fd, 0o700)
-    os.mkdir("previous-project", mode=0o700, dir_fd=session_fd)
-    root_fd = os.open("previous-project", _OPEN_DIRECTORY, dir_fd=session_fd)
-    directories: dict[tuple[str, ...], int] = {(): root_fd}
-    try:
-        for item in sorted(inventory, key=lambda value: value.path.encode("utf-8")):
-            parts = tuple(item.path.split("/"))
-            for length in range(1, len(parts)):
-                key = parts[:length]
-                if key not in directories:
-                    parent = directories[key[:-1]]
-                    os.mkdir(key[-1], mode=0o700, dir_fd=parent)
-                    directories[key] = os.open(key[-1], _OPEN_DIRECTORY, dir_fd=parent)
-            descriptor = os.open(
-                parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                0o500 if item.executable else 0o400,
-                dir_fd=directories[parts[:-1]],
+class _PublicationNamespaceState(Enum):
+    PRE_MOVE = "pre-move"
+    EXACT_NEW_MOVE = "exact-new-move"
+    EXACT_EXCHANGE = "exact-exchange"
+    EXACT_ROLLED_BACK = "exact-rolled-back"
+    COMMITTED_DESTINATION = "committed-destination"
+    UNKNOWN = "unknown"
+
+
+class _PublicationNamespaceTransaction:
+    """Classify publication only from retained descriptors and exact snapshots."""
+
+    def __init__(self, plan: PublicationPlan) -> None:
+        self.plan = plan
+        self.projects_fd = -1
+        self.private_projects_fd = -1
+        self.candidate_fd = -1
+        self.destination_fd = -1
+        self.private_projects_mode: int | None = None
+        self.candidate_mode = stat.S_IMODE(plan._candidate_snapshot.root_identity[2])
+        self.destination_mode = None
+        self.prior_name = "previous-project"
+        try:
+            self.projects_fd = os.dup(plan._projects_namespace.projects_fd)
+            self.private_projects_fd = os.open(
+                "projects", _OPEN_DIRECTORY, dir_fd=plan._session.session_fd,
             )
+            self.private_projects_mode = stat.S_IMODE(
+                os.fstat(self.private_projects_fd).st_mode,
+            )
+            os.fchmod(self.private_projects_fd, 0o700)
+            self.candidate_fd = os.dup(plan._candidate_snapshot.root_fd)
+            os.fchmod(self.candidate_fd, 0o700)
+            if plan._destination_snapshot is not None:
+                self.destination_fd = os.dup(plan._destination_snapshot.root_fd)
+                self.destination_mode = stat.S_IMODE(
+                    plan._destination_snapshot.root_identity[2],
+                )
+                os.fchmod(self.destination_fd, 0o700)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        failure: BaseException | None = None
+        restorations = (
+            (self.destination_fd, self.destination_mode),
+            (self.candidate_fd, self.candidate_mode),
+            (self.private_projects_fd, self.private_projects_mode),
+        )
+        for descriptor, mode in restorations:
+            if descriptor < 0 or mode is None:
+                continue
             try:
-                os.write(descriptor, item.content)
+                os.fchmod(descriptor, mode)
                 os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-        for key in sorted(directories, key=len, reverse=True):
-            os.fchmod(directories[key], 0o500)
-            os.fsync(directories[key])
-    finally:
-        for key, descriptor in sorted(directories.items(), key=lambda value: len(value[0]), reverse=True):
+            except BaseException as exc:
+                failure = failure or exc
+        for attribute in ("destination_fd", "candidate_fd", "private_projects_fd", "projects_fd"):
+            descriptor = getattr(self, attribute)
+            if descriptor >= 0:
+                try:
+                    os.close(descriptor)
+                except BaseException as exc:
+                    failure = failure or exc
+                setattr(self, attribute, -1)
+        if failure is not None:
+            raise failure
+
+    @staticmethod
+    def _missing(parent_fd: int, name: str) -> bool:
+        try:
+            os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        return False
+
+    def _matches(
+        self, parent_fd: int, name: str, expected: _TreeSnapshot,
+    ) -> bool:
+        try:
+            info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if _namespace_identity(info) != _namespace_identity_from_tuple(expected.root_identity):
+                return False
+            descriptor = os.open(name, _OPEN_DIRECTORY, dir_fd=parent_fd)
+        except (FileNotFoundError, NotADirectoryError, OSError):
+            return False
+        observed = None
+        try:
+            observed = _TreeSnapshot.capture_once(
+                expected.root, root_descriptor=descriptor,
+                operation_budget=self.plan._operation_budget,
+            )
+            if (
+                _namespace_identity_from_tuple(expected.root_identity)
+                != _namespace_identity_from_tuple(observed.root_identity)
+                or set(expected.records) != set(observed.records)
+            ):
+                return False
+            return all(
+                expected.records[path] == observed.records[path]
+                for path in expected.records
+            )
+        except (ValidationError, OSError, ValueError, TypeError):
+            return False
+        finally:
+            if observed is not None:
+                observed.close()
             os.close(descriptor)
-        os.fchmod(session_fd, 0o500)
 
+    def capture_named(self, parent_fd: int, name: str) -> _TreeSnapshot:
+        descriptor = os.open(name, _OPEN_DIRECTORY, dir_fd=parent_fd)
+        try:
+            return _TreeSnapshot.capture_once(
+                self.plan.destination, root_descriptor=descriptor,
+                operation_budget=self.plan._operation_budget,
+            )
+        finally:
+            os.close(descriptor)
 
-def _remove_tree_at(parent_fd: int, name: str) -> None:
-    root_fd = os.open(name, _OPEN_DIRECTORY, dir_fd=parent_fd)
-    try:
-        def remove(directory_fd: int) -> None:
-            with os.scandir(directory_fd) as entries:
-                names = sorted(entry.name for entry in entries)
-            for child_name in names:
-                info = os.stat(child_name, dir_fd=directory_fd, follow_symlinks=False)
-                if stat.S_ISDIR(info.st_mode):
-                    child_fd = os.open(child_name, _OPEN_DIRECTORY, dir_fd=directory_fd)
-                    try:
-                        remove(child_fd)
-                    finally:
-                        os.close(child_fd)
-                    os.rmdir(child_name, dir_fd=directory_fd)
-                elif stat.S_ISREG(info.st_mode):
-                    os.unlink(child_name, dir_fd=directory_fd)
-                else:
-                    raise PublicationRecoveryRequired("manual")
-        remove(root_fd)
-    finally:
-        os.close(root_fd)
-    os.rmdir(name, dir_fd=parent_fd)
+    def classify(self) -> _PublicationNamespaceState:
+        candidate = self.plan._candidate_snapshot
+        previous = self.plan._destination_snapshot
+        private_candidate = self._matches(
+            self.private_projects_fd, self.plan.project_name, candidate,
+        )
+        public_candidate = self._matches(
+            self.projects_fd, self.plan.project_name, candidate,
+        )
+        prior_missing = self._missing(self.private_projects_fd, self.prior_name)
+        if previous is None:
+            destination_missing = self._missing(self.projects_fd, self.plan.project_name)
+            if private_candidate and destination_missing and prior_missing:
+                return _PublicationNamespaceState.PRE_MOVE
+            if public_candidate and not private_candidate and prior_missing:
+                return _PublicationNamespaceState.EXACT_NEW_MOVE
+            return _PublicationNamespaceState.UNKNOWN
+
+        public_previous = self._matches(
+            self.projects_fd, self.plan.project_name, previous,
+        )
+        private_previous = self._matches(
+            self.private_projects_fd, self.plan.project_name, previous,
+        )
+        retained_previous = self._matches(
+            self.private_projects_fd, self.prior_name, previous,
+        )
+        if private_candidate and public_previous and prior_missing:
+            return _PublicationNamespaceState.PRE_MOVE
+        if public_candidate and private_previous and prior_missing:
+            return _PublicationNamespaceState.EXACT_EXCHANGE
+        if public_candidate and not private_candidate and retained_previous:
+            return _PublicationNamespaceState.COMMITTED_DESTINATION
+        if (
+            private_candidate and not public_candidate and prior_missing
+            and not self._missing(self.projects_fd, self.plan.project_name)
+        ):
+            # The retained old descriptor may have been renamed externally while
+            # a foreign object occupies the canonical name. Nothing is removed.
+            return _PublicationNamespaceState.EXACT_ROLLED_BACK
+        return _PublicationNamespaceState.UNKNOWN
+
+    def retain_previous(self) -> None:
+        if self.classify() is not _PublicationNamespaceState.EXACT_EXCHANGE:
+            raise PublicationRecoveryRequired(self.plan._session.name)
+        os.rename(
+            self.plan.project_name, self.prior_name,
+            src_dir_fd=self.private_projects_fd, dst_dir_fd=self.private_projects_fd,
+        )
+        os.fsync(self.private_projects_fd)
+        if self.classify() is not _PublicationNamespaceState.COMMITTED_DESTINATION:
+            raise PublicationRecoveryRequired(self.plan._session.name)
 
 
 def _publish_inventory(
-    plan: PublicationPlan, *, old_inventory=None,
+    transaction: _PublicationNamespaceTransaction, *,
     before_rename_hook=None, after_rename_hook=None,
+    before_rollback_hook=None, after_rollback_hook=None,
 ) -> None:
-    """Materialize a new canonical project with no-follow, descriptor-relative IO."""
-    namespace = plan._projects_namespace
-    temporary = ".publication-" + secrets.token_hex(16)
-    os.mkdir(temporary, mode=0o700, dir_fd=namespace.projects_fd)
-    temporary_fd = os.open(temporary, _OPEN_DIRECTORY, dir_fd=namespace.projects_fd)
-    created_directories: dict[tuple[str, ...], int] = {(): temporary_fd}
-    try:
-        for item in sorted(plan.inventory, key=lambda value: value.path.encode("utf-8")):
-            parts = tuple(item.path.split("/"))
-            parent_parts = parts[:-1]
-            for length in range(1, len(parent_parts) + 1):
-                key = parent_parts[:length]
-                if key in created_directories:
-                    continue
-                parent = created_directories[key[:-1]]
-                os.mkdir(key[-1], mode=0o755, dir_fd=parent)
-                created_directories[key] = os.open(key[-1], _OPEN_DIRECTORY, dir_fd=parent)
-            descriptor = os.open(
-                parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                0o755 if item.executable else 0o644,
-                dir_fd=created_directories[parent_parts],
-            )
-            try:
-                view = memoryview(item.content)
-                while view:
-                    written = os.write(descriptor, view)
-                    if written <= 0:
-                        raise OSError("short publication write")
-                    view = view[written:]
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-        for key in sorted(created_directories, key=len, reverse=True):
-            os.fsync(created_directories[key])
-        if before_rename_hook is not None:
-            before_rename_hook()
-        if old_inventory is None:
+    """Move the exact prepared tree and classify every atomic namespace result."""
+    plan = transaction.plan
+    previous = plan._destination_snapshot
+    if transaction.classify() is not _PublicationNamespaceState.PRE_MOVE:
+        raise PublicationRecoveryRequired(plan._session.name)
+
+    if previous is None:
+        try:
+            if before_rename_hook is not None:
+                before_rename_hook()
             _renameat2(
-                namespace.projects_fd, temporary,
-                namespace.projects_fd, plan.project_name,
+                transaction.private_projects_fd, plan.project_name,
+                transaction.projects_fd, plan.project_name,
                 _RENAME_NOREPLACE,
             )
-        else:
-            _retain_previous_inventory(plan, old_inventory)
-            if plan._destination_snapshot is None:
-                raise PublicationRecoveryRequired(plan._session.name)
-            plan._destination_snapshot.revalidate()
+        except BaseException as exc:
+            state = transaction.classify()
+            if state is _PublicationNamespaceState.EXACT_NEW_MOVE:
+                raise PublicationRecoveryRequired(plan._session.name) from exc
+            if state is _PublicationNamespaceState.PRE_MOVE:
+                raise
+            raise PublicationRecoveryRequired(plan._session.name) from exc
+        if transaction.classify() is not _PublicationNamespaceState.EXACT_NEW_MOVE:
+            raise PublicationRecoveryRequired(plan._session.name)
+        os.fsync(transaction.projects_fd)
+        if after_rename_hook is not None:
+            try:
+                after_rename_hook()
+            except BaseException as exc:
+                if transaction.classify() is not _PublicationNamespaceState.EXACT_NEW_MOVE:
+                    raise PublicationRecoveryRequired(plan._session.name) from exc
+                raise PublicationRecoveryRequired(plan._session.name) from exc
+        return
+
+    # The retained old destination is revalidated immediately before the race
+    # injection boundary and the exchange itself.
+    if not transaction._matches(transaction.projects_fd, plan.project_name, previous):
+        raise PublicationRecoveryRequired(plan._session.name)
+    abnormal: BaseException | None = None
+    try:
+        if before_rename_hook is not None:
+            before_rename_hook()
+        _renameat2(
+            transaction.private_projects_fd, plan.project_name,
+            transaction.projects_fd, plan.project_name,
+            _RENAME_EXCHANGE,
+        )
+    except BaseException as exc:
+        abnormal = exc
+
+    state = transaction.classify()
+    if state is _PublicationNamespaceState.EXACT_EXCHANGE:
+        if abnormal is None and after_rename_hook is not None:
+            try:
+                after_rename_hook()
+            except BaseException as exc:
+                abnormal = exc
+        transaction.retain_previous()
+        os.fsync(transaction.projects_fd)
+        if abnormal is not None:
+            raise PublicationRecoveryRequired(plan._session.name) from abnormal
+        return
+    if state is _PublicationNamespaceState.PRE_MOVE:
+        if abnormal is not None:
+            raise abnormal
+        raise PublicationRecoveryRequired(plan._session.name)
+    if state is _PublicationNamespaceState.EXACT_ROLLED_BACK:
+        raise PublicationRecoveryRequired(plan._session.name) from abnormal
+
+    # A foreign destination was exchanged into our private slot. Exchange it
+    # back before any possible removal, then classify the durable rollback.
+    foreign_snapshot = None
+    try:
+        foreign_snapshot = transaction.capture_named(
+            transaction.private_projects_fd, plan.project_name,
+        )
+        if before_rollback_hook is not None:
+            before_rollback_hook()
+    except BaseException as exc:
+        abnormal = abnormal or exc
+    rollback_verified = (
+        foreign_snapshot is not None
+        and transaction._matches(
+            transaction.private_projects_fd, plan.project_name, foreign_snapshot,
+        )
+        and transaction._matches(
+            transaction.projects_fd, plan.project_name, plan._candidate_snapshot,
+        )
+    )
+    if rollback_verified:
+        try:
             _renameat2(
-                namespace.projects_fd, temporary,
-                namespace.projects_fd, plan.project_name,
+                transaction.private_projects_fd, plan.project_name,
+                transaction.projects_fd, plan.project_name,
                 _RENAME_EXCHANGE,
             )
-            swapped_info = os.stat(
-                temporary, dir_fd=namespace.projects_fd, follow_symlinks=False,
-            )
-            if _namespace_identity(swapped_info) != _namespace_identity(
-                os.fstat(plan._destination_snapshot.root_fd)
-            ):
-                _renameat2(
-                    namespace.projects_fd, temporary,
-                    namespace.projects_fd, plan.project_name,
-                    _RENAME_EXCHANGE,
-                )
-                os.fsync(namespace.projects_fd)
-                raise PublicationRecoveryRequired(plan._session.name)
-            moved_fd = os.open(temporary, _OPEN_DIRECTORY, dir_fd=namespace.projects_fd)
-            try:
-                moved_snapshot = _TreeSnapshot.capture(
-                    plan.destination, root_descriptor=moved_fd,
-                    operation_budget=plan._operation_budget,
-                )
-                try:
-                    if moved_snapshot.records != plan._destination_snapshot.records:
-                        raise PublicationRecoveryRequired(plan._session.name)
-                finally:
-                    moved_snapshot.close()
-            finally:
-                os.close(moved_fd)
-        os.fsync(namespace.projects_fd)
-        if after_rename_hook is not None:
-            after_rename_hook()
-        if old_inventory is not None:
-            _remove_tree_at(namespace.projects_fd, temporary)
-            os.fsync(namespace.projects_fd)
-    finally:
-        temporary_identity = _namespace_identity(os.fstat(temporary_fd))
-        for key, descriptor in sorted(
-            created_directories.items(), key=lambda value: len(value[0]), reverse=True,
-        ):
-            if descriptor != temporary_fd:
-                os.close(descriptor)
-        os.close(temporary_fd)
-        try:
-            remaining = os.stat(
-                temporary, dir_fd=namespace.projects_fd, follow_symlinks=False,
-            )
-        except FileNotFoundError:
-            pass
-        else:
-            if _namespace_identity(remaining) != temporary_identity:
-                raise PublicationRecoveryRequired(plan._session.name)
-            _remove_tree_at(namespace.projects_fd, temporary)
-            os.fsync(namespace.projects_fd)
+        except BaseException as exc:
+            abnormal = abnormal or exc
+    try:
+        if after_rollback_hook is not None:
+            after_rollback_hook()
+    except BaseException as exc:
+        abnormal = abnormal or exc
+    rolled_back = transaction.classify()
+    foreign_restored = (
+        foreign_snapshot is not None
+        and transaction._matches(
+            transaction.projects_fd, plan.project_name, foreign_snapshot,
+        )
+    )
+    if foreign_snapshot is not None:
+        foreign_snapshot.close()
+    if (
+        rolled_back is not _PublicationNamespaceState.EXACT_ROLLED_BACK
+        or not foreign_restored
+    ):
+        raise PublicationRecoveryRequired(plan._session.name) from abnormal
+    raise PublicationRecoveryRequired(plan._session.name) from abnormal
 
 
 def _status_paths(raw: bytes) -> tuple[tuple[bytes, str], ...]:
@@ -1445,6 +1577,7 @@ class Publication:
         after_verify_hook=None, before_return_hook=None,
         after_commit_hook=None,
         before_publish_rename_hook=None, after_publish_rename_hook=None,
+        before_publish_rollback_hook=None, after_publish_rollback_hook=None,
         before_commit_hook=None,
         cleanup_hook=None, cleanup_removal_hook=None, cleanup_after_remove_hook=None,
         operation_limits: OperationLimits = PUBLICATION_OPERATION_LIMITS,
@@ -1464,6 +1597,8 @@ class Publication:
         self._after_commit_hook = after_commit_hook
         self._before_publish_rename_hook = before_publish_rename_hook
         self._after_publish_rename_hook = after_publish_rename_hook
+        self._before_publish_rollback_hook = before_publish_rollback_hook
+        self._after_publish_rollback_hook = after_publish_rollback_hook
         self._before_commit_hook = before_commit_hook
         self._cleanup_hook = cleanup_hook
         self._cleanup_removal_hook = cleanup_removal_hook
@@ -1610,8 +1745,7 @@ class Publication:
         namespace = plan._projects_namespace
         repository_fd = namespace.repository_fd
         candidate_fd = -1
-        committed = False
-        mutation_started = False
+        transaction: _PublicationNamespaceTransaction | None = None
         lock_acquired = False
         try:
             try:
@@ -1708,12 +1842,13 @@ class Publication:
                 for path in sorted(set(old_map) | set(new_map))
                 if old_map.get(path) != new_map.get(path)
             )
-            mutation_started = True
+            transaction = _PublicationNamespaceTransaction(plan)
             _publish_inventory(
-                plan,
-                old_inventory=old_inventory,
+                transaction,
                 before_rename_hook=self._before_publish_rename_hook,
                 after_rename_hook=self._after_publish_rename_hook,
+                before_rollback_hook=self._before_publish_rollback_hook,
+                after_rollback_hook=self._after_publish_rollback_hook,
             )
             pathspec = f"projects/{plan.project_name}"
             _git_command(repository_fd, ("add", "--", pathspec), budget)
@@ -1745,7 +1880,11 @@ class Publication:
             ):
                 raise PublicationRecoveryRequired(plan._session.name)
             plan._source_snapshot.revalidate()
-            plan._candidate_snapshot.revalidate()
+            if transaction.classify() not in {
+                _PublicationNamespaceState.EXACT_NEW_MOVE,
+                _PublicationNamespaceState.COMMITTED_DESTINATION,
+            }:
+                raise PublicationRecoveryRequired(plan._session.name)
             if self._before_commit_hook is not None:
                 self._before_commit_hook()
             destination_fd = os.open(
@@ -1780,12 +1919,14 @@ class Publication:
                 # lost. Resolve only from exact HEAD/tree/blob read-back and
                 # never retry the commit syscall.
                 result = self._read_back(plan, pre_head, pre_tree, expected_changed)
-                committed = True
                 plan.cleanup()
                 return result
-            committed = True
             plan._source_snapshot.revalidate()
-            plan._candidate_snapshot.revalidate()
+            if transaction.classify() not in {
+                _PublicationNamespaceState.EXACT_NEW_MOVE,
+                _PublicationNamespaceState.COMMITTED_DESTINATION,
+            }:
+                raise PublicationRecoveryRequired(plan._session.name)
             if self._after_commit_hook is not None:
                 try:
                     self._after_commit_hook()
@@ -1799,18 +1940,29 @@ class Publication:
         except PublicationRecoveryRequired:
             raise
         except PublicationError as exc:
-            if committed or mutation_started:
+            if (
+                transaction is not None
+                and transaction.classify() is not _PublicationNamespaceState.PRE_MOVE
+            ):
                 raise PublicationRecoveryRequired(plan._session.name) from exc
             raise
         except (ValidationError, OSError, ValueError, TypeError) as exc:
-            if committed or mutation_started:
+            if (
+                transaction is not None
+                and transaction.classify() is not _PublicationNamespaceState.PRE_MOVE
+            ):
                 raise PublicationRecoveryRequired(plan._session.name) from exc
             raise PublicationError("publication refused") from exc
         except BaseException as exc:
-            if committed or mutation_started:
+            if (
+                transaction is not None
+                and transaction.classify() is not _PublicationNamespaceState.PRE_MOVE
+            ):
                 raise PublicationRecoveryRequired(plan._session.name) from exc
             raise
         finally:
+            if transaction is not None:
+                transaction.close()
             if candidate_fd >= 0:
                 os.close(candidate_fd)
             if lock_acquired and not plan._session.root.closed:

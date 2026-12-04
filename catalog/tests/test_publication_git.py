@@ -8,7 +8,9 @@ import json
 import shutil
 from dataclasses import replace
 
-from catalog.publication import Publication, PublicationError
+from catalog.publication import (
+    Publication, PublicationError, PublicationRecoveryRequired,
+)
 from catalog.render import RenderBindings, canonical_project_digest, render_catalog_project
 from catalog.schema import CatalogReference
 from catalog.tests.test_render import catalog_entry
@@ -81,6 +83,36 @@ class PublicationGitTests(unittest.TestCase):
             catalog_path=catalog_path,
             catalog_source_root=catalog_root,
         )
+
+    def _prepare_existing_update(self):
+        destination = self.fixture.repo / "projects" / "custom-app"
+        shutil.copytree(self.fixture.source, destination)
+        self.fixture._git("add", "--", "projects/custom-app")
+        self.fixture._git("commit", "-q", "-m", "existing project")
+        old_files = {
+            path.relative_to(destination).as_posix(): path.read_bytes()
+            for path in destination.rglob("*") if path.is_file()
+        }
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"feature":"new"}\n')
+        settings.chmod(0o640)
+        with self.fixture.allowlist.open("a") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        metadata_path = self.fixture.source / "project.metadata.json"
+        metadata = json.loads(metadata_path.read_text())
+        definitions = [
+            (path.name, False, path.read_bytes())
+            for path in sorted(self.fixture.source.iterdir())
+            if path.is_file() and path.name != "project.metadata.json"
+        ]
+        metadata["desired_configuration_sha256"] = canonical_project_digest(definitions)
+        metadata_path.write_text(
+            json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n"
+        )
+        metadata_path.chmod(0o640)
+        plan = Publication().prepare(self.fixture._request())
+        return plan, destination, old_files
 
     def test_custom_publish_commits_only_canonical_project_and_reads_back(self) -> None:
         before = self.fixture._git("rev-parse", "HEAD").strip()
@@ -335,6 +367,175 @@ class PublicationGitTests(unittest.TestCase):
             next(item.content for item in plan.inventory if item.path == "project.metadata.json"),
         )
         self.assertEqual(self.fixture._git("rev-list", "--count", "HEAD").strip(), "1")
+
+    def test_noreplace_lost_response_is_classified_from_exact_destination(self) -> None:
+        plan = Publication().prepare(self.fixture._request())
+        candidate_identity = plan.candidate.stat().st_ino
+        original = publication_tests.publication_module._renameat2
+
+        def lose_response(*arguments):
+            original(*arguments)
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(
+            publication_tests.publication_module, "_renameat2", side_effect=lose_response,
+        ), self.assertRaisesRegex(
+            PublicationRecoveryRequired,
+            r"^publication preparation recovery required$",
+        ):
+            Publication().publish(plan)
+        destination = self.fixture.repo / "projects" / "custom-app"
+        self.assertEqual(candidate_identity, destination.stat().st_ino)
+        self.assertFalse(plan.candidate.exists())
+        self.assertEqual([], [
+            path.name for path in (self.fixture.repo / "projects").iterdir()
+            if path.name.startswith(".publication-")
+        ])
+        self.assertEqual(self.fixture._git("rev-list", "--count", "HEAD").strip(), "1")
+        plan.cleanup()
+
+    def test_exchange_race_preserves_old_foreign_and_new_without_public_temp(self) -> None:
+        plan, destination, old_files = self._prepare_existing_update()
+        before_head = self.fixture._git("rev-parse", "HEAD").strip()
+        held_original = self.fixture.repo / "projects" / "custom-app-original"
+
+        def replace_with_foreign() -> None:
+            destination.rename(held_original)
+            destination.mkdir()
+            (destination / "foreign-sentinel").write_bytes(b"foreign sentinel\n")
+
+        before_fds = len(os.listdir("/proc/self/fd"))
+        with self.assertRaisesRegex(
+            PublicationRecoveryRequired,
+            r"^publication preparation recovery required$",
+        ):
+            Publication(before_publish_rename_hook=replace_with_foreign).publish(plan)
+
+        self.assertEqual(
+            old_files,
+            {path.relative_to(held_original).as_posix(): path.read_bytes()
+             for path in held_original.rglob("*") if path.is_file()},
+        )
+        self.assertEqual(b"foreign sentinel\n", (destination / "foreign-sentinel").read_bytes())
+        self.assertTrue(plan.candidate.is_dir())
+        self.assertEqual(
+            {item.path: item.content for item in plan.inventory},
+            {path.relative_to(plan.candidate).as_posix(): path.read_bytes()
+             for path in plan.candidate.rglob("*") if path.is_file()},
+        )
+        self.assertEqual([], [
+            path.name for path in (self.fixture.repo / "projects").iterdir()
+            if path.name.startswith(".publication-")
+        ])
+        self.assertEqual(before_head, self.fixture._git("rev-parse", "HEAD").strip())
+        self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+        plan.cleanup()
+
+    def _assert_exchange_race_interruption(self, phase: str) -> None:
+        plan, destination, old_files = self._prepare_existing_update()
+        before_head = self.fixture._git("rev-parse", "HEAD").strip()
+        candidate_identity = plan.candidate.stat().st_ino
+        old_identity = destination.stat().st_ino
+        held_original = self.fixture.repo / "projects" / "custom-app-original"
+        saw_exact_exchange = False
+
+        def race() -> None:
+            destination.rename(held_original)
+            destination.mkdir()
+            (destination / "foreign-sentinel").write_bytes(b"foreign sentinel\n")
+            if phase == "before_exchange":
+                raise KeyboardInterrupt()
+
+        def interrupt() -> None:
+            raise KeyboardInterrupt()
+
+        def interrupt_after_exchange() -> None:
+            nonlocal saw_exact_exchange
+            saw_exact_exchange = (
+                destination.stat().st_ino == candidate_identity
+                and plan.candidate.stat().st_ino == old_identity
+            )
+            raise KeyboardInterrupt()
+
+        keywords = {}
+        if phase == "after_exchange":
+            keywords["after_publish_rename_hook"] = interrupt_after_exchange
+        else:
+            keywords["before_publish_rename_hook"] = race
+            if phase == "before_rollback":
+                keywords["before_publish_rollback_hook"] = interrupt
+            elif phase == "after_rollback":
+                keywords["after_publish_rollback_hook"] = interrupt
+        with self.assertRaisesRegex(
+            PublicationRecoveryRequired,
+            r"^publication preparation recovery required$",
+        ):
+            Publication(**keywords).publish(plan)
+        self.assertEqual(before_head, self.fixture._git("rev-parse", "HEAD").strip())
+        self.assertEqual([], [
+            path.name for path in (self.fixture.repo / "projects").iterdir()
+            if path.name.startswith(".publication-")
+        ])
+        if phase == "after_exchange":
+            self.assertTrue(saw_exact_exchange)
+            self.assertEqual(candidate_identity, destination.stat().st_ino)
+            retained = plan.candidate.parent / "previous-project"
+            self.assertEqual(old_identity, retained.stat().st_ino)
+        else:
+            self.assertEqual(candidate_identity, plan.candidate.stat().st_ino)
+            self.assertEqual(b"foreign sentinel\n", (destination / "foreign-sentinel").read_bytes())
+            self.assertEqual(old_identity, held_original.stat().st_ino)
+            self.assertEqual(
+                old_files,
+                {path.relative_to(held_original).as_posix(): path.read_bytes()
+                 for path in held_original.rglob("*") if path.is_file()},
+            )
+        plan.cleanup()
+
+    def test_interrupt_before_exchange_is_classified_from_namespace(self) -> None:
+        self._assert_exchange_race_interruption("before_exchange")
+
+    def test_interrupt_immediately_after_exchange_is_classified_from_namespace(self) -> None:
+        self._assert_exchange_race_interruption("after_exchange")
+
+    def test_interrupt_before_rollback_still_restores_foreign_destination(self) -> None:
+        self._assert_exchange_race_interruption("before_rollback")
+
+    def test_interrupt_immediately_after_rollback_preserves_all_three(self) -> None:
+        self._assert_exchange_race_interruption("after_rollback")
+
+    def test_exchange_interruptions_preserve_exact_namespace_and_do_not_commit(self) -> None:
+        for phase in ("after_publish_rename_hook",):
+            with self.subTest(phase=phase):
+                plan, destination, old_files = self._prepare_existing_update()
+                before_head = self.fixture._git("rev-parse", "HEAD").strip()
+
+                def interrupt() -> None:
+                    raise KeyboardInterrupt()
+
+                with self.assertRaisesRegex(
+                    PublicationRecoveryRequired,
+                    r"^publication preparation recovery required$",
+                ):
+                    Publication(**{phase: interrupt}).publish(plan)
+                self.assertEqual(before_head, self.fixture._git("rev-parse", "HEAD").strip())
+                self.assertEqual([], [
+                    path.name for path in (self.fixture.repo / "projects").iterdir()
+                    if path.name.startswith(".publication-")
+                ])
+                observed = {
+                    path.relative_to(destination).as_posix(): path.read_bytes()
+                    for path in destination.rglob("*") if path.is_file()
+                }
+                new_files = {item.path: item.content for item in plan.inventory}
+                self.assertIn(observed, (old_files, new_files))
+                session_files = {
+                    path.relative_to(plan.candidate.parent.parent).as_posix(): path.read_bytes()
+                    for path in plan.candidate.parent.parent.rglob("*") if path.is_file()
+                }
+                for name, content in (old_files if observed == new_files else new_files).items():
+                    self.assertIn(content, session_files.values(), name)
+                plan.cleanup()
 
 
 if __name__ == "__main__":
