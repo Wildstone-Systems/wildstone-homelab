@@ -50,46 +50,32 @@ def assert_identity_excludes_arcane_authority(identity_source: str, identity_fix
 
 
 class ArcaneIntegrationContractTests(unittest.TestCase):
-    def test_status_cli_refuses_duplicate_managed_and_arcane_local_project_names(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            repo = root / "repo"
-            managed = repo / "projects" / "managed" / "duplicate"
-            local = root / "local"
-            local_project = local / "duplicate"
-            manifest = repo / "platform" / "arcane" / "ownership.json"
-            managed.mkdir(parents=True)
-            local_project.mkdir(parents=True)
-            manifest.parent.mkdir(parents=True)
-            payload = b"services: {}\n"
-            (managed / "compose.yaml").write_bytes(payload)
-            (local_project / "compose.yaml").write_bytes(payload)
-            subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            subprocess.run(["git", "-C", str(repo), "config", "user.email", "arcane-integration@example.invalid"], check=True)
-            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Arcane Integration"], check=True)
-            digest = subprocess.run(
-                [sys.executable, "-c", "import pathlib,sys;sys.path.insert(0,sys.argv[1]);from ownership import canonical_project_digest;print(canonical_project_digest([('compose.yaml',False,b'services: {}\\n')]))", str(PROJECT)],
-                check=True, capture_output=True, text=True,
-            ).stdout.strip()
-            manifest.write_text(json.dumps({
-                "schema_version": 1,
-                "managed_root": "projects/managed",
-                "arcane_local_root": str(local),
-                "projects": [{"name": "duplicate", "relative_path": "duplicate", "designated_host": "arcane-host.home.arpa", "baseline_sha256": digest}],
-            }))
-            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
-            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "fixture"], check=True)
-            result = subprocess.run(
-                [sys.executable, str(PROJECT / "ownership.py"), "status", "--repo", str(repo), "--manifest", str(manifest), "--arcane-local-root", str(local)],
-                capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(2, result.returncode)
-            report = json.loads(result.stdout)
-            self.assertEqual("invalid", report["result"])
-            duplicates = [item for item in report["projects"] if item["name"].casefold() == "duplicate"]
-            self.assertEqual(2, len(duplicates))
-            self.assertEqual({"wildstone-managed", "arcane-local"}, {item["ownership"] for item in duplicates})
-            self.assertEqual(["invalid"], [item["state"] for item in duplicates if item["ownership"] == "arcane-local"])
+    def test_status_cli_exposes_only_unified_custody_inputs(self) -> None:
+        legacy = subprocess.run(
+            [
+                sys.executable,
+                str(PROJECT / "ownership.py"),
+                "status",
+                "--repo",
+                "/private/repo",
+                "--manifest",
+                "/private/ownership.json",
+                "--arcane-local-root",
+                "/private/local",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(2, legacy.returncode)
+        self.assertEqual("", legacy.stdout)
+        self.assertEqual("invalid ownership command\n", legacy.stderr)
+        self.assertNotIn("/private", legacy.stderr)
+
+        source = (PROJECT / "ownership.py").read_text(encoding="utf-8")
+        self.assertIn('{"--repo", "--catalog", "--known-hosts", "--host-id"}', source)
+        self.assertNotIn('"--arcane-local-root"}', source)
+        self.assertNotIn('"--manifest"}', source)
 
     def test_route_fixture_passes_caddy_validation(self) -> None:
         try:
