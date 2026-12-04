@@ -558,6 +558,32 @@ No allowlist path is ever joined into an ambient absolute traversal. The
 procedure then uses the supported read-only ownership helper to calculate
 `observed_sha256`.
 
+Relocation is refused before either writer is stopped when any bind mount would
+resolve to a different host source. `compose_bind_guard.py` renders both the
+resolved and `--no-path-resolution` real Compose models, records every effective
+service mount (bind, named volume, tmpfs, and any other Compose mount type), its
+source/name, target, and access options, plus every referenced top-level volume
+definition. It models the proposed managed project directory. Relative short syntax (`./data`, `../shared`) and relative
+long-syntax sources therefore fail closed. Named volumes and binds already using
+the same canonical absolute source may proceed. A private candidate copy is
+rendered against the proposed managed project directory before writer shutdown;
+the published copy is rendered again before Git staging or deployment.
+The guard opens the canonical `compose.yaml` and optional project `.env` without
+following symlinks, rejects non-regular, oversized, hard-linked, include/extends,
+or service `env_file` inputs, and passes only those bounded descriptors to
+Compose. No implicit override or `COMPOSE_*` input is accepted. Compose runs in
+an isolated process group with hard stdout/stderr ceilings and a deadline; any
+diagnostic byte, overflow, timeout, or surviving pipe holder kills and reaps the
+group and returns only the stable redacted refusal.
+
+Source-shape validation uses exactly PyYAML `6.0.3` before Compose is invoked.
+Its event pass bounds aggregate nodes, scalar bytes, and nesting depth and rejects
+every anchor, alias/reference, merge key, explicit/custom tag, and cycle path
+before construction. A duplicate-key-rejecting `BaseLoader` then constructs only
+bounded mappings, sequences, and strings; quoted keys and flow style cannot hide
+top-level `include` or service `extends`/`env_file`. Parser absence or version
+drift fails closed, and CI installs and asserts the exact parser version.
+
 ```bash
 # arcane-local-adoption-script
 set -Eeuo pipefail
@@ -581,6 +607,8 @@ test ! -e "$preserved_source"
 repo=/srv/wildstone/config
 manifest="$repo/platform/arcane/ownership.json"
 recovery_root="/run/wildstone/arcane-adoption-$project.$$"
+candidate_root="$recovery_root/candidate"
+bind_baseline="$recovery_root/compose-binds.json"
 arcane_compose=(docker compose --env-file /srv/wildstone/config/platform/arcane/compose.env -f platform/arcane/compose.yaml)
 test -z "$(git -C "$repo" status --porcelain=v1)"
 pre_head="$(git -C "$repo" rev-parse HEAD)"
@@ -588,10 +616,12 @@ pre_index="$(git -C "$repo" write-tree)"
 pre_worktree="$(git -C "$repo" status --porcelain=v1 -z | sha256sum | cut -d' ' -f1)"
 test "$pre_worktree" = "$(printf '' | sha256sum | cut -d' ' -f1)"
 manifest_mode="$(stat -Lc '%a' "$manifest")"
+python3 platform/arcane/compose_bind_guard.py preflight --compose "$source_root/compose.yaml" --source-project-directory "$source_root" --destination-project-directory "$destination" --baseline "$bind_baseline"
 install -d -o root -g root -m 0700 "$recovery_root"
 install -o root -g root -m 0600 "$manifest" "$recovery_root/ownership.before"
 adoption_phase=prepared
 adoption_complete=0
+writers_stopped=0
 release_adoption_lock() {
   flock -u 8
   exec 8>&-
@@ -644,6 +674,12 @@ adoption_recover() {
   trap - ERR EXIT
   if (( adoption_complete )); then return 0; fi
   set +e
+  if (( writers_stopped == 0 )); then
+    echo 'adoption candidate verification failed before writer shutdown; Arcane and the local application were not stopped or mutated' >&2
+    echo 'source bytes and the private candidate are preserved for review; remove only this transaction candidate after review' >&2
+    release_adoption_lock
+    exit "$trigger_status"
+  fi
   recovery_invariants=0
   current_head="$(git -C "$repo" rev-parse HEAD)"
   test -n "$current_head" || recovery_invariants=1
@@ -716,18 +752,26 @@ adoption_recover() {
     exit 70
   fi
   rm -f -- "$recovery_root/ownership.before"
+  rm -r -- "$candidate_root"
+  rm -f -- "$bind_baseline"
   rmdir -- "$recovery_root"
   release_adoption_lock
   exit "$trigger_status"
 }
 trap adoption_recover ERR EXIT
+install -d -o root -g root -m 0700 "$candidate_root"
+python3 platform/arcane/safe_copy.py --source "$source_root" --destination "$candidate_root" --allowlist "$allowlist"
+python3 platform/arcane/compose_bind_guard.py verify --compose "$candidate_root/compose.yaml" --compose-root "$candidate_root" --project-directory "$destination" --baseline "$bind_baseline"
+adoption_phase=candidate-verified
+writers_stopped=1
 timeout 120 "${arcane_compose[@]}" stop arcane
 test -z "$("${arcane_compose[@]}" ps --status running -q arcane)"
 adoption_phase=manager-stopped
 timeout 120 docker compose -p "$project" -f "$source_root/compose.yaml" stop
 adoption_phase=local-stopped
 install -d -o root -g root -m 0700 "$destination"
-python3 platform/arcane/safe_copy.py --source "$source_root" --destination "$destination" --allowlist "$allowlist"
+python3 platform/arcane/safe_copy.py --source "$candidate_root" --destination "$destination" --allowlist "$allowlist"
+python3 platform/arcane/compose_bind_guard.py verify --compose "$destination/compose.yaml" --compose-root "$destination" --project-directory "$destination" --baseline "$bind_baseline"
 adoption_phase=copied
 # adoption-fault-after-copy
 test -f "$destination/compose.yaml"
@@ -833,6 +877,8 @@ fi
 adoption_complete=1
 trap - ERR EXIT
 rm -f -- "$recovery_root/ownership.before"
+rm -r -- "$candidate_root"
+rm -f -- "$bind_baseline"
 rmdir -- "$recovery_root"
 release_adoption_lock
 ```

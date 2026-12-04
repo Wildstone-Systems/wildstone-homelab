@@ -321,10 +321,68 @@ class ArcaneRunbookContracts(unittest.TestCase):
 
     def test_adoption_uses_bounded_descriptor_relative_safe_copier(self) -> None:
         script = re.search(r"```bash\n# arcane-local-adoption-script\n(.*?)```", read_runbook(), re.DOTALL).group(1)
-        invocation = 'python3 platform/arcane/safe_copy.py --source "$source_root" --destination "$destination" --allowlist "$allowlist"'
-        self.assertIn(invocation, script)
+        self.assertIn('python3 platform/arcane/safe_copy.py --source "$source_root" --destination "$candidate_root" --allowlist "$allowlist"', script)
+        self.assertIn('python3 platform/arcane/safe_copy.py --source "$candidate_root" --destination "$destination" --allowlist "$allowlist"', script)
         self.assertNotIn('while IFS= read -r relative', script)
         self.assertNotIn('install -m 0600 -D', script)
+
+    def test_adoption_bind_relocation_guard_runs_before_writers_or_mutation(self) -> None:
+        script = re.search(r"```bash\n# arcane-local-adoption-script\n(.*?)```", read_runbook(), re.DOTALL).group(1)
+        preflight = 'python3 platform/arcane/compose_bind_guard.py preflight --compose "$source_root/compose.yaml" --source-project-directory "$source_root" --destination-project-directory "$destination" --baseline "$bind_baseline"'
+        staged_copy = 'python3 platform/arcane/safe_copy.py --source "$source_root" --destination "$candidate_root" --allowlist "$allowlist"'
+        staged_verify = 'python3 platform/arcane/compose_bind_guard.py verify --compose "$candidate_root/compose.yaml" --compose-root "$candidate_root" --project-directory "$destination" --baseline "$bind_baseline"'
+        manager_stop = 'timeout 120 "${arcane_compose[@]}" stop arcane'
+        local_stop = 'timeout 120 docker compose -p "$project" -f "$source_root/compose.yaml" stop'
+        publish_copy = 'python3 platform/arcane/safe_copy.py --source "$candidate_root" --destination "$destination" --allowlist "$allowlist"'
+        published_verify = 'python3 platform/arcane/compose_bind_guard.py verify --compose "$destination/compose.yaml" --compose-root "$destination" --project-directory "$destination" --baseline "$bind_baseline"'
+        for command in (preflight, staged_copy, staged_verify, manager_stop, local_stop, publish_copy, published_verify):
+            self.assertIn(command, script)
+        self.assertLess(script.index(preflight), script.index('install -d -o root -g root -m 0700 "$recovery_root"'))
+        actual_manager_stop = script.rindex(manager_stop)
+        self.assertLess(script.index(preflight), actual_manager_stop)
+        self.assertLess(script.index(staged_copy), script.index(staged_verify))
+        self.assertLess(script.index(staged_verify), actual_manager_stop)
+        self.assertLess(actual_manager_stop, script.index(local_stop))
+        self.assertLess(script.index(local_stop), script.index(publish_copy))
+        self.assertLess(script.index(publish_copy), script.index(published_verify))
+        self.assertLess(script.index(published_verify), script.index('git -C /srv/wildstone/config add'))
+
+    def test_relative_bind_preflight_exits_before_stop_or_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            source = root / "local" / "demo"
+            destination = repo / "projects" / "managed" / "demo"
+            source.mkdir(parents=True)
+            repo.mkdir()
+            compose = source / "compose.yaml"
+            compose.write_text("services:\n  app:\n    image: busybox:latest\n    volumes:\n      - ./data:/data\n", encoding="utf-8")
+            original = compose.read_bytes()
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "bind-guard@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Bind Guard"], check=True)
+            (repo / "sentinel").write_text("unchanged\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "fixture"], check=True)
+            manager_stop = root / "manager-stop"
+            app_stop = root / "app-stop"
+            baseline = root / "private" / "binds.json"
+            runner = root / "preflight.sh"
+            runner.write_text(
+                "set -Eeuo pipefail\n"
+                f"python3 {ROOT / 'platform/arcane/compose_bind_guard.py'} preflight --compose {compose} --source-project-directory {source} --destination-project-directory {destination} --baseline {baseline}\n"
+                f": > {manager_stop}\n: > {app_stop}\nmkdir -p {destination}\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run(["bash", str(runner)], capture_output=True, text=True, check=False, timeout=30)
+            self.assertNotEqual(0, result.returncode)
+            self.assertFalse(manager_stop.exists())
+            self.assertFalse(app_stop.exists())
+            self.assertFalse(destination.exists())
+            self.assertFalse(baseline.exists())
+            self.assertEqual(original, compose.read_bytes())
+            status = subprocess.run(["git", "-C", str(repo), "status", "--porcelain=v1"], capture_output=True, text=True, check=True).stdout
+            self.assertEqual("", status)
 
     def test_adoption_stops_arcane_manager_for_the_whole_ownership_transaction(self) -> None:
         script = re.search(r"```bash\n# arcane-local-adoption-script\n(.*?)```", read_runbook(), re.DOTALL).group(1)
@@ -337,7 +395,8 @@ class ArcaneRunbookContracts(unittest.TestCase):
         self.assertIn(stopped, script)
         self.assertLess(script.index(stop), script.index(stopped))
         self.assertLess(script.index(stopped), script.index(local_stop))
-        self.assertLess(script.index(local_stop), script.index('python3 platform/arcane/safe_copy.py'))
+        publish_copy = 'python3 platform/arcane/safe_copy.py --source "$candidate_root" --destination "$destination" --allowlist "$allowlist"'
+        self.assertLess(script.index(local_stop), script.index(publish_copy))
         restart = re.search(r"restart_arcane_and_verify\(\) \{(.*?)\n\}", script, re.DOTALL)
         self.assertIsNotNone(restart)
         self.assertIn('up -d --wait --wait-timeout 180 arcane', restart.group(1))
@@ -428,7 +487,7 @@ class ArcaneRunbookContracts(unittest.TestCase):
             body = f'''set -Eeuo pipefail
 repo={repo!s}; manifest={manifest!s}; source_root={source!s}; destination={destination!s}; preserved_source={preserved!s}; quarantine_root={quarantine!s}; recovery_root={state!s}; project=demo
 arcane_compose=(true)
-pre_head={pre_head}; pre_index={pre_index}; manifest_mode=644; adoption_complete=0; adoption_phase=source-moved; observed_sha256={'a'*64}
+pre_head={pre_head}; pre_index={pre_index}; manifest_mode=644; adoption_complete=0; adoption_phase=source-moved; writers_stopped=1; observed_sha256={'a'*64}
 {recovery}
 trap adoption_recover ERR EXIT
 false
@@ -499,6 +558,7 @@ exit 0
                     'repo=/srv/wildstone/config': f'repo="{repo}"',
                     'recovery_root="/run/wildstone/arcane-adoption-$project.$$"': f'recovery_root="{root / "recovery"}"',
                     'sudoedit /srv/wildstone/config/platform/arcane/ownership.json': 'install -m "$manifest_mode" "$EDITED_MANIFEST" "$manifest"',
+                    'python3 platform/arcane/compose_bind_guard.py': 'true',
                     '/srv/wildstone/config/platform/arcane/ownership.json': str(manifest),
                     '/srv/wildstone/config': str(repo),
                     '/srv/wildstone/platform/arcane/projects': str(root / "local"),

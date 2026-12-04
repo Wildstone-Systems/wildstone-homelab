@@ -13,6 +13,7 @@ SMOKE_COMMAND = "python3 platform/arcane/tests/real_arcane_smoke.py"
 COMPOSE_VERSION = "v2.40.3"
 COMPOSE_SHA256 = "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372"
 CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+PYYAML_VERSION = "6.0.3"
 
 
 def all_keys(value: object) -> set[str]:
@@ -54,6 +55,10 @@ class ArcaneCIContract(unittest.TestCase):
         self.assertIn(COMPOSE_SHA256, install)
         self.assertIn("sha256sum -c -", install)
         self.assertIn("docker compose version", install)
+        dependency = next(command for command in commands if "PyYAML==" in command)
+        self.assertIn(f"PyYAML=={PYYAML_VERSION}", dependency)
+        self.assertIn("--no-deps", dependency)
+        self.assertIn(f"yaml.__version__ == '{PYYAML_VERSION}'", dependency)
         self.assertEqual([UNIT_COMMAND, SMOKE_COMMAND], commands[-2:])
 
         job_source = yaml.dump(job)
