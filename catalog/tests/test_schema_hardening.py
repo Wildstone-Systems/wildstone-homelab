@@ -403,6 +403,53 @@ class HostileValidationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValidationError, "project inventory exceeds v1 bounds"):
                 schema._inventory_project(project_roots[2], budget)
 
+    def test_rejects_mutated_sibling_snapshot_without_fd_leaks(self):
+        fd_root = Path("/proc/self/fd")
+        baseline = len(tuple(fd_root.iterdir()))
+        for _ in range(8):
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                sibling_document = json.loads(fixture_text("project-managed.json"))
+                primary_service_id = sibling_document["service_id"]
+                sibling_service_id = "svc_ffffffffffffffffffffffffffffffff"
+                sibling_document["service_id"] = sibling_service_id
+                sibling_document["project_name"] = "sibling-app"
+                sibling_document["evidence"]["service_id"] = sibling_service_id
+                sibling_document["routes"][0]["hostname"] = "sibling.wildstone.home.arpa"
+                sibling = write_project(
+                    root,
+                    metadata_text=json.dumps(sibling_document),
+                    project_name="sibling-app",
+                )
+                target = sibling / "project.metadata.json"
+                original = target.read_bytes()
+                original_load = schema._load
+                sibling_loads = 0
+                rewritten = False
+
+                def rewrite_after_sibling_semantic_load(raw, deadline=None):
+                    nonlocal sibling_loads, rewritten
+                    result = original_load(raw, deadline)
+                    if raw == original:
+                        sibling_loads += 1
+                        if sibling_loads == 2:
+                            changed = original.replace(
+                                sibling_service_id.encode("ascii"), primary_service_id.encode("ascii")
+                            )
+                            self.assertEqual(len(changed), len(original))
+                            target.write_bytes(changed)
+                            rewritten = True
+                    return result
+
+                with patch("catalog.schema._load", side_effect=rewrite_after_sibling_semantic_load):
+                    with self.assertRaisesRegex(ValidationError, "project file changed"):
+                        ProjectMetadata.from_json(
+                            fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                        )
+                self.assertTrue(rewritten)
+        self.assertEqual(len(tuple(fd_root.iterdir())), baseline)
+
     def test_accepts_cumulative_sibling_inventory_within_operation_budget(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

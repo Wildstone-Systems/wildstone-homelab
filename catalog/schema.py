@@ -1210,6 +1210,7 @@ class ProjectMetadata:
         if root.name != project_name or root.parent.name != "projects":
             raise ValidationError("project root must be exactly projects/<project_name>")
         inventory = _inventory_project(root, budget)
+        sibling_inventories: list[_ProjectInventory] = []
         secret_root = f"/run/wildstone/secrets/current/{project_name}"
         for secret in secrets:
             if secret.runtime_path != f"{secret_root}/{secret.name}":
@@ -1331,6 +1332,7 @@ class ProjectMetadata:
                 try:
                     sibling_inventory = _inventory_project(metadata_path.parent, budget)
                     other = _object(_load(sibling_inventory["project.metadata.json"], deadline), keys, "sibling metadata")
+                    sibling_inventories.append(sibling_inventory)
                 except (OSError, KeyError, ValidationError) as exc:
                     raise ValidationError("invalid sibling metadata") from exc
                 if other.get("service_id") == service_id or other.get("project_name") == project_name:
@@ -1347,8 +1349,10 @@ class ProjectMetadata:
 
         _check_deadline(deadline)
         # Semantic validation may execute attacker-controlled hooks or simply take
-        # time. Re-open and revalidate the complete snapshot at the last possible
-        # point so the returned metadata describes the bytes that are still on disk.
+        # time. Re-open every bounded inventory consulted for the decision and
+        # revalidate each complete snapshot at the last possible point.
+        for sibling_inventory in sibling_inventories:
+            sibling_inventory.revalidate(budget)
         inventory.revalidate(budget)
         return cls(
             _schema_version(document["schema_version"]),
