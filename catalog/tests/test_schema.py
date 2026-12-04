@@ -1,0 +1,364 @@
+import json
+import os
+import socket
+import tempfile
+import unittest
+from copy import deepcopy
+from pathlib import Path
+
+from catalog.schema import BundledCatalog, ProjectMetadata, ValidationError
+
+
+ROOT = Path(__file__).resolve().parents[2]
+VALID = ROOT / "catalog/fixtures/valid"
+INVALID = ROOT / "catalog/fixtures/invalid"
+HOST = "host_0123456789abcdef0123456789abcdef"
+PINNED_IMAGE = "docker.io/library/busybox@sha256:" + "d" * 64
+
+
+def fixture_text(name):
+    return (VALID / name).read_text(encoding="utf-8")
+
+
+def write_project(root, metadata_text=None, model=None, project_name="example-app", port=8080):
+    project = root / f"projects/{project_name}"
+    project.mkdir(parents=True)
+    (project / "compose.yaml").write_text("services:\n  app:\n    image: pinned\n", encoding="utf-8")
+    if metadata_text is not None:
+        (project / "project.metadata.json").write_text(metadata_text, encoding="utf-8")
+    rendered = model or {
+        "services": {
+            "app": {
+                "image": PINNED_IMAGE,
+                "expose": [str(port)],
+                "volumes": [
+                    {"type": "bind", "source": f"/srv/wildstone/apps/{project_name}/config", "target": "/config", "read_only": False},
+                    {"type": "bind", "source": "/srv/example-media" if project_name == "example-app" else "/srv/local-media", "target": "/media", "read_only": True},
+                ],
+            }
+        }
+    }
+    (project / "compose.rendered.json").write_text(json.dumps(rendered), encoding="utf-8")
+    return project
+
+
+class SchemaPositiveTests(unittest.TestCase):
+    def test_accepts_exact_v1_fixtures(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            catalog = BundledCatalog.from_json(fixture_text("catalog-minimal.json"), root)
+            metadata = ProjectMetadata.from_json(
+                fixture_text("project-managed.json"),
+                project,
+                {HOST: {"example-app"}},
+            )
+
+        self.assertEqual(catalog.schema_version, 1)
+        self.assertEqual(catalog.projects[0].catalog_project_id, "example-app")
+        self.assertEqual(metadata.project_name, "example-app")
+        self.assertEqual(metadata.routes[0].target_port, 8080)
+        with self.assertRaises((AttributeError, TypeError)):
+            metadata.project_name = "changed"
+
+    def test_accepts_custom_fixture_with_null_provenance(self):
+        host = "host_fedcba9876543210fedcba9876543210"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root, project_name="local-app", port=8081)
+            metadata = ProjectMetadata.from_json(
+                fixture_text("project-custom.json"),
+                project,
+                {host: {"local-app"}},
+            )
+        self.assertIsNone(metadata.catalog)
+
+
+class SchemaNegativeTests(unittest.TestCase):
+    def test_rejects_unknown_duplicate_or_unsupported_fields_and_versions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ("unknown-project-field.json", "duplicate-catalog-field.json"):
+                with self.subTest(name=name), self.assertRaises(ValidationError):
+                    BundledCatalog.from_json((INVALID / name).read_text(encoding="utf-8"), root)
+            for version in (True, 2, "1"):
+                document = json.loads(fixture_text("catalog-minimal.json"))
+                document["schema_version"] = version
+                with self.subTest(version=version), self.assertRaises(ValidationError):
+                    BundledCatalog.from_json(json.dumps(document), root)
+
+    def test_rejects_malformed_duplicate_case_colliding_nested_or_overlapping_ids_and_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_project(root)
+            raw = (INVALID / "overlapping-template-paths.json").read_text(encoding="utf-8")
+            with self.assertRaises(ValidationError):
+                BundledCatalog.from_json(raw, root)
+
+            base = json.loads(fixture_text("catalog-minimal.json"))
+            mutations = []
+            for project_id in ("Example", "a/b", "-bad"):
+                value = deepcopy(base)
+                value["projects"][0]["catalog_project_id"] = project_id
+                mutations.append(value)
+            for path in ("/projects/example-app", "projects//example-app", "projects/../example-app", "projects/example-app"):
+                value = deepcopy(base)
+                value["projects"][0]["template_root"] = path
+                mutations.append(value)
+            duplicate = deepcopy(base)
+            duplicate["projects"].append(deepcopy(duplicate["projects"][0]))
+            mutations.append(duplicate)
+            collision = deepcopy(base)
+            collision["projects"].append(dict(collision["projects"][0], catalog_project_id="other-app", template_root="projects/EXAMPLE-app"))
+            mutations.append(collision)
+            for value in mutations:
+                with self.subTest(value=value), self.assertRaises(ValidationError):
+                    BundledCatalog.from_json(json.dumps(value), root)
+    def test_rejects_duplicate_identities_routes_storage_secrets_or_compose_targets(self):
+        base = json.loads(fixture_text("project-managed.json"))
+        mutations = []
+        for field, entry in (
+            ("routes", deepcopy(base["routes"][0])),
+            ("persistent_storage", deepcopy(base["persistent_storage"][0])),
+            ("secret_references", deepcopy(base["secret_references"][0])),
+            ("health_checks", deepcopy(base["health_checks"][0])),
+        ):
+            value = deepcopy(base)
+            value[field].append(entry)
+            mutations.append(value)
+        value = deepcopy(base)
+        value["persistent_storage"].append(dict(value["persistent_storage"][0], id="other", source="/srv/other"))
+        mutations.append(value)
+        value = deepcopy(base)
+        value["secret_references"].append(dict(value["secret_references"][0], name="other"))
+        mutations.append(value)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            for document in mutations:
+                with self.subTest(document=document), self.assertRaises(ValidationError):
+                    ProjectMetadata.from_json(json.dumps(document), project, {HOST: {"example-app"}})
+            sibling = root / "projects/other-app"
+            sibling.mkdir()
+            sibling_metadata = deepcopy(base)
+            sibling_metadata["project_name"] = "other-app"
+            (sibling / "project.metadata.json").write_text(json.dumps(sibling_metadata), encoding="utf-8")
+            with self.assertRaises(ValidationError):
+                ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
+    def test_rejects_unassigned_or_unknown_host(self):
+        raw = (INVALID / "unassigned-host.json").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            for registry in ({HOST: {"example-app"}}, {}, {"host_" + "b" * 32: {"other-app"}}, None):
+                with self.subTest(registry=registry), self.assertRaises(ValidationError):
+                    ProjectMetadata.from_json(raw, project, registry)
+            document = json.loads(fixture_text("project-managed.json"))
+            document["designated_host"] = "example-host"
+            with self.assertRaises(ValidationError):
+                ProjectMetadata.from_json(json.dumps(document), project, {HOST: {"example-app"}})
+            del document["designated_host"]
+            with self.assertRaises(ValidationError):
+                ProjectMetadata.from_json(json.dumps(document), project, {HOST: {"example-app"}})
+    def test_rejects_mutable_or_non_digest_images_in_rendered_compose_model(self):
+        raw = (INVALID / "mutable-image.json").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for image in ("busybox:latest", "busybox@sha256:" + "D" * 64, "busybox@sha256:short"):
+                model = {"services": {"app": {"image": image, "expose": ["8080"], "volumes": [
+                    {"type": "bind", "source": "/srv/wildstone/apps/example-app/config", "target": "/config", "read_only": False},
+                    {"type": "bind", "source": "/srv/example-media", "target": "/media", "read_only": True},
+                ]}}}
+                project = write_project(root, model=model)
+                with self.subTest(image=image), self.assertRaises(ValidationError):
+                    ProjectMetadata.from_json(raw, project, {HOST: {"example-app"}})
+                for child in project.iterdir():
+                    child.unlink()
+                project.rmdir()
+    def test_rejects_incomplete_or_extra_storage_backup_and_recovery_references(self):
+        base = json.loads(fixture_text("project-managed.json"))
+        documents = [json.loads((INVALID / "incomplete-backup.json").read_text(encoding="utf-8"))]
+        for field in ("artifacts",):
+            value = deepcopy(base)
+            value["backup"][field] = ["config", "extra"]
+            documents.append(value)
+        value = deepcopy(base)
+        value["recovery"]["restore_order"] = []
+        documents.append(value)
+        value = deepcopy(base)
+        value["recovery"]["restore_order"] = ["config", "extra"]
+        documents.append(value)
+        for prerequisites in ([], ["configuration", "configuration", "application-data"]):
+            value = deepcopy(base)
+            value["recovery"]["prerequisites"] = prerequisites
+            documents.append(value)
+        value = deepcopy(base)
+        value["persistent_storage"] = []
+        documents.append(value)
+        value = deepcopy(base)
+        value["persistent_storage"][0]["source"] = "/srv/wildstone/apps/example-app/other"
+        documents.append(value)
+        value = deepcopy(base)
+        value["required_mounts"][0]["source"] = "/srv/other-media"
+        documents.append(value)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            for document in documents:
+                with self.subTest(document=document), self.assertRaises(ValidationError):
+                    ProjectMetadata.from_json(json.dumps(document), project, {HOST: {"example-app"}})
+    def test_rejects_unsafe_secret_paths_and_projected_or_runtime_content(self):
+        base = json.loads(fixture_text("project-managed.json"))
+        documents = [json.loads((INVALID / "unsafe-secret-path.json").read_text(encoding="utf-8"))]
+        for path in (
+            "/run/wildstone/secrets/current",
+            "/run/wildstone/secrets/current/example-app",
+            "/run/wildstone/secrets/current/example-app-sibling/example-token",
+            "/run/wildstone/secrets/current/example-app/../other/example-token",
+        ):
+            value = deepcopy(base)
+            value["secret_references"][0]["runtime_path"] = path
+            documents.append(value)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            for document in documents:
+                with self.subTest(document=document), self.assertRaises(ValidationError):
+                    ProjectMetadata.from_json(json.dumps(document), project, {HOST: {"example-app"}})
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            (project / "private-key.pem").write_text("placeholder\n", encoding="utf-8")
+            with self.assertRaises(ValidationError):
+                BundledCatalog.from_json(fixture_text("catalog-minimal.json"), root)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            model = {"services": {"app": {
+                "image": PINNED_IMAGE,
+                "expose": ["8080"],
+                "environment": {"SECRET_PATH": "/run/wildstone/secrets/current/example-app/example-token"},
+                "volumes": [
+                    {"type": "bind", "source": "/srv/wildstone/apps/example-app/config", "target": "/config", "read_only": False},
+                    {"type": "bind", "source": "/srv/example-media", "target": "/media", "read_only": True},
+                ],
+            }}}
+            project = write_project(root, model=model)
+            with self.assertRaises(ValidationError):
+                ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
+
+        bad_files = (
+            (".env", "SAFE=value\n"),
+            (".env.example", "SAFE=value\n"),
+            ("api-token.txt", "placeholder\n"),
+            ("notes.txt", "password = projected-value\n"),
+            (".git/config", "safe\n"),
+            ("data/state.txt", "safe\n"),
+            ("logs/app.log", "safe\n"),
+            ("database/app.db", "safe\n"),
+        )
+        for relative, content in bad_files:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                path = project / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+                with self.subTest(relative=relative), self.assertRaises(ValidationError):
+                    ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            socket_path = project / "runtime.sock"
+            listener = socket.socket(socket.AF_UNIX)
+            try:
+                listener.bind(os.fspath(socket_path))
+                with self.assertRaises(ValidationError):
+                    ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
+            finally:
+                listener.close()
+    def test_rejects_conflicting_routes_invalid_targets_and_ownership_claims(self):
+        base = json.loads(fixture_text("project-managed.json"))
+        documents = [json.loads((INVALID / "conflicting-route.json").read_text(encoding="utf-8"))]
+        for field, value in (
+            ("hostname", "UPPER.example"),
+            ("hostname", "bad..example"),
+            ("target_port", 0),
+            ("target_port", True),
+            ("target_service", "missing"),
+        ):
+            document = deepcopy(base)
+            document["routes"][0][field] = value
+            documents.append(document)
+        claim = deepcopy(base)
+        claim["routes"][0]["platform_owner"] = "catalog"
+        documents.append(claim)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            for document in documents:
+                with self.subTest(document=document), self.assertRaises(ValidationError):
+                    ProjectMetadata.from_json(json.dumps(document), project, {HOST: {"example-app"}})
+            sibling = root / "projects/other-app"
+            sibling.mkdir()
+            other = deepcopy(base)
+            other["project_name"] = "other-app"
+            other["service_id"] = "svc_" + "b" * 32
+            other["evidence"]["service_id"] = other["service_id"]
+            (sibling / "project.metadata.json").write_text(json.dumps(other), encoding="utf-8")
+            with self.assertRaises(ValidationError):
+                ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
+    def test_rejects_unsafe_paths_controls_non_nfc_and_sibling_prefix_tricks(self):
+        base = json.loads(fixture_text("project-managed.json"))
+        documents = [json.loads((INVALID / "unsafe-path.json").read_text(encoding="utf-8"))]
+        for path in ("relative/path", "/srv//media", "/srv/media/../secret", "/srv/cafe\u0301", "/srv/media\u0001"):
+            document = deepcopy(base)
+            document["required_mounts"][0]["source"] = path
+            documents.append(document)
+        overlap = deepcopy(base)
+        overlap["required_mounts"][0]["source"] = "/srv/wildstone/apps/example-app"
+        documents.append(overlap)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            for document in documents:
+                with self.subTest(document=document), self.assertRaises(ValidationError):
+                    ProjectMetadata.from_json(json.dumps(document), project, {HOST: {"example-app"}})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / "projects/example-app-sibling"
+            project.mkdir(parents=True)
+            (project / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+            model = {"services": {"app": {"image": PINNED_IMAGE, "expose": ["8080"], "volumes": [
+                {"target": "/config", "read_only": False}, {"target": "/media", "read_only": True}
+            ]}}}
+            (project / "compose.rendered.json").write_text(json.dumps(model), encoding="utf-8")
+            with self.assertRaises(ValidationError):
+                ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
+    def test_rejects_incomplete_provenance_and_digest_errors(self):
+        base = json.loads(fixture_text("project-managed.json"))
+        documents = [json.loads((INVALID / "incomplete-provenance.json").read_text(encoding="utf-8"))]
+        for path, value in (
+            (("desired_configuration_sha256",), "A" * 64),
+            (("catalog", "digest"), "short"),
+            (("catalog", "id"), "other-app"),
+            (("evidence", "configuration_commit"), "f" * 39),
+            (("evidence", "service_id"), "svc_" + "b" * 32),
+        ):
+            document = deepcopy(base)
+            target = document
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            documents.append(document)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            for document in documents:
+                with self.subTest(document=document), self.assertRaises(ValidationError):
+                    ProjectMetadata.from_json(json.dumps(document), project, {HOST: {"example-app"}})
+
+
+if __name__ == "__main__":
+    unittest.main()

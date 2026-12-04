@@ -4,6 +4,7 @@ import re
 import unittest
 from pathlib import Path
 
+from catalog import schema as runtime_schema
 from catalog.tests.schema_validation import ValidationError, validate
 
 
@@ -227,6 +228,13 @@ class ContractCheckpointTests(unittest.TestCase):
         invalid["routes"][0]["target_port"] = 70000
         with self.assertRaises(ValidationError):
             validate(invalid, self.metadata_schema)
+    def test_runtime_parser_is_independent_from_test_schema_executor(self):
+        self.assertIsNot(runtime_schema.ValidationError, ValidationError)
+        catalog = runtime_schema.BundledCatalog.from_json(
+            PRODUCTION_CATALOG_PATH.read_text(encoding="utf-8"),
+            ROOT / "catalog/bundled",
+        )
+        self.assertEqual(catalog.projects, ())
 
 
 if __name__ == "__main__":

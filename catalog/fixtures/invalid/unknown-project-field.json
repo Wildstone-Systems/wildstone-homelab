@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "catalog_id": "fixture-catalog",
+  "catalog_version": "1",
+  "projects": [
+    {
+      "catalog_project_id": "example-app",
+      "catalog_project_version": "1",
+      "catalog_project_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "template_root": "projects/example-app",
+      "metadata_template": "project.metadata.json",
+      "unexpected": true
+    }
+  ]
+}
