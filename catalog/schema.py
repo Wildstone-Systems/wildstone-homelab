@@ -45,7 +45,9 @@ MAX_TEXT_CHARS = 128
 # 2 + 2*(N + N+1). Up to 256 roots may be inspected in one operation.
 _MAX_OBJECT_WORK_PER_INVENTORY = 4 * MAX_PROJECT_FILES + 4
 MAX_OPERATION_OBJECT_WORK = MAX_COLLECTION_ITEMS * _MAX_OBJECT_WORK_PER_INVENTORY
-VALIDATION_DEADLINE_SECONDS = 2.0
+# A full 64 MiB operation is read and SHA-256 digested twice. Thirty seconds
+# preserves a conservative CI/host I/O margin while keeping validation finite.
+VALIDATION_DEADLINE_SECONDS = 30.0
 _READ_CHUNK_BYTES = 64 * 1024
 
 

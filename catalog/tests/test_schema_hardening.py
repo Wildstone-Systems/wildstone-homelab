@@ -10,6 +10,21 @@ from catalog.schema import BundledCatalog, ProjectMetadata, ValidationError
 from catalog.tests.test_schema import HOST, PINNED_IMAGE, fixture_text, write_project
 
 
+def write_sized_catalog_project(root: Path, project_id: str, sizes: tuple[int, ...]) -> dict[str, str]:
+    project = root / "projects" / project_id
+    project.mkdir(parents=True)
+    for index, size in enumerate(sizes):
+        with (project / f"payload-{index:02d}.bin").open("wb") as handle:
+            handle.truncate(size)
+    return {
+        "catalog_project_id": project_id,
+        "catalog_project_version": "1",
+        "catalog_project_digest": "a" * 64,
+        "template_root": f"projects/{project_id}",
+        "metadata_template": "project.metadata.json",
+    }
+
+
 class HostileValidationTests(unittest.TestCase):
     def test_rejects_file_swapped_to_symlink_at_open_boundary(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -244,6 +259,48 @@ class HostileValidationTests(unittest.TestCase):
             }), root)
             self.assertEqual(len(parsed.projects), 2)
 
+    def test_accepts_full_declared_operation_byte_boundary_within_deadline(self):
+        self.assertEqual(4 * schema.MAX_PROJECT_FILE_BYTES, schema.MAX_PROJECT_TOTAL_BYTES)
+        self.assertEqual(4 * schema.MAX_PROJECT_TOTAL_BYTES, schema.MAX_OPERATION_PROJECT_BYTES)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            projects = [
+                write_sized_catalog_project(
+                    root,
+                    f"boundary-{index}",
+                    (schema.MAX_PROJECT_FILE_BYTES,) * 4,
+                )
+                for index in range(4)
+            ]
+            parsed = BundledCatalog.from_json(json.dumps({
+                "schema_version": 1,
+                "catalog_id": "wildstone-bundled",
+                "catalog_version": "1",
+                "projects": projects,
+            }), root)
+            self.assertEqual(len(parsed.projects), 4)
+            self.assertGreaterEqual(schema.VALIDATION_DEADLINE_SECONDS, 15.0)
+
+    def test_rejects_real_inventory_above_operation_byte_boundary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            projects = [
+                write_sized_catalog_project(
+                    root,
+                    f"boundary-{index}",
+                    (schema.MAX_PROJECT_FILE_BYTES,) * 4,
+                )
+                for index in range(4)
+            ]
+            projects.append(write_sized_catalog_project(root, "overflow", (1,)))
+            with self.assertRaisesRegex(ValidationError, "project inventory exceeds v1 bounds"):
+                BundledCatalog.from_json(json.dumps({
+                    "schema_version": 1,
+                    "catalog_id": "wildstone-bundled",
+                    "catalog_version": "1",
+                    "projects": projects,
+                }), root)
+
     def test_operation_budget_rejects_aggregate_file_and_byte_overflow(self):
         self.assertEqual(schema.MAX_OPERATION_PROJECT_FILES, 4096)
         self.assertEqual(schema.MAX_OPERATION_PROJECT_BYTES, 64 * 1024 * 1024)
@@ -349,7 +406,10 @@ class HostileValidationTests(unittest.TestCase):
             "catalog_version": "1",
             "projects": [],
         })
-        with patch("catalog.schema.time.monotonic", side_effect=(0.0, 10.0)):
+        with patch(
+            "catalog.schema.time.monotonic",
+            side_effect=(0.0, schema.VALIDATION_DEADLINE_SECONDS + 1.0),
+        ):
             with self.assertRaisesRegex(ValidationError, "work budget"):
                 BundledCatalog.from_json(raw, Path("."))
 
