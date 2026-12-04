@@ -659,6 +659,174 @@ class OwnershipReportTests(unittest.TestCase):
         self.assertEqual(2, len(report["projects"]))
         self.assertEqual({"invalid"}, {record["state"] for record in report["projects"]})
 
+    def test_head_mutation_during_final_worktree_rescan_is_invalid(self) -> None:
+        original, alternate = self.alternate_head_oid()
+        real_inventory = ownership._worktree_inventory_fd
+        calls = 0
+
+        def mutate(root_fd, budget):
+            nonlocal calls
+            inventory = real_inventory(root_fd, budget)
+            calls += 1
+            if calls == 2:
+                self.git("update-ref", "HEAD", alternate, original)
+            return inventory
+
+        with mock.patch.object(ownership, "_worktree_inventory_fd", side_effect=mutate):
+            report, exit_code = self.status()
+
+        self.assertEqual(2, calls)
+        self.assertEqual(2, exit_code)
+        self.assert_invalid_record(report)
+
+    def test_index_mutation_during_final_worktree_rescan_is_invalid(self) -> None:
+        real_inventory = ownership._worktree_inventory_fd
+        calls = 0
+
+        def mutate(root_fd, budget):
+            nonlocal calls
+            inventory = real_inventory(root_fd, budget)
+            calls += 1
+            if calls == 2:
+                self.git("update-index", "--chmod=+x", "projects/render-project/compose.yaml")
+            return inventory
+
+        with mock.patch.object(ownership, "_worktree_inventory_fd", side_effect=mutate):
+            report, exit_code = self.status()
+
+        self.assertEqual(2, calls)
+        self.assertEqual(2, exit_code)
+        self.assert_invalid_record(report)
+
+    def test_final_scan_detects_earlier_file_mutated_while_reading_later_file(self) -> None:
+        earlier = self.project / "compose.contract.json"
+        later = self.project / "project.metadata.json"
+        earlier_bytes = earlier.read_bytes()
+        replacement = bytes(
+            (byte ^ 1) if index == 0 else byte
+            for index, byte in enumerate(earlier_bytes)
+        )
+        later_identity = (later.stat().st_dev, later.stat().st_ino)
+        real_inventory = ownership._worktree_inventory_fd
+        real_read = os.read
+        calls = 0
+        final_scan = False
+        mutated = False
+
+        def inventory(root_fd, budget):
+            nonlocal calls, final_scan
+            calls += 1
+            final_scan = calls == 2
+            return real_inventory(root_fd, budget)
+
+        def mutate_earlier(descriptor, size):
+            nonlocal mutated
+            if final_scan and not mutated:
+                info = os.fstat(descriptor)
+                if (info.st_dev, info.st_ino) == later_identity:
+                    with earlier.open("r+b") as stream:
+                        stream.write(replacement)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    mutated = True
+            return real_read(descriptor, size)
+
+        with mock.patch.object(ownership, "_worktree_inventory_fd", side_effect=inventory), \
+             mock.patch.object(ownership.os, "read", side_effect=mutate_earlier):
+            report, exit_code = self.status()
+
+        self.assertTrue(mutated)
+        self.assertEqual(len(earlier_bytes), earlier.stat().st_size)
+        self.assertEqual(2, exit_code)
+        self.assert_invalid_record(report)
+
+    def test_final_scan_detects_earlier_file_mutated_and_restored_during_later_read(self) -> None:
+        earlier = self.project / "compose.contract.json"
+        later = self.project / "project.metadata.json"
+        original = earlier.read_bytes()
+        replacement = bytes(
+            (byte ^ 1) if index == 0 else byte
+            for index, byte in enumerate(original)
+        )
+        later_identity = (later.stat().st_dev, later.stat().st_ino)
+        real_inventory = ownership._worktree_inventory_fd
+        real_read = os.read
+        calls = 0
+        final_scan = False
+        mutated = False
+
+        def inventory(root_fd, budget):
+            nonlocal calls, final_scan
+            calls += 1
+            final_scan = calls == 2
+            return real_inventory(root_fd, budget)
+
+        def mutate_and_restore(descriptor, size):
+            nonlocal mutated
+            if final_scan and not mutated:
+                info = os.fstat(descriptor)
+                if (info.st_dev, info.st_ino) == later_identity:
+                    with earlier.open("r+b") as stream:
+                        stream.write(replacement)
+                        stream.seek(0)
+                        stream.write(original)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    mutated = True
+            return real_read(descriptor, size)
+
+        with mock.patch.object(ownership, "_worktree_inventory_fd", side_effect=inventory), \
+             mock.patch.object(ownership.os, "read", side_effect=mutate_and_restore):
+            report, exit_code = self.status()
+
+        self.assertTrue(mutated)
+        self.assertEqual(original, earlier.read_bytes())
+        self.assertEqual(2, exit_code)
+        self.assert_invalid_record(report)
+
+    def test_project_namespace_replacement_during_final_rescan_is_invalid(self) -> None:
+        real_inventory = ownership._worktree_inventory_fd
+        calls = 0
+
+        def replace_namespace(root_fd, budget):
+            nonlocal calls
+            inventory = real_inventory(root_fd, budget)
+            calls += 1
+            if calls == 2:
+                (self.repo / "projects").rename(self.repo / "projects-old")
+                (self.repo / "projects").mkdir()
+            return inventory
+
+        with mock.patch.object(
+            ownership, "_worktree_inventory_fd", side_effect=replace_namespace
+        ):
+            report, exit_code = self.status()
+
+        self.assertEqual(2, calls)
+        self.assertEqual(2, exit_code)
+        self.assert_invalid_record(report)
+
+    def test_project_inserted_during_final_rescan_is_invalid(self) -> None:
+        real_inventory = ownership._worktree_inventory_fd
+        calls = 0
+
+        def insert_project(root_fd, budget):
+            nonlocal calls
+            inventory = real_inventory(root_fd, budget)
+            calls += 1
+            if calls == 2:
+                (self.repo / "projects" / "inserted-race").mkdir()
+            return inventory
+
+        with mock.patch.object(
+            ownership, "_worktree_inventory_fd", side_effect=insert_project
+        ):
+            report, exit_code = self.status()
+
+        self.assertEqual(2, calls)
+        self.assertEqual(2, exit_code)
+        self.assert_invalid_record(report)
+
     def test_same_inode_worktree_mutation_after_scan_is_invalid(self) -> None:
         target = self.project / "compose.contract.json"
         identity = (target.stat().st_dev, target.stat().st_ino)

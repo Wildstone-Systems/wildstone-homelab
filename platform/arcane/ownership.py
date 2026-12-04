@@ -324,7 +324,6 @@ def _head_inventory(
 def _worktree_inventory_fd(
     root_fd: int, budget: FsBudget
 ) -> list[tuple[str, bool, bytes]]:
-    inventory: list[tuple[str, bool, bytes]] = []
     total_bytes = 0
 
     def file_identity(info: os.stat_result) -> tuple[int, ...]:
@@ -341,7 +340,16 @@ def _worktree_inventory_fd(
             info.st_mtime_ns, info.st_ctime_ns,
         )
 
-    def scan(directory_fd: int, relative_dir: PurePosixPath, depth: int) -> None:
+    def scan(
+        directory_fd: int,
+        relative_dir: PurePosixPath,
+        depth: int,
+        inventory: list[tuple[str, bool, bytes]],
+        file_evidence: dict[str, tuple[int, ...]],
+        directory_evidence: dict[str, tuple[int, ...]],
+        *,
+        reverse: bool,
+    ) -> None:
         nonlocal total_bytes
         budget.remaining()
         if depth > MAX_DEPTH:
@@ -352,7 +360,9 @@ def _worktree_inventory_fd(
                 for entry in iterator:
                     budget.add_entry()
                     entries.append(entry)
-            entries.sort(key=lambda entry: os.fsencode(entry.name))
+            entries.sort(
+                key=lambda entry: os.fsencode(entry.name), reverse=reverse
+            )
         except OSError as error:
             raise OwnershipError("unsafe managed project") from error
         for entry in entries:
@@ -387,7 +397,14 @@ def _worktree_inventory_fd(
                         or directory_identity(opened_directory) != directory_identity(info)
                     ):
                         raise OwnershipError("unsafe managed project")
-                    scan(child_fd, relative, depth + 1)
+                    directory_evidence[relative.as_posix()] = directory_identity(
+                        opened_directory
+                    )
+                    scan(
+                        child_fd, relative, depth + 1, inventory,
+                        file_evidence, directory_evidence,
+                        reverse=reverse,
+                    )
                     final_directory = os.fstat(child_fd)
                     current_directory = os.stat(
                         name, dir_fd=directory_fd, follow_symlinks=False
@@ -448,11 +465,33 @@ def _worktree_inventory_fd(
                 inventory.append(
                     (relative.as_posix(), bool(opened.st_mode & stat.S_IXUSR), b"".join(chunks))
                 )
+                file_evidence[relative.as_posix()] = file_identity(opened)
             else:
                 raise OwnershipError("unsafe managed project object")
 
-    scan(root_fd, PurePosixPath(), 0)
-    return inventory
+    root_identity = directory_identity(os.fstat(root_fd))
+    forward: list[tuple[str, bool, bytes]] = []
+    forward_files: dict[str, tuple[int, ...]] = {}
+    forward_directories: dict[str, tuple[int, ...]] = {}
+    scan(
+        root_fd, PurePosixPath(), 0, forward,
+        forward_files, forward_directories, reverse=False,
+    )
+    reverse_inventory: list[tuple[str, bool, bytes]] = []
+    reverse_files: dict[str, tuple[int, ...]] = {}
+    reverse_directories: dict[str, tuple[int, ...]] = {}
+    scan(
+        root_fd, PurePosixPath(), 0, reverse_inventory,
+        reverse_files, reverse_directories, reverse=True,
+    )
+    if (
+        directory_identity(os.fstat(root_fd)) != root_identity
+        or sorted(forward) != sorted(reverse_inventory)
+        or forward_files != reverse_files
+        or forward_directories != reverse_directories
+    ):
+        raise OwnershipError("managed project changed during scan")
+    return forward
 
 
 def _index_evidence(
@@ -1029,9 +1068,16 @@ def build_report(
         records: list[dict] = []
         identities: dict[str, tuple[int, int]] = {}
         worktree_snapshots: dict[str, list[tuple[str, bool, bytes]]] = {}
+        classification_inputs: dict[str, StateInput] = {}
         service_records: dict[str, list[dict]] = {}
         any_changed = False
         any_invalid = bool(invalid_names) or filesystem_error or bool(inventory_errors)
+
+        def invalidate_record(record: dict) -> None:
+            classification_inputs.pop(record["relative_path"], None)
+            record["changes"] = []
+            record["observed_sha256"] = None
+            record["state"] = "invalid"
 
         for name in all_names:
             record = _record(name)
@@ -1131,7 +1177,7 @@ def build_report(
                     _require_index_namespace_unchanged(
                         repo, index_namespace_raw, git_budget
                     )
-                    state = classify_state(StateInput(
+                    classification_inputs[record["relative_path"]] = StateInput(
                         head_present=False,
                         head_valid=False,
                         candidate_differs=True,
@@ -1140,12 +1186,8 @@ def build_report(
                         metadata_digest=None,
                         head_digest=None,
                         catalog_desired_digest=catalog_desired,
-                    ))
+                    )
                     record["observed_sha256"] = candidate_digest
-                    record["state"] = state.value
-                    if state is StateResult.INVALID:
-                        raise OwnershipError("invalid pending project")
-                    any_changed = True
                     continue
 
                 index_raw, index_entries = _index_evidence(repo, project_path, git_budget)
@@ -1190,7 +1232,7 @@ def build_report(
                 _require_index_namespace_unchanged(
                     repo, index_namespace_raw, git_budget
                 )
-                state = classify_state(StateInput(
+                classification_inputs[record["relative_path"]] = StateInput(
                     head_present=True,
                     head_valid=True,
                     candidate_differs=candidate_differs,
@@ -1199,18 +1241,11 @@ def build_report(
                     metadata_digest=metadata.desired_configuration_sha256,
                     head_digest=head_digest,
                     catalog_desired_digest=catalog_desired,
-                ))
+                )
                 record["changes"] = changes
                 record["observed_sha256"] = observed_digest
-                record["state"] = state.value
-                if state is StateResult.INVALID:
-                    raise OwnershipError("invalid project state")
-                if state in {StateResult.DIRTY, StateResult.MODIFIED}:
-                    any_changed = True
             except (OSError, OwnershipError, ValidationError, UnicodeError, ValueError):
-                record["changes"] = []
-                record["observed_sha256"] = None
-                record["state"] = "invalid"
+                invalidate_record(record)
                 any_invalid = True
             finally:
                 if project_fd is not None:
@@ -1223,9 +1258,7 @@ def build_report(
             if len(duplicates) > 1:
                 any_invalid = True
                 for record in duplicates:
-                    record["changes"] = []
-                    record["observed_sha256"] = None
-                    record["state"] = "invalid"
+                    invalidate_record(record)
 
         namespace_fd: int | None = None
         try:
@@ -1250,33 +1283,31 @@ def build_report(
                     any_invalid = True
                     for record in records:
                         if record["relative_path"] == f"projects/{name}":
-                            record["changes"] = []
-                            record["observed_sha256"] = None
-                            record["state"] = "invalid"
+                            invalidate_record(record)
                 finally:
                     if verification_fd is not None:
                         os.close(verification_fd)
         except (OSError, OwnershipError):
             any_invalid = True
             for record in records:
-                record["changes"] = []
-                record["observed_sha256"] = None
-                record["state"] = "invalid"
+                invalidate_record(record)
         finally:
             if namespace_fd is not None:
                 os.close(namespace_fd)
 
         try:
-            _require_head_unchanged(repo, head_oid, git_budget)
-            _require_index_namespace_unchanged(
-                repo, index_namespace_raw, git_budget
+            final_names, final_invalid_names = _filesystem_project_names(
+                projects_fd, fs_budget
             )
-        except OwnershipError:
+            if (
+                final_names != filesystem_names
+                or final_invalid_names != invalid_names
+            ):
+                raise OwnershipError("project namespace changed")
+        except (OSError, OwnershipError):
             any_invalid = True
             for record in records:
-                record["changes"] = []
-                record["observed_sha256"] = None
-                record["state"] = "invalid"
+                invalidate_record(record)
 
         for name, expected_snapshot in worktree_snapshots.items():
             verification_fd: int | None = None
@@ -1303,14 +1334,68 @@ def build_report(
                 any_invalid = True
                 for record in records:
                     if record["relative_path"] == f"projects/{name}":
-                        record["changes"] = []
-                        record["observed_sha256"] = None
-                        record["state"] = "invalid"
+                        invalidate_record(record)
             finally:
                 if final_fd is not None:
                     os.close(final_fd)
                 if verification_fd is not None:
                     os.close(verification_fd)
+
+        try:
+            final_names, final_invalid_names = _filesystem_project_names(
+                projects_fd, fs_budget
+            )
+            if (
+                final_names != filesystem_names
+                or final_invalid_names != invalid_names
+            ):
+                raise OwnershipError("project namespace changed")
+        except (OSError, OwnershipError):
+            any_invalid = True
+            for record in records:
+                invalidate_record(record)
+
+        final_namespace_fd: int | None = None
+        try:
+            final_namespace_fd = _open_directory_at(
+                repo_fd, ("projects",), "unsafe project namespace"
+            )
+            final_namespace = os.fstat(final_namespace_fd)
+            if (final_namespace.st_dev, final_namespace.st_ino) != (
+                projects_identity.st_dev, projects_identity.st_ino
+            ):
+                raise OwnershipError("project namespace changed")
+        except (OSError, OwnershipError):
+            any_invalid = True
+            for record in records:
+                invalidate_record(record)
+        finally:
+            if final_namespace_fd is not None:
+                os.close(final_namespace_fd)
+
+        try:
+            _require_head_unchanged(repo, head_oid, git_budget)
+            _require_index_namespace_unchanged(
+                repo, index_namespace_raw, git_budget
+            )
+        except OwnershipError:
+            any_invalid = True
+            for record in records:
+                invalidate_record(record)
+
+        for record in records:
+            state_input = classification_inputs.get(record["relative_path"])
+            if state_input is None:
+                continue
+            state = classify_state(state_input)
+            record["state"] = state.value
+            if state is StateResult.INVALID:
+                invalidate_record(record)
+                any_invalid = True
+            elif state in {
+                StateResult.PENDING, StateResult.DIRTY, StateResult.MODIFIED
+            }:
+                any_changed = True
 
         records.sort(key=lambda item: item["relative_path"].encode("utf-8"))
         if any_invalid:
