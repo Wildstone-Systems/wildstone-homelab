@@ -28,22 +28,24 @@ CADDY_IMAGE = "docker.io/library/caddy:2.11.9@sha256:4851e54a46b206517c574821bb5
 BROWSER_IMAGE = "docker.io/selenium/standalone-chromium:4.27.0-20250101@sha256:0141009c46764bf8fd4a5235d3a948904285080003feda0d8d13baa9a9b94299"
 PLATFORM = "linux/amd64"
 MAX_OUTPUT = 1024 * 1024
-PUBLIC_BASIC_CREDENTIAL = base64.b64encode(b"recovery:fixture").decode("ascii")
 
 
 class SmokeError(RuntimeError):
     pass
 
 
-def run(argv: list[str], *, timeout: int = 180, allowed: tuple[int, ...] = (0,)) -> str:
+def run(
+    argv: list[str], *, timeout: int = 180, allowed: tuple[int, ...] = (0,), input_bytes: bytes | None = None,
+) -> str:
     process = subprocess.Popen(
-        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        argv, stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=False, start_new_session=True, close_fds=True,
         env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
              "DOCKER_CONFIG": os.environ.get("DOCKER_CONFIG", str(Path.home() / ".docker"))},
     )
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
+        stdout, stderr = process.communicate(input=input_bytes, timeout=timeout)
     except subprocess.TimeoutExpired:
         os.killpg(process.pid, signal.SIGKILL)
         process.communicate(timeout=5)
@@ -112,6 +114,7 @@ class OidcHandler(BaseHTTPRequestHandler):
     selected_user = "admin"
     codes: dict[str, dict[str, str]] = {}
     access_tokens: dict[str, str] = {}
+    generated_sensitive_values: set[str] = set()
     observations = {"authorize": 0, "token": 0, "userinfo": 0, "basic": 0, "pkce": 0}
     users = {
         "admin": {
@@ -160,7 +163,9 @@ class OidcHandler(BaseHTTPRequestHandler):
         )
         if process.returncode != 0 or len(process.stdout) > 512:
             raise SmokeError("OIDC signing failed")
-        return f"{header}.{payload}.{b64url(process.stdout)}"
+        token = f"{header}.{payload}.{b64url(process.stdout)}"
+        cls.generated_sensitive_values.add(token)
+        return token
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
         parsed = urlparse(self.path)
@@ -200,6 +205,7 @@ class OidcHandler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "unknown_user"})
                 return
             code = secrets.token_urlsafe(24)
+            type(self).generated_sensitive_values.add(code)
             self.codes[code] = {
                 "challenge": query.get("code_challenge", [""])[0], "nonce": query.get("nonce", [""])[0],
                 "redirect_uri": query["redirect_uri"][0], "user": provider_user,
@@ -242,6 +248,7 @@ class OidcHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": "pkce_failed"})
             return
         access_token = secrets.token_urlsafe(32)
+        type(self).generated_sensitive_values.add(access_token)
         self.access_tokens[access_token] = record["user"]
         type(self).observations["token"] += 1
         type(self).observations["basic"] += 1
@@ -340,6 +347,16 @@ class Browser:
     def current_url(self) -> str:
         return str(self._request("GET", f"/session/{self.session}/url").get("value", ""))
 
+    def cookie_values(self) -> list[str]:
+        response = self._request("GET", f"/session/{self.session}/cookie")
+        cookies = response.get("value", [])
+        return [
+            cookie["value"]
+            for cookie in cookies
+            if isinstance(cookie, dict) and "session-token" in str(cookie.get("name", ""))
+            and isinstance(cookie.get("value"), str)
+        ]
+
     def close(self) -> None:
         try:
             self._request("DELETE", f"/session/{self.session}")
@@ -364,6 +381,13 @@ class Browser:
         result = self.fetch(f"/api/trpc/{procedure}", method="POST", value={"json": value})
         if result.get("status") != expect:
             raise SmokeError(f"tRPC procedure failed: {procedure}")
+        document = json.loads(str(result.get("body", "{}")))
+        return document.get("result", {}).get("data", {}).get("json")
+
+    def trpc_void(self, procedure: str, *, expect: int = 200) -> object:
+        result = self.fetch(f"/api/trpc/{procedure}", method="GET")
+        if result.get("status") != expect:
+            raise SmokeError(f"tRPC void procedure failed: {procedure}")
         document = json.loads(str(result.get("body", "{}")))
         return document.get("result", {}).get("data", {}).get("json")
 
@@ -475,6 +499,16 @@ def parse_compose_rows(output: str) -> list[dict]:
     return [json.loads(line) for line in stripped.splitlines()]
 
 
+def assert_sensitive_values_absent(logs: dict[str, str], sensitive_values: dict[str, set[str]]) -> None:
+    for category, values_to_scan in sensitive_values.items():
+        for value in values_to_scan:
+            leaking_log = next((name for name, log in logs.items() if value and value in log), None)
+            if leaking_log is not None:
+                raise SmokeError(
+                    f"generated credential appeared in runtime logs [REDACTED] category={category} source={leaking_log}"
+                )
+
+
 def main() -> int:
     isolation = "wildstone-homarr-smoke-" + secrets.token_hex(8)
     network = isolation + "-routing"
@@ -485,6 +519,19 @@ def main() -> int:
     root = Path(tempfile.mkdtemp(prefix=isolation + "-"))
     provider_root = Path(tempfile.mkdtemp(prefix=isolation + "-oidc-"))
     values = {"oidc": secrets.token_hex(32), "auth": secrets.token_hex(32), "encryption": secrets.token_hex(32)}
+    runtime_basic_username = "recovery-" + secrets.token_hex(12)
+    runtime_basic_password = secrets.token_urlsafe(32)
+    runtime_basic_credential = base64.b64encode(
+        f"{runtime_basic_username}:{runtime_basic_password}".encode("ascii")
+    ).decode("ascii")
+    generated_sensitive_values = {
+        "service-secret": set(values.values()) | {
+            base64.b64encode(f"homarr:{values['oidc']}".encode("ascii")).decode("ascii")
+        },
+        "recovery-auth": {runtime_basic_username, runtime_basic_password},
+        "oidc": set(),
+        "browser-session": set(),
+    }
     created: list[str] = []
     browsers: list[Browser] = []
     evidence: dict[str, object] = {}
@@ -519,13 +566,20 @@ def main() -> int:
             f"networks:\n  {network}:\n    external: true\n",
             encoding="utf-8",
         )
+        basic_verifier = run(
+            ["docker", "run", "--rm", "-i", CADDY_IMAGE, "caddy", "hash-password", "--algorithm", "bcrypt"],
+            input_bytes=(runtime_basic_password + "\n").encode("ascii"),
+        ).strip()
+        if not basic_verifier.startswith("$2"):
+            raise SmokeError("runtime Caddy verifier generation failed")
+        generated_sensitive_values["recovery-auth"].update({runtime_basic_credential, basic_verifier})
         caddyfile = root / "Caddyfile"
         caddyfile.write_text(
             "wildstone.home.arpa {\n  tls internal\n  reverse_proxy household-hub:7575\n}\n"
             "app.wildstone.home.arpa {\n  tls internal\n  reverse_proxy independent-app:8080\n}\n"
             "arcane.wildstone.home.arpa {\n"
             "  tls internal\n"
-            "  basic_auth {\n    recovery $2a$14$wzX97Y2Cw1AuK3pHjwBiTOpv/Ks0zWOCcYiMIkBIxuVj8TiOZdccO\n  }\n"
+            f"  basic_auth {{\n    {runtime_basic_username} {basic_verifier}\n  }}\n"
             "  reverse_proxy arcane-equivalent:8080\n"
             "}\n", encoding="ascii",
         )
@@ -541,6 +595,7 @@ def main() -> int:
         OidcHandler.jwk = jwk
         OidcHandler.codes = {}
         OidcHandler.access_tokens = {}
+        OidcHandler.generated_sensitive_values = set()
         OidcHandler.observations = {"authorize": 0, "token": 0, "userinfo": 0, "basic": 0, "pkce": 0}
         oidc_thread = threading.Thread(target=oidc_server.serve_forever, daemon=True)
         oidc_thread.start()
@@ -603,6 +658,7 @@ def main() -> int:
 
         OidcHandler.selected_user = "admin"
         admin_session = admin.login()
+        generated_sensitive_values["browser-session"].update(admin.cookie_values())
         permissions = admin_session.get("user", {}).get("permissions", [])
         if "admin" not in permissions or admin_session.get("user", {}).get("name") != "smokeowner":
             raise SmokeError("first external administrator login did not receive admin authority and claims")
@@ -634,6 +690,32 @@ def main() -> int:
         admin.trpc("board.saveGroupBoardPermissions", {
             "entityId": household_id, "permissions": [{"principalId": everyone["id"], "permission": "view"}],
         })
+        expected_household_items = {
+            "Jellyfin": "https://tv.wildstone.home.arpa",
+            "Photos": "https://photos.wildstone.home.arpa",
+            "Recipes": "https://recipes.wildstone.home.arpa",
+        }
+        household_board = admin.trpc("board.getBoardByName", {"name": "household"})
+        selectable_apps = admin.trpc_void("app.selectable")
+        if not isinstance(household_board, dict) or not isinstance(selectable_apps, list):
+            raise SmokeError("supported household board read-back returned invalid data")
+        board_app_ids = {
+            item.get("options", {}).get("appId")
+            for item in household_board.get("items", [])
+            if isinstance(item, dict) and item.get("kind") == "app" and isinstance(item.get("options"), dict)
+        }
+        observed_household_items = {
+            app["name"]: app["href"]
+            for app in selectable_apps
+            if isinstance(app, dict) and app.get("id") in board_app_ids
+            and app.get("name") in expected_household_items and isinstance(app.get("href"), str)
+        }
+        if observed_household_items != expected_household_items:
+            raise SmokeError("persisted household items did not match the required names and URLs")
+        admin.navigate("https://wildstone.home.arpa/boards/household")
+        household_source = admin.source()
+        if any(name not in household_source or url not in household_source for name, url in expected_household_items.items()):
+            raise SmokeError("household board did not render the persisted names and URLs")
         admin_board = admin.trpc("board.createBoard", {"name": "administration", "columnCount": 10, "isPublic": False})
         arcane = admin.trpc("app.create", {
             "name": "Arcane", "description": "Separate local administrator login", "iconUrl": "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/docker.svg",
@@ -661,6 +743,7 @@ def main() -> int:
         ordinary.navigate("https://wildstone.home.arpa/auth/login")
         OidcHandler.selected_user = "ordinary"
         ordinary_session = ordinary.login()
+        generated_sensitive_values["browser-session"].update(ordinary.cookie_values())
         if ordinary_session.get("user", {}).get("name") != "householduser" or "admin" in ordinary_session.get("user", {}).get("permissions", []):
             raise SmokeError("ordinary external user claims or permissions were incorrect")
         ordinary_catalog = ordinary.trpc("board.catalog")
@@ -685,6 +768,7 @@ def main() -> int:
             raise SmokeError("protected access remained after local logout")
         OidcHandler.selected_user = "ordinary"  # Existing provider session must keep the admin identity.
         second_session = admin.login()
+        generated_sensitive_values["browser-session"].update(admin.cookie_values())
         if "admin" not in second_session.get("user", {}).get("permissions", []):
             raise SmokeError("second fresh login did not restore the administrator Homarr session")
 
@@ -712,7 +796,7 @@ def main() -> int:
         if https_request(caddy_port, "arcane.wildstone.home.arpa", "/")[0] != 401:
             raise SmokeError("Arcane-equivalent recovery surface was not independently authenticated")
         arcane_status, arcane_body = https_request(
-            caddy_port, "arcane.wildstone.home.arpa", "/", authorization="Basic " + PUBLIC_BASIC_CREDENTIAL,
+            caddy_port, "arcane.wildstone.home.arpa", "/", authorization="Basic " + runtime_basic_credential,
         )
         if arcane_status != 200 or arcane_body != b"Arcane-equivalent authenticated recovery surface":
             raise SmokeError("Arcane-equivalent authenticated recovery surface failed while Homarr was stopped")
@@ -727,18 +811,34 @@ def main() -> int:
         if https_request(caddy_port, "app.wildstone.home.arpa", "/") != (200, b"Caddy-routed independent app"):
             raise SmokeError("independent application route failed after direct Compose recreation")
 
+        stage = "runtime credential log scan"
+        for browser in browsers:
+            generated_sensitive_values["browser-session"].update(browser.cookie_values())
+        generated_sensitive_values["oidc"].update(OidcHandler.generated_sensitive_values)
+        runtime_logs = {
+            name: run(["docker", "logs", "--tail", "10000", name], timeout=30)
+            for name in created
+        }
+        runtime_logs.update({
+            f"compose:{row['Service']}": run(["docker", "logs", "--tail", "10000", row["ID"]], timeout=30)
+            for row in compose_after
+        })
+        assert_sensitive_values_absent(runtime_logs, generated_sensitive_values)
+
         evidence = {
             "cleanup": "pending", "health": "live", "platform": PLATFORM,
             "oidc": {"flow": "three completed browser authorization-code logins", "pkce": "S256 challenge and verifier validated",
                      "token_auth": "client_secret_basic validated", "claims": "first external administrator and ordinary user synchronized",
                      "logout": "local logout invalidated session; provider session remained; second fresh Homarr login completed"},
-            "boards": {"onboarding": "supported current-image claim and tRPC path", "household_items": 3,
+            "boards": {"onboarding": "supported current-image claim and tRPC read-back/render path",
+                       "household_items": len(observed_household_items),
                        "admin": "admin user rendered Arcane tile", "ordinary": "ordinary user denied administration board",
                        "authority": "Homarr administrator session did not authenticate to Arcane-equivalent route"},
             "recovery": {"application": "Caddy-routed independent app", "arcane": "separately authenticated equivalent route",
                          "compose": "inspection and force recreation without Homarr", "ssh": "host-namespace SSH banner boundary survived"},
             "persistence": "database, boards, ACLs, session, and sentinel survived recreation",
         }
+        assert_sensitive_values_absent({"evidence": json.dumps(evidence, sort_keys=True)}, generated_sensitive_values)
     except (SmokeError, OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, ssl.SSLError) as error:
         failure = f"{stage}: {error}"
     finally:
