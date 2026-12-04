@@ -70,6 +70,8 @@ class GitBudget:
         return remaining
 
     def add_blob(self, size: int) -> None:
+        if self.external is not None:
+            self.external.charge_durable_inspection()
         self.blob_count += 1
         self.blob_bytes += size
         if (
@@ -80,6 +82,8 @@ class GitBudget:
         self.remaining()
 
     def add_index_entry(self) -> None:
+        if self.external is not None:
+            self.external.charge_durable_inspection()
         self.index_entries += 1
         if self.index_entries > MAX_INDEX_ENTRIES:
             raise GitError("git work budget exceeded")
@@ -112,7 +116,7 @@ class FsBudget:
 
     def add_file(self) -> None:
         if self.external is not None:
-            self.external.charge_file_read(0)
+            self.external.charge_file_operation()
         self.file_count += 1
         if self.file_count > MAX_FS_FILES:
             raise OwnershipError("filesystem work budget exceeded")
@@ -120,10 +124,7 @@ class FsBudget:
 
     def add_bytes(self, size: int) -> None:
         if self.external is not None:
-            self.external.filesystem_bytes += size
-            if self.external.filesystem_bytes > self.external.limits.filesystem_bytes:
-                raise OwnershipError("filesystem work budget exceeded")
-            self.external.check()
+            self.external.charge_filesystem_bytes(size)
         self.file_bytes += size
         if self.file_bytes > MAX_FS_BYTES:
             raise OwnershipError("filesystem work budget exceeded")
@@ -309,6 +310,7 @@ def _git(
             if stdout_size > MAX_GIT_OUTPUT or stderr_size > MAX_GIT_OUTPUT:
                 raise GitError("git output exceeded limit")
             if budget.external is not None:
+                budget.external.charge_subprocess_output(stdout_size + stderr_size)
                 budget.external.charge_git(stdout_size + stderr_size)
             stdout.seek(0)
             output = stdout.read()
@@ -501,6 +503,8 @@ def _worktree_inventory_fd(
                 ):
                     raise OwnershipError("managed project inventory limit exceeded")
                 budget.add_file()
+                if budget.external is not None:
+                    budget.external.ensure_filesystem_bytes(info.st_size)
                 try:
                     descriptor = os.open(
                         name,
@@ -936,7 +940,9 @@ def _derive_changes(
     )
 
 
-def _read_bounded_file(path: Path, maximum: int, message: str) -> bytes:
+def _read_bounded_file(
+    path: Path, maximum: int, message: str, operation_budget: object | None = None,
+) -> bytes:
     """Read one regular file once through a no-follow descriptor."""
     path = Path(path).absolute()
     parent_fd = _open_absolute_directory(path.parent, message)
@@ -950,12 +956,17 @@ def _read_bounded_file(path: Path, maximum: int, message: str) -> bytes:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
             raise OwnershipError(message)
+        if operation_budget is not None:
+            operation_budget.charge_file_operation()
+            operation_budget.ensure_filesystem_bytes(info.st_size)
         chunks: list[bytes] = []
         remaining = maximum + 1
         while remaining:
             chunk = os.read(descriptor, min(65_536, remaining))
             if not chunk:
                 break
+            if operation_budget is not None:
+                operation_budget.charge_filesystem_bytes(len(chunk))
             chunks.append(chunk)
             remaining -= len(chunk)
         raw = b"".join(chunks)
@@ -1093,18 +1104,27 @@ def _filesystem_project_names(projects_fd: int, budget: FsBudget) -> tuple[set[s
 
 
 def _materialize_head_projects(
-    inventories: dict[str, list[tuple[str, bool, bytes]]]
+    inventories: dict[str, list[tuple[str, bool, bytes]]],
+    operation_budget: object | None = None,
 ) -> tempfile.TemporaryDirectory:
     temporary = tempfile.TemporaryDirectory(prefix="wildstone-ownership-head-")
     try:
         root = Path(temporary.name) / "projects"
+        if operation_budget is not None:
+            operation_budget.charge_namespace_entry()
         root.mkdir(mode=0o700)
         for name, inventory in inventories.items():
             project = root / name
+            if operation_budget is not None:
+                operation_budget.charge_namespace_entry()
             project.mkdir(mode=0o700)
             for relative, executable, content in inventory:
                 destination = project.joinpath(*PurePosixPath(relative).parts)
                 destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if operation_budget is not None:
+                    operation_budget.charge_file_operation()
+                    operation_budget.ensure_filesystem_bytes(len(content))
+                    operation_budget.charge_namespace_entry()
                 descriptor = os.open(
                     destination,
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -1112,7 +1132,9 @@ def _materialize_head_projects(
                 )
                 try:
                     with os.fdopen(descriptor, "wb", closefd=True) as stream:
-                        stream.write(content)
+                        written = stream.write(content)
+                        if operation_budget is not None:
+                            operation_budget.charge_filesystem_bytes(written)
                     descriptor = -1
                 finally:
                     if descriptor >= 0:
@@ -1156,8 +1178,16 @@ def build_report(
     operation_budget: object | None = None,
 ) -> tuple[dict, int]:
     """Build a bounded report for the canonical projects namespace."""
-    git_budget = GitBudget(time.monotonic() + GIT_TOTAL_SECONDS, operation_budget)
-    fs_budget = FsBudget(time.monotonic() + FS_TOTAL_SECONDS, operation_budget)
+    git_window = (
+        GIT_TOTAL_SECONDS if operation_budget is None
+        else operation_budget.remaining_seconds(GIT_TOTAL_SECONDS)
+    )
+    fs_window = (
+        FS_TOTAL_SECONDS if operation_budget is None
+        else operation_budget.remaining_seconds(FS_TOTAL_SECONDS)
+    )
+    git_budget = GitBudget(time.monotonic() + git_window, operation_budget)
+    fs_budget = FsBudget(time.monotonic() + fs_window, operation_budget)
     supplied_repository = repo if isinstance(repo, GitRepository) else None
     repo = supplied_repository.path.absolute() if supplied_repository else Path(repo).absolute()
     catalog_path = Path(catalog_path).absolute()
@@ -1176,8 +1206,13 @@ def build_report(
         head_oid = _resolve_head(git_repo, git_budget)
 
         known = _known_hosts(
-            _read_bounded_file(known_hosts_path, MAX_MANIFEST_BYTES, "invalid known-host registry")
+            _read_bounded_file(
+                known_hosts_path, MAX_MANIFEST_BYTES, "invalid known-host registry",
+                operation_budget,
+            )
         )
+        if operation_budget is not None:
+            operation_budget.charge_durable_inspection()
         observing_valid = (
             isinstance(host_id, str)
             and re.fullmatch(r"host_[0-9a-f]{32}", host_id) is not None
@@ -1186,10 +1221,14 @@ def build_report(
         if not observing_valid:
             raise OwnershipError("observing host is invalid or unenrolled")
         catalog_raw = _read_bounded_file(
-            catalog_path, MAX_MANIFEST_BYTES, "invalid bundled catalog"
+            catalog_path, MAX_MANIFEST_BYTES, "invalid bundled catalog",
+            operation_budget,
         )
         try:
-            catalog = BundledCatalog.from_json(catalog_raw, catalog_path.parent)
+            catalog = BundledCatalog.from_json(
+                catalog_raw, catalog_path.parent,
+                operation_budget=operation_budget,
+            )
         except ValidationError as error:
             raise OwnershipError("invalid bundled catalog") from error
         catalog_entries = {
@@ -1248,7 +1287,9 @@ def build_report(
         snapshot_inventories = {
             **committed_inventories, **index_candidate_inventories
         }
-        head_snapshot = _materialize_head_projects(snapshot_inventories)
+        head_snapshot = _materialize_head_projects(
+            snapshot_inventories, operation_budget,
+        )
         snapshot_projects = Path(head_snapshot.name) / "projects"
 
         records: list[dict] = []
@@ -1279,7 +1320,8 @@ def build_report(
                     if len(metadata_items) != 1:
                         raise OwnershipError("project metadata is missing")
                     metadata = ProjectMetadata.from_json(
-                        metadata_items[0][2], snapshot_projects / name, known
+                        metadata_items[0][2], snapshot_projects / name, known,
+                        operation_budget=operation_budget,
                     )
                     if metadata.project_name != name:
                         raise OwnershipError("project metadata name mismatch")
@@ -1312,7 +1354,8 @@ def build_report(
                     if len(metadata_items) != 1:
                         raise OwnershipError("project metadata is missing")
                     metadata = ProjectMetadata.from_json(
-                        metadata_items[0][2], metadata_root, known
+                        metadata_items[0][2], metadata_root, known,
+                        operation_budget=operation_budget,
                     )
                     definitions = [
                         item for item in candidate_inventory if item[0] != "project.metadata.json"
@@ -1352,6 +1395,7 @@ def build_report(
                             entry,
                             RenderBindings(metadata.service_id, metadata.designated_host),
                             catalog_path.parent.joinpath(*PurePosixPath(entry.template_root).parts),
+                            operation_budget=operation_budget,
                         )
                     except ValidationError as error:
                         raise OwnershipError("catalog provenance cannot be rendered") from error
@@ -1585,6 +1629,8 @@ def build_report(
             state_input = classification_inputs.get(record["relative_path"])
             if state_input is None:
                 continue
+            if operation_budget is not None:
+                operation_budget.charge_durable_inspection()
             state = classify_state(state_input)
             record["state"] = state.value
             if state is StateResult.INVALID:

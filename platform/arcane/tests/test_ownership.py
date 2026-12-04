@@ -31,7 +31,7 @@ sys.modules[spec.name] = ownership
 spec.loader.exec_module(ownership)
 
 from catalog.render import RenderBindings, render_catalog_project
-from catalog.schema import CatalogProject
+from catalog.schema import CatalogProject, OperationBudget, OperationLimits, ValidationError
 
 
 def source_entry() -> CatalogProject:
@@ -114,6 +114,22 @@ class OwnershipReportTests(unittest.TestCase):
         return ownership.build_report(
             self.repo, self.catalog_path, self.known_hosts_path, host_id
         )
+
+    def test_authority_read_budget_refuses_before_read_or_parse(self) -> None:
+        size = self.known_hosts_path.stat().st_size
+        budget = OperationBudget.start(OperationLimits(filesystem_bytes=size - 1))
+        with mock.patch.object(
+            ownership, "load_bounded_json",
+            side_effect=AssertionError("parse must not run"),
+        ), self.assertRaisesRegex(
+            ValidationError, r"^publication work budget exhausted$",
+        ):
+            ownership._known_hosts(ownership._read_bounded_file(
+                self.known_hosts_path, ownership.MAX_MANIFEST_BYTES,
+                "invalid known-host registry", operation_budget=budget,
+            ))
+        self.assertEqual(1, budget.filesystem_files)
+        self.assertEqual(0, budget.filesystem_bytes)
 
     def cli(self, host_id: str = HOST_ID):
         return subprocess.run([

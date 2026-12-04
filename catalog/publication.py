@@ -54,6 +54,15 @@ PUBLICATION_OPERATION_LIMITS = OperationLimits(
     git_output_bytes=16 * 1024 * 1024,
     subprocesses=96,
 )
+PUBLICATION_CLEANUP_EMERGENCY_LIMITS = OperationLimits(
+    elapsed_seconds=10.0,
+    filesystem_entries=MAX_PROJECT_OBJECTS + 16,
+    filesystem_files=MAX_PROJECT_OBJECTS + 16,
+    filesystem_bytes=MAX_PROJECT_TOTAL_BYTES,
+    validation_objects=(MAX_PROJECT_OBJECTS + 16) * 4,
+    subprocesses=0,
+    subprocess_seconds=1.0,
+)
 _MAX_GIT_OUTPUT = 4 * 1024 * 1024
 _RENAME_NOREPLACE = 1
 _RENAME_EXCHANGE = 2
@@ -629,6 +638,7 @@ class _OwnedSession:
     name: str
     session_fd: int
     session_identity: tuple[int, int, int]
+    operation_budget: OperationBudget
     cleanup_hook: object = None
     cleanup_removal_hook: object = None
     cleanup_after_remove_hook: object = None
@@ -640,13 +650,15 @@ class _OwnedSession:
 
     @classmethod
     def create(
-        cls, root: _TransactionRoot, cleanup_hook=None, cleanup_removal_hook=None,
+        cls, root: _TransactionRoot, operation_budget: OperationBudget,
+        cleanup_hook=None, cleanup_removal_hook=None,
         cleanup_after_remove_hook=None,
     ) -> "_OwnedSession":
         root.revalidate()
         for _ in range(16):
             name = "publication-" + secrets.token_hex(16)
             try:
+                operation_budget.charge_namespace_entry()
                 os.mkdir(name, mode=0o700, dir_fd=root.descriptor)
             except FileExistsError:
                 continue
@@ -658,9 +670,10 @@ class _OwnedSession:
                 session_fd = os.open(name, _OPEN_DIRECTORY, dir_fd=root.descriptor)
                 if _namespace_identity(os.fstat(session_fd)) != expected:
                     raise PublicationRecoveryRequired(name)
+                operation_budget.charge_durable_inspection()
                 os.fchmod(session_fd, 0o700)
                 return cls(
-                    root, name, session_fd, expected, cleanup_hook,
+                    root, name, session_fd, expected, operation_budget, cleanup_hook,
                     cleanup_removal_hook, cleanup_after_remove_hook,
                 )
             except BaseException:
@@ -693,12 +706,14 @@ class _OwnedSession:
                         child = os.open(name, _OPEN_DIRECTORY, dir_fd=directory_fd)
                         try:
                             make_read_only(child)
+                            operation_budget.charge_durable_inspection()
                             os.fchmod(child, 0o500)
                         finally:
                             os.close(child)
                     elif stat.S_ISREG(info.st_mode):
                         child = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory_fd)
                         try:
+                            operation_budget.charge_durable_inspection()
                             os.fchmod(child, 0o400)
                         finally:
                             os.close(child)
@@ -710,9 +725,13 @@ class _OwnedSession:
                 make_read_only(self.session_fd)
             except (OSError, ValidationError):
                 incomplete = True
+            operation_budget.charge_durable_inspection()
             os.fchmod(self.session_fd, 0o400 if incomplete else 0o500)
-        except OSError:
-            pass
+        except (OSError, ValidationError):
+            try:
+                os.fchmod(self.session_fd, 0o400)
+            except OSError:
+                pass
 
     def _close(self) -> None:
         if not self.closed:
@@ -723,7 +742,10 @@ class _OwnedSession:
     def cleanup(self) -> None:
         if self.closed:
             raise PublicationRecoveryRequired(self.name)
-        cleanup_budget = OperationBudget.start(PUBLICATION_OPERATION_LIMITS)
+        cleanup_budget = (
+            OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS)
+            if self.operation_budget.exhausted() else self.operation_budget
+        )
         root_replaced = False
         abnormal: BaseException | None = None
         try:
@@ -748,6 +770,7 @@ class _OwnedSession:
             count = 0
             def remove_children(directory_fd: int) -> None:
                 nonlocal count, abnormal
+                cleanup_budget.charge_durable_inspection()
                 os.fchmod(directory_fd, 0o700)
                 with os.scandir(directory_fd) as entries:
                     names = _bounded_entry_names(
@@ -775,11 +798,13 @@ class _OwnedSession:
                                 raise PublicationRecoveryRequired(self.name)
                         finally:
                             os.close(child_fd)
+                        cleanup_budget.charge_namespace_entry()
                         os.rmdir(name, dir_fd=directory_fd)
                     else:
                         current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
                         if _object_identity(current) != _object_identity(before):
                             raise PublicationRecoveryRequired(self.name)
+                        cleanup_budget.charge_namespace_entry()
                         os.unlink(name, dir_fd=directory_fd)
 
             remove_children(self.session_fd)
@@ -787,6 +812,7 @@ class _OwnedSession:
             retained = os.fstat(self.session_fd)
             if _namespace_identity(current) != _namespace_identity(retained):
                 raise PublicationRecoveryRequired(self.name)
+            cleanup_budget.charge_namespace_entry()
             os.rmdir(self.name, dir_fd=self.root.descriptor)
             if self.cleanup_after_remove_hook is not None:
                 try:
@@ -803,15 +829,15 @@ class _OwnedSession:
             if abnormal is not None:
                 raise PublicationRecoveryRequired(self.name) from abnormal
         except PublicationRecoveryRequired as recovery:
-            self._quarantine(cleanup_budget)
+            self._quarantine(OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS))
             if abnormal is not None:
                 raise recovery from abnormal
             raise
         except (OSError, ValueError) as exc:
-            self._quarantine(cleanup_budget)
+            self._quarantine(OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS))
             raise PublicationRecoveryRequired(self.name) from exc
         except BaseException as exc:
-            self._quarantine(cleanup_budget)
+            self._quarantine(OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS))
             raise PublicationRecoveryRequired(self.name) from exc
         finally:
             self._close()
@@ -1073,14 +1099,21 @@ def _make_read_only(
             observed = os.fstat(descriptor)
             if _object_identity(observed) != expected_identity:
                 raise ValidationError("project object changed during validation")
+            if snapshot.operation_budget is not None:
+                snapshot.operation_budget.charge_file_operation()
+                snapshot.operation_budget.ensure_filesystem_bytes(observed.st_size)
             content = b""
             while len(content) < observed.st_size:
                 chunk = os.read(descriptor, min(65536, observed.st_size - len(content)))
                 if not chunk:
                     raise ValidationError("project object changed during validation")
+                if snapshot.operation_budget is not None:
+                    snapshot.operation_budget.charge_filesystem_bytes(len(chunk))
                 content += chunk
             if os.read(descriptor, 1) or hashlib.sha256(content).digest() != expected_digest:
                 raise ValidationError("project object changed during validation")
+            if snapshot.operation_budget is not None:
+                snapshot.operation_budget.charge_durable_inspection()
             os.fchmod(descriptor, 0o400)
             sealed_records[item.path] = (
                 _object_identity(os.fstat(descriptor)), expected_digest,
@@ -1098,12 +1131,16 @@ def _make_read_only(
             expected_identity, _ = snapshot.records[relative]
             if _object_identity(os.fstat(descriptor)) != expected_identity:
                 raise ValidationError("project object changed during validation")
+            if snapshot.operation_budget is not None:
+                snapshot.operation_budget.charge_durable_inspection()
             os.fchmod(descriptor, 0o500)
             sealed_records[relative] = (_object_identity(os.fstat(descriptor)), None)
         finally:
             os.close(descriptor)
     if _object_identity(os.fstat(root_descriptor)) != snapshot.root_identity:
         raise ValidationError("project root changed during validation")
+    if snapshot.operation_budget is not None:
+        snapshot.operation_budget.charge_durable_inspection()
     os.fchmod(root_descriptor, 0o500)
     sealed = _TreeSnapshot(
         root, os.dup(root_descriptor), _object_identity(os.fstat(root_descriptor)),
@@ -1281,14 +1318,17 @@ class _PublicationNamespaceTransaction:
             self.private_projects_mode = stat.S_IMODE(
                 os.fstat(self.private_projects_fd).st_mode,
             )
+            plan._operation_budget.charge_durable_inspection()
             os.fchmod(self.private_projects_fd, 0o700)
             self.candidate_fd = os.dup(plan._candidate_snapshot.root_fd)
+            plan._operation_budget.charge_durable_inspection()
             os.fchmod(self.candidate_fd, 0o700)
             if plan._destination_snapshot is not None:
                 self.destination_fd = os.dup(plan._destination_snapshot.root_fd)
                 self.destination_mode = stat.S_IMODE(
                     plan._destination_snapshot.root_identity[2],
                 )
+                plan._operation_budget.charge_durable_inspection()
                 os.fchmod(self.destination_fd, 0o700)
         except BaseException:
             self.close()
@@ -1301,11 +1341,18 @@ class _PublicationNamespaceTransaction:
             (self.candidate_fd, self.candidate_mode),
             (self.private_projects_fd, self.private_projects_mode),
         )
+        close_budget = (
+            OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS)
+            if self.plan._operation_budget.exhausted()
+            else self.plan._operation_budget
+        )
         for descriptor, mode in restorations:
             if descriptor < 0 or mode is None:
                 continue
             try:
+                close_budget.charge_durable_inspection()
                 os.fchmod(descriptor, mode)
+                close_budget.charge_durable_inspection()
                 os.fsync(descriptor)
             except BaseException as exc:
                 failure = failure or exc
@@ -1372,6 +1419,7 @@ class _PublicationNamespaceTransaction:
             os.close(descriptor)
 
     def classify(self) -> _PublicationNamespaceState:
+        self.plan._operation_budget.charge_durable_inspection()
         candidate = self.plan._candidate_snapshot
         previous = self.plan._destination_snapshot
         private_candidate = self._matches(
@@ -1416,10 +1464,12 @@ class _PublicationNamespaceTransaction:
     def retain_previous(self) -> None:
         if self.classify() is not _PublicationNamespaceState.EXACT_EXCHANGE:
             raise PublicationRecoveryRequired(self.plan._session.name)
+        self.plan._operation_budget.charge_namespace_entry()
         os.rename(
             self.plan.project_name, self.prior_name,
             src_dir_fd=self.private_projects_fd, dst_dir_fd=self.private_projects_fd,
         )
+        self.plan._operation_budget.charge_durable_inspection()
         os.fsync(self.private_projects_fd)
         if self.classify() is not _PublicationNamespaceState.COMMITTED_DESTINATION:
             raise PublicationRecoveryRequired(self.plan._session.name)
@@ -1440,6 +1490,7 @@ def _publish_inventory(
         try:
             if before_rename_hook is not None:
                 before_rename_hook()
+            plan._operation_budget.charge_namespace_entry()
             _renameat2(
                 transaction.private_projects_fd, plan.project_name,
                 transaction.projects_fd, plan.project_name,
@@ -1454,6 +1505,7 @@ def _publish_inventory(
             raise PublicationRecoveryRequired(plan._session.name) from exc
         if transaction.classify() is not _PublicationNamespaceState.EXACT_NEW_MOVE:
             raise PublicationRecoveryRequired(plan._session.name)
+        plan._operation_budget.charge_durable_inspection()
         os.fsync(transaction.projects_fd)
         if after_rename_hook is not None:
             try:
@@ -1472,6 +1524,7 @@ def _publish_inventory(
     try:
         if before_rename_hook is not None:
             before_rename_hook()
+        plan._operation_budget.charge_namespace_entry()
         _renameat2(
             transaction.private_projects_fd, plan.project_name,
             transaction.projects_fd, plan.project_name,
@@ -1488,6 +1541,7 @@ def _publish_inventory(
             except BaseException as exc:
                 abnormal = exc
         transaction.retain_previous()
+        plan._operation_budget.charge_durable_inspection()
         os.fsync(transaction.projects_fd)
         if abnormal is not None:
             raise PublicationRecoveryRequired(plan._session.name) from abnormal
@@ -1521,6 +1575,7 @@ def _publish_inventory(
     )
     if rollback_verified:
         try:
+            plan._operation_budget.charge_namespace_entry()
             _renameat2(
                 transaction.private_projects_fd, plan.project_name,
                 transaction.projects_fd, plan.project_name,
@@ -1694,19 +1749,30 @@ class Publication:
         ).encode("utf-8")
         # The session is sealed after preparation. Temporarily permit creation
         # through its retained descriptor, then restore its exact private mode.
+        budget.charge_durable_inspection()
         os.fchmod(plan._session.session_fd, 0o700)
         descriptor = -1
         try:
+            budget.charge_file_operation()
+            budget.ensure_filesystem_bytes(len(raw_hosts))
+            budget.charge_namespace_entry()
             descriptor = os.open(
                 "known-hosts.readback.json",
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                 0o600, dir_fd=plan._session.session_fd,
             )
-            os.write(descriptor, raw_hosts)
+            written = os.write(descriptor, raw_hosts)
+            budget.charge_filesystem_bytes(written)
+            budget.charge_durable_inspection()
             os.fsync(descriptor)
         finally:
             if descriptor >= 0:
                 os.close(descriptor)
+            restore_budget = (
+                OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS)
+                if budget.exhausted() else budget
+            )
+            restore_budget.charge_durable_inspection()
             os.fchmod(plan._session.session_fd, 0o500)
         try:
             report, exit_code = ownership.build_report(
@@ -1720,10 +1786,17 @@ class Publication:
                 operation_budget=budget,
             )
         finally:
+            cleanup_budget = (
+                OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS)
+                if budget.exhausted() else budget
+            )
+            cleanup_budget.charge_durable_inspection()
             os.fchmod(plan._session.session_fd, 0o700)
             try:
+                cleanup_budget.charge_namespace_entry()
                 os.unlink("known-hosts.readback.json", dir_fd=plan._session.session_fd)
             finally:
+                cleanup_budget.charge_durable_inspection()
                 os.fchmod(plan._session.session_fd, 0o500)
         records = [
             record for record in report.get("projects", ())
@@ -1942,21 +2015,30 @@ class Publication:
         except PublicationError as exc:
             if (
                 transaction is not None
-                and transaction.classify() is not _PublicationNamespaceState.PRE_MOVE
+                and (
+                    budget.exhausted()
+                    or transaction.classify() is not _PublicationNamespaceState.PRE_MOVE
+                )
             ):
                 raise PublicationRecoveryRequired(plan._session.name) from exc
             raise
         except (ValidationError, OSError, ValueError, TypeError) as exc:
             if (
                 transaction is not None
-                and transaction.classify() is not _PublicationNamespaceState.PRE_MOVE
+                and (
+                    budget.exhausted()
+                    or transaction.classify() is not _PublicationNamespaceState.PRE_MOVE
+                )
             ):
                 raise PublicationRecoveryRequired(plan._session.name) from exc
             raise PublicationError("publication refused") from exc
         except BaseException as exc:
             if (
                 transaction is not None
-                and transaction.classify() is not _PublicationNamespaceState.PRE_MOVE
+                and (
+                    budget.exhausted()
+                    or transaction.classify() is not _PublicationNamespaceState.PRE_MOVE
+                )
             ):
                 raise PublicationRecoveryRequired(plan._session.name) from exc
             raise
@@ -2018,7 +2100,8 @@ class Publication:
                 self._before_session_hook()
             transaction_root.revalidate()
             owned_session = _OwnedSession.create(
-                transaction_root, self._cleanup_hook, self._cleanup_removal_hook,
+                transaction_root, operation_budget,
+                self._cleanup_hook, self._cleanup_removal_hook,
                 self._cleanup_after_remove_hook,
             )
             transaction_root = None
@@ -2040,12 +2123,14 @@ class Publication:
                     operation_budget=operation_budget,
                 )
             candidate_parent = session / "projects"
+            operation_budget.charge_namespace_entry()
             os.mkdir("projects", mode=0o700, dir_fd=owned_session.session_fd)
             candidate_parent_fd = os.open(
                 "projects", _OPEN_DIRECTORY, dir_fd=owned_session.session_fd,
             )
             candidate = candidate_parent / request.project_name
             try:
+                operation_budget.charge_namespace_entry()
                 os.mkdir(request.project_name, mode=0o700, dir_fd=candidate_parent_fd)
                 candidate_fd = os.open(request.project_name, _OPEN_DIRECTORY, dir_fd=candidate_parent_fd)
             except BaseException:
@@ -2081,7 +2166,12 @@ class Publication:
                     0o600, dir_fd=candidate_fd,
                 )
                 try:
-                    os.write(fixture_fd, fixture_items[0].content)
+                    operation_budget.charge_file_operation()
+                    operation_budget.ensure_filesystem_bytes(len(fixture_items[0].content))
+                    operation_budget.charge_namespace_entry()
+                    written = os.write(fixture_fd, fixture_items[0].content)
+                    operation_budget.charge_filesystem_bytes(written)
+                    operation_budget.charge_durable_inspection()
                     os.fsync(fixture_fd)
                 finally:
                     os.close(fixture_fd)
@@ -2171,10 +2261,13 @@ class Publication:
                 "storage.json", _OPEN_FILE, dir_fd=owned_session.session_fd,
             )
             try:
+                operation_budget.charge_durable_inspection()
                 os.fchmod(baseline_fd, 0o400)
             finally:
                 os.close(baseline_fd)
+            operation_budget.charge_durable_inspection()
             os.fchmod(candidate_parent_fd, 0o500)
+            operation_budget.charge_durable_inspection()
             os.fchmod(owned_session.session_fd, 0o500)
             source_snapshot.revalidate()
             final_snapshot = _TreeSnapshot.capture(

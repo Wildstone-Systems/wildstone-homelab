@@ -764,6 +764,20 @@ class PublicationPrepareTests(unittest.TestCase):
             Publication(clock=clock, after_session_hook=exhaust).prepare(self._request())
         self.assertEqual([], list(self.transactions.iterdir()))
 
+    def test_preparation_and_publication_share_one_cumulative_entry_budget(self) -> None:
+        limits = replace(
+            publication_module.PUBLICATION_OPERATION_LIMITS,
+            filesystem_entries=170,
+        )
+        plan = Publication(operation_limits=limits).prepare(self._request())
+        self.assertLessEqual(plan._operation_budget.filesystem_entries, 170)
+        with self.assertRaisesRegex(PublicationError, r"^publication refused$"):
+            Publication().publish(plan)
+        self.assertEqual(171, plan._operation_budget.filesystem_entries)
+        self.assertFalse(plan.destination.exists())
+        plan.cleanup()
+        self.assertEqual([], list(self.transactions.iterdir()))
+
     def test_existing_project_inventory_uses_one_cumulative_byte_budget(self) -> None:
         projects = self.repo / "projects"
         payloads: list[bytes] = []
@@ -812,6 +826,50 @@ class PublicationPrepareTests(unittest.TestCase):
         entries.charge_filesystem_entry()
         self.assertEqual(0, entries.validation_objects)
 
+    def test_shared_budget_typed_filesystem_work_exact_boundary_and_first_over(self) -> None:
+        limits = OperationLimits(
+            filesystem_entries=2, filesystem_files=2, filesystem_bytes=7,
+            validation_objects=3,
+        )
+        budget = OperationBudget.start(limits)
+        budget.charge_namespace_entry()
+        budget.charge_namespace_entry()
+        budget.charge_file_operation()
+        budget.ensure_filesystem_bytes(7)
+        budget.charge_filesystem_bytes(3)
+        budget.charge_filesystem_bytes(4)
+        budget.charge_file_operation()
+        budget.charge_durable_inspection()
+        budget.charge_durable_inspection()
+        budget.charge_durable_inspection()
+        self.assertEqual((2, 2, 7, 3), (
+            budget.filesystem_entries, budget.filesystem_files,
+            budget.filesystem_bytes, budget.validation_objects,
+        ))
+        with self.assertRaisesRegex(
+            ValidationError, r"^publication work budget exhausted$",
+        ):
+            budget.charge_namespace_entry()
+        self.assertEqual(3, budget.filesystem_entries)
+
+    def test_compose_baseline_read_is_charged_before_parsing(self) -> None:
+        baseline = self.root / "baseline.json"
+        payload = b'{"schema_version":2,"storage":{}}\n'
+        baseline.write_bytes(payload)
+        baseline.chmod(0o600)
+        budget = OperationBudget.start(OperationLimits(filesystem_bytes=len(payload) - 1))
+        with mock.patch.object(
+            publication_module.compose_bind_guard.json, "loads",
+            side_effect=AssertionError("parse must not run"),
+        ), self.assertRaisesRegex(
+            ValidationError, r"^publication work budget exhausted$",
+        ):
+            publication_module.compose_bind_guard._read_baseline(
+                baseline, operation_budget=budget,
+            )
+        self.assertEqual(1, budget.filesystem_files)
+        self.assertEqual(0, budget.filesystem_bytes)
+
     def test_shared_budget_bounds_cumulative_subprocess_time(self) -> None:
         now = 0.0
 
@@ -827,6 +885,19 @@ class PublicationPrepareTests(unittest.TestCase):
         self.assertEqual(1.0, budget.subprocess_seconds)
         with self.assertRaisesRegex(ValidationError, r"^publication work budget exhausted$"):
             budget.start_subprocess(30.0)
+
+    def test_shared_deadline_refuses_at_exact_boundary(self) -> None:
+        now = 0.0
+
+        def clock() -> float:
+            return now
+
+        budget = OperationBudget.start(OperationLimits(elapsed_seconds=1), clock=clock)
+        now = 1.0
+        with self.assertRaisesRegex(
+            ValidationError, r"^publication work budget exhausted$",
+        ):
+            budget.check()
 
     def test_projects_namespace_replacement_before_return_refuses_cross_namespace_plan(self) -> None:
         held = self.repo / "projects-held"

@@ -129,8 +129,23 @@ class OperationBudget:
         return cls(limits, clock() + limits.elapsed_seconds, clock)
 
     def check(self) -> None:
-        if self.clock() > self.deadline:
+        if self.clock() >= self.deadline:
             raise ValidationError("publication work budget exhausted")
+
+    def exhausted(self) -> bool:
+        """Report whether further charged work can no longer be guaranteed."""
+        return (
+            self.clock() >= self.deadline
+            or self.filesystem_entries >= self.limits.filesystem_entries
+            or self.filesystem_files >= self.limits.filesystem_files
+            or self.filesystem_bytes >= self.limits.filesystem_bytes
+            or self.validation_objects >= self.limits.validation_objects
+            or self.git_calls >= self.limits.git_calls
+            or self.git_output_bytes >= self.limits.git_output_bytes
+            or self.subprocesses >= self.limits.subprocesses
+            or self.subprocess_output_bytes >= self.limits.subprocess_output_bytes
+            or self.subprocess_seconds >= self.limits.subprocess_seconds
+        )
 
     def remaining_seconds(self, local_limit: float) -> float:
         self.check()
@@ -151,15 +166,37 @@ class OperationBudget:
         if self.filesystem_entries > self.limits.filesystem_entries:
             raise ValidationError("publication work budget exhausted")
 
-    def charge_file_read(self, size: int) -> None:
+    def charge_namespace_entry(self) -> None:
+        """Charge one observed, created, removed, or renamed namespace entry."""
+        self.charge_filesystem_entry()
+
+    def charge_file_operation(self) -> None:
+        """Charge one file read, creation, metadata change, or durability action."""
         self.check()
         self.filesystem_files += 1
-        self.filesystem_bytes += size
-        if (
-            self.filesystem_files > self.limits.filesystem_files
-            or self.filesystem_bytes > self.limits.filesystem_bytes
-        ):
+        if self.filesystem_files > self.limits.filesystem_files:
             raise ValidationError("publication work budget exhausted")
+
+    def ensure_filesystem_bytes(self, size: int) -> None:
+        """Refuse before an allocation or I/O whose exact size is already known."""
+        self.check()
+        if type(size) is not int or size < 0:
+            raise ValidationError("publication work budget exhausted")
+        if self.filesystem_bytes + size > self.limits.filesystem_bytes:
+            raise ValidationError("publication work budget exhausted")
+
+    def charge_filesystem_bytes(self, size: int) -> None:
+        """Charge exact bytes after a successful bounded read or write."""
+        self.ensure_filesystem_bytes(size)
+        self.filesystem_bytes += size
+
+    def charge_durable_inspection(self) -> None:
+        """Charge one parse, identity check, fsync, chmod, or state classification."""
+        self.charge_validation_object()
+
+    def charge_file_read(self, size: int) -> None:
+        self.charge_file_operation()
+        self.charge_filesystem_bytes(size)
 
     def charge_git(self, output_bytes: int) -> None:
         self.check()
