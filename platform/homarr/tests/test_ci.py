@@ -1,10 +1,12 @@
 """CI contract for unconditional Homarr qualification."""
 from pathlib import Path
+import re
 import unittest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = ROOT / ".github/workflows/architecture.yml"
+REQUIREMENTS = ROOT / "platform/homarr/ci-requirements.txt"
 UNIT = "python3 -m unittest discover -s platform/homarr/tests -p 'test_*.py' -v"
 SMOKE = "python3 platform/homarr/tests/real_homarr_smoke.py"
 CHECKOUT = "3d3c42e5aac5ba805825da76410c181273ba90b1"
@@ -39,6 +41,23 @@ class HomarrCIContract(unittest.TestCase):
     def test_existing_jobs_remain(self) -> None:
         workflow = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
         self.assertTrue({"bootstrap", "secret-custody", "boundaries", "compose", "identity", "arcane"} <= set(workflow["jobs"]))
+
+    def test_homarr_yaml_parser_is_binary_hash_locked_for_supported_cpython(self) -> None:
+        workflow = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
+        job = workflow["jobs"]["homarr"]
+        commands = "\n".join(step.get("run", "") for step in job["steps"])
+        self.assertIn("sys.implementation.name == 'cpython'", commands)
+        self.assertIn("(3, 11) <= sys.version_info[:2] <= (3, 14)", commands)
+        self.assertIn(
+            "--require-hashes --only-binary=:all: --no-deps -r platform/homarr/ci-requirements.txt",
+            commands,
+        )
+        self.assertNotIn("pip install --disable-pip-version-check --no-deps 'PyYAML==6.0.3'", commands)
+        locked = REQUIREMENTS.read_text()
+        self.assertIn("PyYAML==6.0.3", locked)
+        hashes = re.findall(r"--hash=sha256:([0-9a-f]{64})(?:\s|$)", locked)
+        self.assertEqual(4, len(hashes))
+        self.assertTrue(all(len(value) == 64 and set(value) <= set("0123456789abcdef") for value in hashes))
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,6 +29,7 @@ FIXTURE_IMAGE = "docker.io/library/busybox@sha256:66a6306db78bf2dbf3487f293aa8d6
 CADDY_IMAGE = "docker.io/library/caddy:2.11.9@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b"
 BROWSER_IMAGE = "docker.io/selenium/standalone-chromium:4.27.0-20250101@sha256:0141009c46764bf8fd4a5235d3a948904285080003feda0d8d13baa9a9b94299"
 PLATFORM = "linux/amd64"
+PROJECT = Path(__file__).resolve().parents[1]
 MAX_OUTPUT = 1024 * 1024
 MAX_INPUT = MAX_OUTPUT
 PROCESS_GROUP_TERM_GRACE = 0.05
@@ -36,6 +38,17 @@ PROCESS_GROUP_REAP_GRACE = 0.5
 
 class SmokeError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class CommandOutput:
+    stdout: str
+    stderr: str
+    returncode: int
+
+    @property
+    def combined(self) -> str:
+        return self.stdout + self.stderr
 
 
 def redacted_failure(stage: str, error: BaseException) -> str:
@@ -99,9 +112,9 @@ def _retire_process_group(
         raise SmokeError("bounded subprocess cleanup failed [REDACTED]")
 
 
-def run(
+def run_capture(
     argv: list[str], *, timeout: float = 180, allowed: tuple[int, ...] = (0,), input_bytes: bytes | None = None,
-) -> str:
+) -> CommandOutput:
     if input_bytes is not None and len(input_bytes) > MAX_INPUT:
         raise SmokeError("bounded subprocess input exceeded limit [REDACTED]")
     deadline = time.monotonic() + timeout
@@ -209,7 +222,18 @@ def run(
 
     if process.returncode not in allowed:
         raise SmokeError("bounded subprocess failed [REDACTED]")
-    return bytes(stdout).decode("utf-8", "replace")
+    return CommandOutput(
+        stdout=bytes(stdout).decode("utf-8", "replace"),
+        stderr=bytes(stderr).decode("utf-8", "replace"),
+        returncode=process.returncode,
+    )
+
+
+def run(
+    argv: list[str], *, timeout: float = 180, allowed: tuple[int, ...] = (0,), input_bytes: bytes | None = None,
+) -> str:
+    """Run a bounded command while preserving the established stdout-only API."""
+    return run_capture(argv, timeout=timeout, allowed=allowed, input_bytes=input_bytes).stdout
 
 
 def b64url(value: bytes) -> str:
@@ -475,7 +499,7 @@ class Browser:
     def __init__(self, webdriver_port: int) -> None:
         self.port = webdriver_port
         response = self._request("POST", "/session", {
-            "capabilities": {"alwaysMatch": {"browserName": "chrome", "acceptInsecureCerts": True,
+            "capabilities": {"alwaysMatch": {"browserName": "chrome",
                                                "pageLoadStrategy": "none",
                                                "goog:chromeOptions": {"args": ["--headless=new", "--no-sandbox"]}}}
         })
@@ -632,7 +656,9 @@ def start_container(argv: list[str], name: str, created: list[str], *, timeout: 
     created.append(name)
 
 
-def start_homarr(name: str, network: str, root: Path, issuer: str, created: list[str]) -> None:
+def start_homarr(name: str, network: str, root: Path, issuer: str, ca_path: Path, created: list[str]) -> None:
+    if not ca_path.is_file():
+        raise SmokeError("missing Caddy CA failed closed")
     start_container([
         "docker", "run", "-d", "--name", name, "--platform", PLATFORM,
         "--network", network, "--network-alias", "household-hub", "--add-host", "host.docker.internal:host-gateway",
@@ -641,14 +667,71 @@ def start_homarr(name: str, network: str, root: Path, issuer: str, created: list
         "-v", f"{root / 'oidc'}:/run/secrets/homarr_oidc_client_secret:ro",
         "-v", f"{root / 'auth'}:/run/secrets/homarr_auth_secret:ro",
         "-v", f"{root / 'encryption'}:/run/secrets/homarr_encryption_key:ro",
+        "-v", f"{ca_path}:/run/wildstone/trust/caddy-local-root.crt:ro",
         "-e", "AUTH_PROVIDERS=oidc", "-e", f"AUTH_OIDC_ISSUER={issuer}", "-e", "AUTH_OIDC_CLIENT_ID=homarr",
         "-e", "AUTH_OIDC_CLIENT_NAME=Wildstone", "-e", "AUTH_OIDC_CLIENT_SECRET_FILE=/run/secrets/homarr_oidc_client_secret",
         "-e", "AUTH_OIDC_SCOPE_OVERWRITE=openid profile email groups", "-e", "AUTH_OIDC_GROUPS_ATTRIBUTE=groups",
         "-e", "AUTH_OIDC_NAME_ATTRIBUTE_OVERWRITE=preferred_username", "-e", "AUTH_OIDC_FORCE_USERINFO=true",
         "-e", "AUTH_OIDC_TOKEN_ENDPOINT_AUTH_METHOD=client_secret_basic", "-e", "AUTH_SECRET_FILE=/run/secrets/homarr_auth_secret",
         "-e", "SECRET_ENCRYPTION_KEY_FILE=/run/secrets/homarr_encryption_key", "-e", "AUTH_TRUST_HOST=true",
-        "-e", "AUTH_URL=https://wildstone.home.arpa", IMAGE,
+        "-e", "AUTH_URL=https://wildstone.home.arpa",
+        "-e", "NODE_EXTRA_CA_CERTS=/run/wildstone/trust/caddy-local-root.crt",
+        "-e", "LOCAL_CERTIFICATE_PATH=/run/wildstone/trust", IMAGE,
     ], name, created)
+
+
+def start_caddy(name: str, network: str, root: Path, caddyfile: Path, isolation: str, created: list[str]) -> int:
+    start_container([
+        "docker", "run", "-d", "--name", name, "--platform", PLATFORM, "--network", network,
+        "--network-alias", "wildstone.home.arpa", "--network-alias", "auth.wildstone.home.arpa",
+        "--network-alias", "app.wildstone.home.arpa", "--network-alias", "arcane.wildstone.home.arpa",
+        "--add-host", "host.docker.internal:host-gateway",
+        "--label", f"wildstone.homarr.smoke={isolation}", "-p", "127.0.0.1::443",
+        "-v", f"{caddyfile}:/etc/caddy/Caddyfile:ro", "-v", f"{root / 'caddy-data'}:/data",
+        CADDY_IMAGE,
+    ], name, created)
+    return published_port(name, "443/tcp")
+
+
+def probe_node_oidc_tls(network: str, ca_path: Path | None = None) -> CommandOutput:
+    argv = ["docker", "run", "--rm", "--platform", PLATFORM, "--network", network]
+    if ca_path is not None:
+        argv.extend([
+            "-v", f"{ca_path}:/run/wildstone/trust/caddy-local-root.crt:ro",
+            "-e", "NODE_EXTRA_CA_CERTS=/run/wildstone/trust/caddy-local-root.crt",
+        ])
+    argv.extend([
+        "--entrypoint", "node", IMAGE, "-e",
+        "fetch('https://auth.wildstone.home.arpa/.well-known/openid-configuration')"
+        ".then(r=>{if(!r.ok)throw new Error('status');return r.json()})"
+        ".then(d=>{if(d.issuer!=='https://auth.wildstone.home.arpa')throw new Error('issuer')})"
+        ".catch(e=>{console.error(e.cause?.code||e.code||'TLS_PROBE_FAILED');process.exit(1)})",
+    ])
+    return run_capture(argv, timeout=45, allowed=(0, 1))
+
+
+def prove_missing_ca_bind_fails_closed(root: Path, network: str, project: str) -> None:
+    missing_ca = root / "missing-caddy-local-root.crt"
+    env_file = root / "missing-ca.env"
+    env_file.write_text(
+        f"HOMARR_APPDATA_PATH={root / 'appdata'}\n"
+        f"WILDSTONE_ROUTING_NETWORK={network}\n"
+        f"HOMARR_OIDC_CLIENT_SECRET_FILE={root / 'oidc'}\n"
+        f"HOMARR_AUTH_SECRET_FILE={root / 'auth'}\n"
+        f"HOMARR_ENCRYPTION_KEY_FILE={root / 'encryption'}\n"
+        f"CADDY_PUBLIC_ROOT_CA_FILE={missing_ca}\n",
+        encoding="utf-8",
+    )
+    result = run_capture([
+        "docker", "compose", "-p", project, "--env-file", str(env_file),
+        "-f", str(PROJECT / "compose.yaml"), "up", "-d",
+    ], timeout=60, allowed=(0, 1))
+    run([
+        "docker", "compose", "-p", project, "--env-file", str(env_file),
+        "-f", str(PROJECT / "compose.yaml"), "down", "--remove-orphans",
+    ], timeout=60, allowed=(0, 1))
+    if result.returncode == 0 or missing_ca.exists():
+        raise SmokeError("missing Caddy CA did not fail closed")
 
 
 def wait_container_health(name: str, timeout: int = 180) -> None:
@@ -706,6 +789,7 @@ def main() -> int:
     caddy = isolation + "-caddy"
     browser_name = isolation + "-browser"
     compose_project = isolation + "-recovery"
+    missing_ca_project = isolation + "-missing-ca"
     root = Path(tempfile.mkdtemp(prefix=isolation + "-"))
     provider_root = Path(tempfile.mkdtemp(prefix=isolation + "-oidc-"))
     values = {"oidc": secrets.token_hex(32), "auth": secrets.token_hex(32), "encryption": secrets.token_hex(32)}
@@ -734,6 +818,7 @@ def main() -> int:
     compose_file = root / "recovery.compose.yaml"
     try:
         (root / "appdata").mkdir(mode=0o700)
+        (root / "caddy-data").mkdir(mode=0o700)
         (root / "independent-app").mkdir(mode=0o755)
         (root / "arcane-equivalent").mkdir(mode=0o755)
         (root / "independent-app/index.html").write_text("Caddy-routed independent app", encoding="ascii")
@@ -766,8 +851,18 @@ def main() -> int:
             raise SmokeError("runtime Caddy verifier generation failed")
         generated_sensitive_values["recovery-auth"].update({runtime_basic_credential, basic_verifier})
         caddyfile = root / "Caddyfile"
+        stage = "runtime fixture ownership preparation"
+        run(["docker", "run", "--rm", "-v", f"{root}:/out", FIXTURE_IMAGE, "sh", "-c",
+             "chown -R 0:0 /out/appdata /out/oidc /out/auth /out/encryption; chmod 700 /out/appdata; chmod 600 /out/oidc /out/auth /out/encryption"])
+        stage = "OIDC signing key generation"
+        private_key, jwk = create_oidc_key(provider_root)
+        generated_sensitive_values["oidc-private-key"].update(private_key_sensitive_values(private_key.read_bytes()))
+        oidc_server = ThreadingHTTPServer(("0.0.0.0", 0), OidcHandler)
+        issuer = "https://auth.wildstone.home.arpa"
         caddyfile.write_text(
             "wildstone.home.arpa {\n  tls internal\n  reverse_proxy household-hub:7575\n}\n"
+            "auth.wildstone.home.arpa {\n  tls internal\n"
+            f"  reverse_proxy host.docker.internal:{oidc_server.server_address[1]}\n}}\n"
             "app.wildstone.home.arpa {\n  tls internal\n  reverse_proxy independent-app:8080\n}\n"
             "arcane.wildstone.home.arpa {\n"
             "  tls internal\n"
@@ -776,14 +871,6 @@ def main() -> int:
             "}\n", encoding="ascii",
         )
         root.chmod(0o711)
-        stage = "runtime fixture ownership preparation"
-        run(["docker", "run", "--rm", "-v", f"{root}:/out", FIXTURE_IMAGE, "sh", "-c",
-             "chown -R 0:0 /out/appdata /out/oidc /out/auth /out/encryption; chmod 700 /out/appdata; chmod 600 /out/oidc /out/auth /out/encryption"])
-        stage = "OIDC signing key generation"
-        private_key, jwk = create_oidc_key(provider_root)
-        generated_sensitive_values["oidc-private-key"].update(private_key_sensitive_values(private_key.read_bytes()))
-        oidc_server = ThreadingHTTPServer(("0.0.0.0", 0), OidcHandler)
-        issuer = f"http://host.docker.internal:{oidc_server.server_address[1]}"
         OidcHandler.issuer = issuer
         OidcHandler.client_secret = values["oidc"]
         OidcHandler.private_key = private_key
@@ -797,12 +884,59 @@ def main() -> int:
 
         stage = "isolated network and service startup"
         run(["docker", "network", "create", "--label", f"wildstone.homarr.smoke={isolation}", network])
+        stage = "missing Caddy CA fail-closed proof"
+        prove_missing_ca_bind_fails_closed(root, network, missing_ca_project)
         stage = "recovery fixture Compose startup"
         run(["docker", "compose", "-p", compose_project, "-f", str(compose_file), "up", "-d"], timeout=120)  # docker compose up
+        stage = "Caddy HTTPS OIDC startup"
+        caddy_port = start_caddy(caddy, network, root, caddyfile, isolation, created)
+        wait_https(caddy_port, "auth.wildstone.home.arpa", "/.well-known/openid-configuration")
+        ca_path = root / "caddy-local-root.crt"
+        run(["docker", "cp", f"{caddy}:/data/caddy/pki/authorities/local/root.crt", str(ca_path)], timeout=30)
+        ca_path.chmod(0o644)
+        if not ca_path.is_file():
+            raise SmokeError("Caddy public CA was not published")
+        first_ca = ca_path.read_bytes()
+        stale_ca = root / "stale-caddy-local-root.crt"
+        stale_ca.write_bytes(first_ca)
+        stage = "untrusted Node HTTPS RED probe"
+        untrusted_probe = probe_node_oidc_tls(network)
+        if untrusted_probe.returncode == 0 or "UNABLE_TO_GET_ISSUER_CERT_LOCALLY" not in untrusted_probe.stderr:
+            raise SmokeError("untrusted Node HTTPS probe did not reproduce the expected CA failure")
+        stage = "trusted Node HTTPS GREEN probe"
+        if probe_node_oidc_tls(network, ca_path).returncode != 0:
+            raise SmokeError("Node did not trust Caddy public CA")
+        stage = "Caddy CA rotation and recreation"
+        run(["docker", "rm", "-f", caddy], timeout=30)
+        created.remove(caddy)
+        run(["docker", "run", "--rm", "-v", f"{root / 'caddy-data'}:/out", FIXTURE_IMAGE,
+             "chown", "-R", f"{os.getuid()}:{os.getgid()}", "/out"], timeout=30)
+        shutil.rmtree(root / "caddy-data")
+        (root / "caddy-data").mkdir(mode=0o700)
+        caddy_port = start_caddy(caddy, network, root, caddyfile, isolation, created)
+        wait_https(caddy_port, "auth.wildstone.home.arpa", "/.well-known/openid-configuration")
+        run(["docker", "cp", f"{caddy}:/data/caddy/pki/authorities/local/root.crt", str(ca_path)], timeout=30)
+        ca_path.chmod(0o644)
+        if not ca_path.is_file() or hashlib.sha256(ca_path.read_bytes()).digest() == hashlib.sha256(first_ca).digest():
+            raise SmokeError("CA rotation did not publish a new public root")
+        stale_probe = probe_node_oidc_tls(network, stale_ca)
+        if stale_probe.returncode == 0 or "UNABLE_TO_GET_ISSUER_CERT_LOCALLY" not in stale_probe.stderr:
+            raise SmokeError("stale Caddy CA did not fail closed after CA rotation")
+        if probe_node_oidc_tls(network, ca_path).returncode != 0:
+            raise SmokeError("new Caddy CA was not trusted after recreation")
         stage = "Homarr container startup"
-        start_homarr(homarr, network, root, issuer, created)
+        start_homarr(homarr, network, root, issuer, ca_path, created)
         stage = "Homarr health readiness"
         wait_container_health(homarr)
+        stage = "running Homarr Node CA trust"
+        homarr_tls_probe = run_capture([
+            "docker", "exec", homarr, "node", "-e",
+            "fetch('https://auth.wildstone.home.arpa/.well-known/openid-configuration')"
+            ".then(r=>{if(!r.ok)process.exit(2)})"
+            ".catch(e=>{console.error(e.cause?.code||e.code||'TLS_PROBE_FAILED');process.exit(1)})",
+        ], timeout=30, allowed=(0, 1, 2))
+        if homarr_tls_probe.returncode != 0:
+            raise SmokeError("running Homarr Node did not trust Caddy public CA")
         stage = "pinned runtime inspection"
         homarr_inspect = json.loads(run(["docker", "inspect", homarr], timeout=15))[0]
         image_inspect = json.loads(run(["docker", "image", "inspect", IMAGE], timeout=15))[0]
@@ -810,14 +944,6 @@ def main() -> int:
             raise SmokeError("exact pinned Homarr image runtime inspection failed")
         if image_inspect.get("Architecture") != "amd64" or image_inspect.get("Os") != "linux":
             raise SmokeError("pinned Homarr image architecture inspection failed")
-        stage = "Caddy container startup"
-        start_container([
-            "docker", "run", "-d", "--name", caddy, "--platform", PLATFORM, "--network", network,
-            "--network-alias", "wildstone.home.arpa", "--network-alias", "app.wildstone.home.arpa",
-            "--network-alias", "arcane.wildstone.home.arpa", "--label", f"wildstone.homarr.smoke={isolation}",
-            "-p", "127.0.0.1::443", "-v", f"{caddyfile}:/etc/caddy/Caddyfile:ro", CADDY_IMAGE,
-        ], caddy, created)
-        caddy_port = published_port(caddy, "443/tcp")
         stage = "Caddy route readiness"
         wait_https(caddy_port, "wildstone.home.arpa", "/api/health/live")
         provider_status, provider_body = https_request(caddy_port, "wildstone.home.arpa", "/api/auth/providers")
@@ -831,8 +957,15 @@ def main() -> int:
         start_container([
             "docker", "run", "-d", "--name", browser_name, "--platform", PLATFORM, "--network", network,
             "--add-host", "host.docker.internal:host-gateway", "--label", f"wildstone.homarr.smoke={isolation}",
+            "--user", "root", "-v", f"{ca_path}:/usr/local/share/ca-certificates/wildstone-local.crt:ro",
             "-e", "SE_NODE_OVERRIDE_MAX_SESSIONS=true", "-e", "SE_NODE_MAX_SESSIONS=2",
-            "--shm-size", "2g", "-p", "127.0.0.1::4444", BROWSER_IMAGE,
+            "--shm-size", "2g", "-p", "127.0.0.1::4444", "--entrypoint", "sh", BROWSER_IMAGE,
+            "-c", "update-ca-certificates >/dev/null && "
+            "install -d /home/seluser/.pki/nssdb && "
+            "if [ ! -f /home/seluser/.pki/nssdb/cert9.db ]; then "
+            "certutil -N --empty-password -d sql:/home/seluser/.pki/nssdb; fi && "
+            "certutil -A -d sql:/home/seluser/.pki/nssdb -n Wildstone-Smoke-CA -t 'C,,' "
+            "-i /usr/local/share/ca-certificates/wildstone-local.crt && exec /opt/bin/entry_point.sh",
         ], browser_name, created)
         webdriver_port = published_port(browser_name, "4444/tcp")
         stage = "browser readiness"
@@ -858,6 +991,8 @@ def main() -> int:
         admin.navigate("https://wildstone.home.arpa/init")
         claim = admin.fetch("/api/onboarding/claim", method="POST")
         if claim.get("status") != 200:
+            if "ERR_CERT" in admin.source() or "Privacy error" in admin.source():
+                raise SmokeError("browser did not trust installed Caddy CA")
             raise SmokeError("supported onboarding claim failed")
         admin.trpc("onboard.nextStep")
         admin.trpc("group.createInitialExternalGroup", {"name": "wildstone_owners"})
@@ -985,7 +1120,7 @@ def main() -> int:
         run(["docker", "exec", homarr, "sh", "-c", "printf persistence > /appdata/wildstone-persistence-sentinel"], timeout=15)
         run(["docker", "rm", "-f", homarr], timeout=30)
         created.remove(homarr)
-        start_homarr(homarr, network, root, issuer, created)
+        start_homarr(homarr, network, root, issuer, ca_path, created)
         wait_container_health(homarr)
         marker = run(["docker", "exec", homarr, "cat", "/appdata/wildstone-persistence-sentinel"], timeout=15)
         if marker != "persistence" or not second_session.get("user"):
@@ -1026,17 +1161,23 @@ def main() -> int:
             generated_sensitive_values["browser-session"].update(browser.sensitive_values)
         generated_sensitive_values["oidc"].update(OidcHandler.generated_sensitive_values)
         runtime_logs = {
-            name: run(["docker", "logs", "--tail", "10000", name], timeout=30)
+            name: run_capture(["docker", "logs", "--tail", "10000", name], timeout=30).combined
             for name in created
         }
         runtime_logs.update({
-            f"compose:{row['Service']}": run(["docker", "logs", "--tail", "10000", row["ID"]], timeout=30)
+            f"compose:{row['Service']}": run_capture(
+                ["docker", "logs", "--tail", "10000", row["ID"]], timeout=30,
+            ).combined
             for row in compose_after
         })
         assert_sensitive_values_absent(runtime_logs, generated_sensitive_values)
 
         evidence = {
             "cleanup": "pending", "health": "live", "platform": PLATFORM,
+            "tls": {"issuer": "exact HTTPS auth.wildstone.home.arpa through Caddy",
+                    "trust": "Node, Homarr custom dispatcher, and browser used the exported public CA",
+                    "negative": "untrusted and stale CA probes reproduced UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+                    "rotation": "new public CA required recreation and passed; missing bind failed closed"},
             "oidc": {"flow": "three completed browser authorization-code logins", "pkce": "S256 challenge and verifier validated",
                      "token_auth": "client_secret_basic validated", "claims": "first external administrator and ordinary user synchronized",
                      "logout": "local logout invalidated session; provider session remained; second fresh Homarr login completed"},
@@ -1051,6 +1192,16 @@ def main() -> int:
         assert_sensitive_values_absent({"evidence": json.dumps(evidence, sort_keys=True)}, generated_sensitive_values)
     except (SmokeError, OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, ssl.SSLError) as error:
         failure = redacted_failure(stage, error)
+        if stage == "administrator OIDC login" and homarr in created:
+            try:
+                diagnostic = run_capture(["docker", "logs", "--tail", "1000", homarr], timeout=30).combined
+                marker = next((value for value in (
+                    "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "ERR_TLS_CERT_ALTNAME_INVALID", "ENOTFOUND",
+                    "ECONNREFUSED", "fetch failed", "OAuthCallbackError",
+                ) if value in diagnostic), "unknown")
+                failure = f"administrator OIDC login: fixed diagnostic marker {marker} [REDACTED]"
+            except SmokeError:
+                pass
     finally:
         for browser in reversed(browsers):
             browser.close()

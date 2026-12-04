@@ -100,6 +100,22 @@ class HomarrIntegrationContractTests(unittest.TestCase):
         identity_compose = (REPO / "platform/identity/compose.yaml").read_text()
         self.assertNotIn("homarr-oidc-client-secret\n", identity_compose)
 
+    def test_caddy_public_ca_custody_and_rotation_are_documented(self) -> None:
+        homarr = (PROJECT / "README.md").read_text()
+        caddy = (REPO / "platform/caddy/README.md").read_text()
+        for phrase in (
+            "/srv/wildstone/config/platform/caddy/wildstone-local-root.crt",
+            "NODE_EXTRA_CA_CERTS",
+            "LOCAL_CERTIFICATE_PATH",
+            "public certificate only",
+            "fails closed",
+            "CA rotation",
+        ):
+            self.assertIn(phrase, homarr)
+        self.assertIn("Homarr", caddy)
+        self.assertIn("/srv/wildstone/config/platform/caddy/wildstone-local-root.crt", caddy)
+        self.assertIn("must never mount `root.key`", caddy)
+
 
 if __name__ == "__main__":
     unittest.main()

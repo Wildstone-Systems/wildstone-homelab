@@ -96,6 +96,30 @@ class SensitiveValueInventoryTests(unittest.TestCase):
 
 
 class StreamingSubprocessTests(unittest.TestCase):
+    def test_capture_exposes_stderr_without_changing_run_stdout_semantics(self) -> None:
+        script = "import os; os.write(1,b'stdout-only'); os.write(2,b'stderr-only')"
+        captured = SMOKE.run_capture([sys.executable, "-c", script])
+        self.assertEqual(captured.stdout, "stdout-only")
+        self.assertEqual(captured.stderr, "stderr-only")
+        self.assertEqual(SMOKE.run([sys.executable, "-c", script]), "stdout-only")
+
+    def test_stderr_only_container_marker_is_detected_and_redacted(self) -> None:
+        marker = "REPLACED-STDERR-ONLY-SENSITIVE"
+        captured = SMOKE.run_capture([
+            "docker", "run", "--rm", SMOKE.FIXTURE_IMAGE,
+            "sh", "-c", f"printf %s {marker} >&2",
+        ])
+        self.assertEqual(captured.stdout, "")
+        self.assertEqual(captured.stderr, marker)
+        with self.assertRaises(SMOKE.SmokeError) as raised:
+            SMOKE.assert_sensitive_values_absent(
+                {"fixture": captured.combined}, {"fixture-secret": {marker}},
+            )
+        self.assertEqual(
+            str(raised.exception), "generated credential appeared in runtime logs [REDACTED]",
+        )
+        self.assertNotIn(marker, str(raised.exception))
+
     def test_bounded_stdin_is_delivered_and_closed(self) -> None:
         output = SMOKE.run([
             sys.executable, "-c", "import sys; data=sys.stdin.buffer.read(); print(len(data))",
@@ -268,6 +292,23 @@ class StreamingSubprocessTests(unittest.TestCase):
 
 
 class RealSmokeHarnessContract(unittest.TestCase):
+    def test_oidc_uses_production_https_and_real_caddy_ca_trust(self) -> None:
+        source = SCRIPT.read_text()
+        for phrase in (
+            'issuer = "https://auth.wildstone.home.arpa"',
+            '"auth.wildstone.home.arpa"',
+            "NODE_EXTRA_CA_CERTS=/run/wildstone/trust/caddy-local-root.crt",
+            "LOCAL_CERTIFICATE_PATH=/run/wildstone/trust",
+            "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+            "caddy-local-root.crt",
+            "CA rotation",
+            "stale Caddy CA",
+            "missing Caddy CA",
+        ):
+            self.assertIn(phrase, source)
+        self.assertNotIn('"acceptInsecureCerts": True', source)
+        self.assertNotIn("NODE_TLS_REJECT_UNAUTHORIZED", source)
+
     def test_runtime_auth_fixture_contains_no_committed_credential(self) -> None:
         source = SCRIPT.read_text()
         self.assertNotIn("PUBLIC_BASIC_CREDENTIAL", source)
@@ -287,6 +328,8 @@ class RealSmokeHarnessContract(unittest.TestCase):
         for phrase in (
             "assert_sensitive_values_absent",
             "generated_sensitive_values",
+            "run_capture",
+            ".combined",
             '"docker", "logs", "--tail"',
             "OidcHandler.generated_sensitive_values",
             "browser.cookie_values",
@@ -297,6 +340,7 @@ class RealSmokeHarnessContract(unittest.TestCase):
             self.assertIn(phrase, source)
         self.assertNotIn("failure +=", source)
         self.assertNotIn("raise SmokeError(f", source)
+        self.assertNotRegex(source, r"runtime_logs\s*=\s*\{[^}]+:\s*run\(\[\"docker\", \"logs\"")
 
     def test_harness_is_bounded_isolated_and_exactly_cleaned(self) -> None:
         source = SCRIPT.read_text()

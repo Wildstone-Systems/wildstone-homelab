@@ -67,6 +67,13 @@ one URL-only Arcane tile. The shared board grants the built-in `everyone` group
 view access to URL-only Jellyfin, Photos, and Recipes items. Arcane still requires
 its separate local login.
 
+For HTTPS OIDC, Caddy owns the private CA data and atomically publishes only its
+mode-`0644` public root at
+`/srv/wildstone/config/platform/caddy/wildstone-local-root.crt`. Homarr mounts
+that one file read-only and supplies it to both Node and Homarr's explicit
+trusted-certificate path; neither the CA private key nor Caddy's data tree
+crosses the project boundary.
+
 Homarr failure does not gate other explicit application routes, Arcane, SSH, or
 direct Compose recovery. Secret projection remains one complete identity
 generation: identity consumes only the client-secret digest while Homarr alone

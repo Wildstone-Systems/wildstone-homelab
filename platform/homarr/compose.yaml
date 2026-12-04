@@ -24,6 +24,8 @@ services:
       SECRET_ENCRYPTION_KEY_FILE: /run/secrets/homarr_encryption_key
       AUTH_TRUST_HOST: "true"
       AUTH_URL: https://wildstone.home.arpa
+      NODE_EXTRA_CA_CERTS: /run/wildstone/trust/caddy-local-root.crt
+      LOCAL_CERTIFICATE_PATH: /run/wildstone/trust
     secrets:
       - homarr_oidc_client_secret
       - homarr_auth_secret
@@ -32,6 +34,12 @@ services:
       - type: bind
         source: ${HOMARR_APPDATA_PATH:-/srv/wildstone/platform/homarr/appdata}
         target: /appdata
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${CADDY_PUBLIC_ROOT_CA_FILE:-/srv/wildstone/config/platform/caddy/wildstone-local-root.crt}
+        target: /run/wildstone/trust/caddy-local-root.crt
+        read_only: true
         bind:
           create_host_path: false
     expose:

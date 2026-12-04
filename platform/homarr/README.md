@@ -6,6 +6,8 @@ This project runs Homarr v2.15.0 at `https://wildstone.home.arpa`. Caddy owns th
 
 Homarr enables household OIDC only. The contract is issuer `https://auth.wildstone.home.arpa`, client `homarr`, confidential authorization code, `client_secret_basic`, PKCE S256, callback `https://wildstone.home.arpa/api/auth/callback/oidc`, scopes `openid profile email groups`, and claims `preferred_username`, `email`, and `groups`. Auth.js builds the callback from the production-shaped forwarded HTTPS origin. Homarr v2.15.0 uses its native generic `_FILE` entrypoint for the OIDC client secret, stable Auth.js `AUTH_SECRET`, and stable 64-hex `SECRET_ENCRYPTION_KEY`; values never enter Compose interpolation, argv, Git, or evidence.
 
+Auth.js runs on Node.js and reaches that issuer over Caddy's internal-CA HTTPS route. Homarr consumes Caddy's landed public export at `/srv/wildstone/config/platform/caddy/wildstone-local-root.crt`, mounts that public certificate only read-only at `/run/wildstone/trust/caddy-local-root.crt`, and never mounts Caddy's private data tree. `NODE_EXTRA_CA_CERTS` covers ordinary Node TLS, while Homarr v2.15.0's Auth.js custom dispatcher explicitly supplies its own CA list and therefore also requires the supported `LOCAL_CERTIFICATE_PATH=/run/wildstone/trust` directory. It never mounts Caddy's private `root.key` and never disables TLS verification. The bind uses `create_host_path: false`, so a missing public root fails closed at container creation rather than creating an empty substitute.
+
 Homarr local sign-out clears its local Homarr session. Qualification proves that protected access is lost and that a subsequent OIDC login creates a fresh Homarr session. The provider browser session remains active in the qualified Auth.js flow; this is not an Authelia global logout, and the runbook must not claim provider-session termination unless an end-session integration is separately configured and observed.
 
 The active `identity` custody document remains one complete identity generation. It contains the provider digest and the Homarr-owned matching plaintext plus Homarr's stable auth and encryption secrets. Operators must not seal or project a partial Homarr-only identity document, because projection atomically replaces the whole `current` generation. Identity consumes only the digest; Homarr alone mounts the plaintext and Homarr secrets.
@@ -31,6 +33,8 @@ These commands are a reviewed runbook; they do not authorize deployment.
 sudo -i
 cd /srv/wildstone
 install -d -o root -g root -m 0700 /srv/wildstone/platform/homarr/appdata
+test -s /srv/wildstone/config/platform/caddy/wildstone-local-root.crt
+openssl x509 -in /srv/wildstone/config/platform/caddy/wildstone-local-root.crt -noout >/dev/null
 docker network inspect wildstone-routing >/dev/null 2>&1 || docker network create wildstone-routing
 docker compose --env-file /srv/wildstone/config/platform/homarr/compose.env -f platform/homarr/compose.yaml config
 docker compose --env-file /srv/wildstone/config/platform/homarr/compose.env -f platform/homarr/compose.yaml pull
@@ -48,9 +52,12 @@ WILDSTONE_ROUTING_NETWORK=wildstone-routing
 HOMARR_OIDC_CLIENT_SECRET_FILE=/run/wildstone/secrets/current/identity/homarr-oidc-client-secret
 HOMARR_AUTH_SECRET_FILE=/run/wildstone/secrets/current/identity/homarr-auth-secret
 HOMARR_ENCRYPTION_KEY_FILE=/run/wildstone/secrets/current/identity/homarr-encryption-key
+CADDY_PUBLIC_ROOT_CA_FILE=/srv/wildstone/config/platform/caddy/wildstone-local-root.crt
 ```
 
 After secret rotation, verify the complete generation, force-recreate Homarr, and repeat health plus OIDC login/logout. Do not print or attach logs; inspect only a bounded private terminal window if diagnosis requires it.
+
+After Caddy CA rotation, first verify the new public certificate at the same custody path, then force-recreate Homarr because Node reads `NODE_EXTRA_CA_CERTS` when its process starts. Repeat discovery, OIDC login/logout, and health qualification. If the CA file is absent, malformed, stale, or does not sign the issuer certificate, stop: Homarr must remain unavailable or OIDC must fail closed. Never copy or mount the CA private key to recover trust.
 
 ## Persistence, failure isolation, and recovery
 

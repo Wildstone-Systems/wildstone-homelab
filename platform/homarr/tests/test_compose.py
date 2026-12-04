@@ -74,6 +74,22 @@ class HomarrComposeTests(unittest.TestCase):
         self.assertNotIn("SECRET_ENCRYPTION_KEY\"", rendered)
         self.assertNotIn("AUTH_SECRET\"", rendered)
 
+    def test_oidc_uses_only_caddy_public_root_ca_for_tls_trust(self) -> None:
+        trust_path = "/run/wildstone/trust/caddy-local-root.crt"
+        self.assertEqual(trust_path, self.service["environment"]["NODE_EXTRA_CA_CERTS"])
+        self.assertEqual("/run/wildstone/trust", self.service["environment"]["LOCAL_CERTIFICATE_PATH"])
+        self.assertNotIn("NODE_TLS_REJECT_UNAUTHORIZED", self.service["environment"])
+        mount = next(volume for volume in self.service["volumes"] if volume["target"] == trust_path)
+        self.assertEqual("bind", mount["type"])
+        self.assertEqual("/tmp/wildstone-homarr-fixture/caddy-local-root.crt", mount["source"])
+        self.assertTrue(mount["read_only"])
+        source = (PROJECT / "compose.yaml").read_text(encoding="utf-8")
+        self.assertRegex(
+            source,
+            r"(?s)source: \$\{CADDY_PUBLIC_ROOT_CA_FILE:.+?target: /run/wildstone/trust/caddy-local-root\.crt.+?read_only: true.+?create_host_path: false",
+        )
+        self.assertNotIn("root.key", source)
+
 
 if __name__ == "__main__":
     unittest.main()

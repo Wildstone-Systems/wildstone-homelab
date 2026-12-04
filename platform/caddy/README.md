@@ -36,6 +36,15 @@ material and belongs in an encrypted off-host backup. Do not distribute
 `root.key` to clients. Loss of the data tree rotates the CA and requires every
 client to remove the old trust anchor and enroll the new one.
 
+The reviewed public-root custody interface for application clients is the
+mode-`0644` export `/srv/wildstone/config/platform/caddy/wildstone-local-root.crt`.
+It is published from Caddy's private `/data/caddy/pki/authorities/local/root.crt`
+by the procedure below. Homarr mounts that one public certificate read-only and
+supplies it to Node/Auth.js; it must never mount `root.key` or the Caddy data directory.
+After CA replacement, validate the public certificate and recreate Homarr so
+Node loads the new anchor at process startup. A missing or stale root must fail
+closed rather than disabling certificate verification.
+
 ## Route manifest
 
 The exact schema is:
@@ -209,10 +218,18 @@ healthy, export only the public certificate and fingerprint it over the trusted
 operator channel:
 
 ```bash
+public_root=/srv/wildstone/config/platform/caddy/wildstone-local-root.crt
+temporary_root=$(mktemp "${public_root}.tmp.XXXXXX")
+trap 'rm -f -- "$temporary_root"' EXIT
 docker compose --env-file /srv/wildstone/config/platform/caddy/compose.env \
   -f platform/caddy/compose.yaml cp \
-  caddy:/data/caddy/pki/authorities/local/root.crt ./wildstone-local-root.crt
-sha256sum ./wildstone-local-root.crt
+  caddy:/data/caddy/pki/authorities/local/root.crt "$temporary_root"
+openssl x509 -in "$temporary_root" -noout >/dev/null
+chown root:root "$temporary_root"
+chmod 0644 "$temporary_root"
+mv -f -- "$temporary_root" "$public_root"
+trap - EXIT
+sha256sum "$public_root"
 ```
 
 On qualified Ubuntu clients, compare the fingerprint first, then install:
