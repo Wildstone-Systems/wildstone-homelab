@@ -28,6 +28,9 @@ _ENV_REFERENCE = re.compile(r"(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-
 _CREDENTIAL_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@]*:[^\s/@]+@")
 _CREDENTIAL_DSN = re.compile(r"(?:^|[;\s])(?:password|passwd|pwd)\s*=\s*[^;\s]+", re.IGNORECASE)
 _SOURCE_ASSIGNMENT = re.compile(r"\s*(?:-\s*)?(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*(.*?)\s*")
+_MALFORMED_SOURCE_ASSIGNMENT = re.compile(
+    r"\s*(?:-\s*)?['\"]?(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)['\"]?\s*[:=]"
+)
 _HOST_PROJECTION_ROOT = "/run/wildstone/secrets/current"
 
 # Version-1 hostile-input budgets. These are contract limits, not tuning knobs.
@@ -427,27 +430,120 @@ def _open_real_directory(path: Path) -> int:
             os.close(descriptor)
 
 
+def _strip_yaml_comment(line: str) -> tuple[str, bool]:
+    quote: str | None = None
+    index = 0
+    while index < len(line):
+        character = line[index]
+        if quote == '"' and character == "\\" and index + 1 < len(line):
+            index += 2
+            continue
+        if quote == "'" and character == "'" and index + 1 < len(line) and line[index + 1] == "'":
+            index += 2
+            continue
+        if character in "'\"":
+            if quote is None:
+                quote = character
+            elif quote == character:
+                quote = None
+        elif character == "#" and quote is None:
+            return line[:index], True
+        index += 1
+    return line, quote is None
+
+
+def _find_unquoted_source_delimiter(value: str) -> int | None:
+    quote: str | None = None
+    index = 0
+    while index < len(value):
+        character = value[index]
+        if quote == '"' and character == "\\" and index + 1 < len(value):
+            index += 2
+            continue
+        if quote == "'" and character == "'" and index + 1 < len(value) and value[index + 1] == "'":
+            index += 2
+            continue
+        if character in "'\"":
+            if quote is None:
+                quote = character
+            elif quote == character:
+                quote = None
+        elif quote is None and character in ":=":
+            return index
+        index += 1
+    return None
+
+
+def _unwrap_source_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) < 2 or value[0] not in "'\"":
+        return value
+    quote = value[0]
+    index = 1
+    while index < len(value):
+        character = value[index]
+        if quote == '"' and character == "\\" and index + 1 < len(value):
+            index += 2
+            continue
+        if quote == "'" and character == "'" and index + 1 < len(value) and value[index + 1] == "'":
+            index += 2
+            continue
+        if character == quote:
+            return value[1:-1] if index == len(value) - 1 else value
+        index += 1
+    return value
+
+
+def _parse_source_assignment(line: str) -> tuple[str, str | None, bool] | None:
+    uncommented, balanced = _strip_yaml_comment(line)
+    value = uncommented.strip()
+    if value.startswith("-") and len(value) > 1 and value[1].isspace():
+        value = value[1:].lstrip()
+    if value.startswith("export "):
+        value = value[7:].lstrip()
+    value = _unwrap_source_quotes(value)
+    delimiter = _find_unquoted_source_delimiter(value)
+    if delimiter is None:
+        malformed = _MALFORMED_SOURCE_ASSIGNMENT.match(uncommented)
+        if not balanced and malformed is not None:
+            return malformed.group(1), None, False
+        return None
+    name = _unwrap_source_quotes(value[:delimiter])
+    assigned = _unwrap_source_quotes(value[delimiter + 1:])
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
+        malformed = _MALFORMED_SOURCE_ASSIGNMENT.match(uncommented)
+        if not balanced and malformed is not None:
+            return malformed.group(1), None, False
+        return None
+    return name, assigned or None, balanced
+
+
 def _contains_projected_plaintext(content: bytes, deadline: float) -> bool:
     _check_deadline(deadline)
     if b"-----BEGIN " in content:
         return True
+    has_host_projection = _HOST_PROJECTION_ROOT.encode("ascii") in content
+    if not has_host_projection and b":" not in content and b"=" not in content:
+        return False
     text = content.decode("utf-8", errors="ignore")
     for line in text.splitlines():
         _check_deadline(deadline)
-        if _HOST_PROJECTION_ROOT in line:
+        uncommented, _ = _strip_yaml_comment(line)
+        if _HOST_PROJECTION_ROOT in uncommented:
             return True
-        match = _SOURCE_ASSIGNMENT.fullmatch(line)
-        if match is not None:
-            name, value = match.groups()
-            value = value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-                value = value[1:-1]
-            violation = _credential_entry_violation(name, value or None)
+        assignment = _parse_source_assignment(line)
+        if assignment is not None:
+            name, value, balanced = assignment
+            if not balanced and (
+                _is_credential_environment_name(name) or _is_credential_file_environment_name(name)
+            ):
+                return True
+            violation = _credential_entry_violation(name, value)
             if violation is not None:
                 return True
             if _is_credential_environment_name(name) or _is_credential_file_environment_name(name):
                 continue
-        if _CREDENTIAL_URL.search(line) is not None or _CREDENTIAL_DSN.search(line) is not None:
+        if _CREDENTIAL_URL.search(uncommented) is not None or _CREDENTIAL_DSN.search(uncommented) is not None:
             return True
     return False
 
