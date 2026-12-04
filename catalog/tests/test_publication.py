@@ -1,0 +1,371 @@
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from catalog.publication import Publication, PublicationRequest
+from catalog.render import canonical_project_digest
+
+
+SERVICE_ID = "svc_0123456789abcdef0123456789abcdef"
+HOST_ID = "host_0123456789abcdef0123456789abcdef"
+IMAGE = "docker.io/library/busybox@sha256:" + "1" * 64
+
+
+class PublicationPrepareTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.repo = self.root / "repo"
+        self.source = self.root / "source"
+        self.transactions = self.root / "transactions"
+        self.application_data = self.root / "application-data"
+        self.repo.mkdir()
+        (self.repo / "projects").mkdir()
+        self.source.mkdir()
+        self.transactions.mkdir(mode=0o700)
+        self.application_data.mkdir()
+        (self.application_data / "sentinel").write_text("unchanged\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=self.repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Catalog test"], cwd=self.repo, check=True)
+        subprocess.run(["git", "config", "user.email", "catalog@example.invalid"], cwd=self.repo, check=True)
+        (self.repo / "README").write_text("baseline\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README"], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "baseline"], cwd=self.repo, check=True)
+        self._write_valid_source()
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def _git(self, *arguments: str) -> str:
+        return subprocess.run(
+            ["git", *arguments], cwd=self.repo, check=True, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ).stdout
+
+    def _write_valid_source(self, *, relative_bind: bool = False) -> None:
+        source = "./state" if relative_bind else str(self.application_data)
+        compose = (
+            "name: custom-app\n"
+            "services:\n"
+            "  app:\n"
+            f"    image: {IMAGE}\n"
+            "    command:\n"
+            "      - sleep\n"
+            "      - infinity\n"
+            "    expose:\n"
+            "      - '8080'\n"
+            "    volumes:\n"
+            "      - type: bind\n"
+            f"        source: {source}\n"
+            "        target: /config\n"
+        )
+        (self.source / "compose.yaml").write_text(compose, encoding="utf-8")
+        rendered = subprocess.run(
+            ["docker", "compose", "--project-directory", str(self.source),
+             "-f", str(self.source / "compose.yaml"), "config", "--format", "json"],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ).stdout
+        model = json.loads(rendered)
+        canonical_model = (json.dumps(model, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        (self.source / "compose.rendered.json").write_bytes(canonical_model)
+        definitions = (
+            ("compose.rendered.json", False, canonical_model),
+            ("compose.yaml", False, compose.encode()),
+        )
+        desired = canonical_project_digest(definitions)
+        metadata = {
+            "schema_version": 1,
+            "service_id": SERVICE_ID,
+            "project_name": "custom-app",
+            "designated_host": HOST_ID,
+            "desired_configuration_sha256": desired,
+            "catalog": None,
+            "routes": [{
+                "hostname": "custom-app.wildstone.home.arpa", "target_service": "app",
+                "target_port": 8080, "visibility": "household",
+                "homarr": {"label": "Custom app", "visibility": "household"},
+            }],
+            "required_mounts": [],
+            "persistent_storage": [{
+                "id": "config", "kind": "bind", "source": str(self.application_data),
+                "target": "/config",
+            }],
+            "secret_references": [],
+            "health_checks": [{"service": "app", "kind": "compose-health"}],
+            "recovery": {
+                "prerequisites": ["configuration", "secret-custody", "application-data"],
+                "restore_order": ["config"], "single_writer": True,
+            },
+            "backup": {
+                "consistency": "stop", "encryption": "required",
+                "retention": "operator-policy", "artifacts": ["config"],
+            },
+            "evidence": {
+                "service_id": SERVICE_ID,
+                "configuration_commit": "0" * 40,
+                "latest_restore_evidence": None,
+            },
+        }
+        (self.source / "project.metadata.json").write_text(
+            json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        self.allowlist = self.root / "allowlist"
+        self.allowlist.write_text(
+            "compose.rendered.json\ncompose.yaml\nproject.metadata.json\n", encoding="utf-8"
+        )
+        for path in self.source.iterdir():
+            path.chmod(0o640)
+        self.allowlist.chmod(0o600)
+
+    def _request(self, **changes: object) -> PublicationRequest:
+        values = {
+            "source_directory": self.source,
+            "project_name": "custom-app",
+            "service_id": SERVICE_ID,
+            "known_hosts": {HOST_ID: ("custom-app",)},
+            "observing_host": HOST_ID,
+            "catalog_ref": None,
+            "allowlist": self.allowlist,
+            "repository_root": self.repo,
+            "transaction_root": self.transactions,
+        }
+        values.update(changes)
+        return PublicationRequest(**values)
+
+    def _assert_refused(self, publication: Publication | None = None, **changes: object) -> None:
+        with self.assertRaisesRegex(Exception, r"^publication preparation refused$"):
+            (publication or Publication()).prepare(self._request(**changes))
+        self.assertFalse((self.repo / "projects" / "custom-app").exists())
+        self.assertEqual("", self._git("status", "--porcelain=v1", "--untracked-files=all"))
+
+    def test_prepare_custom_project_is_read_only(self) -> None:
+        head_before = self._git("rev-parse", "HEAD")
+        index_before = self._git("write-tree")
+        status_before = self._git("status", "--porcelain=v1", "--untracked-files=all")
+        source_before = {path.name: path.read_bytes() for path in self.source.iterdir()}
+        data_before = (self.application_data / "sentinel").read_bytes()
+
+        plan = Publication().prepare(self._request())
+
+        self.assertEqual("custom-app", plan.project_name)
+        self.assertEqual(SERVICE_ID, plan.service_id)
+        self.assertIsNone(plan.catalog_project_digest)
+        self.assertEqual(
+            canonical_project_digest(
+                (item.path, item.executable, item.content)
+                for item in plan.inventory if item.path != "project.metadata.json"
+            ),
+            plan.desired_configuration_sha256,
+        )
+        self.assertEqual(self.repo / "projects" / "custom-app", plan.destination)
+        self.assertTrue(plan.candidate.is_relative_to(self.transactions))
+        self.assertEqual(0o500, stat.S_IMODE(plan.candidate.stat().st_mode))
+        self.assertEqual(0o500, stat.S_IMODE(plan.candidate.parent.stat().st_mode))
+        self.assertEqual(0o500, stat.S_IMODE(plan.candidate.parent.parent.stat().st_mode))
+        self.assertTrue(all(not (item.mode & 0o222) for item in plan.inventory))
+        self.assertFalse(plan.destination.exists())
+        self.assertEqual(head_before, self._git("rev-parse", "HEAD"))
+        self.assertEqual(index_before, self._git("write-tree"))
+        self.assertEqual(status_before, self._git("status", "--porcelain=v1", "--untracked-files=all"))
+        self.assertEqual(source_before, {path.name: path.read_bytes() for path in self.source.iterdir()})
+        self.assertEqual(data_before, (self.application_data / "sentinel").read_bytes())
+
+    def test_prepare_refuses_component_replacement_race(self) -> None:
+        nested = self.source / "definitions"
+        nested.mkdir()
+        (nested / "extra.yaml").write_text("enabled: true\n", encoding="utf-8")
+        (nested / "extra.yaml").chmod(0o640)
+        self.allowlist.write_text(
+            self.allowlist.read_text(encoding="utf-8") + "definitions/extra.yaml\n",
+            encoding="utf-8",
+        )
+        swapped = False
+
+        def replace(components: tuple[str, ...]) -> None:
+            nonlocal swapped
+            if components == ("definitions",) and not swapped:
+                swapped = True
+                nested.rename(self.source / "held")
+                nested.mkdir()
+                (nested / "extra.yaml").write_text("changed: true\n", encoding="utf-8")
+
+        self._assert_refused(Publication(copy_component_hook=replace))
+        self.assertTrue(swapped)
+
+    def test_prepare_refuses_file_replacement_race(self) -> None:
+        compose = self.source / "compose.yaml"
+        swapped = False
+
+        def replace(parts: tuple[str, ...]) -> None:
+            nonlocal swapped
+            if parts == ("compose.yaml",) and not swapped:
+                swapped = True
+                compose.rename(self.source / "held-compose.yaml")
+                compose.write_text("services: {}\n", encoding="utf-8")
+                compose.chmod(0o640)
+
+        self._assert_refused(Publication(copy_file_hook=replace))
+        self.assertTrue(swapped)
+
+    def test_prepare_refuses_secret_runtime_and_projected_content_redacted(self) -> None:
+        forbidden = self.source / "notes.txt"
+        forbidden.write_text("API_TOKEN=literal-value\n", encoding="utf-8")
+        forbidden.chmod(0o640)
+        self.allowlist.write_text(
+            self.allowlist.read_text(encoding="utf-8") + "notes.txt\n", encoding="utf-8"
+        )
+        self.allowlist.chmod(0o600)
+        self._assert_refused()
+
+    def test_prepare_refuses_forbidden_allowlist_categories_and_traversal(self) -> None:
+        cases = (
+            ".git/config\n", ".env\n", "private-token.txt\n", "data/file.yaml\n",
+            "../compose.yaml\n", "Config/file.yaml\nconfig/file.yaml\n",
+            "e\u0301.yaml\n",
+        )
+        base = "compose.rendered.json\ncompose.yaml\nproject.metadata.json\n"
+        for addition in cases:
+            with self.subTest(addition=repr(addition)):
+                self.allowlist.write_text(base + addition, encoding="utf-8")
+                self.allowlist.chmod(0o600)
+                self._assert_refused()
+
+    def test_prepare_refuses_symlink_hardlink_fifo_socket_and_unsafe_mode(self) -> None:
+        original = self.source / "compose.yaml"
+        for kind in ("symlink", "hardlink", "fifo", "socket", "executable", "world-writable"):
+            with self.subTest(kind=kind):
+                saved = original.read_bytes() if original.is_file() else b""
+                try:
+                    original.unlink()
+                except FileNotFoundError:
+                    pass
+                if kind == "symlink":
+                    outside = self.root / "outside"
+                    outside.write_bytes(saved)
+                    original.symlink_to(outside)
+                elif kind == "hardlink":
+                    outside = self.root / "outside-hardlink"
+                    outside.write_bytes(saved)
+                    os.link(outside, original)
+                elif kind == "fifo":
+                    os.mkfifo(original)
+                elif kind == "socket":
+                    import socket
+                    sock = socket.socket(socket.AF_UNIX)
+                    sock.bind(str(original))
+                else:
+                    original.write_bytes(saved)
+                    original.chmod(0o755 if kind == "executable" else 0o646)
+                try:
+                    self._assert_refused()
+                finally:
+                    if kind == "socket":
+                        sock.close()
+                    try:
+                        original.unlink()
+                    except FileNotFoundError:
+                        pass
+                    original.write_bytes(saved)
+                    original.chmod(0o640)
+                    for cleanup in (self.root / "outside", self.root / "outside-hardlink"):
+                        try:
+                            cleanup.unlink()
+                        except FileNotFoundError:
+                            pass
+
+    def test_prepare_refuses_oversize_count_total_and_depth_bounds(self) -> None:
+        import catalog.schema as schema
+        import catalog.publication as publication
+        cases = ("oversize", "count", "total", "depth")
+        base = "compose.rendered.json\ncompose.yaml\nproject.metadata.json\n"
+        for kind in cases:
+            with self.subTest(kind=kind):
+                additions: list[str] = []
+                if kind == "oversize":
+                    name = "large.txt"
+                    (self.source / name).write_bytes(b"x" * (publication.safe_copy.MAX_FILE_BYTES + 1))
+                    additions.append(name)
+                elif kind == "count":
+                    for index in range(publication.safe_copy.MAX_FILES):
+                        name = f"f{index}.txt"
+                        (self.source / name).write_bytes(b"x")
+                        additions.append(name)
+                elif kind == "total":
+                    for index in range(9):
+                        name = f"large{index}.txt"
+                        (self.source / name).write_bytes(b"x" * publication.safe_copy.MAX_FILE_BYTES)
+                        additions.append(name)
+                else:
+                    name = "/".join(["nested"] * (schema.MAX_PROJECT_DEPTH + 1)) + "/file.txt"
+                    path = self.source.joinpath(*name.split("/"))
+                    path.parent.mkdir(parents=True)
+                    path.write_bytes(b"x")
+                    additions.append(name)
+                for name in additions:
+                    self.source.joinpath(*name.split("/")).chmod(0o640)
+                self.allowlist.write_text(base + "".join(name + "\n" for name in additions), encoding="utf-8")
+                self.allowlist.chmod(0o600)
+                self._assert_refused()
+                for name in additions:
+                    path = self.source.joinpath(*name.split("/"))
+                    if path.exists():
+                        path.unlink()
+                for directory in sorted(
+                    (path for path in self.source.rglob("*") if path.is_dir()),
+                    key=lambda path: len(path.parts), reverse=True,
+                ):
+                    directory.rmdir()
+
+    def test_prepare_refuses_source_destination_or_transaction_overlap(self) -> None:
+        private = self.source / "private"
+        private.mkdir(mode=0o700)
+        self._assert_refused(transaction_root=private)
+        self._assert_refused(source_directory=self.repo)
+
+    def test_prepare_refuses_unknown_or_unassigned_observing_host(self) -> None:
+        self._assert_refused(known_hosts={HOST_ID: ()})
+        self._assert_refused(observing_host="host_ffffffffffffffffffffffffffffffff")
+
+    def test_prepare_refuses_storage_relocation_before_mutation(self) -> None:
+        self._write_valid_source(relative_bind=True)
+        head = self._git("rev-parse", "HEAD")
+        self._assert_refused()
+        self.assertEqual(head, self._git("rev-parse", "HEAD"))
+        self.assertFalse((self.repo / "projects" / "custom-app").exists())
+
+    def test_prepare_refuses_hostile_compose_secondary_inputs(self) -> None:
+        compose = self.source / "compose.yaml"
+        compose.write_text(
+            "include: external.yaml\nservices:\n  app:\n    image: " + IMAGE + "\n",
+            encoding="utf-8",
+        )
+        compose.chmod(0o640)
+        self._assert_refused()
+
+    def test_prepare_refuses_existing_different_service_and_case_collision(self) -> None:
+        existing = self.repo / "projects" / "custom-app"
+        existing.mkdir()
+        (existing / "project.metadata.json").write_text(
+            '{"service_id":"svc_ffffffffffffffffffffffffffffffff"}\n', encoding="utf-8"
+        )
+        with self.assertRaisesRegex(Exception, r"^publication preparation refused$"):
+            Publication().prepare(self._request())
+        self.assertEqual(
+            '{"service_id":"svc_ffffffffffffffffffffffffffffffff"}\n',
+            (existing / "project.metadata.json").read_text(encoding="utf-8"),
+        )
+        (existing / "project.metadata.json").unlink()
+        existing.rmdir()
+        (self.repo / "projects" / "Custom-App").mkdir()
+        self._assert_refused()
+
+
+if __name__ == "__main__":
+    unittest.main()

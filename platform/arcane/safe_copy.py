@@ -123,7 +123,7 @@ def _close_chain(chain: list[tuple[int, str, int, tuple[int, int, int]]]) -> Non
         os.close(descriptor)
 
 
-def _read_source(root_descriptor: int, parts: tuple[str, ...], component_hook) -> bytes:
+def _read_source(root_descriptor: int, parts: tuple[str, ...], component_hook, file_hook) -> bytes:
     chain = _open_chain(root_descriptor, parts[:-1], create=False, component_hook=component_hook)
     parent = chain[-1][2] if chain else root_descriptor
     descriptor = -1
@@ -137,6 +137,8 @@ def _read_source(root_descriptor: int, parts: tuple[str, ...], component_hook) -
         _refuse(not stat.S_ISREG(before.st_mode) or before.st_nlink != 1)
         _refuse(not mode & stat.S_IRUSR or bool(mode & ~0o644))
         _refuse(before.st_size > MAX_FILE_BYTES)
+        if file_hook is not None:
+            file_hook(parts)
         descriptor = os.open(f"/proc/self/fd/{path_descriptor}", OPEN_VERIFIED_FILE)
         _refuse(_identity(os.fstat(descriptor)) != _identity(before))
         chunks: list[bytes] = []
@@ -196,6 +198,7 @@ def copy_allowlisted(
     allowlist: Path,
     *,
     component_hook: Callable[[tuple[str, ...]], None] | None = None,
+    file_hook: Callable[[tuple[str, ...]], None] | None = None,
 ) -> None:
     paths = _read_allowlist(allowlist)
     source_descriptor = os.open(source, OPEN_DIRECTORY)
@@ -206,7 +209,7 @@ def copy_allowlisted(
         _refuse(source_identity[:2] == destination_identity[:2])
         total = 0
         for parts in paths:
-            content = _read_source(source_descriptor, parts, component_hook)
+            content = _read_source(source_descriptor, parts, component_hook, file_hook)
             total += len(content); _refuse(total > MAX_TOTAL_BYTES)
             _refuse(_directory_identity(os.fstat(source_descriptor)) != source_identity)
             _refuse(_directory_identity(os.fstat(destination_descriptor)) != destination_identity)
