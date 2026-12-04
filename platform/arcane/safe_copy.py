@@ -43,11 +43,13 @@ def _refuse(condition: bool) -> None:
         raise SafeCopyError("refused")
 
 
-def _read_allowlist(path: Path) -> tuple[tuple[str, ...], ...]:
+def _read_allowlist(path: Path, operation_budget=None) -> tuple[tuple[str, ...], ...]:
     descriptor = os.open(path, OPEN_FILE)
     try:
         metadata = os.fstat(descriptor)
         _refuse(not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size > MAX_ALLOWLIST_BYTES)
+        if operation_budget is not None:
+            operation_budget.charge_file_read(metadata.st_size)
         raw = os.read(descriptor, MAX_ALLOWLIST_BYTES + 1)
         _refuse(len(raw) != metadata.st_size)
     finally:
@@ -199,8 +201,9 @@ def copy_allowlisted(
     *,
     component_hook: Callable[[tuple[str, ...]], None] | None = None,
     file_hook: Callable[[tuple[str, ...]], None] | None = None,
+    operation_budget=None,
 ) -> None:
-    paths = _read_allowlist(allowlist)
+    paths = _read_allowlist(allowlist, operation_budget)
     source_descriptor = os.open(source, OPEN_DIRECTORY)
     destination_descriptor = os.open(destination, OPEN_DIRECTORY)
     try:
@@ -209,7 +212,15 @@ def copy_allowlisted(
         _refuse(source_identity[:2] == destination_identity[:2])
         total = 0
         for parts in paths:
+            if operation_budget is not None:
+                for _component in parts:
+                    # One source traversal and one destination traversal.
+                    operation_budget.charge_filesystem_entry()
+                    operation_budget.charge_filesystem_entry()
+                    operation_budget.charge_validation_object()
             content = _read_source(source_descriptor, parts, component_hook, file_hook)
+            if operation_budget is not None:
+                operation_budget.charge_file_read(len(content))
             total += len(content); _refuse(total > MAX_TOTAL_BYTES)
             _refuse(_directory_identity(os.fstat(source_descriptor)) != source_identity)
             _refuse(_directory_identity(os.fstat(destination_descriptor)) != destination_identity)

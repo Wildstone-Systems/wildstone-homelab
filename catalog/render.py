@@ -23,6 +23,7 @@ from catalog.schema import (
     MAX_PROJECT_TOTAL_BYTES,
     VALIDATION_DEADLINE_SECONDS,
     CatalogProject,
+    OperationBudget,
     ValidationError,
     inventory_project_files,
     load_bounded_json,
@@ -167,7 +168,9 @@ def _read_source_inventory(source_root: Path, _entry: CatalogProject) -> tuple[R
     )
 
 
-def _validated_inventory(files: Iterable[RenderedFile]) -> tuple[RenderedFile, ...]:
+def _validated_inventory(
+    files: Iterable[RenderedFile], operation_budget: OperationBudget | None = None,
+) -> tuple[RenderedFile, ...]:
     result: list[RenderedFile] = []
     seen: set[str] = set()
     directories: set[tuple[str, ...]] = set()
@@ -175,7 +178,9 @@ def _validated_inventory(files: Iterable[RenderedFile]) -> tuple[RenderedFile, .
     deadline = time.monotonic() + VALIDATION_DEADLINE_SECONDS
     try:
         for item in files:
-            if time.monotonic() > deadline:
+            if operation_budget is not None:
+                operation_budget.charge_validation_object()
+            elif time.monotonic() > deadline:
                 raise ValidationError("catalog source inventory exceeded work budget")
             if len(result) >= MAX_PROJECT_FILES:
                 raise ValidationError("catalog source inventory exceeds v1 bounds")
@@ -224,6 +229,7 @@ def _write_private_file(root: Path, item: RenderedFile) -> None:
 def _materialize_validate_and_render(
     source: tuple[RenderedFile, ...], project_name: str,
     private_root: Path | None = None, private_root_fd: int | None = None,
+    operation_budget: OperationBudget | None = None,
 ) -> tuple[tuple[RenderedFile, ...], bytes]:
     if not isinstance(project_name, str) or _COMPOSE_SERVICE.fullmatch(project_name) is None:
         raise ValidationError("unsafe Compose project name")
@@ -239,7 +245,9 @@ def _materialize_validate_and_render(
                 _write_private_file(project, item)
             retained = tuple(
                 RenderedFile(item.path, item.executable, item.content)
-                for item in inventory_project_files(project)
+                for item in inventory_project_files(
+                    project, operation_budget=operation_budget,
+                )
             )
             if retained != source:
                 raise ValidationError("catalog source changed during validation")
@@ -258,6 +266,7 @@ def _materialize_validate_and_render(
                     raw_paths=False,
                     environment={"PATH": os.defpath},
                     directory_fds=() if private_root_fd is None else (private_root_fd,),
+                    operation_budget=operation_budget,
                 )
             except compose_bind_guard.GuardError as exc:
                 raise ValidationError("bounded local Compose render failed") from exc
@@ -445,6 +454,7 @@ def render_catalog_project(
     source_loader: SourceLoader = _read_source_inventory,
     private_root: str | Path | None = None,
     private_root_fd: int | None = None,
+    operation_budget: OperationBudget | None = None,
 ) -> RenderedProject:
     """Render one reviewed template into a sorted in-memory inventory.
 
@@ -469,17 +479,29 @@ def render_catalog_project(
     root = _canonical_root(source_root)
     private = None if private_root is None else _canonical_root(private_root)
     try:
-        loaded = source_loader(root, entry)
+        if operation_budget is not None:
+            operation_budget.check()
+        loaded = (
+            tuple(
+                RenderedFile(item.path, item.executable, item.content)
+                for item in inventory_project_files(
+                    root, operation_budget=operation_budget,
+                )
+            )
+            if source_loader is _read_source_inventory
+            else source_loader(root, entry)
+        )
     except ValidationError:
         raise
     except Exception as exc:
         raise ValidationError("invalid catalog source inventory") from exc
-    source = _validated_inventory(loaded)
+    source = _validated_inventory(loaded, operation_budget)
     catalog_digest = _digest(source)
     if catalog_digest != entry.catalog_project_digest:
         raise ValidationError("catalog project digest mismatch")
     source, actual_model = _materialize_validate_and_render(
-        source, entry.catalog_project_id, private, private_root_fd
+        source, entry.catalog_project_id, private, private_root_fd,
+        operation_budget,
     )
     metadata_path = entry.metadata_template
     templates = [item for item in source if item.path == metadata_path]
@@ -506,5 +528,7 @@ def render_catalog_project(
         templates[0].executable,
         _render_metadata(templates[0].content, entry, bindings, catalog_digest, desired_digest),
     )
-    inventory = tuple(sorted((*definitions, metadata), key=lambda item: item.path))
-    return RenderedProject(inventory, catalog_digest, desired_digest)
+    published = tuple(sorted((*definitions, metadata), key=lambda item: item.path))
+    if operation_budget is not None:
+        operation_budget.check()
+    return RenderedProject(published, catalog_digest, desired_digest)

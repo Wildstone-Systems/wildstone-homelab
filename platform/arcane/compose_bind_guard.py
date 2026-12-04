@@ -212,7 +212,11 @@ def _kill_and_reap(process: subprocess.Popen[bytes]) -> None:
         process.wait()
 
 
-def _run_compose(command: list[str], pass_fds: tuple[int, ...], *, environment: dict[str, str] | None = None) -> bytes:
+def _run_compose_with_deadline(
+    command: list[str], pass_fds: tuple[int, ...], *,
+    environment: dict[str, str] | None, operation_budget: Any,
+    local_deadline: float,
+) -> bytes:
     try:
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
@@ -230,7 +234,7 @@ def _run_compose(command: list[str], pass_fds: tuple[int, ...], *, environment: 
         for stream, label in ((process.stdout, "stdout"), (process.stderr, "stderr")):
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ, label)
-        deadline = time.monotonic() + COMPOSE_DEADLINE_SECONDS
+        deadline = time.monotonic() + local_deadline
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -246,6 +250,8 @@ def _run_compose(command: list[str], pass_fds: tuple[int, ...], *, environment: 
                     continue
                 target = stdout if key.data == "stdout" else stderr
                 limit = MAX_STDOUT_BYTES if key.data == "stdout" else MAX_STDERR_BYTES
+                if operation_budget is not None:
+                    operation_budget.charge_subprocess_output(len(chunk))
                 if len(target) + len(chunk) > limit:
                     failed = True
                     break
@@ -278,6 +284,31 @@ def _run_compose(command: list[str], pass_fds: tuple[int, ...], *, environment: 
         process.stderr.close()
 
 
+def _run_compose(
+    command: list[str], pass_fds: tuple[int, ...], *,
+    environment: dict[str, str] | None = None, operation_budget: Any = None,
+) -> bytes:
+    local_deadline = (
+        COMPOSE_DEADLINE_SECONDS if operation_budget is None
+        else operation_budget.start_subprocess(COMPOSE_DEADLINE_SECONDS)
+    )
+    try:
+        result = _run_compose_with_deadline(
+            command, pass_fds, environment=environment,
+            operation_budget=operation_budget, local_deadline=local_deadline,
+        )
+    except BaseException:
+        if operation_budget is not None:
+            try:
+                operation_budget.finish_subprocess()
+            except BaseException:
+                pass
+        raise
+    if operation_budget is not None:
+        operation_budget.finish_subprocess()
+    return result
+
+
 def _render_open_input(
     compose_fd: int,
     project_directory: Path,
@@ -287,6 +318,7 @@ def _render_open_input(
     raw_paths: bool,
     environment: dict[str, str] | None = None,
     directory_fds: tuple[int, ...] = (),
+    operation_budget: Any = None,
 ) -> dict[str, Any]:
     command = [
         "docker", "compose", "--env-file", env_path,
@@ -303,6 +335,7 @@ def _render_open_input(
         command,
         descriptors,
         environment=_compose_environment() if environment is None else environment,
+        operation_budget=operation_budget,
     )
     try:
         model = json.loads(output)
@@ -321,6 +354,7 @@ def render(
     raw_paths: bool,
     environment: dict[str, str] | None = None,
     directory_fds: tuple[int, ...] = (),
+    operation_budget: Any = None,
 ) -> dict[str, Any]:
     compose_fd = _open_compose_input(compose, compose_root)
     env_fd: int | None = None
@@ -334,6 +368,7 @@ def render(
             raw_paths=raw_paths,
             environment=environment,
             directory_fds=directory_fds,
+            operation_budget=operation_budget,
         )
     finally:
         os.close(compose_fd)
@@ -476,14 +511,20 @@ def _read_baseline(path: Path, parent_descriptor: int | None = None) -> dict[str
 
 def preflight(
     compose: Path, source_directory: Path, destination_directory: Path, baseline: Path,
-    *, baseline_directory_fd: int | None = None,
+    *, baseline_directory_fd: int | None = None, operation_budget: Any = None,
 ) -> None:
     compose_fd = _open_compose_input(compose, source_directory)
     env_fd: int | None = None
     try:
         env_fd, env_path = _open_environment(source_directory)
-        resolved_model = _render_open_input(compose_fd, source_directory, env_fd, env_path, raw_paths=False)
-        raw_model = _render_open_input(compose_fd, source_directory, env_fd, env_path, raw_paths=True)
+        resolved_model = _render_open_input(
+            compose_fd, source_directory, env_fd, env_path,
+            raw_paths=False, operation_budget=operation_budget,
+        )
+        raw_model = _render_open_input(
+            compose_fd, source_directory, env_fd, env_path,
+            raw_paths=True, operation_budget=operation_budget,
+        )
     finally:
         os.close(compose_fd)
         if env_fd is not None:
@@ -510,11 +551,13 @@ def preflight(
 def verify(
     compose: Path, compose_root: Path, project_directory: Path, baseline: Path,
     *, directory_fds: tuple[int, ...] = (), baseline_directory_fd: int | None = None,
+    operation_budget: Any = None,
 ) -> None:
     expected = _read_baseline(baseline, baseline_directory_fd)
     observed = storage_snapshot(render(
         compose, compose_root, project_directory,
         raw_paths=False, directory_fds=directory_fds,
+        operation_budget=operation_budget,
     ))
     if observed != expected:
         refuse()

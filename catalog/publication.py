@@ -10,10 +10,11 @@ import re
 import secrets
 import stat
 import sys
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping
 
 from catalog.render import RenderBindings, canonical_project_digest, render_catalog_project
 from catalog.schema import (
@@ -24,6 +25,8 @@ from catalog.schema import (
     MAX_RAW_JSON_BYTES,
     BundledCatalog,
     CatalogReference,
+    OperationBudget,
+    OperationLimits,
     ProjectMetadata,
     ValidationError,
     inventory_project_files,
@@ -36,6 +39,7 @@ _SERVICE_ID = re.compile(r"svc_[0-9a-f]{32}")
 _HOST_ID = re.compile(r"host_[0-9a-f]{32}")
 _OPEN_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
 _OPEN_FILE = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+PUBLICATION_OPERATION_LIMITS = OperationLimits()
 
 
 class PublicationError(RuntimeError):
@@ -108,12 +112,18 @@ class _TreeSnapshot:
     root_fd: int
     root_identity: tuple[int, int, int, int, int, int, int]
     records: dict[str, tuple[tuple[int, int, int, int, int, int, int], bytes | None]]
+    operation_budget: OperationBudget | None = None
 
     @classmethod
-    def capture(cls, root: Path, *, root_descriptor: int | None = None) -> "_TreeSnapshot":
+    def capture(
+        cls, root: Path, *, root_descriptor: int | None = None,
+        operation_budget: OperationBudget | None = None,
+    ) -> "_TreeSnapshot":
         # Run the shared semantic/safety inventory first; this rejects hostile
         # objects, names, modes, content and all inherited v1 bounds.
-        inventory_project_files(root, root_descriptor=root_descriptor)
+        inventory_project_files(
+            root, root_descriptor=root_descriptor, operation_budget=operation_budget,
+        )
         root_fd = (
             os.open(root, _OPEN_DIRECTORY)
             if root_descriptor is None else os.dup(root_descriptor)
@@ -131,6 +141,9 @@ class _TreeSnapshot:
             if len(names) + object_count > MAX_PROJECT_OBJECTS:
                 raise ValidationError("project object limit exceeded")
             for name in names:
+                if operation_budget is not None:
+                    operation_budget.charge_validation_object()
+                    operation_budget.charge_filesystem_entry()
                 object_count += 1
                 descriptor = os.open(name, _OPEN_FILE, dir_fd=directory_fd)
                 try:
@@ -140,6 +153,8 @@ class _TreeSnapshot:
                         records[relative] = (_object_identity(info), None)
                         walk(descriptor, (*prefix, name), depth + 1)
                     elif stat.S_ISREG(info.st_mode):
+                        if operation_budget is not None:
+                            operation_budget.charge_file_read(info.st_size)
                         total_bytes += info.st_size
                         if total_bytes > MAX_PROJECT_TOTAL_BYTES:
                             raise ValidationError("project inventory exceeds v1 bounds")
@@ -163,7 +178,9 @@ class _TreeSnapshot:
         try:
             root_info = os.fstat(root_fd)
             walk(root_fd, (), 0)
-            result = cls(root, root_fd, _object_identity(root_info), records)
+            result = cls(
+                root, root_fd, _object_identity(root_info), records, operation_budget,
+            )
             result.revalidate()
             return result
         except BaseException:
@@ -175,6 +192,7 @@ class _TreeSnapshot:
             raise ValidationError("project root changed during validation")
         observed = _TreeSnapshot.capture_once(
             self.root, root_descriptor=self.root_fd,
+            operation_budget=self.operation_budget,
         )
         try:
             if observed.root_identity != self.root_identity or observed.records != self.records:
@@ -185,6 +203,7 @@ class _TreeSnapshot:
     @classmethod
     def capture_once(
         cls, root: Path, *, root_descriptor: int | None = None,
+        operation_budget: OperationBudget | None = None,
     ) -> "_TreeSnapshot":
         # Avoid recursive semantic validation when revalidating an established
         # snapshot while retaining the same descriptor-relative walk.
@@ -203,6 +222,9 @@ class _TreeSnapshot:
             with os.scandir(directory_fd) as entries:
                 names = sorted(entry.name for entry in entries)
             for name in names:
+                if operation_budget is not None:
+                    operation_budget.charge_validation_object()
+                    operation_budget.charge_filesystem_entry()
                 object_count += 1
                 if object_count > MAX_PROJECT_OBJECTS:
                     raise ValidationError("project object limit exceeded")
@@ -214,6 +236,8 @@ class _TreeSnapshot:
                         records[relative] = (_object_identity(info), None)
                         walk(descriptor, (*prefix, name), depth + 1)
                     elif stat.S_ISREG(info.st_mode):
+                        if operation_budget is not None:
+                            operation_budget.charge_file_read(info.st_size)
                         total_bytes += info.st_size
                         if total_bytes > MAX_PROJECT_TOTAL_BYTES:
                             raise ValidationError("project inventory exceeds v1 bounds")
@@ -233,7 +257,7 @@ class _TreeSnapshot:
         try:
             root_identity = _object_identity(os.fstat(root_fd))
             walk(root_fd, (), 0)
-            return cls(root, root_fd, root_identity, records)
+            return cls(root, root_fd, root_identity, records, operation_budget)
         except BaseException:
             os.close(root_fd)
             raise
@@ -322,6 +346,7 @@ class _OwnedSession:
     session_fd: int
     session_identity: tuple[int, int, int]
     cleanup_hook: object = None
+    cleanup_removal_hook: object = None
     cleanup_after_remove_hook: object = None
     closed: bool = False
 
@@ -331,7 +356,8 @@ class _OwnedSession:
 
     @classmethod
     def create(
-        cls, root: _TransactionRoot, cleanup_hook=None, cleanup_after_remove_hook=None,
+        cls, root: _TransactionRoot, cleanup_hook=None, cleanup_removal_hook=None,
+        cleanup_after_remove_hook=None,
     ) -> "_OwnedSession":
         root.revalidate()
         for _ in range(16):
@@ -351,7 +377,7 @@ class _OwnedSession:
                 os.fchmod(session_fd, 0o700)
                 return cls(
                     root, name, session_fd, expected, cleanup_hook,
-                    cleanup_after_remove_hook,
+                    cleanup_removal_hook, cleanup_after_remove_hook,
                 )
             except BaseException:
                 if session_fd >= 0:
@@ -408,9 +434,13 @@ class _OwnedSession:
         if self.closed:
             raise PublicationRecoveryRequired(self.name)
         root_replaced = False
+        abnormal: BaseException | None = None
         try:
             if self.cleanup_hook is not None:
-                self.cleanup_hook(self.path)
+                try:
+                    self.cleanup_hook(self.path)
+                except BaseException as exc:
+                    abnormal = exc
             if self.root._identity(os.fstat(self.root.descriptor)) != self.root.identity:
                 raise PublicationRecoveryRequired(self.name)
             try:
@@ -426,11 +456,17 @@ class _OwnedSession:
 
             count = 0
             def remove_children(directory_fd: int) -> None:
-                nonlocal count
+                nonlocal count, abnormal
                 os.fchmod(directory_fd, 0o700)
                 with os.scandir(directory_fd) as entries:
                     names = sorted(entry.name for entry in entries)
                 for name in names:
+                    if self.cleanup_removal_hook is not None:
+                        try:
+                            self.cleanup_removal_hook()
+                        except BaseException as exc:
+                            if abnormal is None:
+                                abnormal = exc
                     count += 1
                     if count > MAX_PROJECT_OBJECTS + 8:
                         raise PublicationRecoveryRequired(self.name)
@@ -460,17 +496,28 @@ class _OwnedSession:
                 raise PublicationRecoveryRequired(self.name)
             os.rmdir(self.name, dir_fd=self.root.descriptor)
             if self.cleanup_after_remove_hook is not None:
-                self.cleanup_after_remove_hook()
+                try:
+                    self.cleanup_after_remove_hook()
+                except BaseException as exc:
+                    if abnormal is None:
+                        abnormal = exc
             try:
                 self.root.revalidate()
             except PublicationError:
                 root_replaced = True
             if root_replaced:
                 raise PublicationRecoveryRequired(self.name)
-        except PublicationRecoveryRequired:
+            if abnormal is not None:
+                raise PublicationRecoveryRequired(self.name) from abnormal
+        except PublicationRecoveryRequired as recovery:
             self._quarantine()
+            if abnormal is not None:
+                raise recovery from abnormal
             raise
         except (OSError, ValueError) as exc:
+            self._quarantine()
+            raise PublicationRecoveryRequired(self.name) from exc
+        except BaseException as exc:
             self._quarantine()
             raise PublicationRecoveryRequired(self.name) from exc
         finally:
@@ -572,7 +619,9 @@ def _validate_request(
         raise
 
 
-def _load_catalog_authority(request: PublicationRequest) -> tuple[BundledCatalog, Path]:
+def _load_catalog_authority(
+    request: PublicationRequest, operation_budget: OperationBudget,
+) -> tuple[BundledCatalog, Path]:
     catalog_path = _canonical_path(request.catalog_path, directory=False)
     catalog_root = _canonical_path(request.catalog_source_root, directory=True)
     descriptor = os.open(catalog_path, _OPEN_FILE)
@@ -584,6 +633,7 @@ def _load_catalog_authority(request: PublicationRequest) -> tuple[BundledCatalog
             or before.st_size > MAX_RAW_JSON_BYTES
         ):
             raise PublicationError("publication preparation refused")
+        operation_budget.charge_file_read(before.st_size)
         raw = b""
         while len(raw) < before.st_size:
             chunk = os.read(descriptor, min(65536, before.st_size - len(raw)))
@@ -597,11 +647,14 @@ def _load_catalog_authority(request: PublicationRequest) -> tuple[BundledCatalog
             raise PublicationError("publication preparation refused")
     finally:
         os.close(descriptor)
-    return BundledCatalog.from_json(raw, catalog_root), catalog_root
+    return BundledCatalog.from_json(
+        raw, catalog_root, operation_budget=operation_budget,
+    ), catalog_root
 
 
 def _bounded_existing_projects(
-    projects: Path, project_name: str, service_id: str, known_hosts: Mapping[str, object]
+    projects: Path, project_name: str, service_id: str, known_hosts: Mapping[str, object],
+    operation_budget: OperationBudget,
 ) -> None:
     try:
         with os.scandir(projects) as entries:
@@ -610,6 +663,9 @@ def _bounded_existing_projects(
         raise PublicationError("publication preparation refused") from exc
     if len(names) > MAX_PROJECT_FILES or len({name.casefold() for name in names}) != len(names):
         raise PublicationError("publication preparation refused")
+    for _name in names:
+        operation_budget.charge_validation_object()
+        operation_budget.charge_filesystem_entry()
     if any(_PROJECT.fullmatch(name) is None or name == "managed" for name in names):
         raise PublicationError("publication preparation refused")
     for name in names:
@@ -617,7 +673,9 @@ def _bounded_existing_projects(
         if existing.resolve(strict=True) != existing or not existing.is_dir():
             raise PublicationError("publication preparation refused")
         try:
-            inventory = inventory_project_files(existing)
+            inventory = inventory_project_files(
+                existing, operation_budget=operation_budget,
+            )
             metadata_files = [item for item in inventory if item.path == "project.metadata.json"]
             if len(metadata_files) != 1:
                 raise ValidationError("project metadata is missing")
@@ -636,11 +694,13 @@ def _bounded_existing_projects(
 
 def _canonical_compose_model(
     candidate: Path, destination: Path, *, directory_fds: tuple[int, ...] = (),
+    operation_budget: OperationBudget | None = None,
 ) -> bytes:
     try:
         model = compose_bind_guard.render(
             candidate / "compose.yaml", candidate, destination, raw_paths=False,
             directory_fds=directory_fds,
+            operation_budget=operation_budget,
         )
         return (
             json.dumps(model, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -653,7 +713,10 @@ def _canonical_compose_model(
 def _make_read_only(
     root: Path, root_descriptor: int, snapshot: _TreeSnapshot,
 ) -> tuple[tuple[PlanFile, ...], _TreeSnapshot]:
-    files = inventory_project_files(root, root_descriptor=root_descriptor)
+    files = inventory_project_files(
+        root, root_descriptor=root_descriptor,
+        operation_budget=snapshot.operation_budget,
+    )
     result: list[PlanFile] = []
     sealed_records: dict[
         str, tuple[tuple[int, int, int, int, int, int, int], bytes | None]
@@ -714,7 +777,7 @@ def _make_read_only(
     os.fchmod(root_descriptor, 0o500)
     sealed = _TreeSnapshot(
         root, os.dup(root_descriptor), _object_identity(os.fstat(root_descriptor)),
-        sealed_records,
+        sealed_records, snapshot.operation_budget,
     )
     try:
         sealed.revalidate()
@@ -730,8 +793,12 @@ class Publication:
     def __init__(
         self, *, copy_component_hook=None, copy_file_hook=None,
         before_session_hook=None, after_session_hook=None, after_preflight_hook=None,
-        after_copy_hook=None, before_verify_hook=None, before_chmod_hook=None,
-        after_verify_hook=None, cleanup_hook=None, cleanup_after_remove_hook=None,
+        after_copy_hook=None, after_render_hook=None,
+        before_verify_hook=None, before_chmod_hook=None,
+        after_verify_hook=None, before_return_hook=None,
+        cleanup_hook=None, cleanup_removal_hook=None, cleanup_after_remove_hook=None,
+        operation_limits: OperationLimits = PUBLICATION_OPERATION_LIMITS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._copy_component_hook = copy_component_hook
         self._copy_file_hook = copy_file_hook
@@ -739,13 +806,21 @@ class Publication:
         self._after_session_hook = after_session_hook
         self._after_preflight_hook = after_preflight_hook
         self._after_copy_hook = after_copy_hook
+        self._after_render_hook = after_render_hook
         self._before_verify_hook = before_verify_hook
         self._before_chmod_hook = before_chmod_hook
         self._after_verify_hook = after_verify_hook
+        self._before_return_hook = before_return_hook
         self._cleanup_hook = cleanup_hook
+        self._cleanup_removal_hook = cleanup_removal_hook
         self._cleanup_after_remove_hook = cleanup_after_remove_hook
+        self._operation_limits = operation_limits
+        self._clock = clock
 
     def prepare(self, request: PublicationRequest) -> PublicationPlan:
+        operation_budget = OperationBudget.start(
+            self._operation_limits, clock=self._clock,
+        )
         source_snapshot: _TreeSnapshot | None = None
         candidate_snapshot: _TreeSnapshot | None = None
         owned_session: _OwnedSession | None = None
@@ -754,7 +829,7 @@ class Publication:
         candidate_parent_fd = -1
         try:
             source, allowlist, repository, transaction_root, destination = _validate_request(request)
-            catalog, catalog_root = _load_catalog_authority(request)
+            catalog, catalog_root = _load_catalog_authority(request, operation_budget)
             catalog_entry = None
             rendered_catalog = None
             if request.catalog_ref is not None:
@@ -769,20 +844,24 @@ class Publication:
                 )
                 if catalog_entry is None:
                     raise PublicationError("publication preparation refused")
-            source_snapshot = _TreeSnapshot.capture(source)
+            source_snapshot = _TreeSnapshot.capture(
+                source, operation_budget=operation_budget,
+            )
             _bounded_existing_projects(
                 repository / "projects", request.project_name, request.service_id,
-                request.known_hosts,
+                request.known_hosts, operation_budget,
             )
             if self._before_session_hook is not None:
                 self._before_session_hook()
             transaction_root.revalidate()
             owned_session = _OwnedSession.create(
-                transaction_root, self._cleanup_hook, self._cleanup_after_remove_hook,
+                transaction_root, self._cleanup_hook, self._cleanup_removal_hook,
+                self._cleanup_after_remove_hook,
             )
             transaction_root = None
             if self._after_session_hook is not None:
                 self._after_session_hook(owned_session.path)
+            operation_budget.check()
             try:
                 owned_session.root.revalidate()
             except PublicationError as exc:
@@ -795,6 +874,7 @@ class Publication:
                     catalog_root.joinpath(*catalog_entry.template_root.split("/")),
                     private_root=session,
                     private_root_fd=owned_session.session_fd,
+                    operation_budget=operation_budget,
                 )
             candidate_parent = session / "projects"
             os.mkdir("projects", mode=0o700, dir_fd=owned_session.session_fd)
@@ -814,6 +894,7 @@ class Publication:
             compose_bind_guard.preflight(
                 source / "compose.yaml", source, destination, baseline,
                 baseline_directory_fd=owned_session.session_fd,
+                operation_budget=operation_budget,
             )
             if self._after_preflight_hook is not None:
                 self._after_preflight_hook(source)
@@ -822,19 +903,27 @@ class Publication:
                 source, candidate, allowlist,
                 component_hook=self._copy_component_hook,
                 file_hook=self._copy_file_hook,
+                operation_budget=operation_budget,
             )
             source_snapshot.revalidate()
             candidate_snapshot = _TreeSnapshot.capture(
                 candidate, root_descriptor=candidate_fd,
+                operation_budget=operation_budget,
             )
             if self._after_copy_hook is not None:
                 self._after_copy_hook(candidate)
             actual_model = _canonical_compose_model(
                 candidate, destination, directory_fds=(owned_session.session_fd,),
+                operation_budget=operation_budget,
             )
+            if self._after_render_hook is not None:
+                self._after_render_hook(candidate)
             candidate_snapshot.revalidate()
 
-            inventory = inventory_project_files(candidate, root_descriptor=candidate_fd)
+            inventory = inventory_project_files(
+                candidate, root_descriptor=candidate_fd,
+                operation_budget=operation_budget,
+            )
             candidate_snapshot.revalidate()
             if rendered_catalog is not None and tuple(
                 (item.path, item.executable, item.content) for item in inventory
@@ -852,6 +941,7 @@ class Publication:
                 metadata_files[0].content, candidate, request.known_hosts,
                 project_root_descriptor=candidate_fd,
                 project_parent_descriptor=candidate_parent_fd,
+                operation_budget=operation_budget,
             )
             candidate_snapshot.revalidate()
             if (
@@ -878,6 +968,7 @@ class Publication:
                 candidate / "compose.yaml", candidate, destination, baseline,
                 directory_fds=(owned_session.session_fd,),
                 baseline_directory_fd=owned_session.session_fd,
+                operation_budget=operation_budget,
             )
             if self._after_verify_hook is not None:
                 self._after_verify_hook(candidate)
@@ -903,6 +994,7 @@ class Publication:
             source_snapshot.revalidate()
             final_snapshot = _TreeSnapshot.capture(
                 candidate, root_descriptor=candidate_fd,
+                operation_budget=operation_budget,
             )
             try:
                 final_snapshot.revalidate()
@@ -913,6 +1005,7 @@ class Publication:
                     raise PublicationError("publication preparation refused")
                 final_inventory = inventory_project_files(
                     candidate, root_descriptor=candidate_fd,
+                    operation_budget=operation_budget,
                 )
                 if tuple(
                     (item.path, item.executable, item.content) for item in final_inventory
@@ -933,6 +1026,9 @@ class Publication:
                 os.stat(operator_candidate, follow_symlinks=False)
             ) != _namespace_identity(os.fstat(candidate_fd)):
                 raise PublicationRecoveryRequired(owned_session.name)
+            if self._before_return_hook is not None:
+                self._before_return_hook(operator_candidate)
+            operation_budget.check()
             plan = PublicationPlan(
                 request.project_name,
                 request.service_id,
@@ -977,6 +1073,15 @@ class Publication:
                 finally:
                     owned_session = None
             raise PublicationError("publication preparation refused") from exc
+        except BaseException as exc:
+            if owned_session is not None:
+                try:
+                    owned_session.cleanup()
+                except PublicationRecoveryRequired as recovery:
+                    raise recovery from exc
+                finally:
+                    owned_session = None
+            raise
         finally:
             if candidate_fd >= 0:
                 os.close(candidate_fd)

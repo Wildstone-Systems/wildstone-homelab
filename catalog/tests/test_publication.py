@@ -6,11 +6,18 @@ import stat
 import subprocess
 import shutil
 import tempfile
+import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
-from catalog.publication import Publication, PublicationRecoveryRequired, PublicationRequest
-from catalog.schema import CatalogReference
+import catalog.publication as publication_module
+from catalog.publication import (
+    Publication, PublicationError, PublicationRecoveryRequired, PublicationRequest,
+)
+from catalog.schema import (
+    CatalogReference, OperationBudget, OperationLimits, ValidationError,
+)
 from catalog.render import canonical_project_digest
 
 
@@ -644,6 +651,155 @@ class PublicationPrepareTests(unittest.TestCase):
         after = len(list(Path("/proc/self/fd").iterdir()))
         self.assertLessEqual(after, before + 1)
         self.assertEqual([], list(self.transactions.iterdir()))
+
+    def test_baseexception_at_every_prepare_phase_unwinds_owned_session(self) -> None:
+        phases = (
+            ("after_session_hook", lambda _path: (_ for _ in ()).throw(KeyboardInterrupt())),
+            ("copy_file_hook", lambda _parts: (_ for _ in ()).throw(SystemExit(17))),
+            ("after_copy_hook", lambda _path: (_ for _ in ()).throw(KeyboardInterrupt())),
+            ("after_render_hook", lambda _path: (_ for _ in ()).throw(SystemExit(20))),
+            ("before_verify_hook", lambda _path: (_ for _ in ()).throw(SystemExit(18))),
+            ("after_verify_hook", lambda _path: (_ for _ in ()).throw(KeyboardInterrupt())),
+            ("before_chmod_hook", lambda _path: (_ for _ in ()).throw(SystemExit(19))),
+            ("before_return_hook", lambda _path: (_ for _ in ()).throw(KeyboardInterrupt())),
+        )
+        for name, hook in phases:
+            with self.subTest(phase=name):
+                before = len(list(Path("/proc/self/fd").iterdir()))
+                with self.assertRaises((KeyboardInterrupt, SystemExit)):
+                    Publication(**{name: hook}).prepare(self._request())
+                after = len(list(Path("/proc/self/fd").iterdir()))
+                self.assertEqual(before, after)
+                self.assertEqual([], list(self.transactions.iterdir()))
+
+    def test_cleanup_baseexception_before_during_and_after_removal_recovers(self) -> None:
+        class CleanupAbort(BaseException):
+            pass
+
+        for hook_name in (
+            "cleanup_hook", "cleanup_removal_hook", "cleanup_after_remove_hook",
+        ):
+            with self.subTest(phase=hook_name):
+                raised = False
+
+                def abort(*_args: object) -> None:
+                    nonlocal raised
+                    if not raised:
+                        raised = True
+                        raise CleanupAbort()
+
+                before = len(list(Path("/proc/self/fd").iterdir()))
+                plan = Publication(**{hook_name: abort}).prepare(self._request())
+                with self.assertRaisesRegex(
+                    PublicationRecoveryRequired,
+                    r"^publication preparation recovery required$",
+                ) as captured:
+                    plan.cleanup()
+                self.assertIsInstance(captured.exception.__cause__, CleanupAbort)
+                after = len(list(Path("/proc/self/fd").iterdir()))
+                self.assertEqual(before, after)
+                self.assertEqual([], list(self.transactions.iterdir()))
+
+    def test_cleanup_baseexception_with_replacement_preserves_foreign_and_quarantines_owned(self) -> None:
+        held: list[Path] = []
+        foreign: list[Path] = []
+
+        def replace_and_abort(session: Path) -> None:
+            owned = self.transactions / "held-cleanup-abort"
+            session.rename(owned)
+            session.mkdir(mode=0o700)
+            sentinel = session / "foreign-sentinel"
+            sentinel.write_text("preserve\n", encoding="utf-8")
+            held.append(owned)
+            foreign.append(sentinel)
+            raise KeyboardInterrupt()
+
+        plan = Publication(cleanup_hook=replace_and_abort).prepare(self._request())
+        with self.assertRaisesRegex(
+            PublicationRecoveryRequired,
+            r"^publication preparation recovery required$",
+        ) as captured:
+            plan.cleanup()
+        self.assertIsInstance(captured.exception.__cause__, KeyboardInterrupt)
+        self.assertEqual("preserve\n", foreign[0].read_text(encoding="utf-8"))
+        self.assertEqual(0, stat.S_IMODE(held[0].stat().st_mode) & 0o222)
+        self.assertTrue(all(
+            stat.S_IMODE(path.stat().st_mode) & 0o222 == 0
+            for path in held[0].rglob("*")
+        ))
+
+    def test_shared_subprocess_budget_boundary_and_first_over_cleanup(self) -> None:
+        boundary = replace(publication_module.PUBLICATION_OPERATION_LIMITS, subprocesses=4)
+        plan = Publication(operation_limits=boundary).prepare(self._request())
+        plan.cleanup()
+        over = replace(publication_module.PUBLICATION_OPERATION_LIMITS, subprocesses=3)
+        with self.assertRaisesRegex(PublicationError, r"^publication preparation refused$"):
+            Publication(operation_limits=over).prepare(self._request())
+        self.assertEqual([], list(self.transactions.iterdir()))
+
+    def test_shared_deadline_exhaustion_after_session_cleans_owned_namespace(self) -> None:
+        offset = 0.0
+
+        def clock() -> float:
+            return time.monotonic() + offset
+
+        def exhaust(_session: Path) -> None:
+            nonlocal offset
+            offset = publication_module.PUBLICATION_OPERATION_LIMITS.elapsed_seconds + 1
+
+        with self.assertRaisesRegex(PublicationError, r"^publication preparation refused$"):
+            Publication(clock=clock, after_session_hook=exhaust).prepare(self._request())
+        self.assertEqual([], list(self.transactions.iterdir()))
+
+    def test_existing_project_inventory_uses_one_cumulative_byte_budget(self) -> None:
+        projects = self.repo / "projects"
+        payloads: list[bytes] = []
+        for index in range(4):
+            project = projects / f"existing-{index}"
+            project.mkdir()
+            payload = json.dumps({"service_id": f"svc_{index + 1:032x}"}).encode()
+            (project / "project.metadata.json").write_bytes(payload)
+            (project / "project.metadata.json").chmod(0o640)
+            payloads.append(payload)
+        charged_bytes = 2 * sum(map(len, payloads))
+        limits = OperationLimits(filesystem_bytes=charged_bytes)
+        publication_module._bounded_existing_projects(
+            projects, "custom-app", SERVICE_ID, {HOST_ID: ["custom-app"]},
+            OperationBudget.start(limits),
+        )
+        with self.assertRaisesRegex(PublicationError, r"^publication preparation refused$"):
+            publication_module._bounded_existing_projects(
+                projects, "custom-app", SERVICE_ID, {HOST_ID: ["custom-app"]},
+                OperationBudget.start(replace(limits, filesystem_bytes=charged_bytes - 1)),
+            )
+
+    def test_shared_budget_keeps_entry_and_validation_counters_independent(self) -> None:
+        validation = OperationBudget.start(OperationLimits(
+            filesystem_entries=0, validation_objects=1,
+        ))
+        validation.charge_validation_object()
+        self.assertEqual(0, validation.filesystem_entries)
+        entries = OperationBudget.start(OperationLimits(
+            filesystem_entries=1, validation_objects=0,
+        ))
+        entries.charge_filesystem_entry()
+        self.assertEqual(0, entries.validation_objects)
+
+    def test_shared_budget_bounds_cumulative_subprocess_time(self) -> None:
+        now = 0.0
+
+        def clock() -> float:
+            return now
+
+        budget = OperationBudget.start(
+            OperationLimits(elapsed_seconds=10, subprocess_seconds=1), clock=clock,
+        )
+        self.assertEqual(1.0, budget.start_subprocess(30.0))
+        now = 1.0
+        budget.finish_subprocess()
+        self.assertEqual(1.0, budget.subprocess_seconds)
+        with self.assertRaisesRegex(ValidationError, r"^publication work budget exhausted$"):
+            budget.start_subprocess(30.0)
 
     def test_plan_cleanup_refuses_replaced_session_and_preserves_foreign_sentinel(self) -> None:
         plan = Publication().prepare(self._request())

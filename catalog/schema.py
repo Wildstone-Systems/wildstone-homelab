@@ -14,7 +14,7 @@ import unicodedata
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 
 _ID = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
@@ -78,6 +78,130 @@ VALIDATION_DEADLINE_SECONDS = 30.0
 _READ_CHUNK_BYTES = 64 * 1024
 
 
+@dataclass(frozen=True)
+class OperationLimits:
+    elapsed_seconds: float = 30.0
+    filesystem_entries: int = 65536
+    filesystem_files: int = 4096
+    filesystem_bytes: int = 64 * 1024 * 1024
+    validation_objects: int = MAX_OPERATION_OBJECT_WORK
+    git_calls: int = 0
+    git_output_bytes: int = 0
+    subprocesses: int = 8
+    subprocess_output_bytes: int = 16 * 1024 * 1024
+    subprocess_seconds: float = 30.0
+
+
+@dataclass
+class OperationBudget:
+    """One aggregate work budget shared by an entire publication operation."""
+
+    limits: OperationLimits
+    deadline: float
+    clock: Callable[[], float] = time.monotonic
+    filesystem_entries: int = 0
+    filesystem_files: int = 0
+    filesystem_bytes: int = 0
+    validation_objects: int = 0
+    git_calls: int = 0
+    git_output_bytes: int = 0
+    subprocesses: int = 0
+    subprocess_output_bytes: int = 0
+    subprocess_seconds: float = 0.0
+    _active_subprocess_started: float | None = None
+
+    @classmethod
+    def start(
+        cls, limits: OperationLimits, *, clock: Callable[[], float] = time.monotonic,
+    ) -> "OperationBudget":
+        if (
+            not isinstance(limits, OperationLimits)
+            or limits.elapsed_seconds <= 0
+            or limits.subprocess_seconds <= 0
+            or any(value < 0 for value in (
+                limits.filesystem_entries, limits.filesystem_files,
+                limits.filesystem_bytes, limits.validation_objects,
+                limits.git_calls, limits.git_output_bytes, limits.subprocesses,
+                limits.subprocess_output_bytes,
+            ))
+        ):
+            raise ValidationError("publication work budget is invalid")
+        return cls(limits, clock() + limits.elapsed_seconds, clock)
+
+    def check(self) -> None:
+        if self.clock() > self.deadline:
+            raise ValidationError("publication work budget exhausted")
+
+    def remaining_seconds(self, local_limit: float) -> float:
+        self.check()
+        remaining = self.deadline - self.clock()
+        if remaining <= 0:
+            raise ValidationError("publication work budget exhausted")
+        return min(local_limit, remaining)
+
+    def charge_validation_object(self) -> None:
+        self.check()
+        self.validation_objects += 1
+        if self.validation_objects > self.limits.validation_objects:
+            raise ValidationError("publication work budget exhausted")
+
+    def charge_filesystem_entry(self) -> None:
+        self.check()
+        self.filesystem_entries += 1
+        if self.filesystem_entries > self.limits.filesystem_entries:
+            raise ValidationError("publication work budget exhausted")
+
+    def charge_file_read(self, size: int) -> None:
+        self.check()
+        self.filesystem_files += 1
+        self.filesystem_bytes += size
+        if (
+            self.filesystem_files > self.limits.filesystem_files
+            or self.filesystem_bytes > self.limits.filesystem_bytes
+        ):
+            raise ValidationError("publication work budget exhausted")
+
+    def charge_git(self, output_bytes: int) -> None:
+        self.check()
+        self.git_calls += 1
+        self.git_output_bytes += output_bytes
+        if (
+            self.git_calls > self.limits.git_calls
+            or self.git_output_bytes > self.limits.git_output_bytes
+        ):
+            raise ValidationError("publication work budget exhausted")
+
+    def start_subprocess(self, local_limit: float) -> float:
+        self.check()
+        if self._active_subprocess_started is not None:
+            raise ValidationError("publication work budget exhausted")
+        remaining_global = self.remaining_seconds(local_limit)
+        remaining_subprocess = self.limits.subprocess_seconds - self.subprocess_seconds
+        if remaining_subprocess <= 0:
+            raise ValidationError("publication work budget exhausted")
+        self.subprocesses += 1
+        if self.subprocesses > self.limits.subprocesses:
+            raise ValidationError("publication work budget exhausted")
+        self._active_subprocess_started = self.clock()
+        return min(remaining_global, remaining_subprocess)
+
+    def finish_subprocess(self) -> None:
+        started = self._active_subprocess_started
+        if started is None:
+            raise ValidationError("publication work budget exhausted")
+        self._active_subprocess_started = None
+        self.subprocess_seconds += max(0.0, self.clock() - started)
+        if self.subprocess_seconds > self.limits.subprocess_seconds:
+            raise ValidationError("publication work budget exhausted")
+        self.check()
+
+    def charge_subprocess_output(self, size: int) -> None:
+        self.check()
+        self.subprocess_output_bytes += size
+        if self.subprocess_output_bytes > self.limits.subprocess_output_bytes:
+            raise ValidationError("publication work budget exhausted")
+
+
 class ValidationError(ValueError):
     """Raised when catalog input is unsafe, ambiguous, or unsupported."""
 
@@ -126,15 +250,21 @@ class _ValidationBudget:
     project_files: int = 0
     project_bytes: int = 0
     object_work: int = 0
+    operation: OperationBudget | None = None
 
     def charge_object(self) -> None:
         _check_deadline(self.deadline)
+        if self.operation is not None:
+            self.operation.charge_validation_object()
+            self.operation.charge_filesystem_entry()
         self.object_work += 1
         if self.object_work > self.max_operation_object_work:
             raise ValidationError("project inventory exceeds v1 bounds")
 
     def charge_file(self, size: int) -> None:
         _check_deadline(self.deadline)
+        if self.operation is not None:
+            self.operation.charge_file_read(size)
         self.project_files += 1
         self.project_bytes += size
         if (
@@ -142,6 +272,12 @@ class _ValidationBudget:
             or self.project_bytes > self.max_operation_project_bytes
         ):
             raise ValidationError("project inventory exceeds v1 bounds")
+
+    def charge_repeated_file(self, size: int) -> None:
+        """Charge a real repeat read only to the publication-wide budget."""
+        _check_deadline(self.deadline)
+        if self.operation is not None:
+            self.operation.charge_file_read(size)
 
 
 def _validate_json_shape(value: Any, deadline: float, depth: int = 0) -> None:
@@ -848,6 +984,7 @@ def _revalidate_project_namespace(
                 if stat.S_ISDIR(expected.st_mode):
                     verify(child_fd, relative_parts)
                 elif stat.S_ISREG(expected.st_mode):
+                    budget.charge_repeated_file(expected.st_size)
                     content = _read_regular_file(child_fd, expected, budget.deadline)
                     if hashlib.sha256(content).digest() != digests[relative]:
                         raise ValidationError("project file changed during validation")
@@ -1007,11 +1144,20 @@ def _inventory_project(
 
 def inventory_project_files(
     project_root: str | Path, *, root_descriptor: int | None = None,
+    operation_budget: OperationBudget | None = None,
 ) -> tuple[ProjectInventoryFile, ...]:
     """Read and revalidate one exact project root without pathname file reads."""
 
     root = _canonical_project_root(project_root)
-    budget = _ValidationBudget(time.monotonic() + VALIDATION_DEADLINE_SECONDS)
+    deadline = (
+        operation_budget.deadline if operation_budget is not None
+        else time.monotonic() + VALIDATION_DEADLINE_SECONDS
+    )
+    budget = (
+        _ValidationBudget(deadline)
+        if operation_budget is None
+        else _ValidationBudget(deadline, operation=operation_budget)
+    )
     inventory = _inventory_project(root, budget, root_descriptor)
     files = tuple(
         ProjectInventoryFile(
@@ -1140,10 +1286,20 @@ class BundledCatalog:
     projects: tuple[CatalogProject, ...]
 
     @classmethod
-    def from_json(cls, raw: str | bytes, source_root: str | Path) -> "BundledCatalog":
+    def from_json(
+        cls, raw: str | bytes, source_root: str | Path,
+        *, operation_budget: OperationBudget | None = None,
+    ) -> "BundledCatalog":
         source = _canonical_absolute_root(source_root, "catalog source_root")
-        deadline = time.monotonic() + VALIDATION_DEADLINE_SECONDS
-        budget = _ValidationBudget(deadline)
+        deadline = (
+            operation_budget.deadline if operation_budget is not None
+            else time.monotonic() + VALIDATION_DEADLINE_SECONDS
+        )
+        budget = (
+            _ValidationBudget(deadline)
+            if operation_budget is None
+            else _ValidationBudget(deadline, operation=operation_budget)
+        )
         document = _object(_load(raw, deadline), {"schema_version", "catalog_id", "catalog_version", "projects"}, "catalog")
         projects = []
         for index, item in enumerate(_array(document["projects"], "catalog.projects")):
@@ -1331,9 +1487,17 @@ class ProjectMetadata:
         *,
         project_root_descriptor: int | None = None,
         project_parent_descriptor: int | None = None,
+        operation_budget: OperationBudget | None = None,
     ) -> "ProjectMetadata":
-        deadline = time.monotonic() + VALIDATION_DEADLINE_SECONDS
-        budget = _ValidationBudget(deadline)
+        deadline = (
+            operation_budget.deadline if operation_budget is not None
+            else time.monotonic() + VALIDATION_DEADLINE_SECONDS
+        )
+        budget = (
+            _ValidationBudget(deadline)
+            if operation_budget is None
+            else _ValidationBudget(deadline, operation=operation_budget)
+        )
         keys = {
             "schema_version", "service_id", "project_name", "designated_host",
             "desired_configuration_sha256", "catalog", "routes", "required_mounts",

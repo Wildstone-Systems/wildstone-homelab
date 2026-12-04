@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PROJECT = Path(__file__).resolve().parents[1]
 HELPER = PROJECT / "compose_bind_guard.py"
@@ -356,6 +357,22 @@ volumes:
             finally:
                 os.close(unrelated_fd)
                 os.close(retained_fd)
+
+    def test_run_compose_preserves_original_baseexception_when_budget_finish_fails(self) -> None:
+        class FinishFailure(BaseException):
+            pass
+
+        class Budget:
+            def start_subprocess(self, _local_limit: float) -> float:
+                return 1.0
+
+            def finish_subprocess(self) -> None:
+                raise FinishFailure
+
+        with mock.patch.object(
+            guard, "_run_compose_with_deadline", side_effect=KeyboardInterrupt,
+        ), self.assertRaises(KeyboardInterrupt):
+            guard._run_compose(["unused"], (), operation_budget=Budget())
 
     def test_candidate_edit_between_preflight_and_final_render_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
