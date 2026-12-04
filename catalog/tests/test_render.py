@@ -12,6 +12,7 @@ import catalog.schema as catalog_schema
 from catalog.render import (
     RenderBindings,
     RenderedFile,
+    _validate_normalized_compose,
     canonical_project_digest,
     render_catalog_project,
 )
@@ -231,6 +232,43 @@ class DeterministicRenderTests(unittest.TestCase):
                 FIXTURE_ROOT,
                 source_loader=lambda _root, _entry: changed,
             )
+
+    def test_deep_normalized_compose_json_is_a_redacted_validation_error(self):
+        hostile = (b"[" * 100_000) + b"0" + (b"]" * 100_000)
+        with self.assertRaisesRegex(ValidationError, "^invalid normalized Compose model$"):
+            _validate_normalized_compose(hostile)
+
+    def test_bounded_json_loader_rejects_collections_duplicates_memory_and_deadline(self):
+        hostile_documents = (
+            json.dumps(list(range(catalog_schema.MAX_COLLECTION_ITEMS + 1))).encode(),
+            json.dumps(
+                {str(index): index for index in range(catalog_schema.MAX_COLLECTION_ITEMS + 1)}
+            ).encode(),
+            (b"[" * (catalog_schema.MAX_JSON_DEPTH + 1))
+            + b"0"
+            + (b"]" * (catalog_schema.MAX_JSON_DEPTH + 1)),
+            b'{"services":{},"services":{}}',
+            b"{",
+            b"\xff",
+            b" " * (catalog_schema.MAX_RAW_JSON_BYTES + 1),
+        )
+        for hostile in hostile_documents:
+            with self.subTest(size=len(hostile)), self.assertRaisesRegex(
+                ValidationError, "^invalid normalized Compose model$"
+            ):
+                _validate_normalized_compose(hostile)
+
+        with patch.object(catalog_schema.json, "loads", side_effect=MemoryError):
+            with self.assertRaisesRegex(ValidationError, "^invalid normalized Compose model$"):
+                _validate_normalized_compose(b"{}")
+        with patch("catalog.render.json.dumps", side_effect=MemoryError):
+            with self.assertRaisesRegex(ValidationError, "^invalid normalized Compose model$"):
+                _validate_normalized_compose(
+                    (FIXTURE_ROOT / "compose.rendered.json").read_bytes()
+                )
+        with patch.object(catalog_schema.time, "monotonic", side_effect=(0.0, float("inf"))):
+            with self.assertRaisesRegex(ValidationError, "^invalid normalized Compose model$"):
+                _validate_normalized_compose(b"{}")
 
     def test_rejects_mutable_image_even_when_catalog_digest_is_recomputed(self):
         changed = []

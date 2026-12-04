@@ -25,6 +25,7 @@ from catalog.schema import (
     CatalogProject,
     ValidationError,
     inventory_project_files,
+    load_bounded_json,
 )
 
 
@@ -274,19 +275,10 @@ def _digest(inventory: Iterable[RenderedFile]) -> str:
         raise ValidationError("unsafe rendered project inventory") from exc
 
 
-def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValidationError("duplicate normalized Compose key")
-        result[key] = value
-    return result
-
-
-def _validate_normalized_compose(content: bytes) -> dict[str, str]:
+def _validate_normalized_compose_inner(content: bytes) -> dict[str, str]:
     try:
-        model = json.loads(content, object_pairs_hook=_unique_json_object)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        model = load_bounded_json(content)
+    except ValidationError as exc:
         raise ValidationError("invalid normalized Compose model") from exc
     if (
         not isinstance(model, dict)
@@ -315,6 +307,15 @@ def _validate_normalized_compose(content: bytes) -> dict[str, str]:
     if content != canonical:
         raise ValidationError("normalized Compose model must use canonical JSON")
     return images
+
+
+def _validate_normalized_compose(content: bytes) -> dict[str, str]:
+    try:
+        return _validate_normalized_compose_inner(content)
+    except ValidationError:
+        raise
+    except (MemoryError, RecursionError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValidationError("invalid normalized Compose model") from exc
 
 
 def _strip_source_yaml_comment(line: str) -> str:

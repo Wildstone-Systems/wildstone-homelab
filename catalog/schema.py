@@ -160,6 +160,16 @@ def _load(raw: str | bytes, deadline: float | None = None) -> Any:
     return value
 
 
+def load_bounded_json(raw: str | bytes) -> Any:
+    """Load untrusted JSON under catalog v1 byte, shape, and time budgets."""
+    try:
+        return _load(raw)
+    except ValidationError as exc:
+        raise ValidationError("invalid JSON") from exc
+    except (MemoryError, RecursionError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValidationError("invalid JSON") from exc
+
+
 def _object(value: Any, keys: set[str], path: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValidationError(f"{path} must be an object")
