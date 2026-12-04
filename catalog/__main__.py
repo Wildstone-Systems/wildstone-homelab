@@ -8,7 +8,7 @@ import stat
 import sys
 from pathlib import Path
 
-from catalog.publication import Publication, PublicationError, PublicationRecoveryRequired, PublicationRequest
+from catalog.publication import Publication, PublicationRecoveryRequired, PublicationRequest
 from catalog.schema import CatalogReference
 
 # ``platform`` is also a repository directory, so load the approved reporter
@@ -34,7 +34,15 @@ def _parse(arguments: list[str], allowed: set[str]) -> dict[str, str]:
     for index in range(0, len(arguments), 2):
         option = arguments[index]
         value = arguments[index + 1]
-        if option not in allowed or option in values or not value:
+        if (
+            type(option) is not str
+            or type(value) is not str
+            or option not in allowed
+            or option in values
+            or not value
+            or value.startswith("-")
+            or "\x00" in value
+        ):
             raise ValueError
         values[option] = value
     if set(values) != allowed:
@@ -95,8 +103,7 @@ def _recover(values: dict[str, str]) -> int:
         print(_ERROR, file=sys.stderr)
         return 2
     _json({"project": values["--project"], "result": "recovery-unsupported-pending-task7"})
-    print("catalog recovery pending", file=sys.stderr)
-    return 3
+    return 2
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -105,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
         print(_ERROR, file=sys.stderr)
         return 2
     command, remaining = arguments[0], arguments[1:]
+    plan = None
     try:
         if command == "status":
             values = _parse(remaining, _COMMON)
@@ -124,16 +132,17 @@ def main(argv: list[str] | None = None) -> int:
         publication = Publication()
         plan = publication.prepare(_request(values))
         if command == "prepare":
-            try:
-                _json({
-                    "desired_configuration_sha256": plan.desired_configuration_sha256,
-                    "project": plan.project_name,
-                    "result": "prepared",
-                })
-            finally:
-                plan.cleanup()
+            evidence = {
+                "desired_configuration_sha256": plan.desired_configuration_sha256,
+                "project": plan.project_name,
+                "result": "prepared",
+            }
+            plan.cleanup()
+            plan = None
+            _json(evidence)
             return 0
         result = publication.publish(plan)
+        plan = None
         _json({
             "commit": result.commit,
             "parent": result.parent_commit,
@@ -142,7 +151,15 @@ def main(argv: list[str] | None = None) -> int:
             "state": result.state,
         })
         return 0
-    except (PublicationError, PublicationRecoveryRequired, OSError, ValueError, TypeError):
+    except PublicationRecoveryRequired:
+        print(_ERROR, file=sys.stderr)
+        return 2
+    except (KeyboardInterrupt, Exception):
+        if plan is not None:
+            try:
+                plan.cleanup()
+            except BaseException:
+                pass
         print(_ERROR, file=sys.stderr)
         return 2
 
