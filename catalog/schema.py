@@ -35,7 +35,12 @@ MAX_COLLECTION_ITEMS = 256
 MAX_JSON_DEPTH = 32
 MAX_PATH_CHARS = 1024
 MAX_TEXT_CHARS = 128
-MAX_PROJECT_OBJECT_WORK = MAX_PROJECT_FILES * 5
+# One inventory charges two root operations plus initial/revalidation work for
+# every object and at most objects+1 directories: 2 + 2*(N + N+1).
+# A validation can inventory at most 256 catalog projects or current+sibling
+# project roots, so the operation ceiling preserves every declared v1 maximum.
+_MAX_OBJECT_WORK_PER_INVENTORY = 4 * MAX_PROJECT_FILES + 4
+MAX_PROJECT_OBJECT_WORK = MAX_COLLECTION_ITEMS * _MAX_OBJECT_WORK_PER_INVENTORY
 VALIDATION_DEADLINE_SECONDS = 2.0
 _READ_CHUNK_BYTES = 64 * 1024
 
@@ -313,6 +318,14 @@ def _canonical_compose_port(value: Any, category: str) -> int:
     return port
 
 
+def _canonical_exposed_port(value: Any) -> int:
+    if isinstance(value, str):
+        match = re.fullmatch(r"([1-9][0-9]{0,4})/(tcp|udp|sctp)", value)
+        if match is not None:
+            return _canonical_compose_port(match.group(1), "exposed")
+    return _canonical_compose_port(value, "exposed")
+
+
 def _validated_compose_ports(service: dict[str, Any]) -> set[int]:
     exposed = service.get("expose", [])
     published = service.get("ports", [])
@@ -320,7 +333,7 @@ def _validated_compose_ports(service: dict[str, Any]) -> set[int]:
         raise ValidationError("invalid Compose exposed ports")
     if not isinstance(published, list):
         raise ValidationError("invalid Compose published ports")
-    result = {_canonical_compose_port(value, "exposed") for value in exposed}
+    result = {_canonical_exposed_port(value) for value in exposed}
     allowed = {"target", "published", "protocol", "mode", "host_ip", "app_protocol", "name"}
     for entry in published:
         if not isinstance(entry, dict) or "target" not in entry or set(entry) - allowed:

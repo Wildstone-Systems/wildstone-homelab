@@ -175,6 +175,46 @@ class HostileValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "JSON document exceeds v1 bounds"):
             BundledCatalog.from_json(deeply_nested, Path("."))
 
+    def test_accepts_declared_maximum_catalog_projects_and_files(self):
+        self.assertEqual(
+            schema.MAX_PROJECT_OBJECT_WORK,
+            schema.MAX_COLLECTION_ITEMS * (4 * schema.MAX_PROJECT_FILES + 4),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            projects = []
+            for index in range(schema.MAX_COLLECTION_ITEMS):
+                project_id = f"app-{index:03d}"
+                project = root / "projects" / project_id
+                project.mkdir(parents=True)
+                (project / "safe.txt").write_text("safe\n", encoding="utf-8")
+                projects.append({
+                    "catalog_project_id": project_id,
+                    "catalog_project_version": "1",
+                    "catalog_project_digest": "a" * 64,
+                    "template_root": f"projects/{project_id}",
+                    "metadata_template": "project.metadata.json",
+                })
+            document = {
+                "schema_version": 1,
+                "catalog_id": "wildstone-bundled",
+                "catalog_version": "1",
+                "projects": projects,
+            }
+            parsed = BundledCatalog.from_json(json.dumps(document), root)
+            self.assertEqual(len(parsed.projects), schema.MAX_COLLECTION_ITEMS)
+
+            overflow = json.loads(json.dumps(document))
+            overflow["projects"].append({
+                "catalog_project_id": "app-overflow",
+                "catalog_project_version": "1",
+                "catalog_project_digest": "b" * 64,
+                "template_root": "projects/app-overflow",
+                "metadata_template": "project.metadata.json",
+            })
+            with self.assertRaisesRegex(ValidationError, "JSON document exceeds v1 bounds"):
+                BundledCatalog.from_json(json.dumps(overflow), root)
+
     def test_rejects_cumulative_catalog_inventory_over_operation_budget(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -279,6 +319,47 @@ class HostileValidationTests(unittest.TestCase):
                 self.assertNotIn(hostile, message)
                 self.assertNotIn("literal-value", message)
                 self.assertLessEqual(len(message), 160)
+
+    def test_accepts_normalized_expose_protocol_suffixes(self):
+        for protocol in ("tcp", "udp", "sctp"):
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                model_path = project / "compose.rendered.json"
+                model = json.loads(model_path.read_text(encoding="utf-8"))
+                model["services"]["app"]["expose"] = [f"8080/{protocol}"]
+                model_path.write_text(json.dumps(model), encoding="utf-8")
+                parsed = ProjectMetadata.from_json(
+                    fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                )
+                self.assertEqual(parsed.routes[0].target_port, 8080)
+
+    def test_rejects_noncanonical_expose_protocol_suffixes(self):
+        values = (
+            "+8080/tcp",
+            "٨٠٨٠/tcp",
+            "08080/tcp",
+            "8080/TCP",
+            "8080/http",
+            "8080/",
+            "8080/tcp/udp",
+            "0/tcp",
+            "65536/tcp",
+        )
+        for value in values:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                model_path = project / "compose.rendered.json"
+                model = json.loads(model_path.read_text(encoding="utf-8"))
+                model["services"]["app"]["expose"] = [value]
+                model_path.write_text(json.dumps(model), encoding="utf-8")
+                with self.subTest(value=value), self.assertRaisesRegex(
+                    ValidationError, "invalid Compose exposed port"
+                ):
+                    ProjectMetadata.from_json(
+                        fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                    )
 
     def test_rejects_boolean_compose_port_target(self):
         with tempfile.TemporaryDirectory() as temporary:
