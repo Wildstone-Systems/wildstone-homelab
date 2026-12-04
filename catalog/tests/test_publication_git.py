@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 import json
 import shutil
+import subprocess
 from dataclasses import replace
 
 from catalog.publication import (
@@ -212,6 +213,35 @@ class PublicationGitTests(unittest.TestCase):
         self.assertEqual(result.state, "custom")
         self.assertEqual(self.fixture._git("rev-list", "--count", "HEAD").strip(), "2")
 
+    def test_commit_response_system_exit_recognizes_exact_child_without_retry(self) -> None:
+        plan = Publication().prepare(self.fixture._request())
+
+        def interrupt(phase, _plan) -> None:
+            if phase == "commit_response":
+                raise SystemExit(91)
+
+        result = Publication(_fault_injector=interrupt).publish(plan)
+        self.assertEqual("custom", result.state)
+        self.assertEqual("2", self.fixture._git("rev-list", "--count", "HEAD").strip())
+
+    def test_foreign_child_after_commit_is_preserved_and_requires_recovery(self) -> None:
+        plan = Publication().prepare(self.fixture._request())
+
+        def foreign_child(phase, _plan) -> None:
+            if phase != "after_commit_before_readback":
+                return
+            (self.fixture.repo / "foreign-after").write_text("preserve\n")
+            self.fixture._git("add", "--", "foreign-after")
+            self.fixture._git("commit", "-q", "-m", "foreign child")
+
+        with self.assertRaisesRegex(
+            PublicationRecoveryRequired, r"^publication preparation recovery required$",
+        ):
+            Publication(_fault_injector=foreign_child).publish(plan)
+        self.assertEqual("3", self.fixture._git("rev-list", "--count", "HEAD").strip())
+        self.assertEqual("preserve\n", (self.fixture.repo / "foreign-after").read_text())
+        plan.cleanup()
+
     def _assert_preexisting_state_refused(self, mutate) -> None:
         plan = Publication().prepare(self.fixture._request())
         before = self.fixture._git("rev-parse", "HEAD").strip()
@@ -271,6 +301,104 @@ class PublicationGitTests(unittest.TestCase):
             Publication().publish(plan)
         self.assertFalse((self.fixture.repo / "projects" / "custom-app").exists())
         plan.cleanup()
+
+    def test_prepare_refuses_unborn_detached_and_conflicted_git_states_exactly(self) -> None:
+        unborn = self.fixture.root / "unborn"
+        (unborn / "projects").mkdir(parents=True)
+        self.fixture._git("init", "-q", str(unborn))
+        request = replace(self.fixture._request(), repository_root=unborn)
+        before_names = tuple(path.relative_to(unborn) for path in unborn.rglob("*"))
+        with self.assertRaisesRegex(PublicationError, r"^publication preparation refused$"):
+            Publication().prepare(request)
+        self.assertEqual(before_names, tuple(path.relative_to(unborn) for path in unborn.rglob("*")))
+
+        before_head = self.fixture._git("rev-parse", "HEAD").strip()
+        self.fixture._git("checkout", "--detach", "-q", before_head)
+        with self.assertRaisesRegex(PublicationError, r"^publication preparation refused$"):
+            Publication().prepare(self.fixture._request())
+        self.fixture._git("checkout", "-q", "main")
+
+        conflict = self.fixture.repo / "conflict"
+        conflict.write_text("base\n")
+        self.fixture._git("add", "conflict")
+        self.fixture._git("commit", "-q", "-m", "conflict base")
+        def git_bytes(*arguments: str, data: bytes = b"") -> bytes:
+            return subprocess.run(
+                ("git", "-C", str(self.fixture.repo), *arguments), input=data,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+            ).stdout
+
+        blob2 = git_bytes("hash-object", "-w", "--stdin", data=b"ours\n").decode().strip()
+        blob3 = git_bytes("hash-object", "-w", "--stdin", data=b"theirs\n").decode().strip()
+        git_bytes("update-index", "--index-info", data=(
+            f"0 0000000000000000000000000000000000000000\tconflict\n"
+            f"100644 {blob2} 2\tconflict\n100644 {blob3} 3\tconflict\n"
+        ).encode())
+        stages = self.fixture._git("ls-files", "-s", "--", "conflict")
+        with self.assertRaisesRegex(PublicationError, r"^publication preparation refused$"):
+            Publication().prepare(self.fixture._request())
+        self.assertEqual(stages, self.fixture._git("ls-files", "-s", "--", "conflict"))
+
+    def test_git_fault_boundaries_fail_closed_without_losing_foreign_stage(self) -> None:
+        for phase in (
+            "after_preparation_baseline", "before_namespace_publication",
+            "after_namespace_publication", "after_exact_path_staging", "before_commit_launch",
+        ):
+            with self.subTest(phase=phase):
+                plan = Publication().prepare(self.fixture._request())
+                head = self.fixture._git("rev-parse", "HEAD").strip()
+
+                def fault(observed, _plan) -> None:
+                    if observed != phase:
+                        return
+                    foreign = self.fixture.repo / "foreign-stage"
+                    foreign.write_text(phase + "\n")
+                    self.fixture._git("add", "--", "foreign-stage")
+                    raise KeyboardInterrupt()
+
+                expected = KeyboardInterrupt if phase in {
+                    "after_preparation_baseline", "before_namespace_publication"
+                } else PublicationRecoveryRequired
+                with self.assertRaises(expected):
+                    Publication(_fault_injector=fault).publish(plan)
+                self.assertEqual(head, self.fixture._git("rev-parse", "HEAD").strip())
+                self.assertIn("foreign-stage", self.fixture._git("diff", "--cached", "--name-only"))
+                self.fixture._git("reset", "-q", "HEAD", "--", "foreign-stage")
+                (self.fixture.repo / "foreign-stage").unlink()
+                plan.cleanup()
+                destination = self.fixture.repo / "projects" / "custom-app"
+                self.fixture._git("reset", "-q", "HEAD", "--", "projects/custom-app")
+                if destination.exists():
+                    destination.chmod(0o700)
+                    for child in destination.rglob("*"):
+                        child.chmod(0o700 if child.is_dir() else 0o600)
+                    shutil.rmtree(destination)
+
+    def test_local_hooks_and_attributes_cannot_execute_or_transform_bytes(self) -> None:
+        sentinel = self.fixture.root / "hook-or-filter-ran"
+        (self.fixture.repo / ".gitattributes").write_text("projects/** filter=hostile\n")
+        self.fixture._git("add", ".gitattributes")
+        self.fixture._git("commit", "-q", "-m", "attributes")
+        self.fixture._git("config", "filter.hostile.clean", f"sh -c 'printf ran >> {sentinel}; cat'")
+        hooks = self.fixture.repo / ".git" / "hooks"
+        for name in ("pre-commit", "commit-msg", "post-commit"):
+            hook = hooks / name
+            hook.write_text(f"#!/bin/sh\nprintf ran >> {sentinel}\nexit 99\n")
+            hook.chmod(0o755)
+        self.assertFalse(sentinel.exists())
+        plan = Publication().prepare(self.fixture._request())
+        with self.assertRaisesRegex(PublicationError, r"^publication refused$"):
+            Publication().publish(plan)
+        self.assertFalse(sentinel.exists())
+        self.assertFalse((self.fixture.repo / "projects" / "custom-app").exists())
+        plan.cleanup()
+
+        (self.fixture.repo / ".gitattributes").write_text("")
+        self.fixture._git("add", ".gitattributes")
+        self.fixture._git("-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "safe attrs")
+        result = Publication().publish(Publication().prepare(self.fixture._request()))
+        self.assertEqual("custom", result.state)
+        self.assertFalse(sentinel.exists())
 
     def test_refuses_concurrent_publisher_before_mutation(self) -> None:
         plan = Publication().prepare(self.fixture._request())

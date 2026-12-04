@@ -50,9 +50,9 @@ _HOST_ID = re.compile(r"host_[0-9a-f]{32}")
 _OPEN_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
 _OPEN_FILE = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
 PUBLICATION_OPERATION_LIMITS = OperationLimits(
-    git_calls=96,
+    git_calls=160,
     git_output_bytes=16 * 1024 * 1024,
-    subprocesses=96,
+    subprocesses=160,
 )
 PUBLICATION_CLEANUP_EMERGENCY_LIMITS = OperationLimits(
     elapsed_seconds=10.0,
@@ -1169,6 +1169,7 @@ def _git_command(
         "-c", "core.attributesFile=/dev/null",
         "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
         "-c", "tag.gpgSign=false", "-c", "credential.helper=",
+        "-c", "credential.interactive=false", "-c", "core.askPass=/bin/false",
         "-c", "protocol.allow=never", *arguments,
     ]
     environment = {
@@ -1182,6 +1183,8 @@ def _git_command(
         "GIT_ATTR_NOSYSTEM": "1",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_ASKPASS": "/bin/false",
+        "GIT_EDITOR": "/bin/false",
+        "GIT_SEQUENCE_EDITOR": "/bin/false",
     }
     if commit_environment:
         environment.update({
@@ -1621,6 +1624,60 @@ def _status_paths(raw: bytes) -> tuple[tuple[bytes, str], ...]:
     return tuple(result)
 
 
+def _clean_git_baseline(
+    repository_fd: int, budget: OperationBudget, *, preparation: bool = False,
+) -> tuple[str, str, bytes]:
+    """Capture one coherent attached, clean HEAD/index/status baseline."""
+    message = "publication preparation refused" if preparation else "publication refused"
+    try:
+        branch = _git_text(repository_fd, ("symbolic-ref", "-q", "HEAD"), budget)
+        head = _git_text(repository_fd, ("rev-parse", "--verify", "HEAD^{commit}"), budget)
+        tree = _git_text(repository_fd, ("write-tree",), budget)
+        status = _git_command(
+            repository_fd,
+            ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"),
+            budget,
+        )
+        conflicts = _git_command(repository_fd, ("ls-files", "-u", "-z"), budget)
+        head_tree = _git_text(repository_fd, ("show", "-s", "--format=%T", head), budget)
+        again = (
+            _git_text(repository_fd, ("symbolic-ref", "-q", "HEAD"), budget),
+            _git_text(repository_fd, ("rev-parse", "--verify", "HEAD^{commit}"), budget),
+            _git_text(repository_fd, ("write-tree",), budget),
+            _git_command(
+                repository_fd,
+                ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"),
+                budget,
+            ),
+            _git_command(repository_fd, ("ls-files", "-u", "-z"), budget),
+        )
+    except PublicationError as exc:
+        raise PublicationError(message) from exc
+    if (
+        not branch.startswith("refs/heads/") or conflicts or status
+        or tree != head_tree or again != (branch, head, tree, status, conflicts)
+    ):
+        raise PublicationError(message)
+    return head, tree, status
+
+
+def _exact_head_index(
+    repository_fd: int, budget: OperationBudget, expected_head: str, expected_tree: str,
+) -> None:
+    first = (
+        _git_text(repository_fd, ("rev-parse", "--verify", "HEAD^{commit}"), budget),
+        _git_text(repository_fd, ("write-tree",), budget),
+        _git_command(repository_fd, ("ls-files", "-u", "-z"), budget),
+    )
+    second = (
+        _git_text(repository_fd, ("rev-parse", "--verify", "HEAD^{commit}"), budget),
+        _git_text(repository_fd, ("write-tree",), budget),
+        _git_command(repository_fd, ("ls-files", "-u", "-z"), budget),
+    )
+    if first != second or first != (expected_head, expected_tree, b""):
+        raise PublicationError("publication refused")
+
+
 class Publication:
     """Prepare and publish one exact canonical project."""
 
@@ -1633,7 +1690,7 @@ class Publication:
         after_commit_hook=None,
         before_publish_rename_hook=None, after_publish_rename_hook=None,
         before_publish_rollback_hook=None, after_publish_rollback_hook=None,
-        before_commit_hook=None,
+        before_commit_hook=None, _fault_injector=None,
         cleanup_hook=None, cleanup_removal_hook=None, cleanup_after_remove_hook=None,
         operation_limits: OperationLimits = PUBLICATION_OPERATION_LIMITS,
         clock: Callable[[], float] = time.monotonic,
@@ -1655,11 +1712,16 @@ class Publication:
         self._before_publish_rollback_hook = before_publish_rollback_hook
         self._after_publish_rollback_hook = after_publish_rollback_hook
         self._before_commit_hook = before_commit_hook
+        self._fault_injector = _fault_injector
         self._cleanup_hook = cleanup_hook
         self._cleanup_removal_hook = cleanup_removal_hook
         self._cleanup_after_remove_hook = cleanup_after_remove_hook
         self._operation_limits = operation_limits
         self._clock = clock
+
+    def _fault(self, phase: str, plan: PublicationPlan) -> None:
+        if self._fault_injector is not None:
+            self._fault_injector(phase, plan)
 
     def _read_back(
         self, plan: PublicationPlan, pre_head: str, pre_tree: str,
@@ -1676,6 +1738,18 @@ class Publication:
             repository_fd, ("rev-list", "--parents", "-n", "1", head), budget,
         ).split()
         if parents != [head, pre_head]:
+            raise PublicationRecoveryRequired(plan._session.name)
+        commit_identity = _git_command(
+            repository_fd,
+            ("show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce%x00%s", head),
+            budget,
+        ).rstrip(b"\n")
+        expected_identity = (
+            b"Wildstone Catalog\0catalog@wildstone.invalid\0"
+            b"Wildstone Catalog\0catalog@wildstone.invalid\0"
+            + f"catalog: publish {plan.project_name}".encode("ascii")
+        )
+        if commit_identity != expected_identity:
             raise PublicationRecoveryRequired(plan._session.name)
         if _git_text(
             repository_fd, ("show", "-s", "--format=%T", pre_head), budget,
@@ -1728,9 +1802,10 @@ class Publication:
         }
         if observed_contents != expected_contents:
             raise PublicationRecoveryRequired(plan._session.name)
-        if _git_text(repository_fd, ("write-tree",), budget) != _git_text(
+        published_tree = _git_text(
             repository_fd, ("show", "-s", "--format=%T", head), budget,
-        ):
+        )
+        if _git_text(repository_fd, ("write-tree",), budget) != published_tree:
             raise PublicationRecoveryRequired(plan._session.name)
         if _git_command(
             repository_fd,
@@ -1775,6 +1850,8 @@ class Publication:
             restore_budget.charge_durable_inspection()
             os.fchmod(plan._session.session_fd, 0o500)
         try:
+            _exact_head_index(repository_fd, budget, head, published_tree)
+            self._fault("during_ownership_classification", plan)
             report, exit_code = ownership.build_report(
                 ownership.GitRepository(
                     plan._projects_namespace.repository,
@@ -1798,6 +1875,17 @@ class Publication:
             finally:
                 cleanup_budget.charge_durable_inspection()
                 os.fchmod(plan._session.session_fd, 0o500)
+        self._fault("after_ownership_classification", plan)
+        try:
+            _exact_head_index(repository_fd, budget, head, published_tree)
+            if _git_command(
+                repository_fd,
+                ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"),
+                budget,
+            ):
+                raise PublicationError("publication refused")
+        except PublicationError as exc:
+            raise PublicationRecoveryRequired(plan._session.name) from exc
         records = [
             record for record in report.get("projects", ())
             if record.get("relative_path") == prefix[:-1]
@@ -1837,30 +1925,15 @@ class Publication:
             top = _git_text(repository_fd, ("rev-parse", "--show-toplevel"), budget)
             if Path(top) != namespace.repository:
                 raise PublicationError("publication refused")
-            branch = _git_text(repository_fd, ("symbolic-ref", "-q", "HEAD"), budget)
-            if not branch.startswith("refs/heads/"):
-                raise PublicationError("publication refused")
-            pre_head = _git_text(
-                repository_fd, ("rev-parse", "--verify", "HEAD^{commit}"), budget,
-            )
-            pre_tree = _git_text(repository_fd, ("write-tree",), budget)
-            if (
-                pre_head != plan._prepared_head
-                or pre_tree != plan._prepared_index_tree
+            pre_head, pre_tree, current_status = _clean_git_baseline(repository_fd, budget)
+            if (pre_head, pre_tree, current_status) != (
+                plan._prepared_head, plan._prepared_index_tree, plan._prepared_status,
             ):
                 raise PublicationError("publication refused")
-            if pre_tree != _git_text(
-                repository_fd, ("show", "-s", "--format=%T", pre_head), budget,
+            self._fault("after_preparation_baseline", plan)
+            if _clean_git_baseline(repository_fd, budget) != (
+                pre_head, pre_tree, current_status,
             ):
-                raise PublicationError("publication refused")
-            current_status = _git_command(
-                repository_fd,
-                ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"),
-                budget,
-            )
-            if current_status != plan._prepared_status or current_status:
-                raise PublicationError("publication refused")
-            if _git_command(repository_fd, ("ls-files", "-u", "-z"), budget):
                 raise PublicationError("publication refused")
             plan._source_snapshot.revalidate()
             candidate_fd = _exact_candidate_inventory(plan)
@@ -1874,19 +1947,15 @@ class Publication:
             plan._source_snapshot.revalidate()
             plan._candidate_snapshot.revalidate()
             namespace.revalidate()
-            attributes = _git_command(
+            attribute_records = _git_command(
                 repository_fd,
-                ("check-attr", "-z", "filter", "--",
+                ("check-attr", "-a", "-z", "--",
                  *(f"projects/{plan.project_name}/{item.path}" for item in plan.inventory)),
                 budget,
             ).split(b"\0")
-            attribute_values = [
-                attributes[index] for index in range(2, len(attributes) - 1, 3)
-            ]
-            if (
-                len(attribute_values) != len(plan.inventory)
-                or any(value != b"unspecified" for value in attribute_values)
-            ):
+            # Any repository attribute can influence index bytes or pathname
+            # semantics (filters, text/eol, encoding, export and future attrs).
+            if any(attribute_records):
                 raise PublicationError("publication refused")
             old_inventory = None
             if plan.project_name in namespace.children:
@@ -1915,6 +1984,11 @@ class Publication:
                 for path in sorted(set(old_map) | set(new_map))
                 if old_map.get(path) != new_map.get(path)
             )
+            self._fault("before_namespace_publication", plan)
+            if _clean_git_baseline(repository_fd, budget) != (
+                pre_head, pre_tree, current_status,
+            ):
+                raise PublicationError("publication refused")
             transaction = _PublicationNamespaceTransaction(plan)
             _publish_inventory(
                 transaction,
@@ -1923,10 +1997,14 @@ class Publication:
                 before_rollback_hook=self._before_publish_rollback_hook,
                 after_rollback_hook=self._after_publish_rollback_hook,
             )
+            self._fault("after_namespace_publication", plan)
+            _exact_head_index(repository_fd, budget, pre_head, pre_tree)
             pathspec = f"projects/{plan.project_name}"
             _git_command(repository_fd, ("add", "--", pathspec), budget)
+            self._fault("after_exact_path_staging", plan)
             cached_raw = _git_command(
-                repository_fd, ("diff", "--cached", "--name-only", "-z"), budget,
+                repository_fd,
+                ("diff", "--cached", "--name-only", "--no-renames", "-z"), budget,
             )
             try:
                 cached = tuple(
@@ -1938,11 +2016,12 @@ class Publication:
             expected = expected_changed
             if tuple(sorted(cached)) != tuple(sorted(expected)):
                 raise PublicationRecoveryRequired(plan._session.name)
-            statuses = _status_paths(_git_command(
+            staged_status_raw = _git_command(
                 repository_fd,
                 ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"),
                 budget,
-            ))
+            )
+            statuses = _status_paths(staged_status_raw)
             if (
                 len(statuses) != len(expected)
                 or any(
@@ -1952,6 +2031,7 @@ class Publication:
                 )
             ):
                 raise PublicationRecoveryRequired(plan._session.name)
+            staged_tree = _git_text(repository_fd, ("write-tree",), budget)
             plan._source_snapshot.revalidate()
             if transaction.classify() not in {
                 _PublicationNamespaceState.EXACT_NEW_MOVE,
@@ -1978,7 +2058,21 @@ class Publication:
                 (item.path, item.executable, item.content) for item in plan.inventory
             ):
                 raise PublicationRecoveryRequired(plan._session.name)
-            if _git_text(repository_fd, ("rev-parse", "HEAD^{commit}"), budget) != pre_head:
+            self._fault("before_commit_launch", plan)
+            if (
+                _git_text(repository_fd, ("rev-parse", "HEAD^{commit}"), budget) != pre_head
+                or _git_text(repository_fd, ("write-tree",), budget) != staged_tree
+                or _git_command(
+                    repository_fd,
+                    ("diff", "--cached", "--name-only", "--no-renames", "-z"), budget,
+                ) != cached_raw
+                or _git_command(
+                    repository_fd,
+                    ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"),
+                    budget,
+                ) != staged_status_raw
+                or _git_command(repository_fd, ("ls-files", "-u", "-z"), budget)
+            ):
                 raise PublicationRecoveryRequired(plan._session.name)
             try:
                 _git_command(
@@ -1987,6 +2081,7 @@ class Publication:
                      f"catalog: publish {plan.project_name}", "--", pathspec),
                     budget, commit_environment=True,
                 )
+                self._fault("commit_response", plan)
             except BaseException:
                 # Git may have durably created the commit before its response was
                 # lost. Resolve only from exact HEAD/tree/blob read-back and
@@ -2007,6 +2102,10 @@ class Publication:
                     # A missing process response is classified from durable Git
                     # reality; the commit syscall is never retried blindly.
                     pass
+            try:
+                self._fault("after_commit_before_readback", plan)
+            except BaseException:
+                pass
             result = self._read_back(plan, pre_head, pre_tree, expected_changed)
             plan.cleanup()
             return result
@@ -2075,6 +2174,9 @@ class Publication:
                 request, operation_budget,
             )
             catalog, catalog_root = _load_catalog_authority(request, operation_budget)
+            prepared_head, prepared_index_tree, prepared_status = _clean_git_baseline(
+                projects_namespace.repository_fd, operation_budget, preparation=True,
+            )
             catalog_entry = None
             rendered_catalog = None
             if request.catalog_ref is not None:
@@ -2320,21 +2422,9 @@ class Publication:
                     )
                 finally:
                     os.close(destination_fd)
-            prepared_head = _git_text(
-                projects_namespace.repository_fd,
-                ("rev-parse", "--verify", "HEAD^{commit}"), operation_budget,
-            )
-            prepared_index_tree = _git_text(
-                projects_namespace.repository_fd, ("write-tree",), operation_budget,
-            )
-            prepared_status = _git_command(
-                projects_namespace.repository_fd,
-                ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"),
-                operation_budget,
-            )
-            if prepared_status or _git_command(
-                projects_namespace.repository_fd, ("ls-files", "-u", "-z"), operation_budget,
-            ):
+            if _clean_git_baseline(
+                projects_namespace.repository_fd, operation_budget, preparation=True,
+            ) != (prepared_head, prepared_index_tree, prepared_status):
                 raise PublicationError("publication preparation refused")
             plan = PublicationPlan(
                 request.project_name,

@@ -183,6 +183,8 @@ class PublicationPrepareTests(unittest.TestCase):
             encoding="utf-8",
         )
         metadata.chmod(0o640)
+        self._git("add", "--", f"projects/{name}")
+        self._git("commit", "-q", "-m", f"fixture {name}")
         return metadata
 
     def test_prepare_requires_exact_catalog_authority_for_custom(self) -> None:
@@ -742,10 +744,10 @@ class PublicationPrepareTests(unittest.TestCase):
         ))
 
     def test_shared_subprocess_budget_boundary_and_first_over_cleanup(self) -> None:
-        boundary = replace(publication_module.PUBLICATION_OPERATION_LIMITS, subprocesses=8)
+        boundary = replace(publication_module.PUBLICATION_OPERATION_LIMITS, subprocesses=26)
         plan = Publication(operation_limits=boundary).prepare(self._request())
         plan.cleanup()
-        over = replace(publication_module.PUBLICATION_OPERATION_LIMITS, subprocesses=7)
+        over = replace(publication_module.PUBLICATION_OPERATION_LIMITS, subprocesses=25)
         with self.assertRaisesRegex(PublicationError, r"^publication preparation refused$"):
             Publication(operation_limits=over).prepare(self._request())
         self.assertEqual([], list(self.transactions.iterdir()))
@@ -926,6 +928,8 @@ class PublicationPrepareTests(unittest.TestCase):
             encoding="utf-8",
         )
         (sibling / "project.metadata.json").chmod(0o640)
+        self._git("add", "--", "projects/existing-app")
+        self._git("commit", "-q", "-m", "fixture existing-app")
         real_inventory = publication_module.inventory_project_files
         sibling_reads = 0
 
@@ -1107,6 +1111,14 @@ class PublicationPrepareTests(unittest.TestCase):
                             encoding="utf-8",
                         )
                         metadata.chmod(0o640)
+                    subprocess.run(
+                        ["git", "add", "--", "projects/alpha-app", "projects/omega-app"],
+                        cwd=repository, check=True,
+                    )
+                    subprocess.run(
+                        ["git", "commit", "-q", "-m", "fixture siblings"],
+                        cwd=repository, check=True,
+                    )
                     final_started = False
                     alpha_revalidations = 0
                     changed = False
@@ -1219,6 +1231,8 @@ class PublicationPrepareTests(unittest.TestCase):
             encoding="utf-8",
         )
         metadata.chmod(0o640)
+        self._git("add", "--", "projects/existing-app")
+        self._git("commit", "-q", "-m", "fixture existing-app")
 
         def conflict(_candidate: Path) -> None:
             metadata.write_text(json.dumps({"service_id": SERVICE_ID}), encoding="utf-8")
@@ -1251,6 +1265,8 @@ class PublicationPrepareTests(unittest.TestCase):
         metadata = destination / "project.metadata.json"
         metadata.write_text(json.dumps({"service_id": SERVICE_ID}), encoding="utf-8")
         metadata.chmod(0o640)
+        self._git("add", "--", "projects/custom-app")
+        self._git("commit", "-q", "-m", "fixture custom-app")
         held = self.repo / "projects" / "custom-app-held"
 
         def replace(_candidate: Path) -> None:
