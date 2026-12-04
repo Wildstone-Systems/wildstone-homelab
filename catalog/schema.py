@@ -118,17 +118,82 @@ def _safe_absolute_path(value: Any, path: str) -> str:
     return value
 
 
-def _contains_string(value: Any, forbidden: set[str]) -> bool:
+def _contains_forbidden_text(value: Any, forbidden: set[str]) -> bool:
     if isinstance(value, str):
-        return value in forbidden
+        return any(item in value for item in forbidden)
     if isinstance(value, list):
-        return any(_contains_string(item, forbidden) for item in value)
+        return any(_contains_forbidden_text(item, forbidden) for item in value)
     if isinstance(value, dict):
-        return any(_contains_string(item, forbidden) for item in value.values())
+        return any(
+            _contains_forbidden_text(key, forbidden) or _contains_forbidden_text(item, forbidden)
+            for key, item in value.items()
+        )
     return False
 
 
+def _paths_casefold_overlap(paths: list[str]) -> bool:
+    folded = [path.casefold() for path in paths]
+    for index, left in enumerate(folded):
+        for right in folded[index + 1:]:
+            if left == right or left.startswith(right + "/") or right.startswith(left + "/"):
+                return True
+    return False
+
+
+def _validate_environment(environment: Any) -> None:
+    if environment is None:
+        return
+    entries: list[tuple[str, Any]] = []
+    if isinstance(environment, dict):
+        entries = list(environment.items())
+    elif isinstance(environment, list):
+        for item in environment:
+            if not isinstance(item, str):
+                raise ValidationError("invalid rendered environment")
+            name, separator, value = item.partition("=")
+            entries.append((name, value if separator else None))
+    else:
+        raise ValidationError("invalid rendered environment")
+
+    secret_name = re.compile(r"(?:^|_)(?:password|passwd|token|secret|api_key|private_key|credential)(?:_|$)", re.IGNORECASE)
+    reference = re.compile(r"(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})")
+    credential_url = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@")
+    credential_dsn = re.compile(r"(?:^|[;\s])(?:password|passwd|pwd)\s*=\s*[^;\s]+", re.IGNORECASE)
+    for name, value in entries:
+        if not isinstance(name, str) or not name:
+            raise ValidationError("invalid rendered environment")
+        if value is not None and not isinstance(value, (str, int, float, bool)):
+            raise ValidationError("invalid rendered environment")
+        text = "" if value is None else str(value)
+        is_reference = reference.fullmatch(text) is not None
+        if text and not is_reference and (
+            secret_name.search(name) is not None
+            or credential_url.search(text) is not None
+            or credential_dsn.search(text) is not None
+        ):
+            raise ValidationError("rendered environment contains projected plaintext")
+
+
+def _open_real_directory(path: Path) -> None:
+    absolute = Path(os.path.abspath(path))
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open("/", flags)
+    try:
+        for component in absolute.parts[1:]:
+            try:
+                child = os.open(component, flags, dir_fd=descriptor)
+            except OSError as exc:
+                raise ValidationError("project root must not contain symlinks") from exc
+            os.close(descriptor)
+            descriptor = child
+            if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                raise ValidationError("project root must be a real directory")
+    finally:
+        os.close(descriptor)
+
+
 def _validate_project_tree(root: Path) -> None:
+    _open_real_directory(root)
     if not root.is_dir():
         raise ValidationError("project root must be a directory")
     seen: set[str] = set()
@@ -474,10 +539,8 @@ class ProjectMetadata:
         all_sources = [item.source for item in mounts] + [item.source for item in storage]
         all_targets = [item.target for item in mounts] + [item.target for item in storage]
         for collection, label in ((all_sources, "mount sources"), (all_targets, "mount targets")):
-            for index, left in enumerate(collection):
-                for right in collection[index + 1:]:
-                    if left == right or left.startswith(right + "/") or right.startswith(left + "/"):
-                        raise ValidationError(f"overlapping {label}")
+            if _paths_casefold_overlap(collection):
+                raise ValidationError(f"case-colliding or overlapping {label}")
         model_path = root / "compose.rendered.json"
         try:
             model = _load(model_path.read_bytes())
@@ -485,13 +548,15 @@ class ProjectMetadata:
             raise ValidationError("rendered Compose model is required") from exc
         if not isinstance(model, dict) or not isinstance(model.get("services"), dict) or not model["services"]:
             raise ValidationError("invalid rendered Compose model")
-        if _contains_string(model, {secret.runtime_path for secret in secrets}):
+        forbidden_runtime_paths = {secret.runtime_path for secret in secrets}
+        if _contains_forbidden_text(model, forbidden_runtime_paths):
             raise ValidationError("secret runtime paths must not enter rendered files")
         compose_services = model["services"]
         for name, service in compose_services.items():
             _string(name, None, "Compose service name")
             if not isinstance(service, dict):
                 raise ValidationError("invalid Compose service")
+            _validate_environment(service.get("environment"))
             image = service.get("image")
             if not isinstance(image, str) or re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image) is None:
                 raise ValidationError("Compose images must be pinned by lowercase sha256 digest")
@@ -522,6 +587,8 @@ class ProjectMetadata:
             raise ValidationError("backup artifacts and recovery order must reference every storage id exactly once")
         stateful_mounts: dict[str, str] = {}
         readonly_mounts: dict[str, str] = {}
+        rendered_sources: list[str] = []
+        rendered_targets: list[str] = []
         for service in compose_services.values():
             volumes = service.get("volumes", [])
             if not isinstance(volumes, list):
@@ -529,11 +596,16 @@ class ProjectMetadata:
             for volume in volumes:
                 if not isinstance(volume, dict) or not isinstance(volume.get("target"), str) or not isinstance(volume.get("source"), str):
                     raise ValidationError("invalid Compose volume")
+                source = _safe_absolute_path(volume["source"], "rendered mount source")
+                target = _safe_absolute_path(volume["target"], "rendered mount target")
+                rendered_sources.append(source)
+                rendered_targets.append(target)
                 collection = readonly_mounts if volume.get("read_only") is True else stateful_mounts
-                target = volume["target"]
                 if target in collection:
                     raise ValidationError("duplicate Compose mount target")
-                collection[target] = volume["source"]
+                collection[target] = source
+        if _paths_casefold_overlap(rendered_sources) or _paths_casefold_overlap(rendered_targets):
+            raise ValidationError("case-colliding or overlapping rendered mount paths")
         if {item.target: item.source for item in storage} != stateful_mounts:
             raise ValidationError("persistent storage must exactly cover every stateful Compose mount")
         if {item.target: item.source for item in mounts} != readonly_mounts:

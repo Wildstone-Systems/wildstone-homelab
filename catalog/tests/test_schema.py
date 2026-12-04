@@ -73,6 +73,26 @@ class SchemaPositiveTests(unittest.TestCase):
             )
         self.assertIsNone(metadata.catalog)
 
+    def test_accepts_empty_or_external_environment_references(self):
+        environments = (
+            {"PASSWORD": ""},
+            {"PASSWORD": "${PASSWORD}"},
+            ["PASSWORD"],
+            ["PASSWORD=$PASSWORD"],
+        )
+        for environment in environments:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                model_path = project / "compose.rendered.json"
+                model = json.loads(model_path.read_text(encoding="utf-8"))
+                model["services"]["app"]["environment"] = environment
+                model_path.write_text(json.dumps(model), encoding="utf-8")
+                metadata = ProjectMetadata.from_json(
+                    fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                )
+                self.assertEqual(metadata.project_name, "example-app")
+
 
 class SchemaNegativeTests(unittest.TestCase):
     def test_rejects_unknown_duplicate_or_unsupported_fields_and_versions(self):
@@ -278,6 +298,121 @@ class SchemaNegativeTests(unittest.TestCase):
                     ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
             finally:
                 listener.close()
+    def test_rejects_embedded_secret_runtime_paths_in_rendered_scalars(self):
+        runtime_path = "/run/wildstone/secrets/current/example-app/example-token"
+        cases = (
+            {"command": f"start --secret-file={runtime_path}"},
+            {"command": ["start", f"--secret-file={runtime_path}"]},
+            {"environment": [f"TOKEN_FILE={runtime_path}"]},
+            {"labels": {f"runtime-path={runtime_path}": "present"}},
+        )
+        for changes in cases:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                model_path = project / "compose.rendered.json"
+                model = json.loads(model_path.read_text(encoding="utf-8"))
+                model["services"]["app"].update(changes)
+                model_path.write_text(json.dumps(model), encoding="utf-8")
+                with self.subTest(shape=tuple(changes)), self.assertRaises(ValidationError) as raised:
+                    ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
+                self.assertEqual(str(raised.exception), "secret runtime paths must not enter rendered files")
+                self.assertNotIn(runtime_path, str(raised.exception))
+
+    def test_rejects_rendered_plaintext_environment_and_credential_urls(self):
+        environments = (
+            {"PASSWORD": "projected-value"},
+            ["PASSWORD=projected-value"],
+            {"DATABASE_URL": "postgresql://fixture-user:projected-value@database.invalid/app"},
+            ["DATABASE_URL=postgresql://fixture-user:projected-value@database.invalid/app"],
+            {"DATABASE_DSN": "host=database.invalid password=projected-value"},
+            ["DATABASE_DSN=host=database.invalid password=projected-value"],
+        )
+        for environment in environments:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                model_path = project / "compose.rendered.json"
+                model = json.loads(model_path.read_text(encoding="utf-8"))
+                model["services"]["app"]["environment"] = environment
+                model_path.write_text(json.dumps(model), encoding="utf-8")
+                with self.subTest(kind=type(environment).__name__), self.assertRaises(ValidationError) as raised:
+                    ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
+                self.assertIn("projected plaintext", str(raised.exception))
+                self.assertNotIn("projected-value", str(raised.exception))
+                self.assertNotIn("fixture-user", str(raised.exception))
+
+    def test_rejects_case_colliding_metadata_and_rendered_mounts(self):
+        document = json.loads(fixture_text("project-managed.json"))
+        document["required_mounts"] = [
+            {"source": "/srv/media", "target": "/media", "read_only": True, "create_host_path": False},
+            {"source": "/srv/Media", "target": "/MEDIA", "read_only": True, "create_host_path": False},
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            model_path = project / "compose.rendered.json"
+            model = json.loads(model_path.read_text(encoding="utf-8"))
+            model["services"]["app"]["volumes"] = [
+                {"type": "bind", "source": "/srv/wildstone/apps/example-app/config", "target": "/config", "read_only": False},
+                {"type": "bind", "source": "/srv/media", "target": "/media", "read_only": True},
+                {"type": "bind", "source": "/srv/Media", "target": "/MEDIA", "read_only": True},
+            ]
+            model_path.write_text(json.dumps(model), encoding="utf-8")
+            with self.assertRaisesRegex(ValidationError, "case-colliding or overlapping mount"):
+                ProjectMetadata.from_json(json.dumps(document), project, {HOST: {"example-app"}})
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            model_path = project / "compose.rendered.json"
+            model = json.loads(model_path.read_text(encoding="utf-8"))
+            model["services"]["app"]["volumes"].append(
+                {"type": "bind", "source": "/srv/Example-Media", "target": "/MEDIA", "read_only": True}
+            )
+            model_path.write_text(json.dumps(model), encoding="utf-8")
+            with self.assertRaisesRegex(ValidationError, "case-colliding or overlapping rendered mount paths"):
+                ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
+
+    def test_rejects_symlinked_project_root(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            real_parent = root / "outside"
+            real_project = write_project(real_parent)
+            projects = root / "projects"
+            projects.mkdir()
+            project = projects / "example-app"
+            project.symlink_to(real_project, target_is_directory=True)
+            with self.assertRaisesRegex(ValidationError, "project root must not contain symlinks"):
+                ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
+
+    def test_every_committed_invalid_fixture_is_rejected(self):
+        expected = {
+            "conflicting-route.json", "duplicate-catalog-field.json", "duplicate-route-hostname.json",
+            "incomplete-backup.json", "incomplete-provenance.json", "mutable-image.json",
+            "overlapping-template-paths.json", "unassigned-host.json", "unknown-project-field.json",
+            "unsafe-path.json", "unsafe-secret-path.json",
+        }
+        self.assertEqual({path.name for path in INVALID.glob("*.json")}, expected)
+        catalog_fixtures = {
+            "duplicate-catalog-field.json", "overlapping-template-paths.json", "unknown-project-field.json"
+        }
+        for name in sorted(expected):
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                raw = (INVALID / name).read_text(encoding="utf-8")
+                if name == "mutable-image.json":
+                    model_path = project / "compose.rendered.json"
+                    model = json.loads(model_path.read_text(encoding="utf-8"))
+                    model["services"]["app"]["image"] = "busybox:latest"
+                    model_path.write_text(json.dumps(model), encoding="utf-8")
+                with self.subTest(name=name), self.assertRaises(ValidationError):
+                    if name in catalog_fixtures:
+                        BundledCatalog.from_json(raw, root)
+                    else:
+                        ProjectMetadata.from_json(raw, project, {HOST: {"example-app"}})
+
     def test_rejects_conflicting_routes_invalid_targets_and_ownership_claims(self):
         base = json.loads(fixture_text("project-managed.json"))
         documents = [json.loads((INVALID / "conflicting-route.json").read_text(encoding="utf-8"))]
