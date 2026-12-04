@@ -865,13 +865,17 @@ class _ProjectInventory:
     snapshots: dict[str, os.stat_result]
     digests: dict[str, bytes]
     children: dict[tuple[str, ...], tuple[str, ...]]
+    root_descriptor: int | None = None
 
     def __getitem__(self, relative: str) -> bytes:
         return self.files[relative]
 
     def revalidate(self, budget: _ValidationBudget) -> None:
         budget.charge_object()
-        root_fd = _open_real_directory(self.root)
+        root_fd = (
+            _open_real_directory(self.root)
+            if self.root_descriptor is None else os.dup(self.root_descriptor)
+        )
         try:
             if not _same_project_object(os.fstat(root_fd), self.root_identity):
                 raise ValidationError("project root changed during validation")
@@ -879,7 +883,10 @@ class _ProjectInventory:
             if not _same_project_object(os.fstat(root_fd), self.root_identity):
                 raise ValidationError("project root changed during validation")
             budget.charge_object()
-            reopened_fd = _open_real_directory(self.root)
+            reopened_fd = (
+                _open_real_directory(self.root)
+                if self.root_descriptor is None else os.dup(self.root_descriptor)
+            )
             try:
                 if not _same_project_object(os.fstat(reopened_fd), self.root_identity):
                     raise ValidationError("project root changed during validation")
@@ -898,10 +905,12 @@ class ProjectInventoryFile:
     content: bytes
 
 
-def _inventory_project(root: Path, budget: _ValidationBudget) -> _ProjectInventory:
+def _inventory_project(
+    root: Path, budget: _ValidationBudget, root_descriptor: int | None = None,
+) -> _ProjectInventory:
     deadline = budget.deadline
     budget.charge_object()
-    root_fd = _open_real_directory(root)
+    root_fd = _open_real_directory(root) if root_descriptor is None else os.dup(root_descriptor)
     root_identity = os.fstat(root_fd)
     inventory: dict[str, bytes] = {}
     snapshots: dict[str, os.stat_result] = {}
@@ -980,7 +989,7 @@ def _inventory_project(root: Path, budget: _ValidationBudget) -> _ProjectInvento
         scan(root_fd, (), 0)
         _revalidate_project_namespace(root_fd, snapshots, digests, children, budget)
         budget.charge_object()
-        reopened_fd = _open_real_directory(root)
+        reopened_fd = _open_real_directory(root) if root_descriptor is None else os.dup(root_descriptor)
         try:
             reopened = os.fstat(reopened_fd)
             retained = os.fstat(root_fd)
@@ -988,17 +997,22 @@ def _inventory_project(root: Path, budget: _ValidationBudget) -> _ProjectInvento
                 raise ValidationError("project root changed during validation")
         finally:
             os.close(reopened_fd)
-        return _ProjectInventory(inventory, root, root_identity, snapshots, digests, children)
+        return _ProjectInventory(
+            inventory, root, root_identity, snapshots, digests, children,
+            root_descriptor,
+        )
     finally:
         os.close(root_fd)
 
 
-def inventory_project_files(project_root: str | Path) -> tuple[ProjectInventoryFile, ...]:
+def inventory_project_files(
+    project_root: str | Path, *, root_descriptor: int | None = None,
+) -> tuple[ProjectInventoryFile, ...]:
     """Read and revalidate one exact project root without pathname file reads."""
 
     root = _canonical_project_root(project_root)
     budget = _ValidationBudget(time.monotonic() + VALIDATION_DEADLINE_SECONDS)
-    inventory = _inventory_project(root, budget)
+    inventory = _inventory_project(root, budget, root_descriptor)
     files = tuple(
         ProjectInventoryFile(
             relative,
@@ -1016,6 +1030,7 @@ class _SiblingNamespace:
     root_identity: os.stat_result
     entries: dict[str, os.stat_result]
     primary_name: str
+    root_descriptor: int | None = None
 
     @property
     def sibling_names(self) -> tuple[str, ...]:
@@ -1023,7 +1038,10 @@ class _SiblingNamespace:
 
     def revalidate(self, budget: _ValidationBudget) -> None:
         budget.charge_object()
-        root_fd = _open_real_directory(self.root)
+        root_fd = (
+            _open_real_directory(self.root)
+            if self.root_descriptor is None else os.dup(self.root_descriptor)
+        )
         try:
             if not _same_project_object(os.fstat(root_fd), self.root_identity):
                 raise ValidationError("sibling namespace changed during validation")
@@ -1034,7 +1052,10 @@ class _SiblingNamespace:
                 if not _same_project_object(observed[name], expected):
                     raise ValidationError("sibling namespace changed during validation")
             budget.charge_object()
-            reopened_fd = _open_real_directory(self.root)
+            reopened_fd = (
+                _open_real_directory(self.root)
+                if self.root_descriptor is None else os.dup(self.root_descriptor)
+            )
             try:
                 if not _same_project_object(os.fstat(reopened_fd), self.root_identity):
                     raise ValidationError("sibling namespace changed during validation")
@@ -1081,17 +1102,23 @@ def _snapshot_sibling_namespace(
     root: Path,
     primary_inventory: _ProjectInventory,
     budget: _ValidationBudget,
+    parent_descriptor: int | None = None,
 ) -> _SiblingNamespace:
     budget.charge_object()
     parent = root.parent
-    parent_fd = _open_real_directory(parent)
+    parent_fd = (
+        _open_real_directory(parent)
+        if parent_descriptor is None else os.dup(parent_descriptor)
+    )
     try:
         parent_identity = os.fstat(parent_fd)
         entries = _read_sibling_namespace(parent_fd, budget)
         primary = entries.get(root.name)
         if primary is None or not _same_project_object(primary, primary_inventory.root_identity):
             raise ValidationError("invalid sibling namespace")
-        return _SiblingNamespace(parent, parent_identity, entries, root.name)
+        return _SiblingNamespace(
+            parent, parent_identity, entries, root.name, parent_descriptor,
+        )
     finally:
         os.close(parent_fd)
 
@@ -1301,6 +1328,9 @@ class ProjectMetadata:
         raw: str | bytes,
         project_root: str | Path,
         known_hosts: Mapping[str, object],
+        *,
+        project_root_descriptor: int | None = None,
+        project_parent_descriptor: int | None = None,
     ) -> "ProjectMetadata":
         deadline = time.monotonic() + VALIDATION_DEADLINE_SECONDS
         budget = _ValidationBudget(deadline)
@@ -1453,8 +1483,10 @@ class ProjectMetadata:
         root = _canonical_project_root(project_root)
         if root.name != project_name or root.parent.name != "projects":
             raise ValidationError("project root must be exactly projects/<project_name>")
-        inventory = _inventory_project(root, budget)
-        sibling_namespace = _snapshot_sibling_namespace(root, inventory, budget)
+        inventory = _inventory_project(root, budget, project_root_descriptor)
+        sibling_namespace = _snapshot_sibling_namespace(
+            root, inventory, budget, project_parent_descriptor,
+        )
         budget.charge_object()  # bounded primary semantic dispatch
         sibling_inventories: list[_ProjectInventory] = []
         secret_root = f"/run/wildstone/secrets/current/{project_name}"

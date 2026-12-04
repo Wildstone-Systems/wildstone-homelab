@@ -216,7 +216,7 @@ def _run_compose(command: list[str], pass_fds: tuple[int, ...], *, environment: 
     try:
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-            pass_fds=pass_fds, start_new_session=True,
+            pass_fds=pass_fds, close_fds=True, start_new_session=True,
             env=os.environ.copy() if environment is None else environment,
         )
     except OSError:
@@ -286,6 +286,7 @@ def _render_open_input(
     *,
     raw_paths: bool,
     environment: dict[str, str] | None = None,
+    directory_fds: tuple[int, ...] = (),
 ) -> dict[str, Any]:
     command = [
         "docker", "compose", "--env-file", env_path,
@@ -295,7 +296,9 @@ def _render_open_input(
     if raw_paths:
         command.append("--no-path-resolution")
     command.extend(("--format", "json"))
-    descriptors = (compose_fd,) if env_fd is None else (compose_fd, env_fd)
+    descriptors = (compose_fd, *directory_fds) if env_fd is None else (
+        compose_fd, env_fd, *directory_fds,
+    )
     output = _run_compose(
         command,
         descriptors,
@@ -317,6 +320,7 @@ def render(
     *,
     raw_paths: bool,
     environment: dict[str, str] | None = None,
+    directory_fds: tuple[int, ...] = (),
 ) -> dict[str, Any]:
     compose_fd = _open_compose_input(compose, compose_root)
     env_fd: int | None = None
@@ -329,6 +333,7 @@ def render(
             env_path,
             raw_paths=raw_paths,
             environment=environment,
+            directory_fds=directory_fds,
         )
     finally:
         os.close(compose_fd)
@@ -411,14 +416,20 @@ def raw_bind_tokens(model: dict[str, Any]) -> list[tuple[str, str, str, dict[str
     return tokens
 
 
-def _write_baseline(path: Path, storage: dict[str, Any]) -> None:
+def _write_baseline(
+    path: Path, storage: dict[str, Any], parent_descriptor: int | None = None,
+) -> None:
     payload = (json.dumps({"schema_version": 2, "storage": storage}, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     if len(payload) > MAX_BASELINE_BYTES:
         refuse()
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if parent_descriptor is None:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     parent_fd = -1
     try:
-        parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parent_fd = (
+            os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            if parent_descriptor is None else os.dup(parent_descriptor)
+        )
         descriptor = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
         with os.fdopen(descriptor, "wb", closefd=True) as stream:
             stream.write(payload)
@@ -437,9 +448,13 @@ def _write_baseline(path: Path, storage: dict[str, Any]) -> None:
             os.close(parent_fd)
 
 
-def _read_baseline(path: Path) -> dict[str, Any]:
+def _read_baseline(path: Path, parent_descriptor: int | None = None) -> dict[str, Any]:
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        descriptor = os.open(
+            path if parent_descriptor is None else path.name,
+            os.O_RDONLY | os.O_NOFOLLOW,
+            dir_fd=None if parent_descriptor is None else parent_descriptor,
+        )
         with os.fdopen(descriptor, "rb", closefd=True) as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_BASELINE_BYTES:
@@ -459,7 +474,10 @@ def _read_baseline(path: Path) -> dict[str, Any]:
     return document["storage"]
 
 
-def preflight(compose: Path, source_directory: Path, destination_directory: Path, baseline: Path) -> None:
+def preflight(
+    compose: Path, source_directory: Path, destination_directory: Path, baseline: Path,
+    *, baseline_directory_fd: int | None = None,
+) -> None:
     compose_fd = _open_compose_input(compose, source_directory)
     env_fd: int | None = None
     try:
@@ -486,12 +504,18 @@ def preflight(compose: Path, source_directory: Path, destination_directory: Path
         relocated = token_path if token_path.is_absolute() else destination_directory / token_path
         if canonical(original) != canonical(relocated) or mount["source"] != canonical(original):
             refuse()
-    _write_baseline(baseline, storage)
+    _write_baseline(baseline, storage, baseline_directory_fd)
 
 
-def verify(compose: Path, compose_root: Path, project_directory: Path, baseline: Path) -> None:
-    expected = _read_baseline(baseline)
-    observed = storage_snapshot(render(compose, compose_root, project_directory, raw_paths=False))
+def verify(
+    compose: Path, compose_root: Path, project_directory: Path, baseline: Path,
+    *, directory_fds: tuple[int, ...] = (), baseline_directory_fd: int | None = None,
+) -> None:
+    expected = _read_baseline(baseline, baseline_directory_fd)
+    observed = storage_snapshot(render(
+        compose, compose_root, project_directory,
+        raw_paths=False, directory_fds=directory_fds,
+    ))
     if observed != expected:
         refuse()
 

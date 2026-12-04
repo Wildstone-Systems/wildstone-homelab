@@ -222,7 +222,8 @@ def _write_private_file(root: Path, item: RenderedFile) -> None:
 
 
 def _materialize_validate_and_render(
-    source: tuple[RenderedFile, ...], project_name: str, private_root: Path | None = None,
+    source: tuple[RenderedFile, ...], project_name: str,
+    private_root: Path | None = None, private_root_fd: int | None = None,
 ) -> tuple[tuple[RenderedFile, ...], bytes]:
     if not isinstance(project_name, str) or _COMPOSE_SERVICE.fullmatch(project_name) is None:
         raise ValidationError("unsafe Compose project name")
@@ -256,6 +257,7 @@ def _materialize_validate_and_render(
                     project,
                     raw_paths=False,
                     environment={"PATH": os.defpath},
+                    directory_fds=() if private_root_fd is None else (private_root_fd,),
                 )
             except compose_bind_guard.GuardError as exc:
                 raise ValidationError("bounded local Compose render failed") from exc
@@ -442,6 +444,7 @@ def render_catalog_project(
     *,
     source_loader: SourceLoader = _read_source_inventory,
     private_root: str | Path | None = None,
+    private_root_fd: int | None = None,
 ) -> RenderedProject:
     """Render one reviewed template into a sorted in-memory inventory.
 
@@ -476,7 +479,7 @@ def render_catalog_project(
     if catalog_digest != entry.catalog_project_digest:
         raise ValidationError("catalog project digest mismatch")
     source, actual_model = _materialize_validate_and_render(
-        source, entry.catalog_project_id, private
+        source, entry.catalog_project_id, private, private_root_fd
     )
     metadata_path = entry.metadata_template
     templates = [item for item in source if item.path == metadata_path]

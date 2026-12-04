@@ -375,9 +375,111 @@ class PublicationPrepareTests(unittest.TestCase):
             self.transactions.mkdir(mode=0o700)
             sentinel.write_text("preserve\n", encoding="utf-8")
 
-        self._assert_refused(Publication(after_session_hook=replace))
+        with self.assertRaisesRegex(
+            PublicationRecoveryRequired,
+            r"^publication preparation recovery required$",
+        ):
+            Publication(after_session_hook=replace).prepare(self._request())
         self.assertEqual("preserve\n", sentinel.read_text(encoding="utf-8"))
         self.assertEqual([], list(held.iterdir()))
+
+    def test_late_private_root_replacement_never_writes_foreign_candidate(self) -> None:
+        held = self.root / "held-transactions"
+        foreign_files: list[Path] = []
+
+        def replace(_source: Path) -> None:
+            session_name = next(self.transactions.iterdir()).name
+            self.transactions.rename(held)
+            self.transactions.mkdir(mode=0o700)
+            foreign_session = self.transactions / session_name
+            foreign_candidate = foreign_session / "projects" / "custom-app"
+            foreign_candidate.mkdir(parents=True, mode=0o700)
+            baseline = foreign_session / "storage.json"
+            baseline.write_text("foreign baseline\n", encoding="utf-8")
+            sentinel = foreign_session / "foreign-sentinel"
+            sentinel.write_text("preserve\n", encoding="utf-8")
+            foreign_files.extend((baseline, sentinel))
+
+        with self.assertRaisesRegex(
+            PublicationRecoveryRequired, r"^publication preparation recovery required$"
+        ):
+            Publication(after_preflight_hook=replace).prepare(self._request())
+        foreign_session = foreign_files[0].parent
+        self.assertEqual(
+            {"foreign-sentinel", "projects", "storage.json"},
+            {path.name for path in foreign_session.iterdir()},
+        )
+        self.assertEqual([], list((foreign_session / "projects" / "custom-app").iterdir()))
+        self.assertEqual("preserve\n", foreign_files[1].read_text(encoding="utf-8"))
+        self.assertEqual([], list(held.iterdir()))
+
+    def test_late_root_replacement_at_each_candidate_phase_is_descriptor_bound(self) -> None:
+        phases = (
+            "after_preflight_hook",
+            "after_copy_hook",
+            "before_verify_hook",
+            "before_chmod_hook",
+        )
+        for phase in phases:
+            with self.subTest(phase=phase):
+                held = self.root / f"held-{phase}"
+                foreign: dict[str, Path] = {}
+
+                def replace(_path: Path) -> None:
+                    session_name = next(self.transactions.iterdir()).name
+                    self.transactions.rename(held)
+                    self.transactions.mkdir(mode=0o700)
+                    session = self.transactions / session_name
+                    candidate = session / "projects" / "custom-app"
+                    candidate.mkdir(parents=True, mode=0o700)
+                    baseline = session / "storage.json"
+                    baseline.write_text("foreign baseline\n", encoding="utf-8")
+                    sentinel = session / "foreign-sentinel"
+                    sentinel.write_text("preserve\n", encoding="utf-8")
+                    foreign.update(session=session, candidate=candidate, baseline=baseline)
+
+                with self.assertRaisesRegex(
+                    PublicationRecoveryRequired,
+                    r"^publication preparation recovery required$",
+                ):
+                    Publication(**{phase: replace}).prepare(self._request())
+                session = foreign["session"]
+                self.assertEqual(
+                    {"foreign-sentinel", "projects", "storage.json"},
+                    {path.name for path in session.iterdir()},
+                )
+                self.assertEqual([], list(foreign["candidate"].iterdir()))
+                self.assertEqual(
+                    "foreign baseline\n",
+                    foreign["baseline"].read_text(encoding="utf-8"),
+                )
+                self.assertEqual(0o700, stat.S_IMODE(foreign["candidate"].stat().st_mode))
+                self.assertEqual([], list(held.iterdir()))
+                shutil.rmtree(self.transactions)
+                held.rename(self.transactions)
+
+    def test_repeated_late_replacements_leak_no_descriptors_or_sessions(self) -> None:
+        before = len(list(Path("/proc/self/fd").iterdir()))
+        for index in range(6):
+            held = self.root / f"held-late-{index}"
+
+            def replace(_candidate: Path) -> None:
+                session_name = next(self.transactions.iterdir()).name
+                self.transactions.rename(held)
+                self.transactions.mkdir(mode=0o700)
+                foreign = self.transactions / session_name
+                (foreign / "projects" / "custom-app").mkdir(parents=True, mode=0o700)
+                (foreign / "storage.json").write_text("foreign\n", encoding="utf-8")
+                (foreign / "sentinel").write_text("preserve\n", encoding="utf-8")
+
+            with self.assertRaises(PublicationRecoveryRequired):
+                Publication(after_copy_hook=replace).prepare(self._request())
+            self.assertEqual([], list(held.iterdir()))
+            shutil.rmtree(self.transactions)
+            held.rename(self.transactions)
+        after = len(list(Path("/proc/self/fd").iterdir()))
+        self.assertLessEqual(after, before + 1)
+        self.assertEqual([], list(self.transactions.iterdir()))
 
     def test_prepare_refuses_persistent_candidate_change_after_final_verify(self) -> None:
         def mutate(candidate: Path) -> None:
