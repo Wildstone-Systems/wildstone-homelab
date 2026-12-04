@@ -517,6 +517,54 @@ class HostileValidationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValidationError, "project inventory exceeds v1 bounds"):
                 schema._inventory_project(project_roots[2], budget)
 
+    def test_accepts_valid_sibling_identity_evidence_and_route_shape(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            sibling_document = json.loads(fixture_text("project-managed.json"))
+            sibling_document["service_id"] = "svc_ffffffffffffffffffffffffffffffff"
+            sibling_document["project_name"] = "sibling-app"
+            sibling_document["evidence"]["service_id"] = sibling_document["service_id"]
+            sibling_document["routes"][0]["hostname"] = "sibling.wildstone.home.arpa"
+            write_project(
+                root,
+                metadata_text=json.dumps(sibling_document),
+                project_name="sibling-app",
+            )
+            parsed = ProjectMetadata.from_json(
+                fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+            )
+            self.assertEqual(parsed.project_name, "example-app")
+
+    def test_rejects_invalid_sibling_identity_types_evidence_and_directory_binding(self):
+        mutations = (
+            ("service_id", lambda document: document.__setitem__("service_id", True)),
+            ("project_name", lambda document: document.__setitem__("project_name", False)),
+            ("evidence", lambda document: document.__setitem__("evidence", True)),
+            ("directory-binding", lambda document: document.__setitem__("project_name", "other-app")),
+            ("route-shape", lambda document: document["routes"].__setitem__(0, True)),
+            ("route-hostname", lambda document: document["routes"][0].__setitem__("hostname", False)),
+        )
+        for kind, mutate in mutations:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                sibling_document = json.loads(fixture_text("project-managed.json"))
+                sibling_document["service_id"] = "svc_ffffffffffffffffffffffffffffffff"
+                sibling_document["project_name"] = "sibling-app"
+                sibling_document["evidence"]["service_id"] = sibling_document["service_id"]
+                sibling_document["routes"][0]["hostname"] = "sibling.wildstone.home.arpa"
+                mutate(sibling_document)
+                write_project(
+                    root,
+                    metadata_text=json.dumps(sibling_document),
+                    project_name="sibling-app",
+                )
+                with self.assertRaisesRegex(ValidationError, "^invalid sibling metadata$"):
+                    ProjectMetadata.from_json(
+                        fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                    )
+
     def test_rejects_sibling_inserted_during_final_primary_revalidation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

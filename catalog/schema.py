@@ -1172,6 +1172,41 @@ class Evidence:
     latest_restore_evidence: str | None
 
 
+def _validate_sibling_global_fields(
+    document: dict[str, Any],
+    directory_name: str,
+    deadline: float,
+) -> tuple[str, str, tuple[str, ...]]:
+    service_id = _string(document["service_id"], _SERVICE_ID, "sibling.service_id")
+    project_name = _string(document["project_name"], _ID, "sibling.project_name")
+    if project_name != directory_name or project_name.casefold() != directory_name.casefold():
+        raise ValidationError("invalid sibling directory binding")
+
+    evidence = _object(
+        document["evidence"],
+        {"service_id", "configuration_commit", "latest_restore_evidence"},
+        "sibling.evidence",
+    )
+    evidence_service_id = _string(evidence["service_id"], _SERVICE_ID, "sibling.evidence.service_id")
+    _string(evidence["configuration_commit"], _GIT_OBJECT, "sibling.evidence.configuration_commit")
+    latest = evidence["latest_restore_evidence"]
+    if latest is not None:
+        _bounded_text(latest, "sibling.evidence.latest_restore_evidence", MAX_PATH_CHARS)
+    if evidence_service_id != service_id:
+        raise ValidationError("invalid sibling evidence binding")
+
+    hostnames: list[str] = []
+    for index, item in enumerate(_array(document["routes"], "sibling.routes")):
+        _check_deadline(deadline)
+        route = _object(
+            item,
+            {"hostname", "target_service", "target_port", "visibility", "homarr"},
+            f"sibling.route[{index}]",
+        )
+        hostnames.append(_string(route["hostname"], _DNS, "sibling.route.hostname"))
+    return service_id, project_name, tuple(hostnames)
+
+
 @dataclass(frozen=True)
 class ProjectMetadata:
     schema_version: int
@@ -1466,20 +1501,17 @@ class ProjectMetadata:
                 sibling_inventory = _inventory_project(root.parent / sibling_name, budget)
                 budget.charge_object()  # bounded sibling semantic dispatch
                 other = _object(_load(sibling_inventory["project.metadata.json"], deadline), keys, "sibling metadata")
+                other_service_id, other_project_name, other_hostnames = _validate_sibling_global_fields(
+                    other, sibling_name, deadline
+                )
                 sibling_inventories.append(sibling_inventory)
             except (OSError, KeyError, ValidationError) as exc:
                 raise ValidationError("invalid sibling metadata") from exc
-            if other.get("service_id") == service_id or other.get("project_name") == project_name:
+            if other_service_id == service_id or other_project_name == project_name:
                 raise ValidationError("duplicate service_id or project_name")
-            other_routes = other.get("routes")
-            if not isinstance(other_routes, list):
-                raise ValidationError("invalid sibling routes")
             current_hostnames = {route.hostname.casefold() for route in routes}
-            for other_route in other_routes:
-                if not isinstance(other_route, dict) or not isinstance(other_route.get("hostname"), str):
-                    raise ValidationError("invalid sibling route")
-                if other_route["hostname"].casefold() in current_hostnames:
-                    raise ValidationError("conflicting route hostname")
+            if any(hostname.casefold() in current_hostnames for hostname in other_hostnames):
+                raise ValidationError("conflicting route hostname")
 
         _check_deadline(deadline)
         # Semantic validation may execute attacker-controlled hooks or simply take
