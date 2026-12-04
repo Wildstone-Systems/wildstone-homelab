@@ -98,8 +98,14 @@ class SchemaPositiveTests(unittest.TestCase):
             {"PASSWORD_MIN_LENGTH": "12"},
             {"SECRET_ROTATION_INTERVAL": "86400"},
             {"API_KEY_HEADER": "X-Api-Key"},
-            {"DB_PASS_FILE": "/run/config/db-pass"},
-            ["ACCESS_KEY_FILE=/run/config/access-key"],
+            {"DB_PASS_FILE": "/run/secrets/db-pass"},
+            ["ACCESS_KEY_FILE=/run/secrets/access-key"],
+            {"PASSWORD_FILE": "/dev/null"},
+            {"PASSWORD_FILE": None},
+            ["PASSWORD_FILE="],
+            {"ACCESS_KEY_FILE": "${ACCESS_KEY_FILE}"},
+            ["DB_PASS_FILE=$DB_PASS_FILE"],
+            ["AWS_SECRET_ACCESS_KEY_FILE"],
         )
         for environment in environments:
             with tempfile.TemporaryDirectory() as temporary:
@@ -339,6 +345,45 @@ class SchemaNegativeTests(unittest.TestCase):
                     ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
                 self.assertEqual(str(raised.exception), "secret runtime paths must not enter rendered files")
                 self.assertNotIn(runtime_path, str(raised.exception))
+
+    def test_rejects_plaintext_or_unsafe_secret_file_environment_values(self):
+        credential_file_names = (
+            "PASSWORD_FILE",
+            "ACCESS_KEY_FILE",
+            "DB_PASS_FILE",
+            "AWS_SECRET_ACCESS_KEY_FILE",
+        )
+        cases = []
+        for name in credential_file_names:
+            cases.extend(({name: "literal"}, [f"{name}=literal"]))
+        cases.extend((
+            {"PASSWORD_FILE": "relative/password"},
+            ["PASSWORD_FILE=/tmp/password"],
+            {"PASSWORD_FILE": "/run/secrets/../password"},
+            ["PASSWORD_FILE=/run/secrets//password"],
+            {"PASSWORD_FILE": "/run/secrets/password\u0001"},
+            ["PASSWORD_FILE=postgresql://fixture-user:literal@database.invalid/app"],
+            {"PASSWORD_FILE": "host=database.invalid password=literal"},
+        ))
+        for environment in cases:
+            value = next(iter(environment.values())) if isinstance(environment, dict) else environment[0].partition("=")[2]
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                model_path = project / "compose.rendered.json"
+                model = json.loads(model_path.read_text(encoding="utf-8"))
+                model["services"]["app"]["environment"] = environment
+                model_path.write_text(json.dumps(model), encoding="utf-8")
+                with self.subTest(environment=environment):
+                    with self.assertRaises(ValidationError) as raised:
+                        ProjectMetadata.from_json(
+                            fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                        )
+                    self.assertIn(
+                        str(raised.exception),
+                        {"invalid rendered secret file reference", "projected plaintext is forbidden"},
+                    )
+                    self.assertNotIn(value, str(raised.exception))
 
     def test_rejects_secret_environment_name_boundaries_and_suffixes(self):
         names = (

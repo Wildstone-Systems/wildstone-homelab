@@ -140,10 +140,7 @@ def _paths_casefold_overlap(paths: list[str]) -> bool:
     return False
 
 
-def _is_credential_environment_name(name: str) -> bool:
-    normalized = name.upper()
-    if normalized.endswith("_FILE"):
-        return False
+def _has_credential_name_suffix(normalized: str) -> bool:
     if normalized in {"SECRET_KEY_BASE", "AWS_SECRET_ACCESS_KEY"}:
         return True
     parts = tuple(normalized.split("_"))
@@ -161,6 +158,28 @@ def _is_credential_environment_name(name: str) -> bool:
         ("CREDENTIALS",),
     )
     return any(len(parts) >= len(suffix) and parts[-len(suffix):] == suffix for suffix in suffixes)
+
+
+def _is_credential_environment_name(name: str) -> bool:
+    normalized = name.upper()
+    return not normalized.endswith("_FILE") and _has_credential_name_suffix(normalized)
+
+
+def _is_credential_file_environment_name(name: str) -> bool:
+    normalized = name.upper()
+    return normalized.endswith("_FILE") and _has_credential_name_suffix(normalized[:-5])
+
+
+def _valid_secret_file_reference(value: str) -> bool:
+    if value == "/dev/null":
+        return True
+    if not value.startswith("/run/secrets/") or value == "/run/secrets/":
+        return False
+    try:
+        _safe_absolute_path(value, "rendered secret file reference")
+    except ValidationError:
+        return False
+    return True
 
 
 def _validate_environment(environment: Any) -> None:
@@ -188,10 +207,14 @@ def _validate_environment(environment: Any) -> None:
             raise ValidationError("invalid rendered environment")
         text = "" if value is None else str(value)
         is_reference = reference.fullmatch(text) is not None
+        has_credential_value = credential_url.search(text) is not None or credential_dsn.search(text) is not None
+        if text and not is_reference and _is_credential_file_environment_name(name):
+            if has_credential_value or not _valid_secret_file_reference(text):
+                raise ValidationError("invalid rendered secret file reference")
+            continue
         if text and not is_reference and (
             _is_credential_environment_name(name)
-            or credential_url.search(text) is not None
-            or credential_dsn.search(text) is not None
+            or has_credential_value
         ):
             raise ValidationError("rendered environment contains projected plaintext")
 
