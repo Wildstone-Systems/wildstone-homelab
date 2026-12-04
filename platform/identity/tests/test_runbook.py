@@ -272,8 +272,11 @@ class RunbookContracts(unittest.TestCase):
             "authelia-oidc-hmac-secret",
             "authelia-oidc-jwks.pem",
             "homarr-oidc-client-secret-digest",
+            "homarr-oidc-client-secret",
+            "homarr-auth-secret",
+            "homarr-encryption-key",
         )
-        self.assertEqual(9, len(artifacts))
+        self.assertEqual(12, len(artifacts))
         for artifact in artifacts:
             path = f"/run/wildstone/secrets/current/identity/{artifact}"
             self.assertIn(path, text)
@@ -487,7 +490,7 @@ class RunbookContracts(unittest.TestCase):
             r"(?m)^sudo ",
         )
 
-    def test_secret_producer_emits_exact_v1_nine_file_allowlist(self) -> None:
+    def test_secret_producer_emits_exact_v1_twelve_file_allowlist(self) -> None:
         text = read_runbook()
         producer = re.search(
             r"```bash\n# identity-secret-producer\n(.*?)```", text, re.DOTALL
@@ -504,8 +507,11 @@ class RunbookContracts(unittest.TestCase):
             "identity/authelia-oidc-hmac-secret",
             "identity/authelia-oidc-jwks.pem",
             "identity/homarr-oidc-client-secret-digest",
+            "identity/homarr-oidc-client-secret",
+            "identity/homarr-auth-secret",
+            "identity/homarr-encryption-key",
         }
-        self.assertEqual(9, len(paths))
+        self.assertEqual(12, len(paths))
         self.assertEqual(expected, set(paths))
         self.assertIn('{"schema_version": 1, "files": files}', producer.group(1))
         self.assertIn("getpass.getpass", producer.group(1))
@@ -514,7 +520,7 @@ class RunbookContracts(unittest.TestCase):
 
     def test_secret_producer_runs_on_real_nonseekable_controlling_pty(self) -> None:
         source = producer_python(read_runbook())
-        single_line_values = [f"pty-single-line-{index}" for index in range(1, 9)]
+        single_line_values = [f"pty-single-line-{index}" for index in range(1, 12)]
         key_type = "PRIVATE" + " KEY"
         pem_begin = f"-----BEGIN {key_type}-----"
         pem_end = f"-----END {key_type}-----"
@@ -549,16 +555,20 @@ class RunbookContracts(unittest.TestCase):
             "identity/authelia-oidc-hmac-secret",
             "identity/authelia-oidc-jwks.pem",
             "identity/homarr-oidc-client-secret-digest",
+            "identity/homarr-oidc-client-secret",
+            "identity/homarr-auth-secret",
+            "identity/homarr-encryption-key",
         )]
         responses = [
             *(value + "\n" for value in single_line_values[:7]),
             pem,
-            single_line_values[7] + "\n",
+            *(value + "\n" for value in single_line_values[7:]),
         ]
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 30
         try:
             for prompt, response in zip(prompts, responses, strict=True):
-                prompt_bytes = prompt.encode("ascii")
+                prompt_text = prompt + (" (paste PEM):" if prompt.endswith("jwks.pem") else ": ")
+                prompt_bytes = prompt_text.encode("ascii")
                 while prompt_bytes not in transcript:
                     remaining = deadline - time.monotonic()
                     self.assertGreater(remaining, 0, msg=f"producer did not prompt for {prompt}")
@@ -651,7 +661,7 @@ class RunbookContracts(unittest.TestCase):
         files = document["files"]
         jwks = next(item for item in files if item["path"].endswith("jwks.pem"))
         self.assertEqual(pem, jwks["content"])
-        self.assertEqual(8, len(prompts), msg="only single-line artifacts use getpass")
+        self.assertEqual(11, len(prompts), msg="only single-line artifacts use getpass")
         self.assertEqual(2, len(tcsetattr_calls))
         self.assertEqual(termios.TCSAFLUSH, tcsetattr_calls[0][1])
         self.assertEqual(termios.TCSAFLUSH, tcsetattr_calls[1][1])

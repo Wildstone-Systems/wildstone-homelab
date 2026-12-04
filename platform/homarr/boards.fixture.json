@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "external_admin_group": "wildstone_owners",
+  "boards": [
+    {
+      "slug": "household",
+      "public": false,
+      "access": [{"group": "everyone", "level": "view"}],
+      "items": [
+        {"type": "app", "name": "Jellyfin", "url": "https://tv.wildstone.home.arpa"},
+        {"type": "app", "name": "Photos", "url": "https://photos.wildstone.home.arpa"},
+        {"type": "app", "name": "Recipes", "url": "https://recipes.wildstone.home.arpa"}
+      ]
+    },
+    {
+      "slug": "administration",
+      "public": false,
+      "access": [{"group": "wildstone_owners", "level": "view"}],
+      "items": [{"type": "app", "name": "Arcane", "url": "https://arcane.wildstone.home.arpa"}]
+    }
+  ]
+}

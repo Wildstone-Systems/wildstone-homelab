@@ -36,6 +36,15 @@ material and belongs in an encrypted off-host backup. Do not distribute
 `root.key` to clients. Loss of the data tree rotates the CA and requires every
 client to remove the old trust anchor and enroll the new one.
 
+The reviewed public-root custody interface for application clients is the
+mode-`0644` export `/srv/wildstone/config/platform/caddy/wildstone-local-root.crt`.
+It is published from Caddy's private `/data/caddy/pki/authorities/local/root.crt`
+by the procedure below. Homarr mounts that one public certificate read-only and
+supplies it to Node/Auth.js; it must never mount `root.key` or the Caddy data directory.
+After CA replacement, validate the public certificate and recreate Homarr so
+Node loads the new anchor at process startup. A missing or stale root must fail
+closed rather than disabling certificate verification.
+
 ## Route manifest
 
 The exact schema is:
@@ -194,7 +203,7 @@ application response:
 ```bash
 dig @192.168.50.1 wildstone.home.arpa A +short
 dig wildstone.home.arpa A +short
-curl --cacert ./wildstone-local-root.crt \
+curl --cacert /srv/wildstone/config/platform/caddy/wildstone-local-root.crt \
   --resolve wildstone.home.arpa:443:192.168.50.10 \
   https://wildstone.home.arpa/
 ```
@@ -209,13 +218,25 @@ healthy, export only the public certificate and fingerprint it over the trusted
 operator channel:
 
 ```bash
+public_root=/srv/wildstone/config/platform/caddy/wildstone-local-root.crt
+temporary_root=$(mktemp "${public_root}.tmp.XXXXXX")
+trap 'rm -f -- "$temporary_root"' EXIT
 docker compose --env-file /srv/wildstone/config/platform/caddy/compose.env \
   -f platform/caddy/compose.yaml cp \
-  caddy:/data/caddy/pki/authorities/local/root.crt ./wildstone-local-root.crt
-sha256sum ./wildstone-local-root.crt
+  caddy:/data/caddy/pki/authorities/local/root.crt "$temporary_root"
+openssl x509 -in "$temporary_root" -noout >/dev/null
+chown root:root "$temporary_root"
+chmod 0644 "$temporary_root"
+mv -f -- "$temporary_root" "$public_root"
+trap - EXIT
+sha256sum "$public_root"
 ```
 
-On qualified Ubuntu clients, compare the fingerprint first, then install:
+On the Caddy host, consume the canonical export path above directly. For a
+different qualified Ubuntu client, compare the fingerprint first, then copy
+that newly exported public certificate over the trusted operator channel to
+`./wildstone-local-root.crt` on the client. The relative path below is the
+verified client-side copy, not a second server-side source of truth:
 
 ```bash
 sudo install -m 0644 ./wildstone-local-root.crt \
@@ -305,10 +326,13 @@ data-destruction procedure applies.
 ## Break-glass access
 
 DNS failure does not require publishing an application port. Preserve Host and
-TLS SNI with a temporary client-side mapping:
+TLS SNI with a temporary client-side mapping. On the Caddy host, use the
+canonical export directly; on a remote client, set `wildstone_root` to the
+freshly transferred, fingerprint-verified public certificate described above:
 
 ```bash
-curl --cacert ./wildstone-local-root.crt \
+wildstone_root=/srv/wildstone/config/platform/caddy/wildstone-local-root.crt
+curl --cacert "$wildstone_root" \
   --resolve wildstone.home.arpa:443:192.0.2.10 \
   https://wildstone.home.arpa/
 ```
