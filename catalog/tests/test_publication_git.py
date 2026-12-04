@@ -217,6 +217,20 @@ class PublicationGitTests(unittest.TestCase):
             (self.fixture.repo / "runtime" / "state").write_text("foreign\n")
         self._assert_preexisting_state_refused(mutate)
 
+    def test_refuses_clean_head_change_after_prepare_before_mutation(self) -> None:
+        plan = Publication().prepare(self.fixture._request())
+        (self.fixture.repo / "later").write_text("later\n")
+        self.fixture._git("add", "--", "later")
+        self.fixture._git("commit", "-q", "-m", "later")
+        changed = self.fixture._git("rev-parse", "HEAD").strip()
+
+        with self.assertRaisesRegex(PublicationError, r"^publication refused$"):
+            Publication().publish(plan)
+
+        self.assertEqual(self.fixture._git("rev-parse", "HEAD").strip(), changed)
+        self.assertFalse((self.fixture.repo / "projects" / "custom-app").exists())
+        plan.cleanup()
+
     def test_refuses_detached_head_before_mutation(self) -> None:
         plan = Publication().prepare(self.fixture._request())
         before = self.fixture._git("rev-parse", "HEAD").strip()
@@ -300,6 +314,11 @@ class PublicationGitTests(unittest.TestCase):
         with self.assertRaises(PublicationError):
             Publication(before_publish_rename_hook=insert_foreign).publish(plan)
         self.assertEqual((destination / "foreign").read_text(), "preserve\n")
+        self.assertEqual(
+            [path.name for path in (self.fixture.repo / "projects").iterdir()
+             if path.name.startswith(".publication-")],
+            [],
+        )
         self.assertEqual(self.fixture._git("rev-list", "--count", "HEAD").strip(), "1")
 
     def test_post_rename_interrupt_preserves_exact_candidate_for_recovery(self) -> None:

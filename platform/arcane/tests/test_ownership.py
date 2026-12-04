@@ -876,6 +876,25 @@ class OwnershipReportTests(unittest.TestCase):
         self.assertEqual(2, exit_code)
         self.assert_invalid_record(report)
 
+    def test_retained_repository_classifies_original_after_path_replacement(self) -> None:
+        repository_fd = os.open(self.repo, os.O_RDONLY | os.O_DIRECTORY)
+        retained = ownership.GitRepository(self.repo, repository_fd)
+        displaced = self.repo.parent / "retained-original"
+        replacement = self.repo.parent / "replacement-repo"
+        shutil.copytree(self.repo, replacement)
+        (replacement / "projects/render-project/compose.yaml").write_text("replacement\n")
+        self.repo.rename(displaced)
+        replacement.rename(self.repo)
+        try:
+            report, exit_code = ownership.build_report(
+                retained, self.catalog_path, self.known_hosts_path, HOST_ID,
+            )
+        finally:
+            os.close(repository_fd)
+
+        self.assertEqual(0, exit_code)
+        self.assertEqual("managed", report["projects"][0]["state"])
+
     def test_repository_path_replacement_after_open_is_invalid(self) -> None:
         replacement = self.repo.parent / "replacement-repo"
         displaced = self.repo.parent / "displaced-repo"

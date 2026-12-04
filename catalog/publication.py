@@ -179,12 +179,18 @@ class PublicationPlan:
     _catalog_path: Path = field(repr=False, compare=False)
     _source_snapshot: "_TreeSnapshot" = field(repr=False, compare=False)
     _candidate_snapshot: "_TreeSnapshot" = field(repr=False, compare=False)
+    _destination_snapshot: "_TreeSnapshot | None" = field(repr=False, compare=False)
+    _prepared_head: str = field(repr=False, compare=False)
+    _prepared_index_tree: str = field(repr=False, compare=False)
+    _prepared_status: bytes = field(repr=False, compare=False)
 
     def cleanup(self) -> None:
         """Remove only this plan's exact retained private session."""
         try:
             self._source_snapshot.close()
             self._candidate_snapshot.close()
+            if self._destination_snapshot is not None:
+                self._destination_snapshot.close()
             self._session.cleanup()
         finally:
             self._projects_namespace.close()
@@ -1351,11 +1357,40 @@ def _publish_inventory(
             )
         else:
             _retain_previous_inventory(plan, old_inventory)
+            if plan._destination_snapshot is None:
+                raise PublicationRecoveryRequired(plan._session.name)
+            plan._destination_snapshot.revalidate()
             _renameat2(
                 namespace.projects_fd, temporary,
                 namespace.projects_fd, plan.project_name,
                 _RENAME_EXCHANGE,
             )
+            swapped_info = os.stat(
+                temporary, dir_fd=namespace.projects_fd, follow_symlinks=False,
+            )
+            if _namespace_identity(swapped_info) != _namespace_identity(
+                os.fstat(plan._destination_snapshot.root_fd)
+            ):
+                _renameat2(
+                    namespace.projects_fd, temporary,
+                    namespace.projects_fd, plan.project_name,
+                    _RENAME_EXCHANGE,
+                )
+                os.fsync(namespace.projects_fd)
+                raise PublicationRecoveryRequired(plan._session.name)
+            moved_fd = os.open(temporary, _OPEN_DIRECTORY, dir_fd=namespace.projects_fd)
+            try:
+                moved_snapshot = _TreeSnapshot.capture(
+                    plan.destination, root_descriptor=moved_fd,
+                    operation_budget=plan._operation_budget,
+                )
+                try:
+                    if moved_snapshot.records != plan._destination_snapshot.records:
+                        raise PublicationRecoveryRequired(plan._session.name)
+                finally:
+                    moved_snapshot.close()
+            finally:
+                os.close(moved_fd)
         os.fsync(namespace.projects_fd)
         if after_rename_hook is not None:
             after_rename_hook()
@@ -1363,6 +1398,7 @@ def _publish_inventory(
             _remove_tree_at(namespace.projects_fd, temporary)
             os.fsync(namespace.projects_fd)
     finally:
+        temporary_identity = _namespace_identity(os.fstat(temporary_fd))
         for key, descriptor in sorted(
             created_directories.items(), key=lambda value: len(value[0]), reverse=True,
         ):
@@ -1370,9 +1406,16 @@ def _publish_inventory(
                 os.close(descriptor)
         os.close(temporary_fd)
         try:
-            os.rmdir(temporary, dir_fd=namespace.projects_fd)
-        except OSError:
+            remaining = os.stat(
+                temporary, dir_fd=namespace.projects_fd, follow_symlinks=False,
+            )
+        except FileNotFoundError:
             pass
+        else:
+            if _namespace_identity(remaining) != temporary_identity:
+                raise PublicationRecoveryRequired(plan._session.name)
+            _remove_tree_at(namespace.projects_fd, temporary)
+            os.fsync(namespace.projects_fd)
 
 
 def _status_paths(raw: bytes) -> tuple[tuple[bytes, str], ...]:
@@ -1594,15 +1637,21 @@ class Publication:
                 repository_fd, ("rev-parse", "--verify", "HEAD^{commit}"), budget,
             )
             pre_tree = _git_text(repository_fd, ("write-tree",), budget)
+            if (
+                pre_head != plan._prepared_head
+                or pre_tree != plan._prepared_index_tree
+            ):
+                raise PublicationError("publication refused")
             if pre_tree != _git_text(
                 repository_fd, ("show", "-s", "--format=%T", pre_head), budget,
             ):
                 raise PublicationError("publication refused")
-            if _git_command(
+            current_status = _git_command(
                 repository_fd,
                 ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"),
                 budget,
-            ):
+            )
+            if current_status != plan._prepared_status or current_status:
                 raise PublicationError("publication refused")
             if _git_command(repository_fd, ("ls-files", "-u", "-z"), budget):
                 raise PublicationError("publication refused")
@@ -1781,6 +1830,7 @@ class Publication:
         )
         source_snapshot: _TreeSnapshot | None = None
         candidate_snapshot: _TreeSnapshot | None = None
+        destination_snapshot: _TreeSnapshot | None = None
         owned_session: _OwnedSession | None = None
         transaction_root: _TransactionRoot | None = None
         projects_namespace: _ProjectsNamespace | None = None
@@ -2016,6 +2066,31 @@ class Publication:
             )
             projects_namespace.revalidate()
             operation_budget.check()
+            if request.project_name in projects_namespace.children:
+                destination_fd = projects_namespace.open_child(request.project_name)
+                try:
+                    destination_snapshot = _TreeSnapshot.capture(
+                        destination, root_descriptor=destination_fd,
+                        operation_budget=operation_budget,
+                    )
+                finally:
+                    os.close(destination_fd)
+            prepared_head = _git_text(
+                projects_namespace.repository_fd,
+                ("rev-parse", "--verify", "HEAD^{commit}"), operation_budget,
+            )
+            prepared_index_tree = _git_text(
+                projects_namespace.repository_fd, ("write-tree",), operation_budget,
+            )
+            prepared_status = _git_command(
+                projects_namespace.repository_fd,
+                ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"),
+                operation_budget,
+            )
+            if prepared_status or _git_command(
+                projects_namespace.repository_fd, ("ls-files", "-u", "-z"), operation_budget,
+            ):
+                raise PublicationError("publication preparation refused")
             plan = PublicationPlan(
                 request.project_name,
                 request.service_id,
@@ -2039,11 +2114,16 @@ class Publication:
                 Path(request.catalog_path),
                 source_snapshot,
                 candidate_snapshot,
+                destination_snapshot,
+                prepared_head,
+                prepared_index_tree,
+                prepared_status,
             )
             owned_session = None
             projects_namespace = None
             source_snapshot = None
             candidate_snapshot = None
+            destination_snapshot = None
             return plan
         except PublicationRecoveryRequired as recovery:
             if owned_session is not None:
@@ -2091,6 +2171,8 @@ class Publication:
                 os.close(candidate_parent_fd)
             if candidate_snapshot is not None:
                 candidate_snapshot.close()
+            if destination_snapshot is not None:
+                destination_snapshot.close()
             if source_snapshot is not None:
                 source_snapshot.close()
             if transaction_root is not None:

@@ -340,7 +340,7 @@ def _validate_repository(
         ).decode("utf-8").strip()
     except UnicodeDecodeError as error:
         raise OwnershipError("unsafe repository") from error
-    if top_level != repo_path.as_posix():
+    if not isinstance(repo, GitRepository) and top_level != repo_path.as_posix():
         raise OwnershipError("unsafe repository")
 
 
@@ -1169,8 +1169,9 @@ def build_report(
         repo_fd = supplied_repository.fd if supplied_repository else _open_absolute_directory(repo, "unsafe repository")
         repo_identity = _repository_identity(os.fstat(repo_fd))
         git_repo = supplied_repository or GitRepository(repo, repo_fd)
-        _require_repository_path_unchanged(repo, repo_identity)
-        _reject_symlink_components(repo)
+        if supplied_repository is None:
+            _require_repository_path_unchanged(repo, repo_identity)
+            _reject_symlink_components(repo)
         _validate_repository(git_repo, git_budget)
         head_oid = _resolve_head(git_repo, git_budget)
 
@@ -1562,12 +1563,13 @@ def build_report(
             if final_namespace_fd is not None:
                 os.close(final_namespace_fd)
 
-        try:
-            _require_repository_path_unchanged(repo, repo_identity)
-        except OwnershipError:
-            any_invalid = True
-            for record in records:
-                invalidate_record(record)
+        if supplied_repository is None:
+            try:
+                _require_repository_path_unchanged(repo, repo_identity)
+            except OwnershipError:
+                any_invalid = True
+                for record in records:
+                    invalidate_record(record)
 
         try:
             _require_head_unchanged(git_repo, head_oid, git_budget)
@@ -1593,12 +1595,13 @@ def build_report(
             }:
                 any_changed = True
 
-        try:
-            _require_repository_path_unchanged(repo, repo_identity)
-        except OwnershipError:
-            any_invalid = True
-            for record in records:
-                invalidate_record(record)
+        if supplied_repository is None:
+            try:
+                _require_repository_path_unchanged(repo, repo_identity)
+            except OwnershipError:
+                any_invalid = True
+                for record in records:
+                    invalidate_record(record)
 
         records.sort(key=lambda item: item["relative_path"].encode("utf-8"))
         if any_invalid:

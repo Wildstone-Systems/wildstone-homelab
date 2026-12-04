@@ -742,10 +742,10 @@ class PublicationPrepareTests(unittest.TestCase):
         ))
 
     def test_shared_subprocess_budget_boundary_and_first_over_cleanup(self) -> None:
-        boundary = replace(publication_module.PUBLICATION_OPERATION_LIMITS, subprocesses=4)
+        boundary = replace(publication_module.PUBLICATION_OPERATION_LIMITS, subprocesses=8)
         plan = Publication(operation_limits=boundary).prepare(self._request())
         plan.cleanup()
-        over = replace(publication_module.PUBLICATION_OPERATION_LIMITS, subprocesses=3)
+        over = replace(publication_module.PUBLICATION_OPERATION_LIMITS, subprocesses=7)
         with self.assertRaisesRegex(PublicationError, r"^publication preparation refused$"):
             Publication(operation_limits=over).prepare(self._request())
         self.assertEqual([], list(self.transactions.iterdir()))
