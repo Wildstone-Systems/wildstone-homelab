@@ -555,6 +555,96 @@ class PublicationPrepareTests(unittest.TestCase):
         self.assertFalse(session.exists())
         self.assertEqual([], list(self.transactions.iterdir()))
 
+    def test_plan_cleanup_reports_replaced_root_after_removing_owned_session(self) -> None:
+        plan = Publication().prepare(self._request())
+        session_name = plan.candidate.parent.parent.name
+        held_root = self.root / "held-transaction-root"
+        self.transactions.rename(held_root)
+        self.transactions.mkdir(mode=0o700)
+        foreign_session = self.transactions / session_name
+        foreign_session.mkdir(mode=0o700)
+        sentinel = foreign_session / "foreign-sentinel"
+        sentinel.write_text("preserve\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(
+            PublicationRecoveryRequired,
+            r"^publication preparation recovery required$",
+        ):
+            plan.cleanup()
+
+        self.assertEqual("preserve\n", sentinel.read_text(encoding="utf-8"))
+        self.assertEqual([], list(held_root.iterdir()))
+
+    def test_plan_cleanup_detects_root_replacement_after_owned_removal(self) -> None:
+        held_root = self.root / "held-after-cleanup-root"
+        sentinel = self.transactions / "foreign-sentinel"
+
+        def replace_root() -> None:
+            self.transactions.rename(held_root)
+            self.transactions.mkdir(mode=0o700)
+            sentinel.write_text("preserve\n", encoding="utf-8")
+
+        plan = Publication(cleanup_after_remove_hook=replace_root).prepare(self._request())
+        with self.assertRaisesRegex(
+            PublicationRecoveryRequired,
+            r"^publication preparation recovery required$",
+        ):
+            plan.cleanup()
+
+        self.assertEqual("preserve\n", sentinel.read_text(encoding="utf-8"))
+        self.assertEqual([], list(held_root.iterdir()))
+
+    def test_plan_cleanup_reports_transaction_root_renamed_away(self) -> None:
+        plan = Publication().prepare(self._request())
+        held_root = self.root / "held-renamed-transaction-root"
+        self.transactions.rename(held_root)
+
+        with self.assertRaisesRegex(
+            PublicationRecoveryRequired,
+            r"^publication preparation recovery required$",
+        ):
+            plan.cleanup()
+
+        self.assertFalse(self.transactions.exists())
+        self.assertEqual([], list(held_root.iterdir()))
+
+    def test_plan_cleanup_is_one_shot_and_second_call_requires_recovery(self) -> None:
+        before = len(list(Path("/proc/self/fd").iterdir()))
+        plan = Publication().prepare(self._request())
+        plan.cleanup()
+        with self.assertRaisesRegex(
+            PublicationRecoveryRequired,
+            r"^publication preparation recovery required$",
+        ):
+            plan.cleanup()
+        after = len(list(Path("/proc/self/fd").iterdir()))
+        self.assertLessEqual(after, before + 1)
+        self.assertEqual([], list(self.transactions.iterdir()))
+
+    def test_repeated_plan_cleanup_root_replacements_leak_nothing_owned(self) -> None:
+        before = len(list(Path("/proc/self/fd").iterdir()))
+        for index in range(5):
+            plan = Publication().prepare(self._request())
+            session_name = plan.candidate.parent.parent.name
+            held_root = self.root / f"held-cleanup-root-{index}"
+            self.transactions.rename(held_root)
+            self.transactions.mkdir(mode=0o700)
+            foreign_session = self.transactions / session_name
+            foreign_session.mkdir(mode=0o700)
+            sentinel = foreign_session / "foreign-sentinel"
+            sentinel.write_text("preserve\n", encoding="utf-8")
+
+            with self.assertRaises(PublicationRecoveryRequired):
+                plan.cleanup()
+            self.assertEqual("preserve\n", sentinel.read_text(encoding="utf-8"))
+            self.assertEqual([], list(held_root.iterdir()))
+            shutil.rmtree(self.transactions)
+            held_root.rename(self.transactions)
+
+        after = len(list(Path("/proc/self/fd").iterdir()))
+        self.assertLessEqual(after, before + 1)
+        self.assertEqual([], list(self.transactions.iterdir()))
+
     def test_plan_cleanup_refuses_replaced_session_and_preserves_foreign_sentinel(self) -> None:
         plan = Publication().prepare(self._request())
         session = plan.candidate.parent.parent

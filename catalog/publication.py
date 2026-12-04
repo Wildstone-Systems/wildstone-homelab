@@ -322,6 +322,7 @@ class _OwnedSession:
     session_fd: int
     session_identity: tuple[int, int, int]
     cleanup_hook: object = None
+    cleanup_after_remove_hook: object = None
     closed: bool = False
 
     @property
@@ -329,7 +330,9 @@ class _OwnedSession:
         return self.root.path / self.name
 
     @classmethod
-    def create(cls, root: _TransactionRoot, cleanup_hook=None) -> "_OwnedSession":
+    def create(
+        cls, root: _TransactionRoot, cleanup_hook=None, cleanup_after_remove_hook=None,
+    ) -> "_OwnedSession":
         root.revalidate()
         for _ in range(16):
             name = "publication-" + secrets.token_hex(16)
@@ -346,7 +349,10 @@ class _OwnedSession:
                 if _namespace_identity(os.fstat(session_fd)) != expected:
                     raise PublicationRecoveryRequired(name)
                 os.fchmod(session_fd, 0o700)
-                return cls(root, name, session_fd, expected, cleanup_hook)
+                return cls(
+                    root, name, session_fd, expected, cleanup_hook,
+                    cleanup_after_remove_hook,
+                )
             except BaseException:
                 if session_fd >= 0:
                     os.close(session_fd)
@@ -401,11 +407,16 @@ class _OwnedSession:
     def cleanup(self) -> None:
         if self.closed:
             raise PublicationRecoveryRequired(self.name)
+        root_replaced = False
         try:
             if self.cleanup_hook is not None:
                 self.cleanup_hook(self.path)
             if self.root._identity(os.fstat(self.root.descriptor)) != self.root.identity:
                 raise PublicationRecoveryRequired(self.name)
+            try:
+                self.root.revalidate()
+            except PublicationError:
+                root_replaced = True
             try:
                 named = os.stat(self.name, dir_fd=self.root.descriptor, follow_symlinks=False)
             except OSError as exc:
@@ -448,6 +459,14 @@ class _OwnedSession:
             if _namespace_identity(current) != _namespace_identity(retained):
                 raise PublicationRecoveryRequired(self.name)
             os.rmdir(self.name, dir_fd=self.root.descriptor)
+            if self.cleanup_after_remove_hook is not None:
+                self.cleanup_after_remove_hook()
+            try:
+                self.root.revalidate()
+            except PublicationError:
+                root_replaced = True
+            if root_replaced:
+                raise PublicationRecoveryRequired(self.name)
         except PublicationRecoveryRequired:
             self._quarantine()
             raise
@@ -712,7 +731,7 @@ class Publication:
         self, *, copy_component_hook=None, copy_file_hook=None,
         before_session_hook=None, after_session_hook=None, after_preflight_hook=None,
         after_copy_hook=None, before_verify_hook=None, before_chmod_hook=None,
-        after_verify_hook=None, cleanup_hook=None,
+        after_verify_hook=None, cleanup_hook=None, cleanup_after_remove_hook=None,
     ) -> None:
         self._copy_component_hook = copy_component_hook
         self._copy_file_hook = copy_file_hook
@@ -724,6 +743,7 @@ class Publication:
         self._before_chmod_hook = before_chmod_hook
         self._after_verify_hook = after_verify_hook
         self._cleanup_hook = cleanup_hook
+        self._cleanup_after_remove_hook = cleanup_after_remove_hook
 
     def prepare(self, request: PublicationRequest) -> PublicationPlan:
         source_snapshot: _TreeSnapshot | None = None
@@ -757,7 +777,9 @@ class Publication:
             if self._before_session_hook is not None:
                 self._before_session_hook()
             transaction_root.revalidate()
-            owned_session = _OwnedSession.create(transaction_root, self._cleanup_hook)
+            owned_session = _OwnedSession.create(
+                transaction_root, self._cleanup_hook, self._cleanup_after_remove_hook,
+            )
             transaction_root = None
             if self._after_session_hook is not None:
                 self._after_session_hook(owned_session.path)
