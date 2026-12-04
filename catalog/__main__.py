@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from catalog.publication import Publication, PublicationError, PublicationRecoveryRequired, PublicationRequest
+from catalog.schema import CatalogReference
 
 # ``platform`` is also a repository directory, so load the approved reporter
 # through publication's descriptor-neutral module loader rather than importing a
@@ -23,6 +24,7 @@ _PREPARE = _COMMON | {
     "--service-id", "--catalog-source-root",
 }
 _RECOVER = _COMMON | {"--project", "--private-root"}
+_CATALOG_TUPLE = {"--catalog-id", "--catalog-version", "--catalog-digest"}
 
 
 def _parse(arguments: list[str], allowed: set[str]) -> dict[str, str]:
@@ -52,13 +54,19 @@ def _known_hosts(path: Path) -> dict[str, tuple[str, ...]]:
 
 
 def _request(values: dict[str, str]) -> PublicationRequest:
+    present_catalog = _CATALOG_TUPLE & set(values)
+    if present_catalog and present_catalog != _CATALOG_TUPLE:
+        raise ValueError
+    reference = None if not present_catalog else CatalogReference(
+        values["--catalog-id"], values["--catalog-version"], values["--catalog-digest"],
+    )
     return PublicationRequest(
         source_directory=Path(values["--source"]),
         project_name=values["--project"],
         service_id=values["--service-id"],
         known_hosts=_known_hosts(Path(values["--known-hosts"])),
         observing_host=values["--host"],
-        catalog_ref=None,
+        catalog_ref=reference,
         catalog_path=Path(values["--catalog"]),
         catalog_source_root=Path(values["--catalog-source-root"]),
         allowlist=Path(values["--allowlist"]),
@@ -108,7 +116,11 @@ def main(argv: list[str] | None = None) -> int:
             ])
         if command == "recover":
             return _recover(_parse(remaining, _RECOVER))
-        values = _parse(remaining, _PREPARE)
+        option_names = set(remaining[::2])
+        values = _parse(
+            remaining,
+            _PREPARE | _CATALOG_TUPLE if option_names & _CATALOG_TUPLE else _PREPARE,
+        )
         publication = Publication()
         plan = publication.prepare(_request(values))
         if command == "prepare":

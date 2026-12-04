@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import fcntl
+import ctypes
 import hashlib
 import json
 import os
@@ -53,6 +54,8 @@ PUBLICATION_OPERATION_LIMITS = OperationLimits(
     subprocesses=96,
 )
 _MAX_GIT_OUTPUT = 4 * 1024 * 1024
+_RENAME_NOREPLACE = 1
+_RENAME_EXCHANGE = 2
 _CONCRETE_PATH_TYPE = type(Path())
 
 
@@ -168,6 +171,7 @@ class PublicationPlan:
     inventory: tuple[PlanFile, ...]
     catalog_project_digest: str | None
     desired_configuration_sha256: str
+    expected_state: str
     _session: "_OwnedSession" = field(repr=False, compare=False)
     _projects_namespace: "_ProjectsNamespace" = field(repr=False, compare=False)
     _operation_budget: OperationBudget = field(repr=False, compare=False)
@@ -456,6 +460,7 @@ class _TransactionRoot:
     def open(cls, path: Path) -> "_TransactionRoot":
         descriptor = os.open(path, _OPEN_DIRECTORY)
         try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             info = os.fstat(descriptor)
             identity = cls._identity(info)
             if (
@@ -878,10 +883,11 @@ def _validate_request(
     allowlist = _canonical_path(request.allowlist, directory=False)
     repository = _canonical_path(request.repository_root, directory=True)
     transaction = _canonical_path(request.transaction_root, directory=True)
-    projects_namespace = _ProjectsNamespace.open(repository, operation_budget)
+    projects_namespace: _ProjectsNamespace | None = None
     transaction_root: _TransactionRoot | None = None
     try:
         transaction_root = _TransactionRoot.open(transaction)
+        projects_namespace = _ProjectsNamespace.open(repository, operation_budget)
         destination = repository / "projects" / request.project_name
         for left, right in (
             (source, repository), (source, transaction), (transaction, repository),
@@ -894,12 +900,14 @@ def _validate_request(
     except OSError as exc:
         if transaction_root is not None:
             transaction_root.close()
-        projects_namespace.close()
+        if projects_namespace is not None:
+            projects_namespace.close()
         raise PublicationError("publication preparation refused") from exc
     except BaseException:
         if transaction_root is not None:
             transaction_root.close()
-        projects_namespace.close()
+        if projects_namespace is not None:
+            projects_namespace.close()
         raise
 
 
@@ -1210,7 +1218,95 @@ def _exact_candidate_inventory(plan: PublicationPlan) -> int:
         raise
 
 
-def _publish_inventory(plan: PublicationPlan) -> None:
+def _renameat2(
+    old_directory_fd: int, old_name: str,
+    new_directory_fd: int, new_name: str, flags: int,
+) -> None:
+    """Invoke Linux renameat2 with only reviewed atomic publication flags."""
+    if (
+        flags not in {_RENAME_NOREPLACE, _RENAME_EXCHANGE}
+        or not old_name or not new_name
+        or "/" in old_name or "/" in new_name
+        or "\0" in old_name or "\0" in new_name
+    ):
+        raise PublicationError("publication refused")
+    libc = ctypes.CDLL(None, use_errno=True)
+    function = getattr(libc, "renameat2", None)
+    if function is None:
+        raise PublicationError("publication refused")
+    function.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    function.restype = ctypes.c_int
+    if function(
+        old_directory_fd, os.fsencode(old_name),
+        new_directory_fd, os.fsencode(new_name), flags,
+    ) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def _retain_previous_inventory(plan: PublicationPlan, inventory) -> None:
+    session_fd = plan._session.session_fd
+    os.fchmod(session_fd, 0o700)
+    os.mkdir("previous-project", mode=0o700, dir_fd=session_fd)
+    root_fd = os.open("previous-project", _OPEN_DIRECTORY, dir_fd=session_fd)
+    directories: dict[tuple[str, ...], int] = {(): root_fd}
+    try:
+        for item in sorted(inventory, key=lambda value: value.path.encode("utf-8")):
+            parts = tuple(item.path.split("/"))
+            for length in range(1, len(parts)):
+                key = parts[:length]
+                if key not in directories:
+                    parent = directories[key[:-1]]
+                    os.mkdir(key[-1], mode=0o700, dir_fd=parent)
+                    directories[key] = os.open(key[-1], _OPEN_DIRECTORY, dir_fd=parent)
+            descriptor = os.open(
+                parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o500 if item.executable else 0o400,
+                dir_fd=directories[parts[:-1]],
+            )
+            try:
+                os.write(descriptor, item.content)
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        for key in sorted(directories, key=len, reverse=True):
+            os.fchmod(directories[key], 0o500)
+            os.fsync(directories[key])
+    finally:
+        for key, descriptor in sorted(directories.items(), key=lambda value: len(value[0]), reverse=True):
+            os.close(descriptor)
+        os.fchmod(session_fd, 0o500)
+
+
+def _remove_tree_at(parent_fd: int, name: str) -> None:
+    root_fd = os.open(name, _OPEN_DIRECTORY, dir_fd=parent_fd)
+    try:
+        def remove(directory_fd: int) -> None:
+            with os.scandir(directory_fd) as entries:
+                names = sorted(entry.name for entry in entries)
+            for child_name in names:
+                info = os.stat(child_name, dir_fd=directory_fd, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    child_fd = os.open(child_name, _OPEN_DIRECTORY, dir_fd=directory_fd)
+                    try:
+                        remove(child_fd)
+                    finally:
+                        os.close(child_fd)
+                    os.rmdir(child_name, dir_fd=directory_fd)
+                elif stat.S_ISREG(info.st_mode):
+                    os.unlink(child_name, dir_fd=directory_fd)
+                else:
+                    raise PublicationRecoveryRequired("manual")
+        remove(root_fd)
+    finally:
+        os.close(root_fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+
+def _publish_inventory(
+    plan: PublicationPlan, *, old_inventory=None,
+    before_rename_hook=None, after_rename_hook=None,
+) -> None:
     """Materialize a new canonical project with no-follow, descriptor-relative IO."""
     namespace = plan._projects_namespace
     temporary = ".publication-" + secrets.token_hex(16)
@@ -1245,14 +1341,27 @@ def _publish_inventory(plan: PublicationPlan) -> None:
                 os.close(descriptor)
         for key in sorted(created_directories, key=len, reverse=True):
             os.fsync(created_directories[key])
-        try:
-            os.rename(
-                temporary, plan.project_name,
-                src_dir_fd=namespace.projects_fd, dst_dir_fd=namespace.projects_fd,
+        if before_rename_hook is not None:
+            before_rename_hook()
+        if old_inventory is None:
+            _renameat2(
+                namespace.projects_fd, temporary,
+                namespace.projects_fd, plan.project_name,
+                _RENAME_NOREPLACE,
             )
-        except FileExistsError as exc:
-            raise PublicationError("publication refused") from exc
+        else:
+            _retain_previous_inventory(plan, old_inventory)
+            _renameat2(
+                namespace.projects_fd, temporary,
+                namespace.projects_fd, plan.project_name,
+                _RENAME_EXCHANGE,
+            )
         os.fsync(namespace.projects_fd)
+        if after_rename_hook is not None:
+            after_rename_hook()
+        if old_inventory is not None:
+            _remove_tree_at(namespace.projects_fd, temporary)
+            os.fsync(namespace.projects_fd)
     finally:
         for key, descriptor in sorted(
             created_directories.items(), key=lambda value: len(value[0]), reverse=True,
@@ -1262,7 +1371,7 @@ def _publish_inventory(plan: PublicationPlan) -> None:
         os.close(temporary_fd)
         try:
             os.rmdir(temporary, dir_fd=namespace.projects_fd)
-        except FileNotFoundError:
+        except OSError:
             pass
 
 
@@ -1292,6 +1401,8 @@ class Publication:
         before_verify_hook=None, before_chmod_hook=None,
         after_verify_hook=None, before_return_hook=None,
         after_commit_hook=None,
+        before_publish_rename_hook=None, after_publish_rename_hook=None,
+        before_commit_hook=None,
         cleanup_hook=None, cleanup_removal_hook=None, cleanup_after_remove_hook=None,
         operation_limits: OperationLimits = PUBLICATION_OPERATION_LIMITS,
         clock: Callable[[], float] = time.monotonic,
@@ -1308,6 +1419,9 @@ class Publication:
         self._after_verify_hook = after_verify_hook
         self._before_return_hook = before_return_hook
         self._after_commit_hook = after_commit_hook
+        self._before_publish_rename_hook = before_publish_rename_hook
+        self._after_publish_rename_hook = after_publish_rename_hook
+        self._before_commit_hook = before_commit_hook
         self._cleanup_hook = cleanup_hook
         self._cleanup_removal_hook = cleanup_removal_hook
         self._cleanup_after_remove_hook = cleanup_after_remove_hook
@@ -1316,6 +1430,7 @@ class Publication:
 
     def _read_back(
         self, plan: PublicationPlan, pre_head: str, pre_tree: str,
+        expected_changed: tuple[str, ...],
     ) -> PublicationResult:
         budget = plan._operation_budget
         repository_fd = plan._projects_namespace.repository_fd
@@ -1329,6 +1444,10 @@ class Publication:
         ).split()
         if parents != [head, pre_head]:
             raise PublicationRecoveryRequired(plan._session.name)
+        if _git_text(
+            repository_fd, ("show", "-s", "--format=%T", pre_head), budget,
+        ) != pre_tree:
+            raise PublicationRecoveryRequired(plan._session.name)
         prefix = f"projects/{plan.project_name}/"
         changed_raw = _git_command(
             repository_fd,
@@ -1341,8 +1460,7 @@ class Publication:
             )
         except UnicodeDecodeError as exc:
             raise PublicationRecoveryRequired(plan._session.name) from exc
-        expected = tuple(prefix + item.path for item in plan.inventory)
-        if tuple(sorted(changed)) != tuple(sorted(expected)):
+        if tuple(sorted(changed)) != tuple(sorted(expected_changed)):
             raise PublicationRecoveryRequired(plan._session.name)
         tree_raw = _git_command(
             repository_fd,
@@ -1350,23 +1468,32 @@ class Publication:
             budget,
         )
         observed_modes: dict[str, str] = {}
+        observed_contents: dict[str, bytes] = {}
         for record in tree_raw.split(b"\0"):
             if not record:
                 continue
             try:
                 metadata, encoded_path = record.split(b"\t", 1)
-                mode, kind, _object_id = metadata.split(b" ", 2)
+                mode, kind, object_id = metadata.split(b" ", 2)
                 path = encoded_path.decode("utf-8")
             except (UnicodeDecodeError, ValueError) as exc:
                 raise PublicationRecoveryRequired(plan._session.name) from exc
             if kind != b"blob":
                 raise PublicationRecoveryRequired(plan._session.name)
             observed_modes[path] = mode.decode("ascii")
+            observed_contents[path] = _git_command(
+                repository_fd, ("cat-file", "blob", object_id.decode("ascii")), budget,
+            )
         expected_modes = {
             prefix + item.path: "100755" if item.executable else "100644"
             for item in plan.inventory
         }
         if observed_modes != expected_modes:
+            raise PublicationRecoveryRequired(plan._session.name)
+        expected_contents = {
+            prefix + item.path: item.content for item in plan.inventory
+        }
+        if observed_contents != expected_contents:
             raise PublicationRecoveryRequired(plan._session.name)
         if _git_text(repository_fd, ("write-tree",), budget) != _git_text(
             repository_fd, ("show", "-s", "--format=%T", head), budget,
@@ -1405,10 +1532,14 @@ class Publication:
             os.fchmod(plan._session.session_fd, 0o500)
         try:
             report, exit_code = ownership.build_report(
-                plan._projects_namespace.repository,
+                ownership.GitRepository(
+                    plan._projects_namespace.repository,
+                    plan._projects_namespace.repository_fd,
+                ),
                 plan._catalog_path,
                 known_hosts,
                 plan.observing_host,
+                operation_budget=budget,
             )
         finally:
             os.fchmod(plan._session.session_fd, 0o700)
@@ -1420,11 +1551,11 @@ class Publication:
             record for record in report.get("projects", ())
             if record.get("relative_path") == prefix[:-1]
         ]
-        if exit_code != 0 or len(records) != 1:
+        expected_exit = 1 if plan.expected_state == "modified" else 0
+        if exit_code != expected_exit or len(records) != 1:
             raise PublicationRecoveryRequired(plan._session.name)
         state = records[0].get("state")
-        expected_state = "custom" if plan.catalog_project_digest is None else "managed"
-        if state != expected_state:
+        if state != plan.expected_state:
             raise PublicationRecoveryRequired(plan._session.name)
         return PublicationResult(plan.project_name, head, pre_head, state)
 
@@ -1501,8 +1632,40 @@ class Publication:
                 or any(value != b"unspecified" for value in attribute_values)
             ):
                 raise PublicationError("publication refused")
+            old_inventory = None
+            if plan.project_name in namespace.children:
+                old_fd = namespace.open_child(plan.project_name)
+                try:
+                    old_inventory = inventory_project_files(
+                        plan.destination, root_descriptor=old_fd,
+                        operation_budget=budget,
+                    )
+                finally:
+                    os.close(old_fd)
+                if tuple(
+                    (item.path, item.executable, item.content) for item in old_inventory
+                ) == tuple(
+                    (item.path, item.executable, item.content) for item in plan.inventory
+                ):
+                    raise PublicationError("publication refused")
+            old_map = {} if old_inventory is None else {
+                item.path: (item.executable, item.content) for item in old_inventory
+            }
+            new_map = {
+                item.path: (item.executable, item.content) for item in plan.inventory
+            }
+            expected_changed = tuple(
+                f"projects/{plan.project_name}/{path}"
+                for path in sorted(set(old_map) | set(new_map))
+                if old_map.get(path) != new_map.get(path)
+            )
             mutation_started = True
-            _publish_inventory(plan)
+            _publish_inventory(
+                plan,
+                old_inventory=old_inventory,
+                before_rename_hook=self._before_publish_rename_hook,
+                after_rename_hook=self._after_publish_rename_hook,
+            )
             pathspec = f"projects/{plan.project_name}"
             _git_command(repository_fd, ("add", "--", pathspec), budget)
             cached_raw = _git_command(
@@ -1515,7 +1678,7 @@ class Publication:
             except UnicodeDecodeError as exc:
                 raise PublicationRecoveryRequired(plan._session.name) from exc
             prefix = pathspec + "/"
-            expected = tuple(prefix + item.path for item in plan.inventory)
+            expected = expected_changed
             if tuple(sorted(cached)) != tuple(sorted(expected)):
                 raise PublicationRecoveryRequired(plan._session.name)
             statuses = _status_paths(_git_command(
@@ -1525,19 +1688,52 @@ class Publication:
             ))
             if (
                 len(statuses) != len(expected)
-                or any(code != b"A " or path not in expected for code, path in statuses)
+                or any(
+                    code[1:] != b" " or code[:1] not in {b"A", b"M", b"D"}
+                    or path not in expected
+                    for code, path in statuses
+                )
             ):
                 raise PublicationRecoveryRequired(plan._session.name)
             plan._source_snapshot.revalidate()
             plan._candidate_snapshot.revalidate()
+            if self._before_commit_hook is not None:
+                self._before_commit_hook()
+            destination_fd = os.open(
+                plan.project_name, _OPEN_DIRECTORY,
+                dir_fd=namespace.projects_fd,
+            )
+            try:
+                destination_inventory = inventory_project_files(
+                    plan.destination, root_descriptor=destination_fd,
+                    operation_budget=budget,
+                )
+            finally:
+                os.close(destination_fd)
+            if tuple(
+                (item.path, item.executable, item.content)
+                for item in destination_inventory
+            ) != tuple(
+                (item.path, item.executable, item.content) for item in plan.inventory
+            ):
+                raise PublicationRecoveryRequired(plan._session.name)
             if _git_text(repository_fd, ("rev-parse", "HEAD^{commit}"), budget) != pre_head:
                 raise PublicationRecoveryRequired(plan._session.name)
-            _git_command(
-                repository_fd,
-                ("commit", "--only", "--no-verify", "--no-gpg-sign", "-m",
-                 f"catalog: publish {plan.project_name}", "--", pathspec),
-                budget, commit_environment=True,
-            )
+            try:
+                _git_command(
+                    repository_fd,
+                    ("commit", "--only", "--no-verify", "--no-gpg-sign", "-m",
+                     f"catalog: publish {plan.project_name}", "--", pathspec),
+                    budget, commit_environment=True,
+                )
+            except BaseException:
+                # Git may have durably created the commit before its response was
+                # lost. Resolve only from exact HEAD/tree/blob read-back and
+                # never retry the commit syscall.
+                result = self._read_back(plan, pre_head, pre_tree, expected_changed)
+                committed = True
+                plan.cleanup()
+                return result
             committed = True
             plan._source_snapshot.revalidate()
             plan._candidate_snapshot.revalidate()
@@ -1548,7 +1744,7 @@ class Publication:
                     # A missing process response is classified from durable Git
                     # reality; the commit syscall is never retried blindly.
                     pass
-            result = self._read_back(plan, pre_head, pre_tree)
+            result = self._read_back(plan, pre_head, pre_tree, expected_changed)
             plan.cleanup()
             return result
         except PublicationRecoveryRequired:
@@ -1637,7 +1833,7 @@ class Publication:
                     catalog_entry,
                     RenderBindings(request.service_id, request.observing_host),
                     catalog_root.joinpath(*catalog_entry.template_root.split("/")),
-                    private_root=session,
+                    private_root=owned_session.path,
                     private_root_fd=owned_session.session_fd,
                     operation_budget=operation_budget,
                 )
@@ -1670,6 +1866,23 @@ class Publication:
                 file_hook=self._copy_file_hook,
                 operation_budget=operation_budget,
             )
+            if rendered_catalog is not None:
+                fixture_items = [
+                    item for item in rendered_catalog.inventory
+                    if item.path == "compose.fixture.env"
+                ]
+                if len(fixture_items) != 1:
+                    raise PublicationError("publication preparation refused")
+                fixture_fd = os.open(
+                    "compose.fixture.env",
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600, dir_fd=candidate_fd,
+                )
+                try:
+                    os.write(fixture_fd, fixture_items[0].content)
+                    os.fsync(fixture_fd)
+                finally:
+                    os.close(fixture_fd)
             source_snapshot.revalidate()
             candidate_snapshot = _TreeSnapshot.capture(
                 candidate, root_descriptor=candidate_fd,
@@ -1690,10 +1903,15 @@ class Publication:
                 operation_budget=operation_budget,
             )
             candidate_snapshot.revalidate()
-            if rendered_catalog is not None and tuple(
-                (item.path, item.executable, item.content) for item in inventory
-            ) != tuple(
-                (item.path, item.executable, item.content) for item in rendered_catalog.inventory
+            if (
+                rendered_catalog is not None
+                and request.project_name not in projects_namespace.children
+                and tuple(
+                    (item.path, item.executable, item.content) for item in inventory
+                ) != tuple(
+                    (item.path, item.executable, item.content)
+                    for item in rendered_catalog.inventory
+                )
             ):
                 raise PublicationError("publication preparation refused")
             reviewed_models = [item for item in inventory if item.path == "compose.rendered.json"]
@@ -1808,6 +2026,12 @@ class Publication:
                 plan_inventory,
                 None if request.catalog_ref is None else request.catalog_ref.digest,
                 desired,
+                (
+                    "modified" if request.project_name in projects_namespace.children
+                    and request.catalog_ref is not None
+                    else "custom" if request.catalog_ref is None
+                    else "managed"
+                ),
                 owned_session,
                 projects_namespace,
                 operation_budget,

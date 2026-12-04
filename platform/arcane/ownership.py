@@ -56,11 +56,14 @@ class GitError(OwnershipError):
 @dataclass
 class GitBudget:
     deadline: float
+    external: object | None = None
     blob_count: int = 0
     blob_bytes: int = 0
     index_entries: int = 0
 
     def remaining(self) -> float:
+        if self.external is not None:
+            self.external.check()
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise GitError("git work budget exceeded")
@@ -86,29 +89,41 @@ class GitBudget:
 @dataclass
 class FsBudget:
     deadline: float
+    external: object | None = None
     file_count: int = 0
     entry_count: int = 0
     file_bytes: int = 0
 
     def remaining(self) -> float:
+        if self.external is not None:
+            self.external.check()
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise OwnershipError("filesystem work budget exceeded")
         return remaining
 
     def add_entry(self) -> None:
+        if self.external is not None:
+            self.external.charge_filesystem_entry()
         self.entry_count += 1
         if self.entry_count > MAX_FS_ENTRIES:
             raise OwnershipError("filesystem work budget exceeded")
         self.remaining()
 
     def add_file(self) -> None:
+        if self.external is not None:
+            self.external.charge_file_read(0)
         self.file_count += 1
         if self.file_count > MAX_FS_FILES:
             raise OwnershipError("filesystem work budget exceeded")
         self.remaining()
 
     def add_bytes(self, size: int) -> None:
+        if self.external is not None:
+            self.external.filesystem_bytes += size
+            if self.external.filesystem_bytes > self.external.limits.filesystem_bytes:
+                raise OwnershipError("filesystem work budget exceeded")
+            self.external.check()
         self.file_bytes += size
         if self.file_bytes > MAX_FS_BYTES:
             raise OwnershipError("filesystem work budget exceeded")
@@ -272,19 +287,29 @@ def _git(
                 )
 
             timeout = min(GIT_TIMEOUT_SECONDS, budget.remaining())
+            external_started = False
             try:
-                result = subprocess.run(
-                    command, cwd="/", env=environment, stdin=subprocess.DEVNULL,
-                    stdout=stdout, stderr=stderr, check=False,
-                    timeout=timeout, preexec_fn=limit_output,
-                    pass_fds=(repo_fd,), close_fds=True,
-                )
+                if budget.external is not None:
+                    timeout = min(timeout, budget.external.start_subprocess(timeout))
+                    external_started = True
+                try:
+                    result = subprocess.run(
+                        command, cwd="/", env=environment, stdin=subprocess.DEVNULL,
+                        stdout=stdout, stderr=stderr, check=False,
+                        timeout=timeout, preexec_fn=limit_output,
+                        pass_fds=(repo_fd,), close_fds=True,
+                    )
+                finally:
+                    if external_started:
+                        budget.external.finish_subprocess()
             except (OSError, subprocess.TimeoutExpired) as error:
                 raise GitError("git operation failed") from error
             stdout_size = stdout.tell()
             stderr_size = stderr.tell()
             if stdout_size > MAX_GIT_OUTPUT or stderr_size > MAX_GIT_OUTPUT:
                 raise GitError("git output exceeded limit")
+            if budget.external is not None:
+                budget.external.charge_git(stdout_size + stderr_size)
             stdout.seek(0)
             output = stdout.read()
             if result.returncode:
@@ -1124,24 +1149,26 @@ def _catalog_output(metadata: ProjectMetadata) -> dict | None:
 
 
 def build_report(
-    repo: Path,
+    repo: Path | GitRepository,
     catalog_path: Path,
     known_hosts_path: Path,
     host_id: str,
+    operation_budget: object | None = None,
 ) -> tuple[dict, int]:
     """Build a bounded report for the canonical projects namespace."""
-    git_budget = GitBudget(time.monotonic() + GIT_TOTAL_SECONDS)
-    fs_budget = FsBudget(time.monotonic() + FS_TOTAL_SECONDS)
-    repo = Path(repo).absolute()
+    git_budget = GitBudget(time.monotonic() + GIT_TOTAL_SECONDS, operation_budget)
+    fs_budget = FsBudget(time.monotonic() + FS_TOTAL_SECONDS, operation_budget)
+    supplied_repository = repo if isinstance(repo, GitRepository) else None
+    repo = supplied_repository.path.absolute() if supplied_repository else Path(repo).absolute()
     catalog_path = Path(catalog_path).absolute()
     known_hosts_path = Path(known_hosts_path).absolute()
     repo_fd: int | None = None
     projects_fd: int | None = None
     head_snapshot: tempfile.TemporaryDirectory | None = None
     try:
-        repo_fd = _open_absolute_directory(repo, "unsafe repository")
+        repo_fd = supplied_repository.fd if supplied_repository else _open_absolute_directory(repo, "unsafe repository")
         repo_identity = _repository_identity(os.fstat(repo_fd))
-        git_repo = GitRepository(repo, repo_fd)
+        git_repo = supplied_repository or GitRepository(repo, repo_fd)
         _require_repository_path_unchanged(repo, repo_identity)
         _reject_symlink_components(repo)
         _validate_repository(git_repo, git_budget)
@@ -1588,7 +1615,7 @@ def build_report(
             head_snapshot.cleanup()
         if projects_fd is not None:
             os.close(projects_fd)
-        if repo_fd is not None:
+        if repo_fd is not None and supplied_repository is None:
             os.close(repo_fd)
 
 
