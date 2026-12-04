@@ -236,7 +236,7 @@ class HostileValidationTests(unittest.TestCase):
             project = write_project(root)
             for index in range(schema.MAX_PROJECT_FILES + 1):
                 (project / f"safe-{index}.txt").write_text("safe\n", encoding="utf-8")
-            with self.assertRaisesRegex(ValidationError, "project inventory exceeds v1 bounds"):
+            with self.assertRaisesRegex(ValidationError, "project object limit"):
                 ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -343,11 +343,75 @@ class HostileValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "project inventory exceeds v1 bounds"):
             byte_budget.charge_file(1)
 
+    def test_project_object_cap_is_independent_from_regular_file_cap(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary) / "projects/example-app"
+            project.mkdir(parents=True)
+            for index in range(4):
+                (project / f"dir-{index}").mkdir()
+            with patch.object(schema, "MAX_PROJECT_OBJECTS", 4):
+                budget = schema._ValidationBudget(float("inf"))
+                schema._inventory_project(project, budget)
+                self.assertEqual(budget.project_files, 0)
+                (project / "dir-overflow").mkdir()
+                with self.assertRaisesRegex(ValidationError, "project object limit"):
+                    schema._inventory_project(project, schema._ValidationBudget(float("inf")))
+
+    def test_injected_snapshot_boundary_accepts_max_siblings_and_rejects_one_more(self):
+        max_objects = 8
+        max_siblings = 3
+        max_work = (1 + max_siblings) * (6 * max_objects + 8)
+        budget_type = schema._ValidationBudget
+
+        def bounded_budget(deadline):
+            return budget_type(deadline, max_operation_object_work=max_work)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            for index in range(6):
+                (project / f"dir-{index}").mkdir()
+
+            def add_sibling(index):
+                project_name = f"sibling-{index}"
+                document = json.loads(fixture_text("project-managed.json"))
+                service_id = f"svc_{index:032x}"
+                document["service_id"] = service_id
+                document["project_name"] = project_name
+                document["evidence"]["service_id"] = service_id
+                document["routes"][0]["hostname"] = f"{project_name}.wildstone.home.arpa"
+                sibling = write_project(
+                    root,
+                    metadata_text=json.dumps(document),
+                    project_name=project_name,
+                )
+                for directory_index in range(5):
+                    (sibling / f"dir-{directory_index}").mkdir()
+
+            for index in range(1, max_siblings + 1):
+                add_sibling(index)
+
+            with (
+                patch.object(schema, "MAX_PROJECT_OBJECTS", max_objects),
+                patch.object(schema, "MAX_SIBLING_PROJECTS", max_siblings),
+                patch.object(schema, "_ValidationBudget", side_effect=bounded_budget),
+            ):
+                parsed = ProjectMetadata.from_json(
+                    fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                )
+                self.assertEqual(parsed.project_name, "example-app")
+                add_sibling(max_siblings + 1)
+                with self.assertRaisesRegex(ValidationError, "sibling project limit"):
+                    ProjectMetadata.from_json(
+                        fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                    )
+
+    def test_snapshot_revalidation_object_work_ceiling_matches_declared_maxima(self):
+        expected_inventory_count = 1 + schema.MAX_SIBLING_PROJECTS
+        expected_work_per_inventory = 6 * schema.MAX_PROJECT_OBJECTS + 8
+        self.assertEqual(schema.MAX_OPERATION_OBJECT_WORK, expected_inventory_count * expected_work_per_inventory)
+
     def test_accepts_declared_maximum_catalog_projects_and_files(self):
-        self.assertEqual(
-            schema.MAX_OPERATION_OBJECT_WORK,
-            schema.MAX_COLLECTION_ITEMS * (4 * schema.MAX_PROJECT_FILES + 4),
-        )
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             projects = []

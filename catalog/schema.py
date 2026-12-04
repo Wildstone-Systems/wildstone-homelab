@@ -41,6 +41,10 @@ MAX_RAW_JSON_BYTES = 1024 * 1024
 MAX_KNOWN_HOSTS = 256
 MAX_HOST_ASSIGNMENTS = 1024
 MAX_PROJECT_FILES = 256
+# Regular files and total namespace objects are independent bounds: directories
+# consume object capacity but never regular-file or byte capacity.
+MAX_PROJECT_OBJECTS = 256
+MAX_SIBLING_PROJECTS = 255
 MAX_PROJECT_FILE_BYTES = 4 * 1024 * 1024
 MAX_PROJECT_TOTAL_BYTES = 16 * 1024 * 1024
 MAX_OPERATION_PROJECT_FILES = 4096
@@ -50,12 +54,14 @@ MAX_COLLECTION_ITEMS = 256
 MAX_JSON_DEPTH = 32
 MAX_PATH_CHARS = 1024
 MAX_TEXT_CHARS = 128
-# Object work counts descriptor opens/enumerations, independently from byte and
-# file budgets. One inventory charges two root operations plus initial and
-# revalidation work for every object and at most objects+1 directories:
-# 2 + 2*(N + N+1). Up to 256 roots may be inspected in one operation.
-_MAX_OBJECT_WORK_PER_INVENTORY = 4 * MAX_PROJECT_FILES + 4
-MAX_OPERATION_OBJECT_WORK = MAX_COLLECTION_ITEMS * _MAX_OBJECT_WORK_PER_INVENTORY
+# Object work is independent from regular-file and byte budgets. For O namespace
+# objects, D <= O+1 directories (including the root). Initial inventory costs
+# 2 + 2*(O+D) <= 4O+4; final root/namespace/content revalidation costs
+# 2 + O+D <= 2O+3; one bounded semantic dispatch costs 1. ProjectMetadata may
+# consult one primary plus 255 siblings, so the finite ceiling covers 256 full
+# (6O+8)-unit lifecycles. The 30-second deadline remains independently enforced.
+_MAX_OBJECT_WORK_PER_INVENTORY = 6 * MAX_PROJECT_OBJECTS + 8
+MAX_OPERATION_OBJECT_WORK = (1 + MAX_SIBLING_PROJECTS) * _MAX_OBJECT_WORK_PER_INVENTORY
 # A full 64 MiB operation is read and SHA-256 digested twice. Thirty seconds
 # preserves a conservative CI/host I/O margin while keeping validation finite.
 VALIDATION_DEADLINE_SECONDS = 30.0
@@ -736,7 +742,7 @@ def _revalidate_project_namespace(
         expected_names = children.get(prefix, ())
         try:
             with os.scandir(directory_fd) as entries:
-                observed_names = tuple(sorted(entry.name for entry in islice(entries, MAX_PROJECT_FILES + 1)))
+                observed_names = tuple(sorted(entry.name for entry in islice(entries, MAX_PROJECT_OBJECTS + 1)))
         except OSError as exc:
             raise ValidationError("project namespace changed during validation") from exc
         if observed_names != expected_names:
@@ -819,17 +825,17 @@ def _inventory_project(root: Path, budget: _ValidationBudget) -> _ProjectInvento
             raise ValidationError("project inventory exceeds v1 bounds")
         try:
             with os.scandir(directory_fd) as entries:
-                names = sorted(entry.name for entry in islice(entries, MAX_PROJECT_FILES + 1))
+                names = sorted(entry.name for entry in islice(entries, MAX_PROJECT_OBJECTS + 1))
         except OSError as exc:
             raise ValidationError("unreadable project inventory") from exc
-        if len(names) > MAX_PROJECT_FILES:
-            raise ValidationError("project inventory exceeds v1 bounds")
+        if len(names) > MAX_PROJECT_OBJECTS:
+            raise ValidationError("project object limit exceeded")
         children[prefix] = tuple(names)
         for name in names:
             budget.charge_object()
             object_count += 1
-            if object_count > MAX_PROJECT_FILES:
-                raise ValidationError("project inventory exceeds v1 bounds")
+            if object_count > MAX_PROJECT_OBJECTS:
+                raise ValidationError("project object limit exceeded")
             relative = "/".join((*prefix, name))
             _validate_project_entry_name(relative)
             folded = relative.casefold()
@@ -1210,6 +1216,7 @@ class ProjectMetadata:
         if root.name != project_name or root.parent.name != "projects":
             raise ValidationError("project root must be exactly projects/<project_name>")
         inventory = _inventory_project(root, budget)
+        budget.charge_object()  # bounded primary semantic dispatch
         sibling_inventories: list[_ProjectInventory] = []
         secret_root = f"/run/wildstone/secrets/current/{project_name}"
         for secret in secrets:
@@ -1322,15 +1329,15 @@ class ProjectMetadata:
 
         siblings = root.parent if root.parent != root else None
         if siblings is not None and siblings.is_dir():
-            sibling_paths = list(islice(siblings.glob("*/project.metadata.json"), MAX_PROJECT_FILES + 1))
-            if len(sibling_paths) > MAX_PROJECT_FILES:
-                raise ValidationError("sibling metadata exceeds v1 bounds")
+            candidates = islice(siblings.glob("*/project.metadata.json"), MAX_SIBLING_PROJECTS + 2)
+            sibling_paths = [path for path in candidates if path.parent != root]
+            if len(sibling_paths) > MAX_SIBLING_PROJECTS:
+                raise ValidationError("sibling project limit exceeded")
             for metadata_path in sibling_paths:
                 _check_deadline(deadline)
-                if metadata_path.parent == root:
-                    continue
                 try:
                     sibling_inventory = _inventory_project(metadata_path.parent, budget)
+                    budget.charge_object()  # bounded sibling semantic dispatch
                     other = _object(_load(sibling_inventory["project.metadata.json"], deadline), keys, "sibling metadata")
                     sibling_inventories.append(sibling_inventory)
                 except (OSError, KeyError, ValidationError) as exc:
