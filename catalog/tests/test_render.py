@@ -1,9 +1,13 @@
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
+
+import catalog.schema as catalog_schema
 
 from catalog.render import (
     RenderBindings,
@@ -25,7 +29,7 @@ def catalog_entry(source_root=FIXTURE_ROOT):
     return CatalogProject(
         "render-project",
         "1",
-        "b90943afb45334d5d1f9b4c890fe41b8a003ac32efa88b43b748f0917ad0f799",
+        "6e517e1257ec5f93d45de9eb7fedce9a9623e4620422305490b4857347a9273b",
         "projects/render-project",
         "project.metadata.json",
     )
@@ -77,6 +81,72 @@ class DeterministicRenderTests(unittest.TestCase):
                 FIXTURE_ROOT,
             )
 
+    def test_requires_vendored_normalized_compose_model(self):
+        without_model = tuple(
+            item for item in source_inventory() if item.path != "compose.rendered.json"
+        )
+        entry = replace(catalog_entry(), catalog_project_digest=inventory_digest(without_model))
+        with self.assertRaisesRegex(ValidationError, "normalized Compose model is required"):
+            render_catalog_project(
+                entry,
+                RenderBindings(SERVICE_ID, HOST_ID),
+                FIXTURE_ROOT,
+                source_loader=lambda _root, _entry: without_model,
+            )
+
+    def test_rejects_mutable_image_even_when_catalog_digest_is_recomputed(self):
+        changed = []
+        for item in source_inventory():
+            if item.path == "compose.rendered.json":
+                model = json.loads(item.content)
+                model["services"]["app"]["image"] = "busybox:latest"
+                item = RenderedFile(
+                    item.path,
+                    item.executable,
+                    (json.dumps(model, sort_keys=True, separators=(",", ":")) + "\n").encode(),
+                )
+            changed.append(item)
+        changed = tuple(changed)
+        entry = replace(catalog_entry(), catalog_project_digest=inventory_digest(changed))
+
+        with self.assertRaisesRegex(ValidationError, "immutable sha256 digest"):
+            render_catalog_project(
+                entry,
+                RenderBindings(SERVICE_ID, HOST_ID),
+                FIXTURE_ROOT,
+                source_loader=lambda _root, _entry: changed,
+            )
+
+    def test_rejects_open_or_noncanonical_normalized_compose_shapes(self):
+        mutations = (
+            lambda model: model.update({"unexpected": {}}),
+            lambda model: model["services"]["app"].update({"unexpected": True}),
+            lambda model: model["services"]["app"].pop("image"),
+        )
+        for mutate in mutations:
+            changed = []
+            for item in source_inventory():
+                if item.path == "compose.rendered.json":
+                    model = json.loads(item.content)
+                    mutate(model)
+                    item = RenderedFile(
+                        item.path,
+                        item.executable,
+                        (json.dumps(model, sort_keys=True, separators=(",", ":")) + "\n").encode(),
+                    )
+                changed.append(item)
+            changed = tuple(changed)
+            entry = replace(catalog_entry(), catalog_project_digest=inventory_digest(changed))
+            with self.subTest(model=json.loads(next(
+                item.content for item in changed if item.path == "compose.rendered.json"
+            ))), self.assertRaises(ValidationError):
+                render_catalog_project(
+                    entry,
+                    RenderBindings(SERVICE_ID, HOST_ID),
+                    FIXTURE_ROOT,
+                    source_loader=lambda _root, _entry, files=changed: files,
+                )
+
     def test_identity_bindings_change_only_metadata_not_the_two_source_digests(self):
         entry = catalog_entry()
         first = render_catalog_project(entry, RenderBindings(SERVICE_ID, HOST_ID), FIXTURE_ROOT)
@@ -110,6 +180,22 @@ class DeterministicRenderTests(unittest.TestCase):
         self.assertNotEqual(rendered.catalog_project_digest, baseline.catalog_project_digest)
         self.assertNotEqual(rendered.desired_configuration_sha256, baseline.desired_configuration_sha256)
         self.assertTrue(next(item for item in rendered.inventory if item.path == "compose.yaml").executable)
+
+    def test_metadata_and_normalized_model_are_source_only(self):
+        rendered = render_catalog_project(
+            catalog_entry(), RenderBindings(SERVICE_ID, HOST_ID), FIXTURE_ROOT
+        )
+        published_paths = {item.path for item in rendered.inventory}
+        definitions = tuple(
+            item
+            for item in source_inventory()
+            if item.path not in {"project.metadata.json", "compose.rendered.json"}
+        )
+
+        self.assertNotIn("compose.rendered.json", published_paths)
+        self.assertIn("project.metadata.json", published_paths)
+        self.assertEqual(rendered.desired_configuration_sha256, inventory_digest(definitions))
+        self.assertEqual(rendered.catalog_project_digest, inventory_digest(source_inventory()))
 
     def test_metadata_is_excluded_from_its_own_desired_digest(self):
         original = source_inventory()
@@ -146,6 +232,33 @@ class DeterministicRenderTests(unittest.TestCase):
             catalog_desired_digest=rendered.desired_configuration_sha256,
         )
         self.assertIs(classify_state(evidence), StateResult.MODIFIED)
+
+    def test_rejects_same_content_inode_swap_after_file_open(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary) / "render-project"
+            shutil.copytree(FIXTURE_ROOT, project)
+            original_read = catalog_schema._read_regular_file
+            swapped = False
+
+            def swap_after_open(descriptor, expected, deadline):
+                nonlocal swapped
+                target = os.readlink(f"/proc/self/fd/{descriptor}")
+                if not swapped and target == os.fspath(project / "compose.yaml"):
+                    content = (project / "compose.yaml").read_bytes()
+                    replacement = project / "replacement"
+                    replacement.write_bytes(content)
+                    os.replace(replacement, project / "compose.yaml")
+                    swapped = True
+                return original_read(descriptor, expected, deadline)
+
+            with patch.object(catalog_schema, "_read_regular_file", side_effect=swap_after_open):
+                with self.assertRaisesRegex(ValidationError, "changed during validation"):
+                    render_catalog_project(
+                        catalog_entry(),
+                        RenderBindings(SERVICE_ID, HOST_ID),
+                        project,
+                    )
+            self.assertTrue(swapped)
 
     def test_rejects_unsafe_or_extra_identity_substitutions(self):
         entry = catalog_entry()

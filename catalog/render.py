@@ -6,14 +6,13 @@ import importlib.util
 import json
 import os
 import re
-import stat
 import sys
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable, Mapping
 
-from catalog.schema import CatalogProject, ValidationError
+from catalog.schema import CatalogProject, ValidationError, inventory_project_files
 
 
 def _load_canonical_project_digest():
@@ -33,6 +32,23 @@ canonical_project_digest = _load_canonical_project_digest()
 
 _SERVICE_ID = re.compile(r"svc_[0-9a-f]{32}")
 _HOST_ID = re.compile(r"host_[0-9a-f]{32}")
+_COMPOSE_SERVICE = re.compile(r"[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?")
+_IMMUTABLE_IMAGE = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
+_NORMALIZED_TOP_LEVEL_KEYS = frozenset({"name", "services", "networks", "volumes", "secrets", "configs"})
+_NORMALIZED_SERVICE_KEYS = frozenset({
+    "annotations", "attach", "blkio_config", "build", "cap_add", "cap_drop",
+    "cgroup", "cgroup_parent", "command", "configs", "container_name",
+    "credential_spec", "depends_on", "deploy", "develop", "device_cgroup_rules",
+    "devices", "dns", "dns_opt", "dns_search", "domainname", "entrypoint", "env_file",
+    "environment", "expose", "extends", "external_links", "extra_hosts", "group_add",
+    "healthcheck", "hostname", "image", "init", "ipc", "isolation", "labels", "links",
+    "logging", "mac_address", "mem_swappiness", "memswap_limit", "network_mode", "networks",
+    "oom_kill_disable", "oom_score_adj", "pid", "pids_limit", "platform", "ports",
+    "post_start", "pre_stop", "privileged", "profiles", "pull_policy", "read_only", "restart",
+    "runtime", "scale", "secrets", "security_opt", "shm_size", "stdin_open", "stop_grace_period",
+    "stop_signal", "storage_opt", "sysctls", "tmpfs", "tty", "ulimits", "use_api_socket",
+    "user", "userns_mode", "uts", "volumes", "volumes_from", "working_dir",
+})
 _TEMPLATE_SENTINELS = {
     "service_id": "$SERVICE_ID",
     "designated_host": "$DESIGNATED_HOST",
@@ -109,37 +125,11 @@ def _lf_bytes(content: bytes) -> bytes:
     return text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
 
 
-def _read_source_inventory(source_root: Path, entry: CatalogProject) -> tuple[RenderedFile, ...]:
-    direct = source_root / entry.metadata_template
-    nested = source_root.joinpath(*entry.template_root.split("/"), entry.metadata_template)
-    direct_exists = direct.exists(follow_symlinks=False)
-    nested_exists = nested.exists(follow_symlinks=False)
-    if direct_exists == nested_exists:
-        raise ValidationError("catalog template root is unavailable or ambiguous")
-    project_root = source_root if direct_exists else nested.parent
-    try:
-        root_stat = project_root.stat(follow_symlinks=False)
-    except OSError as exc:
-        raise ValidationError("catalog template root is unavailable") from exc
-    if not stat.S_ISDIR(root_stat.st_mode) or project_root.is_symlink():
-        raise ValidationError("catalog template root must be a real directory")
-
-    files: list[RenderedFile] = []
-    try:
-        paths = sorted(project_root.rglob("*"), key=lambda path: path.relative_to(project_root).as_posix())
-        for path in paths:
-            relative = _canonical_relative_path(path.relative_to(project_root).as_posix())
-            info = path.stat(follow_symlinks=False)
-            if stat.S_ISDIR(info.st_mode):
-                if path.is_symlink():
-                    raise ValidationError("catalog template contains an unsafe object")
-                continue
-            if not stat.S_ISREG(info.st_mode) or path.is_symlink() or info.st_nlink != 1:
-                raise ValidationError("catalog template contains an unsafe object")
-            files.append(RenderedFile(relative, bool(info.st_mode & 0o111), _lf_bytes(path.read_bytes())))
-    except OSError as exc:
-        raise ValidationError("catalog template is unavailable") from exc
-    return tuple(files)
+def _read_source_inventory(source_root: Path, _entry: CatalogProject) -> tuple[RenderedFile, ...]:
+    return tuple(
+        RenderedFile(item.path, item.executable, item.content)
+        for item in inventory_project_files(source_root)
+    )
 
 
 def _validated_inventory(files: Iterable[RenderedFile]) -> tuple[RenderedFile, ...]:
@@ -162,6 +152,44 @@ def _digest(inventory: Iterable[RenderedFile]) -> str:
         return canonical_project_digest((item.path, item.executable, item.content) for item in inventory)
     except Exception as exc:
         raise ValidationError("unsafe rendered project inventory") from exc
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValidationError("duplicate normalized Compose key")
+        result[key] = value
+    return result
+
+
+def _validate_normalized_compose(content: bytes) -> None:
+    try:
+        model = json.loads(content, object_pairs_hook=_unique_json_object)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidationError("invalid normalized Compose model") from exc
+    if (
+        not isinstance(model, dict)
+        or set(model) - _NORMALIZED_TOP_LEVEL_KEYS
+        or not isinstance(model.get("services"), dict)
+        or not model["services"]
+    ):
+        raise ValidationError("invalid normalized Compose model shape")
+    services = model["services"]
+    for name, service in services.items():
+        if (
+            not isinstance(name, str)
+            or _COMPOSE_SERVICE.fullmatch(name) is None
+            or not isinstance(service, dict)
+            or set(service) - _NORMALIZED_SERVICE_KEYS
+        ):
+            raise ValidationError("invalid normalized Compose service shape")
+        image = service.get("image")
+        if not isinstance(image, str) or _IMMUTABLE_IMAGE.fullmatch(image) is None:
+            raise ValidationError("Compose image must use an immutable sha256 digest")
+    canonical = (json.dumps(model, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+    if content != canonical:
+        raise ValidationError("normalized Compose model must use canonical JSON")
 
 
 def _render_metadata(
@@ -230,11 +258,16 @@ def render_catalog_project(
     templates = [item for item in source if item.path == metadata_path]
     if len(templates) != 1:
         raise ValidationError("project metadata template is required")
+    models = [item for item in source if item.path == "compose.rendered.json"]
+    if len(models) != 1:
+        raise ValidationError("normalized Compose model is required")
+    _validate_normalized_compose(models[0].content)
 
     catalog_digest = _digest(source)
     if catalog_digest != entry.catalog_project_digest:
         raise ValidationError("catalog project digest mismatch")
-    definitions = tuple(item for item in source if item.path != metadata_path)
+    source_only = {metadata_path, "compose.rendered.json"}
+    definitions = tuple(item for item in source if item.path not in source_only)
     desired_digest = _digest(definitions)
     metadata = RenderedFile(
         metadata_path,

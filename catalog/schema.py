@@ -844,6 +844,15 @@ class _ProjectInventory:
             os.close(root_fd)
 
 
+@dataclass(frozen=True)
+class ProjectInventoryFile:
+    """One retained regular file from a bounded project snapshot."""
+
+    path: str
+    executable: bool
+    content: bytes
+
+
 def _inventory_project(root: Path, budget: _ValidationBudget) -> _ProjectInventory:
     deadline = budget.deadline
     budget.charge_object()
@@ -937,6 +946,23 @@ def _inventory_project(root: Path, budget: _ValidationBudget) -> _ProjectInvento
         return _ProjectInventory(inventory, root, root_identity, snapshots, digests, children)
     finally:
         os.close(root_fd)
+
+
+def inventory_project_files(project_root: str | Path) -> tuple[ProjectInventoryFile, ...]:
+    """Read and revalidate one exact project root without pathname file reads."""
+
+    root = _canonical_project_root(project_root)
+    budget = _ValidationBudget(time.monotonic() + VALIDATION_DEADLINE_SECONDS)
+    inventory = _inventory_project(root, budget)
+    files = tuple(
+        ProjectInventoryFile(
+            relative,
+            bool(inventory.snapshots[relative].st_mode & 0o111),
+            content,
+        )
+        for relative, content in sorted(inventory.files.items())
+    )
+    return files
 
 
 @dataclass(frozen=True)
