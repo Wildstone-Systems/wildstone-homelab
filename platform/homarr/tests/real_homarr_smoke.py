@@ -29,6 +29,9 @@ CADDY_IMAGE = "docker.io/library/caddy:2.11.9@sha256:4851e54a46b206517c574821bb5
 BROWSER_IMAGE = "docker.io/selenium/standalone-chromium:4.27.0-20250101@sha256:0141009c46764bf8fd4a5235d3a948904285080003feda0d8d13baa9a9b94299"
 PLATFORM = "linux/amd64"
 MAX_OUTPUT = 1024 * 1024
+MAX_INPUT = MAX_OUTPUT
+PROCESS_GROUP_TERM_GRACE = 0.05
+PROCESS_GROUP_REAP_GRACE = 0.5
 
 
 class SmokeError(RuntimeError):
@@ -41,11 +44,67 @@ def redacted_failure(stage: str, error: BaseException) -> str:
     return f"{stage}: operation failed [REDACTED]"
 
 
+def _group_exists(process_group: int) -> bool:
+    try:
+        os.killpg(process_group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _signal_group(process_group: int, sig: signal.Signals) -> None:
+    try:
+        os.killpg(process_group, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _direct_child_exited(process: subprocess.Popen[bytes]) -> bool:
+    try:
+        return os.waitid(
+            os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT,
+        ) is not None
+    except ChildProcessError:
+        return process.returncode is not None
+
+
+def _retire_process_group(
+    process: subprocess.Popen[bytes], process_group: int, operation_deadline: float,
+) -> None:
+    # The unreaped group leader reserves its PID/PGID while signals are sent, which
+    # minimizes reuse risk. No signal is sent after the leader is reaped.
+    if _group_exists(process_group):
+        _signal_group(process_group, signal.SIGTERM)
+        grace_deadline = min(
+            operation_deadline, time.monotonic() + PROCESS_GROUP_TERM_GRACE,
+        )
+        while time.monotonic() < grace_deadline:
+            time.sleep(min(0.005, grace_deadline - time.monotonic()))
+        if _group_exists(process_group):
+            _signal_group(process_group, signal.SIGKILL)
+
+    try:
+        process.wait(timeout=PROCESS_GROUP_REAP_GRACE)
+    except subprocess.TimeoutExpired:
+        # SIGKILL was already delivered while the leader still reserved the PGID.
+        raise SmokeError("bounded subprocess cleanup failed [REDACTED]") from None
+
+    # Query only after reaping; never signal a possibly reused PGID.
+    absent_deadline = time.monotonic() + PROCESS_GROUP_REAP_GRACE
+    while _group_exists(process_group) and time.monotonic() < absent_deadline:
+        time.sleep(0.005)
+    if _group_exists(process_group):
+        raise SmokeError("bounded subprocess cleanup failed [REDACTED]")
+
+
 def run(
-    argv: list[str], *, timeout: int = 180, allowed: tuple[int, ...] = (0,), input_bytes: bytes | None = None,
+    argv: list[str], *, timeout: float = 180, allowed: tuple[int, ...] = (0,), input_bytes: bytes | None = None,
 ) -> str:
-    if input_bytes is not None and len(input_bytes) > MAX_OUTPUT:
+    if input_bytes is not None and len(input_bytes) > MAX_INPUT:
         raise SmokeError("bounded subprocess input exceeded limit [REDACTED]")
+    deadline = time.monotonic() + timeout
     try:
         process = subprocess.Popen(
             argv, stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
@@ -56,81 +115,89 @@ def run(
         )
     except OSError:
         raise SmokeError("bounded subprocess launch failed [REDACTED]") from None
+
+    process_group = process.pid
     selector = selectors.DefaultSelector()
     stdout = bytearray()
     stderr = bytearray()
-    deadline = time.monotonic() + timeout
-    parent_exited_at: float | None = None
+    input_view = memoryview(input_bytes or b"")
+    input_offset = 0
+    group_term_sent = False
+    group_kill_at = deadline
 
-    def kill_group(sig: signal.Signals) -> None:
+    def close_registered(file_object: object) -> None:
         try:
-            os.killpg(process.pid, sig)
-        except ProcessLookupError:
+            selector.unregister(file_object)
+        except (KeyError, ValueError):
             pass
-
-    def kill_and_reap() -> None:
-        kill_group(signal.SIGKILL)
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
+        file_object.close()  # type: ignore[attr-defined]
 
     try:
-        if process.stdin is not None:
-            try:
-                process.stdin.write(input_bytes or b"")
-                process.stdin.flush()
-            except BrokenPipeError:
-                pass
-            finally:
-                process.stdin.close()
         assert process.stdout is not None and process.stderr is not None
+        os.set_blocking(process.stdout.fileno(), False)
+        os.set_blocking(process.stderr.fileno(), False)
         selector.register(process.stdout, selectors.EVENT_READ, stdout)
         selector.register(process.stderr, selectors.EVENT_READ, stderr)
+
+        if process.stdin is not None:
+            os.set_blocking(process.stdin.fileno(), False)
+            if input_view:
+                selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
+            else:
+                process.stdin.close()
 
         while selector.get_map():
             now = time.monotonic()
             if now >= deadline:
-                kill_and_reap()
                 raise SmokeError("bounded subprocess timed out [REDACTED]")
-            events = selector.select(min(0.1, deadline - now))
-            for key, _mask in events:
+
+            for key, _mask in selector.select(min(0.05, deadline - now)):
+                if key.data == "stdin":
+                    try:
+                        written = os.write(
+                            key.fd, input_view[input_offset:input_offset + 65536],
+                        )
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError:
+                        close_registered(key.fileobj)
+                        continue
+                    if written <= 0:
+                        continue
+                    input_offset += written
+                    if input_offset == len(input_view):
+                        close_registered(key.fileobj)
+                    continue
+
                 remaining = MAX_OUTPUT - len(stdout) - len(stderr)
-                chunk = os.read(key.fd, min(65536, remaining + 1))
+                try:
+                    chunk = os.read(key.fd, min(65536, remaining + 1))
+                except BlockingIOError:
+                    continue
                 if not chunk:
-                    selector.unregister(key.fileobj)
-                    key.fileobj.close()
+                    close_registered(key.fileobj)
                     continue
                 if len(chunk) > remaining:
-                    kill_and_reap()
                     raise SmokeError("bounded subprocess output exceeded limit [REDACTED]")
                 key.data.extend(chunk)
 
-            if process.poll() is not None and selector.get_map():
-                if parent_exited_at is None:
-                    parent_exited_at = time.monotonic()
-                    kill_group(signal.SIGTERM)
-                elif time.monotonic() - parent_exited_at >= 0.5:
-                    kill_group(signal.SIGKILL)
+            if _direct_child_exited(process):
+                if not group_term_sent and _group_exists(process_group):
+                    _signal_group(process_group, signal.SIGTERM)
+                    group_term_sent = True
+                    group_kill_at = min(
+                        deadline, time.monotonic() + PROCESS_GROUP_TERM_GRACE,
+                    )
+                elif group_term_sent and time.monotonic() >= group_kill_at and _group_exists(process_group):
+                    _signal_group(process_group, signal.SIGKILL)
 
-        remaining_time = deadline - time.monotonic()
-        if remaining_time <= 0:
-            kill_and_reap()
-            raise SmokeError("bounded subprocess timed out [REDACTED]")
-        try:
-            process.wait(timeout=remaining_time)
-        except subprocess.TimeoutExpired:
-            kill_and_reap()
-            raise SmokeError("bounded subprocess timed out [REDACTED]") from None
     finally:
         selector.close()
         for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None and not stream.closed:
                 stream.close()
-        if process.poll() is None:
-            kill_and_reap()
-        else:
-            kill_group(signal.SIGTERM)
+        _retire_process_group(process, process_group, deadline)
+
     if process.returncode not in allowed:
         raise SmokeError("bounded subprocess failed [REDACTED]")
     return bytes(stdout).decode("utf-8", "replace")

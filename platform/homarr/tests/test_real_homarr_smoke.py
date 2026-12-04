@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
+import signal
 import sys
 import tempfile
 import time
@@ -134,6 +136,76 @@ class StreamingSubprocessTests(unittest.TestCase):
             ], timeout=0.1)
         self.assertEqual(str(raised.exception), "bounded subprocess timed out [REDACTED]")
         self.assertNotIn(marker, str(raised.exception))
+
+    def test_successful_parent_cannot_orphan_pipe_detached_sigterm_ignoring_descendant(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "descendant.pid"
+            descendant_script = (
+                "import os,pathlib,signal,sys,time; "
+                "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+                "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()}:{os.getpgrp()}'); "
+                "time.sleep(30)"
+            )
+            parent_script = (
+                "import pathlib,subprocess,sys,time; "
+                "subprocess.Popen([sys.executable,'-c',sys.argv[2],sys.argv[1]],"
+                "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
+                "deadline=time.monotonic()+2; "
+                "p=pathlib.Path(sys.argv[1]); "
+                "exec('while not p.exists() and time.monotonic() < deadline:\\n time.sleep(.01)')"
+            )
+            descendant_pid: int | None = None
+            signaled_groups: list[int] = []
+            original_signal_group = SMOKE._signal_group
+
+            def tracked_signal_group(process_group: int, sig: signal.Signals) -> None:
+                signaled_groups.append(process_group)
+                original_signal_group(process_group, sig)
+
+            try:
+                with mock.patch.object(SMOKE, "_signal_group", side_effect=tracked_signal_group):
+                    SMOKE.run([
+                        sys.executable, "-c", parent_script, str(pid_file), descendant_script,
+                    ], timeout=5)
+                descendant_text = pid_file.read_text()
+                descendant_pid, process_group = map(int, descendant_text.split(":"))
+                self.assertFalse(Path(f"/proc/{descendant_pid}").exists())
+                self.assertTrue(signaled_groups)
+                self.assertEqual(set(signaled_groups), {process_group})
+            finally:
+                if descendant_pid is None and pid_file.exists():
+                    descendant_pid = int(pid_file.read_text().split(":", 1)[0])
+                if descendant_pid is not None and Path(f"/proc/{descendant_pid}").exists():
+                    os.kill(descendant_pid, signal.SIGKILL)
+
+    def test_stdin_backpressure_obeys_deadline_and_retires_group(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "descendant.pid"
+            script = (
+                "import os,pathlib,signal,subprocess,sys,time; "
+                "child=subprocess.Popen([sys.executable,'-c',"
+                "'import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(30)'],"
+                "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
+                "pathlib.Path(sys.argv[1]).write_text(str(child.pid)); "
+                "time.sleep(2)"
+            )
+            started = time.monotonic()
+            descendant_pid: int | None = None
+            try:
+                with self.assertRaises(SMOKE.SmokeError) as raised:
+                    SMOKE.run([
+                        sys.executable, "-c", script, str(pid_file),
+                    ], input_bytes=b"x" * SMOKE.MAX_OUTPUT, timeout=0.1)
+                elapsed = time.monotonic() - started
+                self.assertEqual(str(raised.exception), "bounded subprocess timed out [REDACTED]")
+                self.assertLess(elapsed, 1.0)
+                descendant_pid = int(pid_file.read_text())
+                self.assertFalse(Path(f"/proc/{descendant_pid}").exists())
+            finally:
+                if descendant_pid is None and pid_file.exists():
+                    descendant_pid = int(pid_file.read_text())
+                if descendant_pid is not None and Path(f"/proc/{descendant_pid}").exists():
+                    os.kill(descendant_pid, signal.SIGKILL)
 
     def test_timeout_retires_descendant_in_the_same_process_group(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
