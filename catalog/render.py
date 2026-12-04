@@ -222,12 +222,14 @@ def _write_private_file(root: Path, item: RenderedFile) -> None:
 
 
 def _materialize_validate_and_render(
-    source: tuple[RenderedFile, ...], project_name: str
+    source: tuple[RenderedFile, ...], project_name: str, private_root: Path | None = None,
 ) -> tuple[tuple[RenderedFile, ...], bytes]:
     if not isinstance(project_name, str) or _COMPOSE_SERVICE.fullmatch(project_name) is None:
         raise ValidationError("unsafe Compose project name")
     try:
-        with tempfile.TemporaryDirectory(prefix="wildstone-catalog-render-") as temporary:
+        with tempfile.TemporaryDirectory(
+            prefix="wildstone-catalog-render-", dir=private_root,
+        ) as temporary:
             private = Path(temporary)
             private.chmod(0o700)
             project = private / project_name
@@ -439,6 +441,7 @@ def render_catalog_project(
     source_root: str | Path,
     *,
     source_loader: SourceLoader = _read_source_inventory,
+    private_root: str | Path | None = None,
 ) -> RenderedProject:
     """Render one reviewed template into a sorted in-memory inventory.
 
@@ -461,6 +464,7 @@ def render_catalog_project(
     ):
         raise ValidationError("unsafe render bindings")
     root = _canonical_root(source_root)
+    private = None if private_root is None else _canonical_root(private_root)
     try:
         loaded = source_loader(root, entry)
     except ValidationError:
@@ -472,7 +476,7 @@ def render_catalog_project(
     if catalog_digest != entry.catalog_project_digest:
         raise ValidationError("catalog project digest mismatch")
     source, actual_model = _materialize_validate_and_render(
-        source, entry.catalog_project_id
+        source, entry.catalog_project_id, private
     )
     metadata_path = entry.metadata_template
     templates = [item for item in source if item.path == metadata_path]

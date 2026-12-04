@@ -4,11 +4,13 @@ import json
 import os
 import stat
 import subprocess
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
-from catalog.publication import Publication, PublicationRequest
+from catalog.publication import Publication, PublicationRecoveryRequired, PublicationRequest
+from catalog.schema import CatalogReference
 from catalog.render import canonical_project_digest
 
 
@@ -132,12 +134,79 @@ class PublicationPrepareTests(unittest.TestCase):
             "known_hosts": {HOST_ID: ("custom-app",)},
             "observing_host": HOST_ID,
             "catalog_ref": None,
+            "catalog_path": Path(__file__).resolve().parents[1] / "bundled" / "catalog-v1.json",
+            "catalog_source_root": Path(__file__).resolve().parents[2],
             "allowlist": self.allowlist,
             "repository_root": self.repo,
             "transaction_root": self.transactions,
         }
         values.update(changes)
         return PublicationRequest(**values)
+
+    def _set_source_catalog(self, reference: CatalogReference) -> None:
+        path = self.source / "project.metadata.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["catalog"] = {
+            "id": reference.id, "version": reference.version, "digest": reference.digest,
+        }
+        path.write_text(
+            json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o640)
+
+    def _set_wrong_desired_digest(self) -> None:
+        path = self.source / "project.metadata.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["desired_configuration_sha256"] = "f" * 64
+        path.write_text(
+            json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o640)
+
+    def test_prepare_requires_exact_catalog_authority_for_custom(self) -> None:
+        plan = Publication().prepare(self._request())
+        self.assertIsNone(plan.catalog_project_digest)
+        plan.cleanup()
+
+    def test_prepare_refuses_catalog_entry_with_unverified_artifact_digest(self) -> None:
+        reference = CatalogReference("custom-app", "1", "f" * 64)
+        self._set_source_catalog(reference)
+        catalog_root = self.root / "catalog-source"
+        template = catalog_root / "projects" / "custom-app"
+        template.mkdir(parents=True)
+        for source in self.source.iterdir():
+            shutil.copyfile(source, template / source.name)
+            (template / source.name).chmod(0o640)
+        catalog_path = catalog_root / "catalog.json"
+        catalog_path.write_text(json.dumps({
+            "schema_version": 1,
+            "catalog_id": "generic-fixture",
+            "catalog_version": "1",
+            "projects": [{
+                "catalog_project_id": "custom-app",
+                "catalog_project_version": "1",
+                "catalog_project_digest": reference.digest,
+                "template_root": "projects/custom-app",
+                "metadata_template": "project.metadata.json",
+            }],
+        }), encoding="utf-8")
+        catalog_path.chmod(0o600)
+        self._assert_refused(
+            catalog_ref=reference,
+            catalog_path=catalog_path,
+            catalog_source_root=catalog_root,
+        )
+
+    def test_prepare_refuses_unknown_catalog_version_or_digest(self) -> None:
+        for reference in (
+            CatalogReference("custom-app", "2", "a" * 64),
+            CatalogReference("custom-app", "1", "b" * 64),
+        ):
+            with self.subTest(reference=reference):
+                self._set_source_catalog(reference)
+                self._assert_refused(catalog_ref=reference)
 
     def _assert_refused(self, publication: Publication | None = None, **changes: object) -> None:
         with self.assertRaisesRegex(Exception, r"^publication preparation refused$"):
@@ -176,6 +245,7 @@ class PublicationPrepareTests(unittest.TestCase):
         self.assertEqual(status_before, self._git("status", "--porcelain=v1", "--untracked-files=all"))
         self.assertEqual(source_before, {path.name: path.read_bytes() for path in self.source.iterdir()})
         self.assertEqual(data_before, (self.application_data / "sentinel").read_bytes())
+        plan.cleanup()
 
     def test_prepare_refuses_component_replacement_race(self) -> None:
         nested = self.source / "definitions"
@@ -214,6 +284,59 @@ class PublicationPrepareTests(unittest.TestCase):
         self._assert_refused(Publication(copy_file_hook=replace))
         self.assertTrue(swapped)
 
+    def test_prepare_refuses_source_root_replacement_during_copy(self) -> None:
+        original = self.source
+        held = self.root / "held-source"
+        swapped = False
+
+        def replace(parts: tuple[str, ...]) -> None:
+            nonlocal swapped
+            if parts == ("compose.yaml",) and not swapped:
+                swapped = True
+                original.rename(held)
+                original.mkdir()
+                (original / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+                (original / "compose.yaml").chmod(0o640)
+
+        self._assert_refused(Publication(copy_file_hook=replace))
+        self.assertTrue(swapped)
+
+    def test_prepare_refuses_source_mutate_and_restore_during_preflight(self) -> None:
+        def mutate_and_restore(source: Path) -> None:
+            compose = source / "compose.yaml"
+            original = compose.read_bytes()
+            compose.write_bytes(b"services: {}\n")
+            compose.write_bytes(original)
+            compose.chmod(0o640)
+
+        self._assert_refused(Publication(after_preflight_hook=mutate_and_restore))
+
+    def test_prepare_refuses_persistent_candidate_change_after_final_verify(self) -> None:
+        def mutate(candidate: Path) -> None:
+            compose = candidate / "compose.yaml"
+            compose.write_text("services: {}\n", encoding="utf-8")
+            compose.chmod(0o600)
+
+        self._assert_refused(Publication(after_verify_hook=mutate))
+
+    def test_prepare_refuses_mutate_and_restore_after_final_verify(self) -> None:
+        def mutate_and_restore(candidate: Path) -> None:
+            compose = candidate / "compose.yaml"
+            original = compose.read_bytes()
+            compose.write_bytes(b"services: {}\n")
+            compose.write_bytes(original)
+            compose.chmod(0o600)
+
+        self._assert_refused(Publication(after_verify_hook=mutate_and_restore))
+
+    def test_prepare_refuses_candidate_root_replacement_after_final_verify(self) -> None:
+        def replace(candidate: Path) -> None:
+            candidate.rename(candidate.parent / "held-candidate")
+            candidate.mkdir(mode=0o700)
+
+        self._assert_refused(Publication(after_verify_hook=replace))
+        self.assertEqual([], list(self.transactions.iterdir()))
+
     def test_prepare_refuses_secret_runtime_and_projected_content_redacted(self) -> None:
         forbidden = self.source / "notes.txt"
         forbidden.write_text("API_TOKEN=literal-value\n", encoding="utf-8")
@@ -223,6 +346,59 @@ class PublicationPrepareTests(unittest.TestCase):
         )
         self.allowlist.chmod(0o600)
         self._assert_refused()
+        self.assertEqual([], list(self.transactions.iterdir()))
+
+    def test_repeated_prepare_failures_leave_no_sessions_or_descriptors(self) -> None:
+        self._set_wrong_desired_digest()
+        before = len(list(Path("/proc/self/fd").iterdir()))
+        for _ in range(5):
+            self._assert_refused()
+        after = len(list(Path("/proc/self/fd").iterdir()))
+        self.assertEqual([], list(self.transactions.iterdir()))
+        self.assertLessEqual(after, before + 1)
+
+    def test_failure_cleanup_replacement_preserves_foreign_sentinel(self) -> None:
+        self._set_wrong_desired_digest()
+        held: list[Path] = []
+        foreign: list[Path] = []
+
+        def replace(session: Path) -> None:
+            owned = self.transactions / "held-failed-session"
+            session.rename(owned)
+            session.mkdir(mode=0o700)
+            sentinel = session / "foreign-sentinel"
+            sentinel.write_text("preserve\n", encoding="utf-8")
+            held.append(owned)
+            foreign.append(sentinel)
+
+        with self.assertRaisesRegex(
+            PublicationRecoveryRequired, r"^publication preparation recovery required$"
+        ):
+            Publication(cleanup_hook=replace).prepare(self._request())
+        self.assertEqual("preserve\n", foreign[0].read_text(encoding="utf-8"))
+        self.assertTrue(held[0].exists())
+
+    def test_successful_plan_cleanup_removes_only_owned_session(self) -> None:
+        plan = Publication().prepare(self._request())
+        session = plan.candidate.parent.parent
+        plan.cleanup()
+        self.assertFalse(session.exists())
+        self.assertEqual([], list(self.transactions.iterdir()))
+
+    def test_plan_cleanup_refuses_replaced_session_and_preserves_foreign_sentinel(self) -> None:
+        plan = Publication().prepare(self._request())
+        session = plan.candidate.parent.parent
+        held = self.transactions / "held-owned-session"
+        session.rename(held)
+        session.mkdir(mode=0o700)
+        sentinel = session / "foreign-sentinel"
+        sentinel.write_text("preserve\n", encoding="utf-8")
+        with self.assertRaisesRegex(
+            PublicationRecoveryRequired, r"^publication preparation recovery required$"
+        ):
+            plan.cleanup()
+        self.assertEqual("preserve\n", sentinel.read_text(encoding="utf-8"))
+        self.assertTrue(held.exists())
 
     def test_prepare_refuses_forbidden_allowlist_categories_and_traversal(self) -> None:
         cases = (

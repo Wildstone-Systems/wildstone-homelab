@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import json
 import os
 import re
@@ -10,13 +11,18 @@ import stat
 import sys
 import tempfile
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
 
-from catalog.render import canonical_project_digest
+from catalog.render import RenderBindings, canonical_project_digest, render_catalog_project
 from catalog.schema import (
+    MAX_PROJECT_DEPTH,
     MAX_PROJECT_FILES,
+    MAX_PROJECT_OBJECTS,
+    MAX_PROJECT_TOTAL_BYTES,
+    MAX_RAW_JSON_BYTES,
+    BundledCatalog,
     CatalogReference,
     ProjectMetadata,
     ValidationError,
@@ -28,10 +34,20 @@ from catalog.schema import (
 _PROJECT = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
 _SERVICE_ID = re.compile(r"svc_[0-9a-f]{32}")
 _HOST_ID = re.compile(r"host_[0-9a-f]{32}")
+_OPEN_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+_OPEN_FILE = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
 
 
 class PublicationError(RuntimeError):
     """A redacted publication-preparation refusal."""
+
+
+class PublicationRecoveryRequired(PublicationError):
+    """Owned private evidence could not be safely removed."""
+
+    def __init__(self, recovery_handle: str) -> None:
+        super().__init__("publication preparation recovery required")
+        self.recovery_handle = recovery_handle
 
 
 @dataclass(frozen=True)
@@ -42,6 +58,8 @@ class PublicationRequest:
     known_hosts: Mapping[str, object]
     observing_host: str
     catalog_ref: CatalogReference | None
+    catalog_path: Path
+    catalog_source_root: Path
     allowlist: Path
     repository_root: Path
     transaction_root: Path
@@ -66,6 +84,305 @@ class PublicationPlan:
     inventory: tuple[PlanFile, ...]
     catalog_project_digest: str | None
     desired_configuration_sha256: str
+    _session: "_OwnedSession" = field(repr=False, compare=False)
+
+    def cleanup(self) -> None:
+        """Remove only this plan's exact retained private session."""
+        self._session.cleanup()
+
+
+def _object_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int, int]:
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size,
+        info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+def _namespace_identity(info: os.stat_result) -> tuple[int, int, int]:
+    return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
+
+
+@dataclass
+class _TreeSnapshot:
+    root: Path
+    root_fd: int
+    root_identity: tuple[int, int, int, int, int, int, int]
+    records: dict[str, tuple[tuple[int, int, int, int, int, int, int], bytes | None]]
+
+    @classmethod
+    def capture(cls, root: Path) -> "_TreeSnapshot":
+        # Run the shared semantic/safety inventory first; this rejects hostile
+        # objects, names, modes, content and all inherited v1 bounds.
+        inventory_project_files(root)
+        root_fd = os.open(root, _OPEN_DIRECTORY)
+        records: dict[str, tuple[tuple[int, int, int, int, int, int, int], bytes | None]] = {}
+        object_count = 0
+        total_bytes = 0
+
+        def walk(directory_fd: int, prefix: tuple[str, ...], depth: int) -> None:
+            nonlocal object_count, total_bytes
+            if depth > MAX_PROJECT_DEPTH:
+                raise ValidationError("project inventory exceeds v1 bounds")
+            with os.scandir(directory_fd) as entries:
+                names = sorted(entry.name for entry in entries)
+            if len(names) + object_count > MAX_PROJECT_OBJECTS:
+                raise ValidationError("project object limit exceeded")
+            for name in names:
+                object_count += 1
+                descriptor = os.open(name, _OPEN_FILE, dir_fd=directory_fd)
+                try:
+                    info = os.fstat(descriptor)
+                    relative = "/".join((*prefix, name))
+                    if stat.S_ISDIR(info.st_mode):
+                        records[relative] = (_object_identity(info), None)
+                        walk(descriptor, (*prefix, name), depth + 1)
+                    elif stat.S_ISREG(info.st_mode):
+                        total_bytes += info.st_size
+                        if total_bytes > MAX_PROJECT_TOTAL_BYTES:
+                            raise ValidationError("project inventory exceeds v1 bounds")
+                        chunks: list[bytes] = []
+                        remaining = info.st_size
+                        while remaining:
+                            chunk = os.read(descriptor, min(65536, remaining))
+                            if not chunk:
+                                raise ValidationError("project object changed during validation")
+                            chunks.append(chunk)
+                            remaining -= len(chunk)
+                        if os.read(descriptor, 1):
+                            raise ValidationError("project object changed during validation")
+                        content = b"".join(chunks)
+                        records[relative] = (_object_identity(info), hashlib.sha256(content).digest())
+                    else:
+                        raise ValidationError("unsafe project object")
+                finally:
+                    os.close(descriptor)
+
+        try:
+            root_info = os.fstat(root_fd)
+            walk(root_fd, (), 0)
+            result = cls(root, root_fd, _object_identity(root_info), records)
+            result.revalidate()
+            return result
+        except BaseException:
+            os.close(root_fd)
+            raise
+
+    def revalidate(self) -> None:
+        if _object_identity(os.fstat(self.root_fd)) != self.root_identity:
+            raise ValidationError("project root changed during validation")
+        observed = _TreeSnapshot.capture_once(self.root)
+        try:
+            if observed.root_identity != self.root_identity or observed.records != self.records:
+                raise ValidationError("project namespace changed during validation")
+        finally:
+            observed.close()
+
+    @classmethod
+    def capture_once(cls, root: Path) -> "_TreeSnapshot":
+        # Avoid recursive semantic validation when revalidating an established
+        # snapshot while retaining the same descriptor-relative walk.
+        root_fd = os.open(root, _OPEN_DIRECTORY)
+        records: dict[str, tuple[tuple[int, int, int, int, int, int, int], bytes | None]] = {}
+        object_count = 0
+        total_bytes = 0
+
+        def walk(directory_fd: int, prefix: tuple[str, ...], depth: int) -> None:
+            nonlocal object_count, total_bytes
+            if depth > MAX_PROJECT_DEPTH:
+                raise ValidationError("project inventory exceeds v1 bounds")
+            with os.scandir(directory_fd) as entries:
+                names = sorted(entry.name for entry in entries)
+            for name in names:
+                object_count += 1
+                if object_count > MAX_PROJECT_OBJECTS:
+                    raise ValidationError("project object limit exceeded")
+                descriptor = os.open(name, _OPEN_FILE, dir_fd=directory_fd)
+                try:
+                    info = os.fstat(descriptor)
+                    relative = "/".join((*prefix, name))
+                    if stat.S_ISDIR(info.st_mode):
+                        records[relative] = (_object_identity(info), None)
+                        walk(descriptor, (*prefix, name), depth + 1)
+                    elif stat.S_ISREG(info.st_mode):
+                        total_bytes += info.st_size
+                        if total_bytes > MAX_PROJECT_TOTAL_BYTES:
+                            raise ValidationError("project inventory exceeds v1 bounds")
+                        content = b""
+                        while len(content) < info.st_size:
+                            chunk = os.read(descriptor, min(65536, info.st_size - len(content)))
+                            if not chunk:
+                                raise ValidationError("project object changed during validation")
+                            content += chunk
+                        if os.read(descriptor, 1):
+                            raise ValidationError("project object changed during validation")
+                        records[relative] = (_object_identity(info), hashlib.sha256(content).digest())
+                    else:
+                        raise ValidationError("unsafe project object")
+                finally:
+                    os.close(descriptor)
+        try:
+            root_identity = _object_identity(os.fstat(root_fd))
+            walk(root_fd, (), 0)
+            return cls(root, root_fd, root_identity, records)
+        except BaseException:
+            os.close(root_fd)
+            raise
+
+    def close(self) -> None:
+        if self.root_fd >= 0:
+            os.close(self.root_fd)
+            self.root_fd = -1
+
+    def same_objects_and_content(self, other: "_TreeSnapshot") -> bool:
+        if _namespace_identity_from_tuple(self.root_identity) != _namespace_identity_from_tuple(other.root_identity):
+            return False
+        if set(self.records) != set(other.records):
+            return False
+        for name, (identity, digest) in self.records.items():
+            other_identity, other_digest = other.records[name]
+            if (
+                _namespace_identity_from_tuple(identity) != _namespace_identity_from_tuple(other_identity)
+                or digest != other_digest
+            ):
+                return False
+        return True
+
+
+def _namespace_identity_from_tuple(
+    identity: tuple[int, int, int, int, int, int, int]
+) -> tuple[int, int, int]:
+    return identity[0], identity[1], stat.S_IFMT(identity[2])
+
+
+@dataclass
+class _OwnedSession:
+    parent: Path
+    name: str
+    parent_fd: int
+    session_fd: int
+    parent_identity: tuple[int, int, int]
+    session_identity: tuple[int, int, int]
+    cleanup_hook: object = None
+    closed: bool = False
+
+    @property
+    def path(self) -> Path:
+        return self.parent / self.name
+
+    @classmethod
+    def create(cls, parent: Path, cleanup_hook=None) -> "_OwnedSession":
+        parent_fd = os.open(parent, _OPEN_DIRECTORY)
+        try:
+            path = Path(tempfile.mkdtemp(prefix="publication-", dir=parent))
+            path.chmod(0o700)
+            session_fd = os.open(path.name, _OPEN_DIRECTORY, dir_fd=parent_fd)
+            return cls(
+                parent, path.name, parent_fd, session_fd,
+                _namespace_identity(os.fstat(parent_fd)),
+                _namespace_identity(os.fstat(session_fd)),
+                cleanup_hook,
+            )
+        except BaseException:
+            os.close(parent_fd)
+            raise
+
+    def _quarantine(self) -> None:
+        count = 0
+        def make_read_only(directory_fd: int) -> None:
+            nonlocal count
+            with os.scandir(directory_fd) as entries:
+                names = sorted(entry.name for entry in entries)
+            for name in names:
+                count += 1
+                if count > MAX_PROJECT_OBJECTS + 8:
+                    return
+                try:
+                    info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        child = os.open(name, _OPEN_DIRECTORY, dir_fd=directory_fd)
+                        try:
+                            make_read_only(child)
+                            os.fchmod(child, 0o500)
+                        finally:
+                            os.close(child)
+                    elif stat.S_ISREG(info.st_mode):
+                        child = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory_fd)
+                        try:
+                            os.fchmod(child, 0o400)
+                        finally:
+                            os.close(child)
+                except OSError:
+                    continue
+        try:
+            make_read_only(self.session_fd)
+            os.fchmod(self.session_fd, 0o500)
+        except OSError:
+            pass
+
+    def _close(self) -> None:
+        if not self.closed:
+            os.close(self.session_fd)
+            os.close(self.parent_fd)
+            self.closed = True
+
+    def cleanup(self) -> None:
+        if self.closed:
+            raise PublicationRecoveryRequired(self.name)
+        try:
+            if self.cleanup_hook is not None:
+                self.cleanup_hook(self.path)
+            if _namespace_identity(os.fstat(self.parent_fd)) != self.parent_identity:
+                raise PublicationRecoveryRequired(self.name)
+            try:
+                named = os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
+            except OSError as exc:
+                raise PublicationRecoveryRequired(self.name) from exc
+            if _namespace_identity(named) != self.session_identity:
+                raise PublicationRecoveryRequired(self.name)
+
+            count = 0
+            def remove_children(directory_fd: int) -> None:
+                nonlocal count
+                os.fchmod(directory_fd, 0o700)
+                with os.scandir(directory_fd) as entries:
+                    names = sorted(entry.name for entry in entries)
+                for name in names:
+                    count += 1
+                    if count > MAX_PROJECT_OBJECTS + 8:
+                        raise PublicationRecoveryRequired(self.name)
+                    before = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    if stat.S_ISDIR(before.st_mode):
+                        child_fd = os.open(name, _OPEN_DIRECTORY, dir_fd=directory_fd)
+                        try:
+                            if _namespace_identity(os.fstat(child_fd)) != _namespace_identity(before):
+                                raise PublicationRecoveryRequired(self.name)
+                            remove_children(child_fd)
+                            current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                            if _namespace_identity(current) != _namespace_identity(os.fstat(child_fd)):
+                                raise PublicationRecoveryRequired(self.name)
+                        finally:
+                            os.close(child_fd)
+                        os.rmdir(name, dir_fd=directory_fd)
+                    else:
+                        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                        if _object_identity(current) != _object_identity(before):
+                            raise PublicationRecoveryRequired(self.name)
+                        os.unlink(name, dir_fd=directory_fd)
+
+            remove_children(self.session_fd)
+            current = os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
+            retained = os.fstat(self.session_fd)
+            if _namespace_identity(current) != _namespace_identity(retained):
+                raise PublicationRecoveryRequired(self.name)
+            os.rmdir(self.name, dir_fd=self.parent_fd)
+        except PublicationRecoveryRequired:
+            self._quarantine()
+            raise
+        except (OSError, ValueError) as exc:
+            self._quarantine()
+            raise PublicationRecoveryRequired(self.name) from exc
+        finally:
+            self._close()
 
 
 
@@ -162,6 +479,34 @@ def _validate_request(request: PublicationRequest) -> tuple[Path, Path, Path, Pa
     return source, allowlist, repository, transaction, destination
 
 
+def _load_catalog_authority(request: PublicationRequest) -> tuple[BundledCatalog, Path]:
+    catalog_path = _canonical_path(request.catalog_path, directory=False)
+    catalog_root = _canonical_path(request.catalog_source_root, directory=True)
+    descriptor = os.open(catalog_path, _OPEN_FILE)
+    try:
+        before = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_nlink != 1
+            or before.st_size > MAX_RAW_JSON_BYTES
+        ):
+            raise PublicationError("publication preparation refused")
+        raw = b""
+        while len(raw) < before.st_size:
+            chunk = os.read(descriptor, min(65536, before.st_size - len(raw)))
+            if not chunk:
+                raise PublicationError("publication preparation refused")
+            raw += chunk
+        if os.read(descriptor, 1) or _object_identity(os.fstat(descriptor)) != _object_identity(before):
+            raise PublicationError("publication preparation refused")
+        named = os.stat(catalog_path, follow_symlinks=False)
+        if _object_identity(named) != _object_identity(before):
+            raise PublicationError("publication preparation refused")
+    finally:
+        os.close(descriptor)
+    return BundledCatalog.from_json(raw, catalog_root), catalog_root
+
+
 def _bounded_existing_projects(
     projects: Path, project_name: str, service_id: str, known_hosts: Mapping[str, object]
 ) -> None:
@@ -230,19 +575,51 @@ def _make_read_only(root: Path) -> tuple[PlanFile, ...]:
 class Publication:
     """Prepare candidates without mutating Git or the canonical destination."""
 
-    def __init__(self, *, copy_component_hook=None, copy_file_hook=None) -> None:
+    def __init__(
+        self, *, copy_component_hook=None, copy_file_hook=None,
+        after_preflight_hook=None, after_verify_hook=None, cleanup_hook=None,
+    ) -> None:
         self._copy_component_hook = copy_component_hook
         self._copy_file_hook = copy_file_hook
+        self._after_preflight_hook = after_preflight_hook
+        self._after_verify_hook = after_verify_hook
+        self._cleanup_hook = cleanup_hook
 
     def prepare(self, request: PublicationRequest) -> PublicationPlan:
+        source_snapshot: _TreeSnapshot | None = None
+        candidate_snapshot: _TreeSnapshot | None = None
+        owned_session: _OwnedSession | None = None
         try:
             source, allowlist, repository, transaction, destination = _validate_request(request)
+            catalog, catalog_root = _load_catalog_authority(request)
+            catalog_entry = None
+            rendered_catalog = None
+            if request.catalog_ref is not None:
+                catalog_entry = next(
+                    (
+                        entry for entry in catalog.projects
+                        if entry.catalog_project_id == request.catalog_ref.id
+                        and entry.catalog_project_version == request.catalog_ref.version
+                        and entry.catalog_project_digest == request.catalog_ref.digest
+                    ),
+                    None,
+                )
+                if catalog_entry is None:
+                    raise PublicationError("publication preparation refused")
+            source_snapshot = _TreeSnapshot.capture(source)
             _bounded_existing_projects(
                 repository / "projects", request.project_name, request.service_id,
                 request.known_hosts,
             )
-            session = Path(tempfile.mkdtemp(prefix="publication-", dir=transaction))
-            session.chmod(0o700)
+            owned_session = _OwnedSession.create(transaction, self._cleanup_hook)
+            session = owned_session.path
+            if catalog_entry is not None:
+                rendered_catalog = render_catalog_project(
+                    catalog_entry,
+                    RenderBindings(request.service_id, request.observing_host),
+                    catalog_root.joinpath(*catalog_entry.template_root.split("/")),
+                    private_root=session,
+                )
             candidate_parent = session / "projects"
             candidate_parent.mkdir(mode=0o700)
             candidate = candidate_parent / request.project_name
@@ -252,29 +629,37 @@ class Publication:
             compose_bind_guard.preflight(
                 source / "compose.yaml", source, destination, baseline
             )
+            if self._after_preflight_hook is not None:
+                self._after_preflight_hook(source)
+            source_snapshot.revalidate()
             safe_copy.copy_allowlisted(
                 source, candidate, allowlist,
                 component_hook=self._copy_component_hook,
                 file_hook=self._copy_file_hook,
             )
-            compose_bind_guard.verify(
-                candidate / "compose.yaml", candidate, destination, baseline
-            )
+            source_snapshot.revalidate()
+            candidate_snapshot = _TreeSnapshot.capture(candidate)
             actual_model = _canonical_compose_model(candidate, destination)
-            try:
-                reviewed_model = (candidate / "compose.rendered.json").read_bytes()
-            except OSError as exc:
-                raise PublicationError("publication preparation refused") from exc
-            if actual_model != reviewed_model:
-                raise PublicationError("publication preparation refused")
+            candidate_snapshot.revalidate()
 
             inventory = inventory_project_files(candidate)
+            candidate_snapshot.revalidate()
+            if rendered_catalog is not None and tuple(
+                (item.path, item.executable, item.content) for item in inventory
+            ) != tuple(
+                (item.path, item.executable, item.content) for item in rendered_catalog.inventory
+            ):
+                raise PublicationError("publication preparation refused")
+            reviewed_models = [item for item in inventory if item.path == "compose.rendered.json"]
+            if len(reviewed_models) != 1 or actual_model != reviewed_models[0].content:
+                raise PublicationError("publication preparation refused")
             metadata_files = [item for item in inventory if item.path == "project.metadata.json"]
             if len(metadata_files) != 1:
                 raise PublicationError("publication preparation refused")
             metadata = ProjectMetadata.from_json(
                 metadata_files[0].content, candidate, request.known_hosts
             )
+            candidate_snapshot.revalidate()
             if (
                 metadata.project_name != request.project_name
                 or metadata.service_id != request.service_id
@@ -291,11 +676,38 @@ class Publication:
             if metadata.desired_configuration_sha256 != desired:
                 raise PublicationError("publication preparation refused")
 
+            # Storage verification is the final pathname-based semantic
+            # consumer. The retained candidate snapshot is checked after it.
+            compose_bind_guard.verify(
+                candidate / "compose.yaml", candidate, destination, baseline
+            )
+            if self._after_verify_hook is not None:
+                self._after_verify_hook(candidate)
+            candidate_snapshot.revalidate()
+            source_snapshot.revalidate()
+
             plan_inventory = _make_read_only(candidate)
             baseline.chmod(0o400)
             candidate_parent.chmod(0o500)
             session.chmod(0o500)
-            return PublicationPlan(
+            source_snapshot.revalidate()
+            final_snapshot = _TreeSnapshot.capture(candidate)
+            try:
+                final_snapshot.revalidate()
+                if not candidate_snapshot.same_objects_and_content(final_snapshot):
+                    raise PublicationError("publication preparation refused")
+                final_inventory = inventory_project_files(candidate)
+                if tuple(
+                    (item.path, item.executable, item.content) for item in final_inventory
+                ) != tuple(
+                    (item.path, item.executable, item.content) for item in plan_inventory
+                ):
+                    raise PublicationError("publication preparation refused")
+            finally:
+                final_snapshot.close()
+            candidate_snapshot.close()
+            candidate_snapshot = None
+            plan = PublicationPlan(
                 request.project_name,
                 request.service_id,
                 request.observing_host,
@@ -305,11 +717,35 @@ class Publication:
                 plan_inventory,
                 None if request.catalog_ref is None else request.catalog_ref.digest,
                 desired,
+                owned_session,
             )
-        except PublicationError:
+            owned_session = None
+            return plan
+        except PublicationRecoveryRequired:
+            raise
+        except PublicationError as exc:
+            if owned_session is not None:
+                try:
+                    owned_session.cleanup()
+                except PublicationRecoveryRequired as recovery:
+                    raise recovery from exc
+                finally:
+                    owned_session = None
             raise
         except (
             ValidationError, safe_copy.SafeCopyError, compose_bind_guard.GuardError,
             OSError, TypeError, ValueError, UnicodeError,
         ) as exc:
+            if owned_session is not None:
+                try:
+                    owned_session.cleanup()
+                except PublicationRecoveryRequired as recovery:
+                    raise recovery from exc
+                finally:
+                    owned_session = None
             raise PublicationError("publication preparation refused") from exc
+        finally:
+            if candidate_snapshot is not None:
+                candidate_snapshot.close()
+            if source_snapshot is not None:
+                source_snapshot.close()
