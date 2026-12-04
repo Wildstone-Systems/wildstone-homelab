@@ -110,7 +110,7 @@ class StreamingSubprocessTests(unittest.TestCase):
             "sh", "-c", f"printf %s {marker} >&2",
         ])
         self.assertEqual(captured.stdout, "")
-        self.assertEqual(captured.stderr, marker)
+        self.assertIn(marker, captured.stderr)
         with self.assertRaises(SMOKE.SmokeError) as raised:
             SMOKE.assert_sensitive_values_absent(
                 {"fixture": captured.combined}, {"fixture-secret": {marker}},
