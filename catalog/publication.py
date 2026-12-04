@@ -7,9 +7,9 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import sys
-import tempfile
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -255,36 +255,99 @@ def _namespace_identity_from_tuple(
 
 
 @dataclass
+class _TransactionRoot:
+    path: Path
+    descriptor: int
+    identity: tuple[int, int, int, int, int]
+    closed: bool = False
+
+    @staticmethod
+    def _identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+        return (
+            info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode),
+            stat.S_IMODE(info.st_mode), info.st_uid,
+        )
+
+    @classmethod
+    def open(cls, path: Path) -> "_TransactionRoot":
+        descriptor = os.open(path, _OPEN_DIRECTORY)
+        try:
+            info = os.fstat(descriptor)
+            identity = cls._identity(info)
+            if (
+                identity[2] != stat.S_IFDIR
+                or identity[3] != 0o700
+                or identity[4] != os.geteuid()
+            ):
+                raise PublicationError("publication preparation refused")
+            root = cls(path, descriptor, identity)
+            root.revalidate()
+            return root
+        except BaseException:
+            os.close(descriptor)
+            raise
+
+    def revalidate(self) -> None:
+        if self.closed:
+            raise PublicationError("publication preparation refused")
+        retained_identity = self._identity(os.fstat(self.descriptor))
+        try:
+            named = os.stat(self.path, follow_symlinks=False)
+        except OSError as exc:
+            raise PublicationError("publication preparation refused") from exc
+        named_identity = self._identity(named)
+        if retained_identity != self.identity or named_identity != self.identity:
+            raise PublicationError("publication preparation refused")
+
+    def close(self) -> None:
+        if not self.closed:
+            os.close(self.descriptor)
+            self.closed = True
+
+
+@dataclass
 class _OwnedSession:
-    parent: Path
+    root: _TransactionRoot
     name: str
-    parent_fd: int
     session_fd: int
-    parent_identity: tuple[int, int, int]
     session_identity: tuple[int, int, int]
     cleanup_hook: object = None
     closed: bool = False
 
     @property
     def path(self) -> Path:
-        return self.parent / self.name
+        return self.root.path / self.name
 
     @classmethod
-    def create(cls, parent: Path, cleanup_hook=None) -> "_OwnedSession":
-        parent_fd = os.open(parent, _OPEN_DIRECTORY)
-        try:
-            path = Path(tempfile.mkdtemp(prefix="publication-", dir=parent))
-            path.chmod(0o700)
-            session_fd = os.open(path.name, _OPEN_DIRECTORY, dir_fd=parent_fd)
-            return cls(
-                parent, path.name, parent_fd, session_fd,
-                _namespace_identity(os.fstat(parent_fd)),
-                _namespace_identity(os.fstat(session_fd)),
-                cleanup_hook,
-            )
-        except BaseException:
-            os.close(parent_fd)
-            raise
+    def create(cls, root: _TransactionRoot, cleanup_hook=None) -> "_OwnedSession":
+        root.revalidate()
+        for _ in range(16):
+            name = "publication-" + secrets.token_hex(16)
+            try:
+                os.mkdir(name, mode=0o700, dir_fd=root.descriptor)
+            except FileExistsError:
+                continue
+            session_fd = -1
+            expected: tuple[int, int, int] | None = None
+            try:
+                named = os.stat(name, dir_fd=root.descriptor, follow_symlinks=False)
+                expected = _namespace_identity(named)
+                session_fd = os.open(name, _OPEN_DIRECTORY, dir_fd=root.descriptor)
+                if _namespace_identity(os.fstat(session_fd)) != expected:
+                    raise PublicationRecoveryRequired(name)
+                os.fchmod(session_fd, 0o700)
+                return cls(root, name, session_fd, expected, cleanup_hook)
+            except BaseException:
+                if session_fd >= 0:
+                    os.close(session_fd)
+                try:
+                    current = os.stat(name, dir_fd=root.descriptor, follow_symlinks=False)
+                    if expected is not None and _namespace_identity(current) == expected:
+                        os.rmdir(name, dir_fd=root.descriptor)
+                except OSError:
+                    pass
+                raise
+        raise PublicationError("publication preparation refused")
 
     def _quarantine(self) -> None:
         count = 0
@@ -322,7 +385,7 @@ class _OwnedSession:
     def _close(self) -> None:
         if not self.closed:
             os.close(self.session_fd)
-            os.close(self.parent_fd)
+            self.root.close()
             self.closed = True
 
     def cleanup(self) -> None:
@@ -331,10 +394,10 @@ class _OwnedSession:
         try:
             if self.cleanup_hook is not None:
                 self.cleanup_hook(self.path)
-            if _namespace_identity(os.fstat(self.parent_fd)) != self.parent_identity:
+            if self.root._identity(os.fstat(self.root.descriptor)) != self.root.identity:
                 raise PublicationRecoveryRequired(self.name)
             try:
-                named = os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
+                named = os.stat(self.name, dir_fd=self.root.descriptor, follow_symlinks=False)
             except OSError as exc:
                 raise PublicationRecoveryRequired(self.name) from exc
             if _namespace_identity(named) != self.session_identity:
@@ -370,11 +433,11 @@ class _OwnedSession:
                         os.unlink(name, dir_fd=directory_fd)
 
             remove_children(self.session_fd)
-            current = os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
+            current = os.stat(self.name, dir_fd=self.root.descriptor, follow_symlinks=False)
             retained = os.fstat(self.session_fd)
             if _namespace_identity(current) != _namespace_identity(retained):
                 raise PublicationRecoveryRequired(self.name)
-            os.rmdir(self.name, dir_fd=self.parent_fd)
+            os.rmdir(self.name, dir_fd=self.root.descriptor)
         except PublicationRecoveryRequired:
             self._quarantine()
             raise
@@ -434,13 +497,9 @@ def _overlap(left: Path, right: Path) -> bool:
     return left == right or left.is_relative_to(right) or right.is_relative_to(left)
 
 
-def _validate_private_root(root: Path) -> None:
-    info = root.stat(follow_symlinks=False)
-    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
-        raise PublicationError("publication preparation refused")
-
-
-def _validate_request(request: PublicationRequest) -> tuple[Path, Path, Path, Path, Path]:
+def _validate_request(
+    request: PublicationRequest,
+) -> tuple[Path, Path, Path, _TransactionRoot, Path]:
     if not isinstance(request, PublicationRequest):
         raise PublicationError("publication preparation refused")
     if (
@@ -461,22 +520,27 @@ def _validate_request(request: PublicationRequest) -> tuple[Path, Path, Path, Pa
     allowlist = _canonical_path(request.allowlist, directory=False)
     repository = _canonical_path(request.repository_root, directory=True)
     transaction = _canonical_path(request.transaction_root, directory=True)
-    _validate_private_root(transaction)
-    projects = repository / "projects"
+    transaction_root = _TransactionRoot.open(transaction)
     try:
+        projects = repository / "projects"
         projects_info = projects.stat(follow_symlinks=False)
-    except OSError as exc:
-        raise PublicationError("publication preparation refused") from exc
-    if not stat.S_ISDIR(projects_info.st_mode) or projects.resolve(strict=True) != projects:
-        raise PublicationError("publication preparation refused")
-    destination = projects / request.project_name
-    for left, right in (
-        (source, repository), (source, transaction), (transaction, repository),
-        (allowlist, source), (allowlist, transaction),
-    ):
-        if _overlap(left, right):
+        if not stat.S_ISDIR(projects_info.st_mode) or projects.resolve(strict=True) != projects:
             raise PublicationError("publication preparation refused")
-    return source, allowlist, repository, transaction, destination
+        destination = projects / request.project_name
+        for left, right in (
+            (source, repository), (source, transaction), (transaction, repository),
+            (allowlist, source), (allowlist, transaction),
+        ):
+            if _overlap(left, right):
+                raise PublicationError("publication preparation refused")
+        transaction_root.revalidate()
+        return source, allowlist, repository, transaction_root, destination
+    except OSError as exc:
+        transaction_root.close()
+        raise PublicationError("publication preparation refused") from exc
+    except BaseException:
+        transaction_root.close()
+        raise
 
 
 def _load_catalog_authority(request: PublicationRequest) -> tuple[BundledCatalog, Path]:
@@ -577,10 +641,13 @@ class Publication:
 
     def __init__(
         self, *, copy_component_hook=None, copy_file_hook=None,
-        after_preflight_hook=None, after_verify_hook=None, cleanup_hook=None,
+        before_session_hook=None, after_session_hook=None, after_preflight_hook=None,
+        after_verify_hook=None, cleanup_hook=None,
     ) -> None:
         self._copy_component_hook = copy_component_hook
         self._copy_file_hook = copy_file_hook
+        self._before_session_hook = before_session_hook
+        self._after_session_hook = after_session_hook
         self._after_preflight_hook = after_preflight_hook
         self._after_verify_hook = after_verify_hook
         self._cleanup_hook = cleanup_hook
@@ -589,8 +656,9 @@ class Publication:
         source_snapshot: _TreeSnapshot | None = None
         candidate_snapshot: _TreeSnapshot | None = None
         owned_session: _OwnedSession | None = None
+        transaction_root: _TransactionRoot | None = None
         try:
-            source, allowlist, repository, transaction, destination = _validate_request(request)
+            source, allowlist, repository, transaction_root, destination = _validate_request(request)
             catalog, catalog_root = _load_catalog_authority(request)
             catalog_entry = None
             rendered_catalog = None
@@ -611,7 +679,14 @@ class Publication:
                 repository / "projects", request.project_name, request.service_id,
                 request.known_hosts,
             )
-            owned_session = _OwnedSession.create(transaction, self._cleanup_hook)
+            if self._before_session_hook is not None:
+                self._before_session_hook()
+            transaction_root.revalidate()
+            owned_session = _OwnedSession.create(transaction_root, self._cleanup_hook)
+            transaction_root = None
+            if self._after_session_hook is not None:
+                self._after_session_hook(owned_session.path)
+            owned_session.root.revalidate()
             session = owned_session.path
             if catalog_entry is not None:
                 rendered_catalog = render_catalog_project(
@@ -707,6 +782,7 @@ class Publication:
                 final_snapshot.close()
             candidate_snapshot.close()
             candidate_snapshot = None
+            owned_session.root.revalidate()
             plan = PublicationPlan(
                 request.project_name,
                 request.service_id,
@@ -749,3 +825,5 @@ class Publication:
                 candidate_snapshot.close()
             if source_snapshot is not None:
                 source_snapshot.close()
+            if transaction_root is not None:
+                transaction_root.close()

@@ -311,6 +311,74 @@ class PublicationPrepareTests(unittest.TestCase):
 
         self._assert_refused(Publication(after_preflight_hook=mutate_and_restore))
 
+    def test_prepare_refuses_private_root_replaced_by_public_root_before_session(self) -> None:
+        original = self.transactions
+        held = self.root / "held-transactions"
+        replacement = self.root / "replacement-transactions"
+
+        def replace() -> None:
+            replacement.mkdir(mode=0o755)
+            original.rename(held)
+            replacement.rename(original)
+
+        self._assert_refused(Publication(before_session_hook=replace))
+        self.assertEqual([], list(original.iterdir()))
+        self.assertEqual([], list(held.iterdir()))
+        self.assertEqual(0o755, stat.S_IMODE(original.stat().st_mode))
+
+    def test_prepare_refuses_same_mode_private_root_replacement_and_preserves_foreign(self) -> None:
+        held = self.root / "held-transactions"
+        sentinel = self.transactions / "foreign-sentinel"
+
+        def replace() -> None:
+            self.transactions.rename(held)
+            self.transactions.mkdir(mode=0o700)
+            sentinel.write_text("preserve\n", encoding="utf-8")
+
+        self._assert_refused(Publication(before_session_hook=replace))
+        self.assertEqual("preserve\n", sentinel.read_text(encoding="utf-8"))
+        self.assertEqual([], list(held.iterdir()))
+
+    def test_prepare_refuses_private_root_renamed_away_before_session(self) -> None:
+        held = self.root / "held-transactions"
+
+        def rename_away() -> None:
+            self.transactions.rename(held)
+
+        self._assert_refused(Publication(before_session_hook=rename_away))
+        self.assertFalse(self.transactions.exists())
+        self.assertEqual([], list(held.iterdir()))
+
+    def test_repeated_private_root_replacements_leak_no_sessions_or_descriptors(self) -> None:
+        before = len(list(Path("/proc/self/fd").iterdir()))
+        for index in range(5):
+            held = self.root / f"held-transactions-{index}"
+
+            def replace(held: Path = held) -> None:
+                self.transactions.rename(held)
+                self.transactions.mkdir(mode=0o700)
+
+            self._assert_refused(Publication(before_session_hook=replace))
+            self.assertEqual([], list(self.transactions.iterdir()))
+            self.assertEqual([], list(held.iterdir()))
+            self.transactions.rmdir()
+            held.rename(self.transactions)
+        after = len(list(Path("/proc/self/fd").iterdir()))
+        self.assertLessEqual(after, before + 1)
+
+    def test_private_root_replacement_after_session_cleans_owned_only(self) -> None:
+        held = self.root / "held-transactions"
+        sentinel = self.transactions / "foreign-sentinel"
+
+        def replace(_session: Path) -> None:
+            self.transactions.rename(held)
+            self.transactions.mkdir(mode=0o700)
+            sentinel.write_text("preserve\n", encoding="utf-8")
+
+        self._assert_refused(Publication(after_session_hook=replace))
+        self.assertEqual("preserve\n", sentinel.read_text(encoding="utf-8"))
+        self.assertEqual([], list(held.iterdir()))
+
     def test_prepare_refuses_persistent_candidate_change_after_final_verify(self) -> None:
         def mutate(candidate: Path) -> None:
             compose = candidate / "compose.yaml"
