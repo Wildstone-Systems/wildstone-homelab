@@ -302,12 +302,47 @@ class RealSmokeHarnessContract(unittest.TestCase):
             "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
             "caddy-local-root.crt",
             "CA rotation",
-            "stale Caddy CA",
+            "running Homarr OIDC refusal",
             "missing Caddy CA",
         ):
             self.assertIn(phrase, source)
         self.assertNotIn('"acceptInsecureCerts": True', source)
         self.assertNotIn("NODE_TLS_REJECT_UNAUTHORIZED", source)
+
+    def test_ca_rotation_is_proven_by_running_homarr_authjs_lifecycle(self) -> None:
+        source = SCRIPT.read_text()
+        ordered_markers = (
+            'stage = "Homarr CA1 startup"',
+            'stage = "CA1 administrator OIDC login"',
+            'stage = "rotate Caddy to CA2 with Homarr still running"',
+            'stage = "running Homarr CA1 fresh OIDC refusal"',
+            'stage = "replace public CA with CA2 without Homarr recreation"',
+            'stage = "running Homarr Auth.js reloads replaced CA2"',
+            'stage = "force-recreate Homarr with CA2"',
+            'stage = "CA2 post-recreation fresh OIDC login"',
+        )
+        for marker in ordered_markers:
+            self.assertIn(marker, source)
+        positions = [source.index(marker) for marker in ordered_markers]
+        self.assertEqual(positions, sorted(positions))
+        lifecycle = source[positions[0]:positions[-1]]
+        self.assertNotIn("probe_node_oidc_tls", lifecycle)
+        self.assertNotIn("startup_node_probe", lifecycle)
+        for phrase in (
+            "assert_fresh_oidc_tls_refusal",
+            "fresh browser unexpectedly inherited a Homarr session",
+            "retired_runtime_logs",
+            "running Homarr/Auth.js failed closed while the CA1 file remained mounted",
+            "Homarr/Auth.js dynamically reloaded CA2 after in-place public-root replacement",
+            "force-recreation still passed with CA2 after dynamic Auth.js reload",
+            "dynamic_reload_deadline",
+            "dynamically_reloaded_browser.close()",
+            "if self.closed:",
+            "self.sensitive_values.update(self.cookie_values())",
+            "self.closed = True",
+            "running Homarr/Auth.js lifecycle, not a pre-start generic Node probe",
+        ):
+            self.assertIn(phrase, source)
 
     def test_runtime_auth_fixture_contains_no_committed_credential(self) -> None:
         source = SCRIPT.read_text()

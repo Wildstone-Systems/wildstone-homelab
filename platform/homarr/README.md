@@ -57,7 +57,7 @@ CADDY_PUBLIC_ROOT_CA_FILE=/srv/wildstone/config/platform/caddy/wildstone-local-r
 
 After secret rotation, verify the complete generation, force-recreate Homarr, and repeat health plus OIDC login/logout. Do not print or attach logs; inspect only a bounded private terminal window if diagnosis requires it.
 
-After Caddy CA rotation, first verify the new public certificate at the same custody path, then force-recreate Homarr because Node reads `NODE_EXTRA_CA_CERTS` when its process starts. Repeat discovery, OIDC login/logout, and health qualification. If the CA file is absent, malformed, stale, or does not sign the issuer certificate, stop: Homarr must remain unavailable or OIDC must fail closed. Never copy or mount the CA private key to recover trust.
+After Caddy CA rotation, first verify the new public certificate at the same custody path. The real v2.15.0 qualification proves that the same running Homarr process fails closed while CA1 remains mounted, then that its Auth.js custom dispatcher dynamically reloads the replaced public certificate and completes a fresh CA2 OIDC flow. This differs from ordinary Node trust: `NODE_EXTRA_CA_CERTS` is process-startup configuration. Therefore the production runbook still force-recreates Homarr after landing CA2, then repeats discovery, OIDC login/logout, and health qualification; the qualification also proves that post-recreation CA2 flow. If the CA file is absent, malformed, stale, or does not sign the issuer certificate, stop: Homarr must remain unavailable or OIDC must fail closed. Never copy or mount the CA private key to recover trust.
 
 ## Persistence, failure isolation, and recovery
 

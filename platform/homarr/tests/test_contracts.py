@@ -110,6 +110,8 @@ class HomarrIntegrationContractTests(unittest.TestCase):
             "public certificate only",
             "fails closed",
             "CA rotation",
+            "same running Homarr process",
+            "dynamically reloads the replaced public certificate",
         ):
             self.assertIn(phrase, homarr)
         self.assertIn("Homarr", caddy)

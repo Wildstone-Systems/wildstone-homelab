@@ -498,6 +498,7 @@ def observe_ssh_boundary(port: int) -> None:
 class Browser:
     def __init__(self, webdriver_port: int) -> None:
         self.port = webdriver_port
+        self.closed = False
         response = self._request("POST", "/session", {
             "capabilities": {"alwaysMatch": {"browserName": "chrome",
                                                "pageLoadStrategy": "none",
@@ -555,6 +556,8 @@ class Browser:
         return str(self._request("GET", f"/session/{self.session}/url").get("value", ""))
 
     def cookie_values(self) -> list[str]:
+        if self.closed:
+            return []
         response = self._request("GET", f"/session/{self.session}/cookie")
         cookies = response.get("value", [])
         return [
@@ -565,10 +568,18 @@ class Browser:
         ]
 
     def close(self) -> None:
+        if self.closed:
+            return
         try:
+            try:
+                self.sensitive_values.update(self.cookie_values())
+            except (SmokeError, OSError, ValueError, TypeError, json.JSONDecodeError):
+                pass
             self._request("DELETE", f"/session/{self.session}")
         except (SmokeError, OSError, ValueError, TypeError, json.JSONDecodeError):
             pass
+        finally:
+            self.closed = True
 
     def fetch(self, path: str, *, method: str = "GET", value: object | None = None) -> dict:
         result = self.execute(
@@ -649,6 +660,58 @@ class Browser:
             self.sensitive_values.add(result["csrfToken"])
         if not isinstance(result, dict) or result.get("status") not in (200, 302, 303):
             raise SmokeError("Homarr local logout request failed [REDACTED]")
+
+
+def assert_fresh_oidc_tls_refusal(
+    browser: Browser,
+    homarr: str,
+    observations_before: dict[str, int],
+    retired_runtime_logs: dict[str, str],
+    log_name: str,
+) -> None:
+    browser.navigate("https://wildstone.home.arpa/auth/login")
+    initial_session = browser.fetch("/api/auth/session")
+    initial_document = json.loads(str(initial_session.get("body", "{}")))
+    if initial_session.get("status") != 200:
+        if "ERR_CERT" in browser.source() or "Privacy error" in browser.source():
+            raise SmokeError("CA2 browser did not trust installed public root")
+        if initial_session.get("status") == 0:
+            raise SmokeError("fresh browser session fetch transport failed")
+        raise SmokeError("fresh browser session endpoint returned non-success")
+    if initial_document is not None and not isinstance(initial_document, dict):
+        raise SmokeError("fresh browser session document was invalid")
+    if isinstance(initial_document, dict) and initial_document.get("user"):
+        raise SmokeError("fresh browser unexpectedly inherited a Homarr session")
+    health = browser.fetch("/api/health/live")
+    if health.get("status") != 200:
+        raise SmokeError("Homarr was not live before CA rotation login refusal")
+    try:
+        browser.login()
+    except SmokeError as error:
+        if str(error) not in (
+            "browser OIDC sign-in initiation failed [REDACTED]",
+            "browser did not obtain an authenticated Homarr session [REDACTED]",
+        ):
+            raise SmokeError("fresh OIDC refusal had an unexpected redacted shape") from None
+    else:
+        raise SmokeError("running Homarr trusted rotated Caddy CA unexpectedly")
+
+    session = browser.fetch("/api/auth/session")
+    session_document = json.loads(str(session.get("body", "{}")))
+    if session.get("status") != 200:
+        raise SmokeError("failed CA rotation login session check was unavailable")
+    if session_document is not None and not isinstance(session_document, dict):
+        raise SmokeError("failed CA rotation login session document was invalid")
+    if isinstance(session_document, dict) and session_document.get("user"):
+        raise SmokeError("failed CA rotation login created a Homarr session")
+    logs = run_capture(["docker", "logs", "--tail", "10000", homarr], timeout=30).combined
+    retired_runtime_logs[log_name] = logs
+    if "UNABLE_TO_GET_ISSUER_CERT_LOCALLY" not in logs:
+        raise SmokeError("running Homarr OIDC refusal lacked the expected TLS marker")
+    current = OidcHandler.observations
+    for key in ("token", "userinfo", "basic", "pkce"):
+        if current[key] != observations_before[key]:
+            raise SmokeError("failed CA rotation login reached a post-authorization provider operation")
 
 
 def start_container(argv: list[str], name: str, created: list[str], *, timeout: int = 300) -> None:
@@ -809,6 +872,7 @@ def main() -> int:
     }
     created: list[str] = []
     browsers: list[Browser] = []
+    retired_runtime_logs: dict[str, str] = {}
     evidence: dict[str, object] = {}
     failure = ""
     stage = "initialization"
@@ -897,34 +961,14 @@ def main() -> int:
         if not ca_path.is_file():
             raise SmokeError("Caddy public CA was not published")
         first_ca = ca_path.read_bytes()
-        stale_ca = root / "stale-caddy-local-root.crt"
-        stale_ca.write_bytes(first_ca)
-        stage = "untrusted Node HTTPS RED probe"
+        stage = "untrusted Node HTTPS baseline probe"
         untrusted_probe = probe_node_oidc_tls(network)
         if untrusted_probe.returncode == 0 or "UNABLE_TO_GET_ISSUER_CERT_LOCALLY" not in untrusted_probe.stderr:
             raise SmokeError("untrusted Node HTTPS probe did not reproduce the expected CA failure")
-        stage = "trusted Node HTTPS GREEN probe"
+        stage = "trusted Node HTTPS baseline probe"
         if probe_node_oidc_tls(network, ca_path).returncode != 0:
             raise SmokeError("Node did not trust Caddy public CA")
-        stage = "Caddy CA rotation and recreation"
-        run(["docker", "rm", "-f", caddy], timeout=30)
-        created.remove(caddy)
-        run(["docker", "run", "--rm", "-v", f"{root / 'caddy-data'}:/out", FIXTURE_IMAGE,
-             "chown", "-R", f"{os.getuid()}:{os.getgid()}", "/out"], timeout=30)
-        shutil.rmtree(root / "caddy-data")
-        (root / "caddy-data").mkdir(mode=0o700)
-        caddy_port = start_caddy(caddy, network, root, caddyfile, isolation, created)
-        wait_https(caddy_port, "auth.wildstone.home.arpa", "/.well-known/openid-configuration")
-        run(["docker", "cp", f"{caddy}:/data/caddy/pki/authorities/local/root.crt", str(ca_path)], timeout=30)
-        ca_path.chmod(0o644)
-        if not ca_path.is_file() or hashlib.sha256(ca_path.read_bytes()).digest() == hashlib.sha256(first_ca).digest():
-            raise SmokeError("CA rotation did not publish a new public root")
-        stale_probe = probe_node_oidc_tls(network, stale_ca)
-        if stale_probe.returncode == 0 or "UNABLE_TO_GET_ISSUER_CERT_LOCALLY" not in stale_probe.stderr:
-            raise SmokeError("stale Caddy CA did not fail closed after CA rotation")
-        if probe_node_oidc_tls(network, ca_path).returncode != 0:
-            raise SmokeError("new Caddy CA was not trusted after recreation")
-        stage = "Homarr container startup"
+        stage = "Homarr CA1 startup"
         start_homarr(homarr, network, root, issuer, ca_path, created)
         stage = "Homarr health readiness"
         wait_container_health(homarr)
@@ -939,6 +983,9 @@ def main() -> int:
             raise SmokeError("running Homarr Node did not trust Caddy public CA")
         stage = "pinned runtime inspection"
         homarr_inspect = json.loads(run(["docker", "inspect", homarr], timeout=15))[0]
+        homarr_pid_ca1 = homarr_inspect.get("State", {}).get("Pid")
+        if not isinstance(homarr_pid_ca1, int) or homarr_pid_ca1 <= 0:
+            raise SmokeError("running Homarr process identity was unavailable")
         image_inspect = json.loads(run(["docker", "image", "inspect", IMAGE], timeout=15))[0]
         if homarr_inspect.get("Config", {}).get("Image") != IMAGE or homarr_inspect.get("Platform") != "linux":
             raise SmokeError("exact pinned Homarr image runtime inspection failed")
@@ -997,7 +1044,7 @@ def main() -> int:
         admin.trpc("onboard.nextStep")
         admin.trpc("group.createInitialExternalGroup", {"name": "wildstone_owners"})
 
-        stage = "administrator OIDC login"
+        stage = "CA1 administrator OIDC login"
         OidcHandler.selected_user = "admin"
         admin_session = admin.login()
         stage = "administrator session secret inventory"
@@ -1081,6 +1128,149 @@ def main() -> int:
             raise SmokeError("Homarr administrator session crossed into the separate Arcane authority")
         admin.navigate("https://wildstone.home.arpa/boards/administration")
 
+        stage = "rotate Caddy to CA2 with Homarr still running"
+        retired_runtime_logs["caddy-ca1"] = run_capture(
+            ["docker", "logs", "--tail", "10000", caddy], timeout=30,
+        ).combined
+        run(["docker", "rm", "-f", caddy], timeout=30)
+        created.remove(caddy)
+        run(["docker", "run", "--rm", "-v", f"{root / 'caddy-data'}:/out", FIXTURE_IMAGE,
+             "chown", "-R", f"{os.getuid()}:{os.getgid()}", "/out"], timeout=30)
+        shutil.rmtree(root / "caddy-data")
+        (root / "caddy-data").mkdir(mode=0o700)
+        caddy_port = start_caddy(caddy, network, root, caddyfile, isolation, created)
+        wait_https(caddy_port, "auth.wildstone.home.arpa", "/.well-known/openid-configuration")
+        wait_https(caddy_port, "wildstone.home.arpa", "/api/health/live")
+        ca2_path = root / "caddy-local-root-ca2.crt"
+        run(["docker", "cp", f"{caddy}:/data/caddy/pki/authorities/local/root.crt", str(ca2_path)], timeout=30)
+        ca2_path.chmod(0o644)
+        ca2_bytes = ca2_path.read_bytes()
+        if not ca2_bytes or hashlib.sha256(ca2_bytes).digest() == hashlib.sha256(first_ca).digest():
+            raise SmokeError("CA rotation did not publish a new public root")
+        retired_runtime_logs["browser-ca1"] = run_capture(
+            ["docker", "logs", "--tail", "10000", browser_name], timeout=30,
+        ).combined
+        admin.close()
+        run(["docker", "rm", "-f", browser_name], timeout=30)
+        created.remove(browser_name)
+        start_container([
+            "docker", "run", "-d", "--name", browser_name, "--platform", PLATFORM, "--network", network,
+            "--add-host", "host.docker.internal:host-gateway", "--label", f"wildstone.homarr.smoke={isolation}",
+            "--user", "root", "-v", f"{ca2_path}:/usr/local/share/ca-certificates/wildstone-local.crt:ro",
+            "-e", "SE_NODE_OVERRIDE_MAX_SESSIONS=true", "-e", "SE_NODE_MAX_SESSIONS=2",
+            "--shm-size", "2g", "-p", "127.0.0.1::4444", "--entrypoint", "sh", BROWSER_IMAGE,
+            "-c", "update-ca-certificates >/dev/null && "
+            "install -d /home/seluser/.pki/nssdb && "
+            "if [ ! -f /home/seluser/.pki/nssdb/cert9.db ]; then "
+            "certutil -N --empty-password -d sql:/home/seluser/.pki/nssdb; fi && "
+            "certutil -A -d sql:/home/seluser/.pki/nssdb -n Wildstone-Smoke-CA2 -t 'C,,' "
+            "-i /usr/local/share/ca-certificates/wildstone-local.crt && exec /opt/bin/entry_point.sh",
+        ], browser_name, created)
+        webdriver_port = published_port(browser_name, "4444/tcp")
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            try:
+                connection = http.client.HTTPConnection("127.0.0.1", webdriver_port, timeout=3)
+                connection.request("GET", "/status")
+                status = json.loads(connection.getresponse().read(MAX_OUTPUT)).get("value", {}).get("ready")
+                connection.close()
+                if status:
+                    break
+            except (OSError, json.JSONDecodeError, http.client.HTTPException):
+                pass
+            time.sleep(1)
+        else:
+            raise SmokeError("CA2 browser did not become ready")
+
+        stage = "running Homarr CA1 fresh OIDC refusal"
+        OidcHandler.selected_user = "admin"
+        observations_before_rotation = dict(OidcHandler.observations)
+        stale_file_browser = Browser(webdriver_port)
+        browsers.append(stale_file_browser)
+        assert_fresh_oidc_tls_refusal(
+            stale_file_browser, homarr, observations_before_rotation,
+            retired_runtime_logs, "homarr-ca1-after-caddy-ca2",
+        )
+        stale_file_browser.close()
+
+        stage = "replace public CA with CA2 without Homarr recreation"
+        with ca_path.open("r+b") as public_root:
+            public_root.seek(0)
+            public_root.write(ca2_bytes)
+            public_root.truncate()
+            public_root.flush()
+            os.fsync(public_root.fileno())
+        ca_path.chmod(0o644)
+        expected_ca2_digest = hashlib.sha256(ca2_bytes).hexdigest()
+        mounted_ca_digest = run([
+            "docker", "exec", homarr, "sha256sum", "/run/wildstone/trust/caddy-local-root.crt",
+        ], timeout=15).split()[0]
+        if mounted_ca_digest != expected_ca2_digest:
+            raise SmokeError("running Homarr did not observe the replaced public CA file")
+
+        stage = "running Homarr Auth.js reloads replaced CA2"
+        homarr_after_file_replace = json.loads(run(["docker", "inspect", homarr], timeout=15))[0]
+        if homarr_after_file_replace.get("State", {}).get("Pid") != homarr_pid_ca1:
+            raise SmokeError("Homarr process changed during the CA1 to CA2 lifecycle")
+        observations_before_dynamic_reload = dict(OidcHandler.observations)
+        OidcHandler.selected_user = "admin"
+        dynamic_reload_deadline = time.monotonic() + 65
+        dynamic_session: dict | None = None
+        dynamically_reloaded_browser: Browser | None = None
+        while time.monotonic() < dynamic_reload_deadline:
+            candidate_browser = Browser(webdriver_port)
+            browsers.append(candidate_browser)
+            candidate_browser.navigate("https://wildstone.home.arpa/auth/login")
+            try:
+                candidate_session = candidate_browser.login()
+            except SmokeError:
+                candidate_browser.close()
+                if https_request(caddy_port, "wildstone.home.arpa", "/api/health/live")[0] != 200:
+                    raise SmokeError("Homarr became unhealthy during bounded dynamic CA reload") from None
+                time.sleep(1)
+                continue
+            dynamic_session = candidate_session
+            dynamically_reloaded_browser = candidate_browser
+            break
+        if dynamic_session is None or dynamically_reloaded_browser is None:
+            raise SmokeError("running Homarr Auth.js did not dynamically trust replaced CA2")
+        generated_sensitive_values["browser-session"].update(dynamically_reloaded_browser.cookie_values())
+        if "admin" not in dynamic_session.get("user", {}).get("permissions", []):
+            raise SmokeError("running Homarr Auth.js did not dynamically trust replaced CA2")
+        for observation in ("token", "userinfo", "basic", "pkce"):
+            if OidcHandler.observations[observation] <= observations_before_dynamic_reload[observation]:
+                raise SmokeError("dynamic CA2 Auth.js login did not complete the OIDC protocol")
+        dynamically_reloaded_browser.close()
+
+        stage = "force-recreate Homarr with CA2"
+        retired_runtime_logs["homarr-ca1-dynamic-ca2-retired"] = run_capture(
+            ["docker", "logs", "--tail", "10000", homarr], timeout=30,
+        ).combined
+        run(["docker", "rm", "-f", homarr], timeout=30)
+        created.remove(homarr)
+        start_homarr(homarr, network, root, issuer, ca_path, created)
+        wait_container_health(homarr)
+        wait_https(caddy_port, "wildstone.home.arpa", "/api/health/live")
+        recreated_homarr = json.loads(run(["docker", "inspect", homarr], timeout=15))[0]
+        if recreated_homarr.get("State", {}).get("Pid") == homarr_pid_ca1:
+            raise SmokeError("Homarr force-recreation did not replace the CA1 process")
+
+        stage = "CA2 post-recreation fresh OIDC login"
+        ca2_admin = Browser(webdriver_port)
+        browsers.append(ca2_admin)
+        ca2_admin.navigate("https://wildstone.home.arpa/auth/login")
+        OidcHandler.selected_user = "admin"
+        ca2_admin_session = ca2_admin.login()
+        generated_sensitive_values["browser-session"].update(ca2_admin.cookie_values())
+        if "admin" not in ca2_admin_session.get("user", {}).get("permissions", []):
+            raise SmokeError("fresh CA2 OIDC login did not restore administrator authority")
+        if {board.get("name") for board in ca2_admin.trpc("board.catalog")} != {"household", "administration"}:
+            raise SmokeError("persisted boards were unavailable after CA2 Homarr recreation")
+        ca2_admin.navigate("https://wildstone.home.arpa/boards/administration")
+        if "Arcane" not in ca2_admin.source():
+            raise SmokeError("administrator board did not survive CA2 Homarr recreation")
+        admin = ca2_admin
+
         stage = "ordinary login and ACL"
         ordinary = Browser(webdriver_port)
         browsers.append(ordinary)
@@ -1118,6 +1308,9 @@ def main() -> int:
 
         stage = "persistence recreation"
         run(["docker", "exec", homarr, "sh", "-c", "printf persistence > /appdata/wildstone-persistence-sentinel"], timeout=15)
+        retired_runtime_logs["homarr-ca2-before-persistence-recreation"] = run_capture(
+            ["docker", "logs", "--tail", "10000", homarr], timeout=30,
+        ).combined
         run(["docker", "rm", "-f", homarr], timeout=30)
         created.remove(homarr)
         start_homarr(homarr, network, root, issuer, ca_path, created)
@@ -1130,8 +1323,8 @@ def main() -> int:
             raise SmokeError("authenticated board state did not survive recreation")
 
         observations = OidcHandler.observations
-        if min(observations["authorize"], observations["token"], observations["userinfo"], observations["basic"], observations["pkce"]) < 3:
-            raise SmokeError("complete OIDC protocol was not observed for all browser sessions")
+        if min(observations["authorize"], observations["token"], observations["userinfo"], observations["basic"], observations["pkce"]) < 5:
+            raise SmokeError("complete OIDC protocol was not observed for all successful browser sessions")
 
         stage = "Homarr-down recovery"
         run(["docker", "stop", homarr], timeout=30)
@@ -1160,10 +1353,11 @@ def main() -> int:
             generated_sensitive_values["browser-session"].update(browser.cookie_values())
             generated_sensitive_values["browser-session"].update(browser.sensitive_values)
         generated_sensitive_values["oidc"].update(OidcHandler.generated_sensitive_values)
-        runtime_logs = {
+        runtime_logs = dict(retired_runtime_logs)
+        runtime_logs.update({
             name: run_capture(["docker", "logs", "--tail", "10000", name], timeout=30).combined
             for name in created
-        }
+        })
         runtime_logs.update({
             f"compose:{row['Service']}": run_capture(
                 ["docker", "logs", "--tail", "10000", row["ID"]], timeout=30,
@@ -1175,10 +1369,11 @@ def main() -> int:
         evidence = {
             "cleanup": "pending", "health": "live", "platform": PLATFORM,
             "tls": {"issuer": "exact HTTPS auth.wildstone.home.arpa through Caddy",
-                    "trust": "Node, Homarr custom dispatcher, and browser used the exported public CA",
-                    "negative": "untrusted and stale CA probes reproduced UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
-                    "rotation": "new public CA required recreation and passed; missing bind failed closed"},
-            "oidc": {"flow": "three completed browser authorization-code logins", "pkce": "S256 challenge and verifier validated",
+                    "trust": "Node, Homarr custom dispatcher, and browser used only exported public CAs",
+                    "negative": "running Homarr/Auth.js failed closed while the CA1 file remained mounted",
+                    "rotation": "running Homarr/Auth.js lifecycle, not a pre-start generic Node probe; CA1 login passed; CA2 failed with CA1 mounted; Homarr/Auth.js dynamically reloaded CA2 after in-place public-root replacement; force-recreation still passed with CA2 after dynamic Auth.js reload",
+                    "missing": "missing public-root bind failed closed"},
+            "oidc": {"flow": "five completed browser authorization-code logins across CA1 and CA2", "pkce": "S256 challenge and verifier validated",
                      "token_auth": "client_secret_basic validated", "claims": "first external administrator and ordinary user synchronized",
                      "logout": "local logout invalidated session; provider session remained; second fresh Homarr login completed"},
             "boards": {"onboarding": "supported current-image claim and tRPC read-back/render path",
@@ -1192,14 +1387,23 @@ def main() -> int:
         assert_sensitive_values_absent({"evidence": json.dumps(evidence, sort_keys=True)}, generated_sensitive_values)
     except (SmokeError, OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, ssl.SSLError) as error:
         failure = redacted_failure(stage, error)
-        if stage == "administrator OIDC login" and homarr in created:
+        if stage in (
+            "CA1 administrator OIDC login",
+            "CA2 post-recreation fresh OIDC login",
+        ) and homarr in created:
             try:
                 diagnostic = run_capture(["docker", "logs", "--tail", "1000", homarr], timeout=30).combined
                 marker = next((value for value in (
                     "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "ERR_TLS_CERT_ALTNAME_INVALID", "ENOTFOUND",
                     "ECONNREFUSED", "fetch failed", "OAuthCallbackError",
                 ) if value in diagnostic), "unknown")
-                failure = f"administrator OIDC login: fixed diagnostic marker {marker} [REDACTED]"
+                if stage.startswith("CA1"):
+                    prefix = "CA1 administrator OIDC login"
+                elif stage.startswith("running"):
+                    prefix = "running Homarr Auth.js reloads replaced CA2"
+                else:
+                    prefix = "CA2 post-recreation fresh OIDC login"
+                failure = f"{prefix}: fixed diagnostic marker {marker} [REDACTED]"
             except SmokeError:
                 pass
     finally:
