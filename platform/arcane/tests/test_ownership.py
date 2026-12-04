@@ -876,6 +876,48 @@ class OwnershipReportTests(unittest.TestCase):
         self.assertEqual(2, exit_code)
         self.assert_invalid_record(report)
 
+    def test_repository_path_replacement_after_open_is_invalid(self) -> None:
+        replacement = self.repo.parent / "replacement-repo"
+        displaced = self.repo.parent / "displaced-repo"
+        shutil.copytree(self.repo, replacement)
+        (replacement / "replacement-only").write_text("second repository\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "add", "replacement-only"], cwd=replacement, check=True,
+            capture_output=True, text=True, timeout=5,
+        )
+        subprocess.run(
+            ["git", "commit", "-qm", "distinct replacement"], cwd=replacement,
+            check=True, capture_output=True, text=True, timeout=5,
+        )
+        original_head = self.git("rev-parse", "HEAD").stdout.strip()
+        replacement_head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=replacement, check=True,
+            capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+        self.assertNotEqual(original_head, replacement_head)
+        self.assertEqual(
+            (self.project / "compose.yaml").read_bytes(),
+            (replacement / "projects/render-project/compose.yaml").read_bytes(),
+        )
+        real_validate = ownership._validate_repository
+        swapped = False
+
+        def replace_after_validation(repo, budget):
+            nonlocal swapped
+            real_validate(repo, budget)
+            self.repo.rename(displaced)
+            replacement.rename(self.repo)
+            swapped = True
+
+        with mock.patch.object(
+            ownership, "_validate_repository", side_effect=replace_after_validation
+        ):
+            report, exit_code = self.status()
+
+        self.assertTrue(swapped)
+        self.assertEqual(2, exit_code)
+        self.assert_invalid_record(report)
+
     def test_project_namespace_replacement_during_final_rescan_is_invalid(self) -> None:
         real_inventory = ownership._worktree_inventory_fd
         calls = 0
@@ -1290,6 +1332,67 @@ class OwnershipReportTests(unittest.TestCase):
         self.known_hosts_path.write_bytes(b"x" * (ownership.MAX_MANIFEST_BYTES + 1))
         with self.assertRaisesRegex(ownership.OwnershipError, "invalid known-host registry"):
             self.status()
+
+    def test_status_binds_every_git_call_to_retained_repository(self) -> None:
+        real_git = ownership._git
+        calls = 0
+
+        def assert_retained(repo, arguments, budget):
+            nonlocal calls
+            calls += 1
+            self.assertIsInstance(repo, ownership.GitRepository)
+            return real_git(repo, arguments, budget)
+
+        with mock.patch.object(ownership, "_git", side_effect=assert_retained):
+            report, exit_code = self.status()
+
+        self.assertGreater(calls, 10)
+        self.assertEqual(0, exit_code)
+        self.assertEqual("managed", report["projects"][0]["state"])
+
+    def test_git_subprocess_inherits_only_retained_repository_fd(self) -> None:
+        fake_bin = self.repo.parent / "fake-bin"
+        fake_bin.mkdir()
+        fake_git = fake_bin / "git"
+        fake_git.write_text(
+            "#!/usr/bin/python3\n"
+            "import json, os\n"
+            "targets = []\n"
+            "for name in os.listdir('/proc/self/fd'):\n"
+            "    try:\n"
+            "        targets.append(os.readlink('/proc/self/fd/' + name))\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "print(json.dumps(targets))\n",
+            encoding="utf-8",
+        )
+        fake_git.chmod(0o700)
+        unrelated = tempfile.TemporaryFile()
+        try:
+            os.set_inheritable(unrelated.fileno(), True)
+            unrelated_target = os.readlink(f"/proc/self/fd/{unrelated.fileno()}")
+            with mock.patch.dict(os.environ, {"PATH": str(fake_bin)}):
+                output = ownership._git(
+                    self.repo, ["status"],
+                    ownership.GitBudget(time.monotonic() + 5),
+                )
+        finally:
+            unrelated.close()
+        inherited = json.loads(output)
+        self.assertTrue(any(target.endswith("/repo") for target in inherited))
+        self.assertNotIn(unrelated_target, inherited)
+
+    def test_repeated_git_calls_do_not_leak_repository_descriptors(self) -> None:
+        fd_root = Path("/proc/self/fd")
+        if not fd_root.is_dir():
+            self.skipTest("descriptor accounting requires procfs")
+        baseline = len(list(fd_root.iterdir()))
+        for _ in range(5):
+            ownership._git(
+                self.repo, ["rev-parse", "--verify", "HEAD"],
+                ownership.GitBudget(time.monotonic() + 5),
+            )
+        self.assertEqual(baseline, len(list(fd_root.iterdir())))
 
     def test_git_timeout_fails_closed(self) -> None:
         budget = ownership.GitBudget(time.monotonic() + 5)

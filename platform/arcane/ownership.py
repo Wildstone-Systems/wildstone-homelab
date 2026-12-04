@@ -121,6 +121,12 @@ class IndexEntry:
     object_id: str
 
 
+@dataclass(frozen=True)
+class GitRepository:
+    path: Path
+    fd: int
+
+
 def canonical_project_digest(files: Iterable[tuple[str, bool, bytes]]) -> str:
     """Hash a locale-independent canonical regular-file inventory."""
     entries: list[tuple[bytes, bool, bytes]] = []
@@ -195,6 +201,27 @@ def _open_absolute_directory(path: Path, message: str) -> int:
         os.close(root_fd)
 
 
+def _repository_identity(info: os.stat_result) -> tuple[int, int, int]:
+    return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
+
+
+def _require_repository_path_unchanged(
+    repo: Path, expected: tuple[int, int, int]
+) -> None:
+    current_fd: int | None = None
+    try:
+        current_fd = _open_absolute_directory(repo, "unsafe repository")
+        current = os.fstat(current_fd)
+        if (
+            not stat.S_ISDIR(current.st_mode)
+            or _repository_identity(current) != expected
+        ):
+            raise OwnershipError("repository path changed during scan")
+    finally:
+        if current_fd is not None:
+            os.close(current_fd)
+
+
 
 def _reject_symlink_components(path: Path) -> None:
     current = Path(path.anchor) if path.is_absolute() else Path()
@@ -209,54 +236,75 @@ def _reject_symlink_components(path: Path) -> None:
 
 
 def _git(
-    repo: Path, arguments: list[str], budget: GitBudget
+    repo: Path | GitRepository,
+    arguments: list[str],
+    budget: GitBudget,
 ) -> bytes:
+    owned_fd: int | None = None
+    repo_path = repo.path if isinstance(repo, GitRepository) else repo
+    if isinstance(repo, GitRepository):
+        repo_fd = repo.fd
+    else:
+        owned_fd = _open_absolute_directory(repo_path, "unsafe repository")
+        repo_fd = owned_fd
+    retained_repo = f"/proc/self/fd/{repo_fd}"
     command = [
-        "git", "--no-optional-locks", "--literal-pathspecs",
+        "git", "-C", retained_repo,
+        "--no-optional-locks", "--literal-pathspecs",
         "-c", "core.quotepath=false", "-c", "core.autocrlf=false",
         "-c", "core.filemode=true", "-c", "core.fsmonitor=false",
         *arguments,
     ]
     environment = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(repo / ".ownership-no-home"),
+        "HOME": retained_repo + "/.ownership-no-home",
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_OPTIONAL_LOCKS": "0",
     }
-    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-        def limit_output() -> None:
-            resource.setrlimit(
-                resource.RLIMIT_FSIZE,
-                (MAX_GIT_OUTPUT + 1, MAX_GIT_OUTPUT + 1),
-            )
-
-        timeout = min(GIT_TIMEOUT_SECONDS, budget.remaining())
-        try:
-            result = subprocess.run(
-                command, cwd=repo, env=environment, stdin=subprocess.DEVNULL,
-                stdout=stdout, stderr=stderr, check=False,
-                timeout=timeout,
-                preexec_fn=limit_output,
-            )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise GitError("git operation failed") from error
-        stdout_size = stdout.tell()
-        stderr_size = stderr.tell()
-        if stdout_size > MAX_GIT_OUTPUT or stderr_size > MAX_GIT_OUTPUT:
-            raise GitError("git output exceeded limit")
-        stdout.seek(0)
-        output = stdout.read()
-        if result.returncode:
-            raise GitError("git operation failed")
-        budget.remaining()
-        return output
-
-
-def _validate_repository(repo: Path, budget: GitBudget) -> None:
     try:
-        metadata = (repo / ".git").lstat()
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            def limit_output() -> None:
+                resource.setrlimit(
+                    resource.RLIMIT_FSIZE,
+                    (MAX_GIT_OUTPUT + 1, MAX_GIT_OUTPUT + 1),
+                )
+
+            timeout = min(GIT_TIMEOUT_SECONDS, budget.remaining())
+            try:
+                result = subprocess.run(
+                    command, cwd="/", env=environment, stdin=subprocess.DEVNULL,
+                    stdout=stdout, stderr=stderr, check=False,
+                    timeout=timeout, preexec_fn=limit_output,
+                    pass_fds=(repo_fd,), close_fds=True,
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise GitError("git operation failed") from error
+            stdout_size = stdout.tell()
+            stderr_size = stderr.tell()
+            if stdout_size > MAX_GIT_OUTPUT or stderr_size > MAX_GIT_OUTPUT:
+                raise GitError("git output exceeded limit")
+            stdout.seek(0)
+            output = stdout.read()
+            if result.returncode:
+                raise GitError("git operation failed")
+            budget.remaining()
+            return output
+    finally:
+        if owned_fd is not None:
+            os.close(owned_fd)
+
+
+def _validate_repository(
+    repo: Path | GitRepository, budget: GitBudget
+) -> None:
+    repo_path = repo.path if isinstance(repo, GitRepository) else repo
+    try:
+        if isinstance(repo, GitRepository):
+            metadata = os.stat(".git", dir_fd=repo.fd, follow_symlinks=False)
+        else:
+            metadata = (repo_path / ".git").lstat()
     except OSError as error:
         raise OwnershipError("unsafe repository") from error
     if not stat.S_ISDIR(metadata.st_mode):
@@ -267,12 +315,15 @@ def _validate_repository(repo: Path, budget: GitBudget) -> None:
         ).decode("utf-8").strip()
     except UnicodeDecodeError as error:
         raise OwnershipError("unsafe repository") from error
-    if top_level != repo.as_posix():
+    if top_level != repo_path.as_posix():
         raise OwnershipError("unsafe repository")
 
 
 def _head_inventory(
-    repo: Path, head_oid: str, project_path: PurePosixPath, budget: GitBudget
+    repo: Path | GitRepository,
+    head_oid: str,
+    project_path: PurePosixPath,
+    budget: GitBudget,
 ) -> list[tuple[str, bool, bytes]]:
     prefix = project_path.as_posix()
     raw = _git(
@@ -590,7 +641,7 @@ def _worktree_inventory_fd(
 
 
 def _index_evidence(
-    repo: Path, project_path: PurePosixPath, budget: GitBudget
+    repo: Path | GitRepository, project_path: PurePosixPath, budget: GitBudget
 ) -> tuple[bytes, dict[str, IndexEntry]]:
     prefix = project_path.as_posix() + "/"
     raw = _git(
@@ -633,7 +684,10 @@ def _index_evidence(
 
 
 def _require_project_index_unchanged(
-    repo: Path, project_path: PurePosixPath, expected: bytes, budget: GitBudget
+    repo: Path | GitRepository,
+    project_path: PurePosixPath,
+    expected: bytes,
+    budget: GitBudget,
 ) -> None:
     current = _git(
         repo,
@@ -645,7 +699,7 @@ def _require_project_index_unchanged(
 
 
 def _index_namespace_evidence(
-    repo: Path, budget: GitBudget
+    repo: Path | GitRepository, budget: GitBudget
 ) -> tuple[bytes, dict[str, dict[str, IndexEntry]]]:
     """Inventory every regular index entry below the canonical namespace."""
     raw = _git(repo, ["ls-files", "--stage", "-z", "--", "projects"], budget)
@@ -692,7 +746,7 @@ def _index_namespace_evidence(
 
 
 def _require_index_namespace_unchanged(
-    repo: Path, expected: bytes, budget: GitBudget
+    repo: Path | GitRepository, expected: bytes, budget: GitBudget
 ) -> None:
     current = _git(repo, ["ls-files", "--stage", "-z", "--", "projects"], budget)
     if current != expected:
@@ -700,7 +754,9 @@ def _require_index_namespace_unchanged(
 
 
 def _index_inventory(
-    repo: Path, entries: dict[str, IndexEntry], budget: GitBudget
+    repo: Path | GitRepository,
+    entries: dict[str, IndexEntry],
+    budget: GitBudget,
 ) -> list[tuple[str, bool, bytes]]:
     inventory: list[tuple[str, bool, bytes]] = []
     for relative, entry in sorted(entries.items(), key=lambda item: item[0].encode("utf-8")):
@@ -720,7 +776,7 @@ def _index_inventory(
 
 
 def _ignored_paths(
-    repo: Path, project_path: PurePosixPath, budget: GitBudget
+    repo: Path | GitRepository, project_path: PurePosixPath, budget: GitBudget
 ) -> set[str]:
     prefix = project_path.as_posix() + "/"
     raw = _git(
@@ -927,7 +983,7 @@ def _known_hosts(raw: bytes) -> dict[str, tuple[str, ...]]:
         raise OwnershipError("invalid known-host registry") from error
 
 
-def _resolve_head(repo: Path, budget: GitBudget) -> str:
+def _resolve_head(repo: Path | GitRepository, budget: GitBudget) -> str:
     try:
         head_oid = _git(
             repo, ["rev-parse", "--verify", "HEAD^{commit}"], budget
@@ -939,12 +995,16 @@ def _resolve_head(repo: Path, budget: GitBudget) -> str:
     return head_oid
 
 
-def _require_head_unchanged(repo: Path, expected: str, budget: GitBudget) -> None:
+def _require_head_unchanged(
+    repo: Path | GitRepository, expected: str, budget: GitBudget
+) -> None:
     if _resolve_head(repo, budget) != expected:
         raise OwnershipError("HEAD changed during scan")
 
 
-def _head_project_names(repo: Path, head_oid: str, budget: GitBudget) -> set[str]:
+def _head_project_names(
+    repo: Path | GitRepository, head_oid: str, budget: GitBudget
+) -> set[str]:
     root = _git(repo, ["ls-tree", "-z", "--full-tree", head_oid, "--", "projects"], budget)
     root_records = [record for record in root.split(b"\0") if record]
     if not root_records:
@@ -1080,9 +1140,12 @@ def build_report(
     head_snapshot: tempfile.TemporaryDirectory | None = None
     try:
         repo_fd = _open_absolute_directory(repo, "unsafe repository")
+        repo_identity = _repository_identity(os.fstat(repo_fd))
+        git_repo = GitRepository(repo, repo_fd)
+        _require_repository_path_unchanged(repo, repo_identity)
         _reject_symlink_components(repo)
-        _validate_repository(repo, git_budget)
-        head_oid = _resolve_head(repo, git_budget)
+        _validate_repository(git_repo, git_budget)
+        head_oid = _resolve_head(git_repo, git_budget)
 
         known = _known_hosts(
             _read_bounded_file(known_hosts_path, MAX_MANIFEST_BYTES, "invalid known-host registry")
@@ -1105,22 +1168,22 @@ def build_report(
             (item.catalog_project_id, item.catalog_project_version, item.catalog_project_digest): item
             for item in catalog.projects
         }
-        _require_head_unchanged(repo, head_oid, git_budget)
+        _require_head_unchanged(git_repo, head_oid, git_budget)
 
         projects_fd = _open_directory_at(repo_fd, ("projects",), "unsafe project namespace")
         projects_identity = os.fstat(projects_fd)
-        index_namespace_raw, index_projects = _index_namespace_evidence(repo, git_budget)
-        head_names = _head_project_names(repo, head_oid, git_budget)
-        _require_head_unchanged(repo, head_oid, git_budget)
-        _require_index_namespace_unchanged(repo, index_namespace_raw, git_budget)
+        index_namespace_raw, index_projects = _index_namespace_evidence(git_repo, git_budget)
+        head_names = _head_project_names(git_repo, head_oid, git_budget)
+        _require_head_unchanged(git_repo, head_oid, git_budget)
+        _require_index_namespace_unchanged(git_repo, index_namespace_raw, git_budget)
         filesystem_error = False
         try:
             filesystem_names, invalid_names = _filesystem_project_names(projects_fd, fs_budget)
         except OwnershipError:
             filesystem_names, invalid_names = set(), []
             filesystem_error = True
-        _require_head_unchanged(repo, head_oid, git_budget)
-        _require_index_namespace_unchanged(repo, index_namespace_raw, git_budget)
+        _require_head_unchanged(git_repo, head_oid, git_budget)
+        _require_index_namespace_unchanged(git_repo, index_namespace_raw, git_budget)
         all_names = sorted(
             head_names | filesystem_names | set(index_projects),
             key=lambda item: item.encode("utf-8"),
@@ -1134,11 +1197,11 @@ def build_report(
         for name in sorted(head_names):
             try:
                 committed_inventories[name] = _head_inventory(
-                    repo, head_oid, PurePosixPath("projects") / name, git_budget
+                    git_repo, head_oid, PurePosixPath("projects") / name, git_budget
                 )
-                _require_head_unchanged(repo, head_oid, git_budget)
+                _require_head_unchanged(git_repo, head_oid, git_budget)
                 _require_index_namespace_unchanged(
-                    repo, index_namespace_raw, git_budget
+                    git_repo, index_namespace_raw, git_budget
                 )
             except OwnershipError:
                 committed_inventories[name] = []
@@ -1146,10 +1209,10 @@ def build_report(
         for name in sorted(set(index_projects) - head_names - filesystem_names):
             try:
                 index_candidate_inventories[name] = _index_inventory(
-                    repo, index_projects[name], git_budget
+                    git_repo, index_projects[name], git_budget
                 )
                 _require_index_namespace_unchanged(
-                    repo, index_namespace_raw, git_budget
+                    git_repo, index_namespace_raw, git_budget
                 )
             except OwnershipError:
                 index_candidate_inventories[name] = []
@@ -1213,7 +1276,7 @@ def build_report(
                     else:
                         raise OwnershipError("project observation unavailable")
                     _require_index_namespace_unchanged(
-                        repo, index_namespace_raw, git_budget
+                        git_repo, index_namespace_raw, git_budget
                     )
                     metadata_items = [
                         item for item in candidate_inventory if item[0] == "project.metadata.json"
@@ -1268,9 +1331,9 @@ def build_report(
                     catalog_desired = rendered.desired_configuration_sha256
 
                 if committed is None:
-                    _require_head_unchanged(repo, head_oid, git_budget)
+                    _require_head_unchanged(git_repo, head_oid, git_budget)
                     _require_index_namespace_unchanged(
-                        repo, index_namespace_raw, git_budget
+                        git_repo, index_namespace_raw, git_budget
                     )
                     classification_inputs[record["relative_path"]] = StateInput(
                         head_present=False,
@@ -1285,9 +1348,11 @@ def build_report(
                     record["observed_sha256"] = candidate_digest
                     continue
 
-                index_raw, index_entries = _index_evidence(repo, project_path, git_budget)
+                index_raw, index_entries = _index_evidence(
+                    git_repo, project_path, git_budget
+                )
                 _require_index_namespace_unchanged(
-                    repo, index_namespace_raw, git_budget
+                    git_repo, index_namespace_raw, git_budget
                 )
                 worktree: list[tuple[str, bool, bytes]] = []
                 observed_digest: str | None = None
@@ -1302,30 +1367,32 @@ def build_report(
                     observed_digest = canonical_project_digest(
                         item for item in worktree if item[0] != "project.metadata.json"
                     )
-                index_raw_after, _ = _index_evidence(repo, project_path, git_budget)
+                index_raw_after, _ = _index_evidence(
+                    git_repo, project_path, git_budget
+                )
                 if index_raw_after != index_raw:
                     raise OwnershipError("project index changed during scan")
                 _require_index_namespace_unchanged(
-                    repo, index_namespace_raw, git_budget
+                    git_repo, index_namespace_raw, git_budget
                 )
-                ignored = _ignored_paths(repo, project_path, git_budget)
-                _require_head_unchanged(repo, head_oid, git_budget)
+                ignored = _ignored_paths(git_repo, project_path, git_budget)
+                _require_head_unchanged(git_repo, head_oid, git_budget)
                 _require_project_index_unchanged(
-                    repo, project_path, index_raw, git_budget
+                    git_repo, project_path, index_raw, git_budget
                 )
                 _require_index_namespace_unchanged(
-                    repo, index_namespace_raw, git_budget
+                    git_repo, index_namespace_raw, git_budget
                 )
                 changes = _derive_changes(
                     project_path, committed, index_entries, worktree, ignored, git_budget
                 )
                 candidate_differs = bool(changes) or observed_digest != head_digest
-                _require_head_unchanged(repo, head_oid, git_budget)
+                _require_head_unchanged(git_repo, head_oid, git_budget)
                 _require_project_index_unchanged(
-                    repo, project_path, index_raw, git_budget
+                    git_repo, project_path, index_raw, git_budget
                 )
                 _require_index_namespace_unchanged(
-                    repo, index_namespace_raw, git_budget
+                    git_repo, index_namespace_raw, git_budget
                 )
                 classification_inputs[record["relative_path"]] = StateInput(
                     head_present=True,
@@ -1469,9 +1536,16 @@ def build_report(
                 os.close(final_namespace_fd)
 
         try:
-            _require_head_unchanged(repo, head_oid, git_budget)
+            _require_repository_path_unchanged(repo, repo_identity)
+        except OwnershipError:
+            any_invalid = True
+            for record in records:
+                invalidate_record(record)
+
+        try:
+            _require_head_unchanged(git_repo, head_oid, git_budget)
             _require_index_namespace_unchanged(
-                repo, index_namespace_raw, git_budget
+                git_repo, index_namespace_raw, git_budget
             )
         except OwnershipError:
             any_invalid = True
@@ -1491,6 +1565,13 @@ def build_report(
                 StateResult.PENDING, StateResult.DIRTY, StateResult.MODIFIED
             }:
                 any_changed = True
+
+        try:
+            _require_repository_path_unchanged(repo, repo_identity)
+        except OwnershipError:
+            any_invalid = True
+            for record in records:
+                invalidate_record(record)
 
         records.sort(key=lambda item: item["relative_path"].encode("utf-8"))
         if any_invalid:
