@@ -35,6 +35,7 @@ MAX_COLLECTION_ITEMS = 256
 MAX_JSON_DEPTH = 32
 MAX_PATH_CHARS = 1024
 MAX_TEXT_CHARS = 128
+MAX_PROJECT_OBJECT_WORK = MAX_PROJECT_FILES * 5
 VALIDATION_DEADLINE_SECONDS = 2.0
 _READ_CHUNK_BYTES = 64 * 1024
 
@@ -55,6 +56,27 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _check_deadline(deadline: float) -> None:
     if time.monotonic() > deadline:
         raise ValidationError("validation exceeded v1 work budget")
+
+
+@dataclass
+class _ValidationBudget:
+    deadline: float
+    project_files: int = 0
+    project_bytes: int = 0
+    object_work: int = 0
+
+    def charge_object(self) -> None:
+        _check_deadline(self.deadline)
+        self.object_work += 1
+        if self.object_work > MAX_PROJECT_OBJECT_WORK:
+            raise ValidationError("project inventory exceeds v1 bounds")
+
+    def charge_file(self, size: int) -> None:
+        _check_deadline(self.deadline)
+        self.project_files += 1
+        self.project_bytes += size
+        if self.project_files > MAX_PROJECT_FILES or self.project_bytes > MAX_PROJECT_TOTAL_BYTES:
+            raise ValidationError("project inventory exceeds v1 bounds")
 
 
 def _validate_json_shape(value: Any, deadline: float, depth: int = 0) -> None:
@@ -279,6 +301,43 @@ def _validate_environment(environment: Any) -> None:
             raise ValidationError("rendered environment contains projected plaintext")
 
 
+def _canonical_compose_port(value: Any, category: str) -> int:
+    if type(value) is int:
+        port = value
+    elif isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,4}", value) is not None:
+        port = int(value)
+    else:
+        raise ValidationError(f"invalid Compose {category} port")
+    if not 1 <= port <= 65535:
+        raise ValidationError(f"invalid Compose {category} port")
+    return port
+
+
+def _validated_compose_ports(service: dict[str, Any]) -> set[int]:
+    exposed = service.get("expose", [])
+    published = service.get("ports", [])
+    if not isinstance(exposed, list):
+        raise ValidationError("invalid Compose exposed ports")
+    if not isinstance(published, list):
+        raise ValidationError("invalid Compose published ports")
+    result = {_canonical_compose_port(value, "exposed") for value in exposed}
+    allowed = {"target", "published", "protocol", "mode", "host_ip", "app_protocol", "name"}
+    for entry in published:
+        if not isinstance(entry, dict) or "target" not in entry or set(entry) - allowed:
+            raise ValidationError("invalid Compose published port")
+        result.add(_canonical_compose_port(entry["target"], "published"))
+        if "published" in entry:
+            _canonical_compose_port(entry["published"], "published")
+        if "protocol" in entry and entry["protocol"] not in {"tcp", "udp", "sctp"}:
+            raise ValidationError("invalid Compose published port")
+        if "mode" in entry and entry["mode"] not in {"host", "ingress"}:
+            raise ValidationError("invalid Compose published port")
+        for field in ("host_ip", "app_protocol", "name"):
+            if field in entry and (not isinstance(entry[field], str) or not entry[field] or not entry[field].isascii()):
+                raise ValidationError("invalid Compose published port")
+    return result
+
+
 def _open_real_directory(path: Path) -> int:
     absolute = Path(os.path.abspath(path))
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
@@ -354,10 +413,69 @@ def _read_regular_file(descriptor: int, expected: os.stat_result, deadline: floa
     return b"".join(chunks)
 
 
-def _inventory_project(root: Path, deadline: float) -> dict[str, bytes]:
+def _same_project_object(observed: os.stat_result, expected: os.stat_result) -> bool:
+    return (
+        observed.st_dev,
+        observed.st_ino,
+        observed.st_mode,
+        observed.st_nlink,
+        observed.st_size,
+    ) == (
+        expected.st_dev,
+        expected.st_ino,
+        expected.st_mode,
+        expected.st_nlink,
+        expected.st_size,
+    )
+
+
+def _revalidate_project_namespace(
+    root_fd: int,
+    snapshots: dict[str, os.stat_result],
+    children: dict[tuple[str, ...], tuple[str, ...]],
+    budget: _ValidationBudget,
+) -> None:
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+
+    def verify(directory_fd: int, prefix: tuple[str, ...]) -> None:
+        budget.charge_object()
+        expected_names = children.get(prefix, ())
+        try:
+            with os.scandir(directory_fd) as entries:
+                observed_names = tuple(sorted(entry.name for entry in islice(entries, MAX_PROJECT_FILES + 1)))
+        except OSError as exc:
+            raise ValidationError("project namespace changed during validation") from exc
+        if observed_names != expected_names:
+            raise ValidationError("project namespace changed during validation")
+        for name in expected_names:
+            budget.charge_object()
+            relative_parts = (*prefix, name)
+            relative = "/".join(relative_parts)
+            expected = snapshots[relative]
+            try:
+                child_fd = os.open(name, flags, dir_fd=directory_fd)
+            except OSError as exc:
+                raise ValidationError("project namespace changed during validation") from exc
+            try:
+                observed = os.fstat(child_fd)
+                if not _same_project_object(observed, expected):
+                    raise ValidationError("project namespace changed during validation")
+                if stat.S_ISDIR(expected.st_mode):
+                    verify(child_fd, relative_parts)
+            finally:
+                os.close(child_fd)
+
+    verify(root_fd, ())
+
+
+def _inventory_project(root: Path, budget: _ValidationBudget) -> dict[str, bytes]:
+    deadline = budget.deadline
+    budget.charge_object()
     root_fd = _open_real_directory(root)
     root_identity = os.fstat(root_fd)
     inventory: dict[str, bytes] = {}
+    snapshots: dict[str, os.stat_result] = {}
+    children: dict[tuple[str, ...], tuple[str, ...]] = {}
     seen: set[str] = set()
     total_bytes = 0
     object_count = 0
@@ -365,7 +483,7 @@ def _inventory_project(root: Path, deadline: float) -> dict[str, bytes]:
 
     def scan(directory_fd: int, prefix: tuple[str, ...], depth: int) -> None:
         nonlocal total_bytes, object_count
-        _check_deadline(deadline)
+        budget.charge_object()
         if depth > MAX_PROJECT_DEPTH:
             raise ValidationError("project inventory exceeds v1 bounds")
         try:
@@ -375,8 +493,9 @@ def _inventory_project(root: Path, deadline: float) -> dict[str, bytes]:
             raise ValidationError("unreadable project inventory") from exc
         if len(names) > MAX_PROJECT_FILES:
             raise ValidationError("project inventory exceeds v1 bounds")
+        children[prefix] = tuple(names)
         for name in names:
-            _check_deadline(deadline)
+            budget.charge_object()
             object_count += 1
             if object_count > MAX_PROJECT_FILES:
                 raise ValidationError("project inventory exceeds v1 bounds")
@@ -392,6 +511,7 @@ def _inventory_project(root: Path, deadline: float) -> dict[str, bytes]:
                 raise ValidationError("unsafe project object") from exc
             try:
                 observed = os.fstat(child_fd)
+                snapshots[relative] = observed
                 if stat.S_ISDIR(observed.st_mode):
                     scan(child_fd, (*prefix, name), depth + 1)
                 elif stat.S_ISREG(observed.st_mode) and observed.st_nlink == 1:
@@ -399,6 +519,7 @@ def _inventory_project(root: Path, deadline: float) -> dict[str, bytes]:
                         raise ValidationError("project inventory exceeds v1 bounds")
                     if observed.st_size > MAX_PROJECT_FILE_BYTES or total_bytes + observed.st_size > MAX_PROJECT_TOTAL_BYTES:
                         raise ValidationError("project inventory exceeds v1 bounds")
+                    budget.charge_file(observed.st_size)
                     content = _read_regular_file(child_fd, observed, deadline)
                     total_bytes += len(content)
                     if _contains_projected_plaintext(content, deadline):
@@ -411,12 +532,13 @@ def _inventory_project(root: Path, deadline: float) -> dict[str, bytes]:
 
     try:
         scan(root_fd, (), 0)
-        _check_deadline(deadline)
+        _revalidate_project_namespace(root_fd, snapshots, children, budget)
+        budget.charge_object()
         reopened_fd = _open_real_directory(root)
         try:
             reopened = os.fstat(reopened_fd)
             retained = os.fstat(root_fd)
-            if (reopened.st_dev, reopened.st_ino) != (root_identity.st_dev, root_identity.st_ino) or (retained.st_dev, retained.st_ino) != (root_identity.st_dev, root_identity.st_ino):
+            if not _same_project_object(reopened, root_identity) or not _same_project_object(retained, root_identity):
                 raise ValidationError("project root changed during validation")
         finally:
             os.close(reopened_fd)
@@ -444,6 +566,7 @@ class BundledCatalog:
     @classmethod
     def from_json(cls, raw: str | bytes, source_root: str | Path) -> "BundledCatalog":
         deadline = time.monotonic() + VALIDATION_DEADLINE_SECONDS
+        budget = _ValidationBudget(deadline)
         document = _object(_load(raw, deadline), {"schema_version", "catalog_id", "catalog_version", "projects"}, "catalog")
         projects = []
         for index, item in enumerate(_array(document["projects"], "catalog.projects")):
@@ -482,7 +605,7 @@ class BundledCatalog:
             _check_deadline(deadline)
             template = source.joinpath(*project.template_root.split("/"))
             try:
-                _inventory_project(template, deadline)
+                _inventory_project(template, budget)
             except ValidationError:
                 raise
             except OSError as exc:
@@ -592,6 +715,7 @@ class ProjectMetadata:
         known_hosts: Mapping[str, object],
     ) -> "ProjectMetadata":
         deadline = time.monotonic() + VALIDATION_DEADLINE_SECONDS
+        budget = _ValidationBudget(deadline)
         keys = {
             "schema_version", "service_id", "project_name", "designated_host",
             "desired_configuration_sha256", "catalog", "routes", "required_mounts",
@@ -735,7 +859,7 @@ class ProjectMetadata:
         root = Path(project_root)
         if root.name != project_name or root.parent.name != "projects":
             raise ValidationError("project root must be exactly projects/<project_name>")
-        inventory = _inventory_project(root, deadline)
+        inventory = _inventory_project(root, budget)
         secret_root = f"/run/wildstone/secrets/current/{project_name}"
         for secret in secrets:
             if secret.runtime_path != f"{secret_root}/{secret.name}":
@@ -770,11 +894,13 @@ class ProjectMetadata:
             or len({name.casefold() for name in service_names}) != len(service_names)
         ):
             raise ValidationError("invalid or case-colliding Compose service name")
+        validated_ports: dict[str, set[int]] = {}
         for name, service in compose_services.items():
             _check_deadline(deadline)
             if not isinstance(service, dict):
                 raise ValidationError("invalid Compose service")
             _validate_environment(service.get("environment"))
+            validated_ports[name] = _validated_compose_ports(service)
             image = service.get("image")
             if not isinstance(image, str) or re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image) is None:
                 raise ValidationError("Compose images must be pinned by lowercase sha256 digest")
@@ -784,18 +910,7 @@ class ProjectMetadata:
             service = compose_services.get(route.target_service)
             if not isinstance(service, dict):
                 raise ValidationError("route targets unknown Compose service")
-            ports: set[int] = set()
-            for exposed in service.get("expose", []):
-                try:
-                    ports.add(int(str(exposed).split("/")[0]))
-                except (TypeError, ValueError):
-                    raise ValidationError("invalid Compose exposed port") from None
-            for published in service.get("ports", []):
-                target = published.get("target") if isinstance(published, dict) else str(published).split(":")[-1].split("/")[0]
-                try:
-                    ports.add(int(target))
-                except (TypeError, ValueError):
-                    raise ValidationError("invalid Compose published port") from None
+            ports = validated_ports[route.target_service]
             if route.target_port not in ports:
                 raise ValidationError("route targets unexposed Compose port")
         if any(check.service not in compose_services for check in health_checks):
@@ -863,7 +978,7 @@ class ProjectMetadata:
                 if metadata_path.parent == root:
                     continue
                 try:
-                    sibling_inventory = _inventory_project(metadata_path.parent, deadline)
+                    sibling_inventory = _inventory_project(metadata_path.parent, budget)
                     other = _object(_load(sibling_inventory["project.metadata.json"], deadline), keys, "sibling metadata")
                 except (OSError, KeyError, ValidationError) as exc:
                     raise ValidationError("invalid sibling metadata") from exc

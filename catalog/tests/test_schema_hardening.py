@@ -64,6 +64,36 @@ class HostileValidationTests(unittest.TestCase):
                         fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
                     )
 
+    def test_rejects_post_read_namespace_replacement_without_fd_leaks(self):
+        fd_root = Path("/proc/self/fd")
+        baseline = len(tuple(fd_root.iterdir()))
+        for _ in range(12):
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                outside = root / "outside.json"
+                outside.write_text('{"services": {}}', encoding="utf-8")
+                original_scan = schema._contains_projected_plaintext
+                swapped = False
+
+                def swap_after_read(content, deadline):
+                    nonlocal swapped
+                    result = original_scan(content, deadline)
+                    if not swapped:
+                        swapped = True
+                        target = project / "compose.rendered.json"
+                        target.unlink()
+                        target.symlink_to(outside)
+                    return result
+
+                with patch("catalog.schema._contains_projected_plaintext", side_effect=swap_after_read):
+                    with self.assertRaises(ValidationError):
+                        ProjectMetadata.from_json(
+                            fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                        )
+                self.assertTrue(swapped)
+        self.assertEqual(len(tuple(fd_root.iterdir())), baseline)
+
     def test_rejects_oversize_file_before_reading_contents(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -145,6 +175,56 @@ class HostileValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "JSON document exceeds v1 bounds"):
             BundledCatalog.from_json(deeply_nested, Path("."))
 
+    def test_rejects_cumulative_catalog_inventory_over_operation_budget(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            projects = []
+            for project_id in ("one", "two", "three"):
+                project = root / "projects" / project_id
+                project.mkdir(parents=True)
+                for name in ("payload-a.bin", "payload-b.bin"):
+                    with (project / name).open("wb") as handle:
+                        handle.truncate(3 * 1024 * 1024)
+                projects.append({
+                    "catalog_project_id": project_id,
+                    "catalog_project_version": "1",
+                    "catalog_project_digest": "a" * 64,
+                    "template_root": f"projects/{project_id}",
+                    "metadata_template": "project.metadata.json",
+                })
+            raw = json.dumps({
+                "schema_version": 1,
+                "catalog_id": "wildstone-bundled",
+                "catalog_version": "1",
+                "projects": projects,
+            })
+            with self.assertRaisesRegex(ValidationError, "project inventory exceeds v1 bounds"):
+                BundledCatalog.from_json(raw, root)
+
+    def test_rejects_cumulative_sibling_inventory_over_operation_budget(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            for index, project_name in enumerate(("sibling-one", "sibling-two", "sibling-three"), start=1):
+                document = json.loads(fixture_text("project-managed.json"))
+                service_id = f"svc_{index:032x}"
+                document["service_id"] = service_id
+                document["project_name"] = project_name
+                document["evidence"]["service_id"] = service_id
+                document["routes"][0]["hostname"] = f"{project_name}.wildstone.home.arpa"
+                sibling = write_project(
+                    root,
+                    metadata_text=json.dumps(document),
+                    project_name=project_name,
+                )
+                for name in ("payload-a.bin", "payload-b.bin"):
+                    with (sibling / name).open("wb") as handle:
+                        handle.truncate(3 * 1024 * 1024)
+            with self.assertRaises(ValidationError):
+                ProjectMetadata.from_json(
+                    fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                )
+
     def test_rejects_when_monotonic_validation_budget_is_exhausted(self):
         raw = json.dumps({
             "schema_version": 1,
@@ -199,6 +279,46 @@ class HostileValidationTests(unittest.TestCase):
                 self.assertNotIn(hostile, message)
                 self.assertNotIn("literal-value", message)
                 self.assertLessEqual(len(message), 160)
+
+    def test_rejects_boolean_compose_port_target(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            model_path = project / "compose.rendered.json"
+            model = json.loads(model_path.read_text(encoding="utf-8"))
+            service = model["services"]["app"]
+            service["expose"] = []
+            service["ports"] = [{"target": True}]
+            model_path.write_text(json.dumps(model), encoding="utf-8")
+            document = json.loads(fixture_text("project-managed.json"))
+            document["routes"][0]["target_port"] = 1
+            with self.assertRaisesRegex(ValidationError, "invalid Compose published port"):
+                ProjectMetadata.from_json(json.dumps(document), project, {HOST: {"example-app"}})
+
+    def test_rejects_noncanonical_compose_port_shapes(self):
+        mutations = (
+            ({"ports": [{"target": 8080.0}], "expose": []}, 8080),
+            ({"ports": [{"target": "+8080"}], "expose": []}, 8080),
+            ({"ports": [{"target": "٨٠٨٠"}], "expose": []}, 8080),
+            ({"ports": [{"target": "08080"}], "expose": []}, 8080),
+            ({"ports": [{"target": 8080, "protocol": "TCP"}], "expose": []}, 8080),
+            ({"ports": [{"target": 8080, "unexpected": "value"}], "expose": []}, 8080),
+            ({"ports": [{"target": 8080, "published": True}], "expose": []}, 8080),
+            ({"ports": "8080", "expose": []}, 8080),
+            ({"ports": [], "expose": {"8080": {}}}, 8080),
+        )
+        for service_update, route_port in mutations:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                model_path = project / "compose.rendered.json"
+                model = json.loads(model_path.read_text(encoding="utf-8"))
+                model["services"]["app"].update(service_update)
+                model_path.write_text(json.dumps(model), encoding="utf-8")
+                document = json.loads(fixture_text("project-managed.json"))
+                document["routes"][0]["target_port"] = route_port
+                with self.subTest(service_update=service_update), self.assertRaises(ValidationError):
+                    ProjectMetadata.from_json(json.dumps(document), project, {HOST: {"example-app"}})
 
     def test_rejects_normalized_volume_type_confusion(self):
         mutations = (
