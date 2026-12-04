@@ -8,8 +8,10 @@ import shutil
 import tempfile
 import time
 import unittest
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 import catalog.publication as publication_module
 from catalog.publication import (
@@ -763,15 +765,29 @@ class PublicationPrepareTests(unittest.TestCase):
             payloads.append(payload)
         charged_bytes = 2 * sum(map(len, payloads))
         limits = OperationLimits(filesystem_bytes=charged_bytes)
-        publication_module._bounded_existing_projects(
-            projects, "custom-app", SERVICE_ID, {HOST_ID: ["custom-app"]},
-            OperationBudget.start(limits),
-        )
-        with self.assertRaisesRegex(PublicationError, r"^publication preparation refused$"):
+        budget = OperationBudget.start(limits)
+        namespace = publication_module._ProjectsNamespace.open(self.repo, budget)
+        try:
             publication_module._bounded_existing_projects(
-                projects, "custom-app", SERVICE_ID, {HOST_ID: ["custom-app"]},
-                OperationBudget.start(replace(limits, filesystem_bytes=charged_bytes - 1)),
+                namespace, "custom-app", SERVICE_ID, {HOST_ID: ["custom-app"]},
+                budget,
             )
+        finally:
+            namespace.close()
+        over_budget = OperationBudget.start(
+            replace(limits, filesystem_bytes=charged_bytes - 1),
+        )
+        over_namespace = publication_module._ProjectsNamespace.open(
+            self.repo, over_budget,
+        )
+        try:
+            with self.assertRaisesRegex(PublicationError, r"^publication preparation refused$"):
+                publication_module._bounded_existing_projects(
+                    over_namespace, "custom-app", SERVICE_ID,
+                    {HOST_ID: ["custom-app"]}, over_budget,
+                )
+        finally:
+            over_namespace.close()
 
     def test_shared_budget_keeps_entry_and_validation_counters_independent(self) -> None:
         validation = OperationBudget.start(OperationLimits(
@@ -800,6 +816,276 @@ class PublicationPrepareTests(unittest.TestCase):
         self.assertEqual(1.0, budget.subprocess_seconds)
         with self.assertRaisesRegex(ValidationError, r"^publication work budget exhausted$"):
             budget.start_subprocess(30.0)
+
+    def test_projects_namespace_replacement_before_return_refuses_cross_namespace_plan(self) -> None:
+        held = self.repo / "projects-held"
+        replacement = self.repo / "projects"
+
+        def replace_projects(_candidate: Path) -> None:
+            replacement.rename(held)
+            replacement.mkdir()
+            (replacement / "foreign-sentinel").write_text("preserve\n", encoding="utf-8")
+
+        before = len(list(Path("/proc/self/fd").iterdir()))
+        with self.assertRaisesRegex(
+            PublicationError, r"^publication preparation refused$",
+        ):
+            Publication(before_return_hook=replace_projects).prepare(self._request())
+        after = len(list(Path("/proc/self/fd").iterdir()))
+        self.assertEqual(before, after)
+        self.assertEqual("preserve\n", (replacement / "foreign-sentinel").read_text())
+        self.assertEqual([], list(self.transactions.iterdir()))
+
+    def test_sibling_inserted_during_final_uniqueness_scan_is_refused(self) -> None:
+        sibling = self.repo / "projects" / "existing-app"
+        sibling.mkdir()
+        (sibling / "project.metadata.json").write_text(
+            json.dumps({"service_id": "svc_11111111111111111111111111111111"}),
+            encoding="utf-8",
+        )
+        (sibling / "project.metadata.json").chmod(0o640)
+        real_inventory = publication_module.inventory_project_files
+        sibling_reads = 0
+
+        def inventory_then_insert(root: Path, *args: object, **kwargs: object):
+            nonlocal sibling_reads
+            result = real_inventory(root, *args, **kwargs)
+            if Path(root).name == "existing-app":
+                sibling_reads += 1
+                if sibling_reads == 2:
+                    inserted = self.repo / "projects" / "inserted-app"
+                    inserted.mkdir()
+                    (inserted / "project.metadata.json").write_text(
+                        json.dumps({"service_id": "svc_22222222222222222222222222222222"}),
+                        encoding="utf-8",
+                    )
+                    (inserted / "project.metadata.json").chmod(0o640)
+            return result
+
+        plan = None
+        try:
+            with mock.patch.object(
+                publication_module, "inventory_project_files",
+                side_effect=inventory_then_insert,
+            ), self.assertRaisesRegex(
+                PublicationError, r"^publication preparation refused$",
+            ):
+                plan = Publication().prepare(self._request())
+        finally:
+            if plan is not None:
+                plan.cleanup()
+
+    def test_final_namespace_revalidation_refuses_case_collision_and_service_conflict(self) -> None:
+        sibling = self.repo / "projects" / "existing-app"
+        sibling.mkdir()
+        metadata = sibling / "project.metadata.json"
+        metadata.write_text(
+            json.dumps({"service_id": "svc_11111111111111111111111111111111"}),
+            encoding="utf-8",
+        )
+        metadata.chmod(0o640)
+
+        def conflict(_candidate: Path) -> None:
+            metadata.write_text(json.dumps({"service_id": SERVICE_ID}), encoding="utf-8")
+            metadata.chmod(0o640)
+
+        with self.assertRaisesRegex(
+            PublicationError, r"^publication preparation refused$",
+        ):
+            Publication(before_return_hook=conflict).prepare(self._request())
+        self.assertEqual([], list(self.transactions.iterdir()))
+
+        metadata.write_text(
+            json.dumps({"service_id": "svc_11111111111111111111111111111111"}),
+            encoding="utf-8",
+        )
+        metadata.chmod(0o640)
+
+        def collide(_candidate: Path) -> None:
+            (self.repo / "projects" / "Existing-App").mkdir()
+
+        with self.assertRaisesRegex(
+            PublicationError, r"^publication preparation refused$",
+        ):
+            Publication(before_return_hook=collide).prepare(self._request())
+        self.assertEqual([], list(self.transactions.iterdir()))
+
+    def test_existing_destination_identity_replacement_before_return_is_refused(self) -> None:
+        destination = self.repo / "projects" / "custom-app"
+        destination.mkdir()
+        metadata = destination / "project.metadata.json"
+        metadata.write_text(json.dumps({"service_id": SERVICE_ID}), encoding="utf-8")
+        metadata.chmod(0o640)
+        held = self.repo / "projects" / "custom-app-held"
+
+        def replace(_candidate: Path) -> None:
+            destination.rename(held)
+            destination.mkdir()
+            replacement_metadata = destination / "project.metadata.json"
+            replacement_metadata.write_text(
+                json.dumps({"service_id": SERVICE_ID}), encoding="utf-8",
+            )
+            replacement_metadata.chmod(0o640)
+
+        with self.assertRaisesRegex(
+            PublicationError, r"^publication preparation refused$",
+        ):
+            Publication(before_return_hook=replace).prepare(self._request())
+        self.assertTrue(destination.is_dir())
+        self.assertTrue(held.is_dir())
+        self.assertEqual([], list(self.transactions.iterdir()))
+
+    def test_enumeration_boundary_consumes_only_limit_plus_one_entries(self) -> None:
+        consumed = 0
+
+        class Entry:
+            name = "safe-entry"
+
+        class HostileEntries:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                nonlocal consumed
+                if consumed >= 10_000:
+                    raise StopIteration
+                consumed += 1
+                return Entry()
+
+        budget = OperationBudget.start(OperationLimits(filesystem_entries=1))
+        with self.assertRaisesRegex(
+            ValidationError, r"^publication work budget exhausted$",
+        ):
+            publication_module._bounded_entry_names(
+                HostileEntries(), local_limit=256, operation_budget=budget,
+            )
+        self.assertLessEqual(consumed, 2)
+
+    def test_real_enumerators_refuse_the_first_entry_over_each_local_limit(self) -> None:
+        tree = self.root / "oversized-tree"
+        tree.mkdir()
+        for index in range(publication_module.MAX_PROJECT_OBJECTS + 1):
+            path = tree / f"item-{index:03d}"
+            path.write_text("safe\n", encoding="utf-8")
+            path.chmod(0o640)
+        for capture in (
+            publication_module._TreeSnapshot.capture_once,
+            publication_module._TreeSnapshot.capture,
+        ):
+            with self.subTest(capture=capture.__name__), mock.patch.object(
+                publication_module, "inventory_project_files", return_value=(),
+            ), self.assertRaisesRegex(
+                ValidationError, r"^publication work budget exhausted$",
+            ):
+                capture(tree, operation_budget=OperationBudget.start(OperationLimits()))
+
+        revalidation_tree = self.root / "revalidation-tree"
+        revalidation_tree.mkdir()
+        for index in range(publication_module.MAX_PROJECT_OBJECTS):
+            path = revalidation_tree / f"item-{index:03d}"
+            path.write_text("safe\n", encoding="utf-8")
+            path.chmod(0o640)
+        revalidation_budget = OperationBudget.start(OperationLimits())
+        snapshot = publication_module._TreeSnapshot.capture_once(
+            revalidation_tree, operation_budget=revalidation_budget,
+        )
+        try:
+            added = revalidation_tree / "first-over"
+            added.write_text("safe\n", encoding="utf-8")
+            added.chmod(0o640)
+            snapshot.root_identity = publication_module._object_identity(
+                os.fstat(snapshot.root_fd),
+            )
+            with self.assertRaisesRegex(
+                ValidationError, r"^publication work budget exhausted$",
+            ):
+                snapshot.revalidate()
+        finally:
+            snapshot.close()
+
+        oversized_projects = self.root / "oversized-repo"
+        (oversized_projects / "projects").mkdir(parents=True)
+        for index in range(publication_module.MAX_PROJECT_FILES + 1):
+            (oversized_projects / "projects" / f"project-{index:03d}").mkdir()
+        before = len(list(Path("/proc/self/fd").iterdir()))
+        with self.assertRaisesRegex(
+            ValidationError, r"^publication work budget exhausted$",
+        ):
+            publication_module._ProjectsNamespace.open(
+                oversized_projects, OperationBudget.start(OperationLimits()),
+            )
+        self.assertEqual(before, len(list(Path("/proc/self/fd").iterdir())))
+
+    def test_cleanup_growth_over_first_entry_is_inaccessible_quarantine(self) -> None:
+        plan = Publication().prepare(self._request())
+        session = plan.candidate.parent.parent
+        os.fchmod(plan._session.session_fd, 0o700)
+        for index in range(publication_module.MAX_PROJECT_OBJECTS + 9):
+            descriptor = os.open(
+                f"growth-{index:03d}",
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+                dir_fd=plan._session.session_fd,
+            )
+            try:
+                os.write(descriptor, b"owned\n")
+            finally:
+                os.close(descriptor)
+        before = len(list(Path("/proc/self/fd").iterdir()))
+        with self.assertRaisesRegex(
+            PublicationRecoveryRequired,
+            r"^publication preparation recovery required$",
+        ):
+            plan.cleanup()
+        self.assertEqual(before - 4, len(list(Path("/proc/self/fd").iterdir())))
+        self.assertEqual(0, stat.S_IMODE(session.stat().st_mode) & 0o333)
+
+    def test_request_boundary_rejects_behavioral_objects_without_invoking_them(self) -> None:
+        invoked: list[str] = []
+
+        class HostileMapping(Mapping):
+            def __getitem__(self, _key):
+                invoked.append("getitem")
+                raise RuntimeError("attacker mapping")
+
+            def __iter__(self):
+                invoked.append("iter")
+                raise RuntimeError("attacker mapping")
+
+            def __len__(self):
+                invoked.append("len")
+                raise RuntimeError("attacker mapping")
+
+        class HostilePathLike:
+            def __fspath__(self):
+                invoked.append("fspath")
+                raise RuntimeError("attacker path")
+
+        class HostileAssignments:
+            def __contains__(self, _value):
+                invoked.append("contains")
+                raise RuntimeError("attacker assignments")
+
+            def __iter__(self):
+                invoked.append("assignments-iter")
+                raise RuntimeError("attacker assignments")
+
+        probes = (
+            {"known_hosts": HostileMapping()},
+            {"source_directory": HostilePathLike()},
+            {"known_hosts": {HOST_ID: HostileAssignments()}},
+            {"project_name": type("HostileString", (str,), {})("custom-app")},
+            {"project_name": True},
+        )
+        before_fds = len(list(Path("/proc/self/fd").iterdir()))
+        for changes in probes:
+            with self.subTest(changes=tuple(changes)), self.assertRaisesRegex(
+                PublicationError, r"^publication preparation refused$",
+            ):
+                Publication().prepare(self._request(**changes))
+            self.assertEqual([], list(self.transactions.iterdir()))
+        self.assertEqual([], invoked)
+        self.assertEqual(before_fds, len(list(Path("/proc/self/fd").iterdir())))
 
     def test_plan_cleanup_refuses_replaced_session_and_preserves_foreign_sentinel(self) -> None:
         plan = Publication().prepare(self._request())

@@ -18,10 +18,14 @@ from typing import Callable, Mapping
 
 from catalog.render import RenderBindings, canonical_project_digest, render_catalog_project
 from catalog.schema import (
+    MAX_COLLECTION_ITEMS,
+    MAX_HOST_ASSIGNMENTS,
+    MAX_KNOWN_HOSTS,
     MAX_PROJECT_DEPTH,
     MAX_PROJECT_FILES,
     MAX_PROJECT_OBJECTS,
     MAX_PROJECT_TOTAL_BYTES,
+    MAX_SIBLING_PROJECTS,
     MAX_RAW_JSON_BYTES,
     BundledCatalog,
     CatalogReference,
@@ -40,6 +44,7 @@ _HOST_ID = re.compile(r"host_[0-9a-f]{32}")
 _OPEN_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
 _OPEN_FILE = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
 PUBLICATION_OPERATION_LIMITS = OperationLimits()
+_CONCRETE_PATH_TYPE = type(Path())
 
 
 class PublicationError(RuntimeError):
@@ -69,6 +74,64 @@ class PublicationRequest:
     transaction_root: Path
 
 
+def _sanitize_request(request: object) -> PublicationRequest:
+    if type(request) is not PublicationRequest:
+        raise PublicationError("publication preparation refused")
+    if (
+        type(request.project_name) is not str
+        or type(request.service_id) is not str
+        or type(request.observing_host) is not str
+    ):
+        raise PublicationError("publication preparation refused")
+    path_fields = (
+        request.source_directory, request.catalog_path,
+        request.catalog_source_root, request.allowlist,
+        request.repository_root, request.transaction_root,
+    )
+    if any(type(value) not in (str, _CONCRETE_PATH_TYPE) for value in path_fields):
+        raise PublicationError("publication preparation refused")
+    reference = request.catalog_ref
+    if reference is not None and (
+        type(reference) is not CatalogReference
+        or type(reference.id) is not str
+        or type(reference.version) is not str
+        or type(reference.digest) is not str
+    ):
+        raise PublicationError("publication preparation refused")
+    known_hosts = request.known_hosts
+    if type(known_hosts) is not dict or len(known_hosts) > MAX_KNOWN_HOSTS:
+        raise PublicationError("publication preparation refused")
+    copied_hosts: dict[str, tuple[str, ...]] = {}
+    assignment_count = 0
+    for host, assignments in known_hosts.items():
+        if type(host) is not str or type(assignments) not in (list, tuple):
+            raise PublicationError("publication preparation refused")
+        if len(assignments) > MAX_COLLECTION_ITEMS:
+            raise PublicationError("publication preparation refused")
+        copied: list[str] = []
+        for assignment in assignments:
+            if type(assignment) is not str:
+                raise PublicationError("publication preparation refused")
+            copied.append(assignment)
+        assignment_count += len(copied)
+        if assignment_count > MAX_HOST_ASSIGNMENTS:
+            raise PublicationError("publication preparation refused")
+        copied_hosts[host] = tuple(copied)
+    return PublicationRequest(
+        source_directory=request.source_directory,
+        project_name=request.project_name,
+        service_id=request.service_id,
+        known_hosts=copied_hosts,
+        observing_host=request.observing_host,
+        catalog_ref=reference,
+        catalog_path=request.catalog_path,
+        catalog_source_root=request.catalog_source_root,
+        allowlist=request.allowlist,
+        repository_root=request.repository_root,
+        transaction_root=request.transaction_root,
+    )
+
+
 @dataclass(frozen=True)
 class PlanFile:
     path: str
@@ -89,10 +152,14 @@ class PublicationPlan:
     catalog_project_digest: str | None
     desired_configuration_sha256: str
     _session: "_OwnedSession" = field(repr=False, compare=False)
+    _projects_namespace: "_ProjectsNamespace" = field(repr=False, compare=False)
 
     def cleanup(self) -> None:
         """Remove only this plan's exact retained private session."""
-        self._session.cleanup()
+        try:
+            self._session.cleanup()
+        finally:
+            self._projects_namespace.close()
 
 
 def _object_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int, int]:
@@ -104,6 +171,24 @@ def _object_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int
 
 def _namespace_identity(info: os.stat_result) -> tuple[int, int, int]:
     return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
+
+
+def _bounded_entry_names(
+    entries, *, local_limit: int,
+    operation_budget: OperationBudget | None = None,
+) -> tuple[str, ...]:
+    names: list[str] = []
+    for entry in entries:
+        if operation_budget is not None:
+            operation_budget.charge_filesystem_entry()
+        if len(names) >= local_limit:
+            raise ValidationError("publication work budget exhausted")
+        name = entry.name
+        if type(name) is not str:
+            raise ValidationError("publication work budget exhausted")
+        names.append(name)
+    names.sort()
+    return tuple(names)
 
 
 @dataclass
@@ -137,13 +222,14 @@ class _TreeSnapshot:
             if depth > MAX_PROJECT_DEPTH:
                 raise ValidationError("project inventory exceeds v1 bounds")
             with os.scandir(directory_fd) as entries:
-                names = sorted(entry.name for entry in entries)
-            if len(names) + object_count > MAX_PROJECT_OBJECTS:
-                raise ValidationError("project object limit exceeded")
+                names = _bounded_entry_names(
+                    entries,
+                    local_limit=MAX_PROJECT_OBJECTS - object_count,
+                    operation_budget=operation_budget,
+                )
             for name in names:
                 if operation_budget is not None:
                     operation_budget.charge_validation_object()
-                    operation_budget.charge_filesystem_entry()
                 object_count += 1
                 descriptor = os.open(name, _OPEN_FILE, dir_fd=directory_fd)
                 try:
@@ -220,11 +306,14 @@ class _TreeSnapshot:
             if depth > MAX_PROJECT_DEPTH:
                 raise ValidationError("project inventory exceeds v1 bounds")
             with os.scandir(directory_fd) as entries:
-                names = sorted(entry.name for entry in entries)
+                names = _bounded_entry_names(
+                    entries,
+                    local_limit=MAX_PROJECT_OBJECTS - object_count,
+                    operation_budget=operation_budget,
+                )
             for name in names:
                 if operation_budget is not None:
                     operation_budget.charge_validation_object()
-                    operation_budget.charge_filesystem_entry()
                 object_count += 1
                 if object_count > MAX_PROJECT_OBJECTS:
                     raise ValidationError("project object limit exceeded")
@@ -340,6 +429,128 @@ class _TransactionRoot:
 
 
 @dataclass
+class _ProjectsNamespace:
+    repository: Path
+    repository_fd: int
+    repository_identity: tuple[int, int, int, int]
+    projects_fd: int
+    projects_identity: tuple[int, int, int, int]
+    children: dict[str, tuple[int, int, int, int]]
+    operation_budget: OperationBudget
+    closed: bool = False
+
+    @staticmethod
+    def _identity(info: os.stat_result) -> tuple[int, int, int, int]:
+        return (
+            info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode),
+            stat.S_IMODE(info.st_mode),
+        )
+
+    @classmethod
+    def open(
+        cls, repository: Path, operation_budget: OperationBudget,
+    ) -> "_ProjectsNamespace":
+        repository_fd = os.open(repository, _OPEN_DIRECTORY)
+        projects_fd = -1
+        try:
+            repository_identity = cls._identity(os.fstat(repository_fd))
+            if cls._identity(os.stat(repository, follow_symlinks=False)) != repository_identity:
+                raise PublicationError("publication preparation refused")
+            named_projects = os.stat(
+                "projects", dir_fd=repository_fd, follow_symlinks=False,
+            )
+            projects_fd = os.open("projects", _OPEN_DIRECTORY, dir_fd=repository_fd)
+            projects_identity = cls._identity(os.fstat(projects_fd))
+            if cls._identity(named_projects) != projects_identity:
+                raise PublicationError("publication preparation refused")
+            namespace = cls(
+                repository, repository_fd, repository_identity,
+                projects_fd, projects_identity, {}, operation_budget,
+            )
+            namespace.children = namespace._capture_children()
+            namespace._validate_casefold(namespace.children)
+            namespace._revalidate_paths()
+            return namespace
+        except BaseException:
+            if projects_fd >= 0:
+                os.close(projects_fd)
+            os.close(repository_fd)
+            raise
+
+    @staticmethod
+    def _validate_casefold(children: Mapping[str, object]) -> None:
+        if len({name.casefold() for name in children}) != len(children):
+            raise PublicationError("publication preparation refused")
+
+    def _capture_children(self) -> dict[str, tuple[int, int, int, int]]:
+        with os.scandir(self.projects_fd) as entries:
+            names = _bounded_entry_names(
+                entries, local_limit=MAX_SIBLING_PROJECTS + 1,
+                operation_budget=self.operation_budget,
+            )
+        result: dict[str, tuple[int, int, int, int]] = {}
+        for name in names:
+            try:
+                observed = os.stat(
+                    name, dir_fd=self.projects_fd, follow_symlinks=False,
+                )
+            except OSError as exc:
+                raise PublicationError("publication preparation refused") from exc
+            identity = self._identity(observed)
+            if identity[2] != stat.S_IFDIR:
+                raise PublicationError("publication preparation refused")
+            result[name] = identity
+        return result
+
+    def _revalidate_paths(self) -> None:
+        if self.closed:
+            raise PublicationError("publication preparation refused")
+        if self._identity(os.fstat(self.repository_fd)) != self.repository_identity:
+            raise PublicationError("publication preparation refused")
+        if self._identity(os.fstat(self.projects_fd)) != self.projects_identity:
+            raise PublicationError("publication preparation refused")
+        try:
+            named_repository = os.stat(self.repository, follow_symlinks=False)
+            named_projects = os.stat(
+                "projects", dir_fd=self.repository_fd, follow_symlinks=False,
+            )
+            visible_projects = os.stat(
+                self.repository / "projects", follow_symlinks=False,
+            )
+        except OSError as exc:
+            raise PublicationError("publication preparation refused") from exc
+        if (
+            self._identity(named_repository) != self.repository_identity
+            or self._identity(named_projects) != self.projects_identity
+            or self._identity(visible_projects) != self.projects_identity
+        ):
+            raise PublicationError("publication preparation refused")
+
+    def open_child(self, name: str) -> int:
+        expected = self.children.get(name)
+        if expected is None:
+            raise PublicationError("publication preparation refused")
+        descriptor = os.open(name, _OPEN_DIRECTORY, dir_fd=self.projects_fd)
+        if self._identity(os.fstat(descriptor)) != expected:
+            os.close(descriptor)
+            raise PublicationError("publication preparation refused")
+        return descriptor
+
+    def revalidate(self) -> None:
+        self._revalidate_paths()
+        observed = self._capture_children()
+        self._validate_casefold(observed)
+        if observed != self.children:
+            raise PublicationError("publication preparation refused")
+
+    def close(self) -> None:
+        if not self.closed:
+            os.close(self.projects_fd)
+            os.close(self.repository_fd)
+            self.closed = True
+
+
+@dataclass
 class _OwnedSession:
     root: _TransactionRoot
     name: str
@@ -391,16 +602,18 @@ class _OwnedSession:
                 raise
         raise PublicationError("publication preparation refused")
 
-    def _quarantine(self) -> None:
+    def _quarantine(self, operation_budget: OperationBudget) -> None:
         count = 0
         def make_read_only(directory_fd: int) -> None:
             nonlocal count
             with os.scandir(directory_fd) as entries:
-                names = sorted(entry.name for entry in entries)
+                names = _bounded_entry_names(
+                    entries,
+                    local_limit=MAX_PROJECT_OBJECTS + 8 - count,
+                    operation_budget=operation_budget,
+                )
             for name in names:
                 count += 1
-                if count > MAX_PROJECT_OBJECTS + 8:
-                    return
                 try:
                     info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
                     if stat.S_ISDIR(info.st_mode):
@@ -418,9 +631,13 @@ class _OwnedSession:
                             os.close(child)
                 except OSError:
                     continue
+        incomplete = False
         try:
-            make_read_only(self.session_fd)
-            os.fchmod(self.session_fd, 0o500)
+            try:
+                make_read_only(self.session_fd)
+            except (OSError, ValidationError):
+                incomplete = True
+            os.fchmod(self.session_fd, 0o400 if incomplete else 0o500)
         except OSError:
             pass
 
@@ -433,6 +650,7 @@ class _OwnedSession:
     def cleanup(self) -> None:
         if self.closed:
             raise PublicationRecoveryRequired(self.name)
+        cleanup_budget = OperationBudget.start(PUBLICATION_OPERATION_LIMITS)
         root_replaced = False
         abnormal: BaseException | None = None
         try:
@@ -459,7 +677,11 @@ class _OwnedSession:
                 nonlocal count, abnormal
                 os.fchmod(directory_fd, 0o700)
                 with os.scandir(directory_fd) as entries:
-                    names = sorted(entry.name for entry in entries)
+                    names = _bounded_entry_names(
+                        entries,
+                        local_limit=MAX_PROJECT_OBJECTS + 8 - count,
+                        operation_budget=cleanup_budget,
+                    )
                 for name in names:
                     if self.cleanup_removal_hook is not None:
                         try:
@@ -468,8 +690,6 @@ class _OwnedSession:
                             if abnormal is None:
                                 abnormal = exc
                     count += 1
-                    if count > MAX_PROJECT_OBJECTS + 8:
-                        raise PublicationRecoveryRequired(self.name)
                     before = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
                     if stat.S_ISDIR(before.st_mode):
                         child_fd = os.open(name, _OPEN_DIRECTORY, dir_fd=directory_fd)
@@ -510,15 +730,15 @@ class _OwnedSession:
             if abnormal is not None:
                 raise PublicationRecoveryRequired(self.name) from abnormal
         except PublicationRecoveryRequired as recovery:
-            self._quarantine()
+            self._quarantine(cleanup_budget)
             if abnormal is not None:
                 raise recovery from abnormal
             raise
         except (OSError, ValueError) as exc:
-            self._quarantine()
+            self._quarantine(cleanup_budget)
             raise PublicationRecoveryRequired(self.name) from exc
         except BaseException as exc:
-            self._quarantine()
+            self._quarantine(cleanup_budget)
             raise PublicationRecoveryRequired(self.name) from exc
         finally:
             self._close()
@@ -543,11 +763,11 @@ compose_bind_guard = _load_arcane_module(
 
 
 def _canonical_path(value: object, *, directory: bool) -> Path:
-    try:
-        spelling = os.fspath(value)
-    except TypeError as exc:
-        raise PublicationError("publication preparation refused") from exc
-    if not isinstance(spelling, str) or not spelling.startswith("/"):
+    if type(value) is str:
+        spelling = value
+    elif type(value) is _CONCRETE_PATH_TYPE:
+        spelling = str(value)
+    else:
         raise PublicationError("publication preparation refused")
     path = Path(spelling)
     if (
@@ -574,35 +794,33 @@ def _overlap(left: Path, right: Path) -> bool:
 
 
 def _validate_request(
-    request: PublicationRequest,
-) -> tuple[Path, Path, Path, _TransactionRoot, Path]:
-    if not isinstance(request, PublicationRequest):
+    request: PublicationRequest, operation_budget: OperationBudget,
+) -> tuple[Path, Path, _ProjectsNamespace, _TransactionRoot, Path]:
+    if type(request) is not PublicationRequest:
         raise PublicationError("publication preparation refused")
     if (
-        not isinstance(request.project_name, str)
+        type(request.project_name) is not str
         or _PROJECT.fullmatch(request.project_name) is None
         or request.project_name == "managed"
-        or not isinstance(request.service_id, str)
+        or type(request.service_id) is not str
         or _SERVICE_ID.fullmatch(request.service_id) is None
-        or not isinstance(request.observing_host, str)
+        or type(request.observing_host) is not str
         or _HOST_ID.fullmatch(request.observing_host) is None
-        or not isinstance(request.known_hosts, Mapping)
+        or type(request.known_hosts) is not dict
         or request.observing_host not in request.known_hosts
         or request.project_name not in request.known_hosts[request.observing_host]
-        or (request.catalog_ref is not None and not isinstance(request.catalog_ref, CatalogReference))
+        or (request.catalog_ref is not None and type(request.catalog_ref) is not CatalogReference)
     ):
         raise PublicationError("publication preparation refused")
     source = _canonical_path(request.source_directory, directory=True)
     allowlist = _canonical_path(request.allowlist, directory=False)
     repository = _canonical_path(request.repository_root, directory=True)
     transaction = _canonical_path(request.transaction_root, directory=True)
-    transaction_root = _TransactionRoot.open(transaction)
+    projects_namespace = _ProjectsNamespace.open(repository, operation_budget)
+    transaction_root: _TransactionRoot | None = None
     try:
-        projects = repository / "projects"
-        projects_info = projects.stat(follow_symlinks=False)
-        if not stat.S_ISDIR(projects_info.st_mode) or projects.resolve(strict=True) != projects:
-            raise PublicationError("publication preparation refused")
-        destination = projects / request.project_name
+        transaction_root = _TransactionRoot.open(transaction)
+        destination = repository / "projects" / request.project_name
         for left, right in (
             (source, repository), (source, transaction), (transaction, repository),
             (allowlist, source), (allowlist, transaction),
@@ -610,12 +828,16 @@ def _validate_request(
             if _overlap(left, right):
                 raise PublicationError("publication preparation refused")
         transaction_root.revalidate()
-        return source, allowlist, repository, transaction_root, destination
+        return source, allowlist, projects_namespace, transaction_root, destination
     except OSError as exc:
-        transaction_root.close()
+        if transaction_root is not None:
+            transaction_root.close()
+        projects_namespace.close()
         raise PublicationError("publication preparation refused") from exc
     except BaseException:
-        transaction_root.close()
+        if transaction_root is not None:
+            transaction_root.close()
+        projects_namespace.close()
         raise
 
 
@@ -653,15 +875,12 @@ def _load_catalog_authority(
 
 
 def _bounded_existing_projects(
-    projects: Path, project_name: str, service_id: str, known_hosts: Mapping[str, object],
+    namespace: _ProjectsNamespace, project_name: str, service_id: str,
+    known_hosts: Mapping[str, object],
     operation_budget: OperationBudget,
 ) -> None:
-    try:
-        with os.scandir(projects) as entries:
-            names = sorted(entry.name for entry in entries)
-    except OSError as exc:
-        raise PublicationError("publication preparation refused") from exc
-    if len(names) > MAX_PROJECT_FILES or len({name.casefold() for name in names}) != len(names):
+    names = sorted(namespace.children)
+    if len(names) - int(project_name in namespace.children) > MAX_SIBLING_PROJECTS:
         raise PublicationError("publication preparation refused")
     for _name in names:
         operation_budget.charge_validation_object()
@@ -669,12 +888,13 @@ def _bounded_existing_projects(
     if any(_PROJECT.fullmatch(name) is None or name == "managed" for name in names):
         raise PublicationError("publication preparation refused")
     for name in names:
-        existing = projects / name
-        if existing.resolve(strict=True) != existing or not existing.is_dir():
-            raise PublicationError("publication preparation refused")
+        existing = namespace.repository / "projects" / name
+        child_fd = -1
         try:
+            child_fd = namespace.open_child(name)
             inventory = inventory_project_files(
-                existing, operation_budget=operation_budget,
+                existing, root_descriptor=child_fd,
+                operation_budget=operation_budget,
             )
             metadata_files = [item for item in inventory if item.path == "project.metadata.json"]
             if len(metadata_files) != 1:
@@ -682,6 +902,9 @@ def _bounded_existing_projects(
             document = load_bounded_json(metadata_files[0].content)
         except (OSError, ValidationError) as exc:
             raise PublicationError("publication preparation refused") from exc
+        finally:
+            if child_fd >= 0:
+                os.close(child_fd)
         if not isinstance(document, dict):
             raise PublicationError("publication preparation refused")
         other_service = document.get("service_id")
@@ -818,6 +1041,14 @@ class Publication:
         self._clock = clock
 
     def prepare(self, request: PublicationRequest) -> PublicationPlan:
+        try:
+            request = _sanitize_request(request)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except PublicationError:
+            raise
+        except Exception as exc:
+            raise PublicationError("publication preparation refused") from exc
         operation_budget = OperationBudget.start(
             self._operation_limits, clock=self._clock,
         )
@@ -825,10 +1056,13 @@ class Publication:
         candidate_snapshot: _TreeSnapshot | None = None
         owned_session: _OwnedSession | None = None
         transaction_root: _TransactionRoot | None = None
+        projects_namespace: _ProjectsNamespace | None = None
         candidate_fd = -1
         candidate_parent_fd = -1
         try:
-            source, allowlist, repository, transaction_root, destination = _validate_request(request)
+            source, allowlist, projects_namespace, transaction_root, destination = _validate_request(
+                request, operation_budget,
+            )
             catalog, catalog_root = _load_catalog_authority(request, operation_budget)
             catalog_entry = None
             rendered_catalog = None
@@ -848,7 +1082,7 @@ class Publication:
                 source, operation_budget=operation_budget,
             )
             _bounded_existing_projects(
-                repository / "projects", request.project_name, request.service_id,
+                projects_namespace, request.project_name, request.service_id,
                 request.known_hosts, operation_budget,
             )
             if self._before_session_hook is not None:
@@ -1028,6 +1262,12 @@ class Publication:
                 raise PublicationRecoveryRequired(owned_session.name)
             if self._before_return_hook is not None:
                 self._before_return_hook(operator_candidate)
+            projects_namespace.revalidate()
+            _bounded_existing_projects(
+                projects_namespace, request.project_name, request.service_id,
+                request.known_hosts, operation_budget,
+            )
+            projects_namespace.revalidate()
             operation_budget.check()
             plan = PublicationPlan(
                 request.project_name,
@@ -1040,8 +1280,10 @@ class Publication:
                 None if request.catalog_ref is None else request.catalog_ref.digest,
                 desired,
                 owned_session,
+                projects_namespace,
             )
             owned_session = None
+            projects_namespace = None
             return plan
         except PublicationRecoveryRequired as recovery:
             if owned_session is not None:
@@ -1093,3 +1335,5 @@ class Publication:
                 source_snapshot.close()
             if transaction_root is not None:
                 transaction_root.close()
+            if projects_namespace is not None:
+                projects_namespace.close()
