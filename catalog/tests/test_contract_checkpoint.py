@@ -1,7 +1,10 @@
 import json
+from copy import deepcopy
 import re
 import unittest
 from pathlib import Path
+
+from catalog.tests.schema_validation import ValidationError, validate
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -186,6 +189,44 @@ class ContractCheckpointTests(unittest.TestCase):
             self.assertEqual(set(fixture["recovery"]), NESTED_KEYS["recovery"])
             self.assertEqual(set(fixture["backup"]), NESTED_KEYS["backup"])
             self.assertEqual(set(fixture["evidence"]), NESTED_KEYS["evidence"])
+
+    def test_every_declared_valid_document_executes_its_schema(self):
+        for document, schema in (
+            (self.production_catalog, self.catalog_schema),
+            (self.catalog_fixture, self.catalog_schema),
+            (self.managed_fixture, self.metadata_schema),
+            (self.custom_fixture, self.metadata_schema),
+        ):
+            with self.subTest(document=document.get("project_name", document.get("catalog_id"))):
+                validate(document, schema)
+
+    def test_mount_creation_guardrail_is_executable_and_frozen(self):
+        constraint = self.metadata_schema["properties"]["required_mounts"]["items"][
+            "properties"
+        ]["create_host_path"]
+        self.assertEqual(constraint, {"const": False})
+        invalid = deepcopy(self.managed_fixture)
+        invalid["required_mounts"][0]["create_host_path"] = True
+        with self.assertRaises(ValidationError):
+            validate(invalid, self.metadata_schema)
+
+    def test_backup_encryption_guardrail_is_executable_and_frozen(self):
+        constraint = self.metadata_schema["properties"]["backup"]["properties"]["encryption"]
+        self.assertEqual(constraint, {"const": "required"})
+        invalid = deepcopy(self.managed_fixture)
+        invalid["backup"]["encryption"] = "optional"
+        with self.assertRaises(ValidationError):
+            validate(invalid, self.metadata_schema)
+
+    def test_route_port_upper_bound_is_executable_and_frozen(self):
+        constraint = self.metadata_schema["properties"]["routes"]["items"]["properties"][
+            "target_port"
+        ]
+        self.assertEqual(constraint["maximum"], 65535)
+        invalid = deepcopy(self.managed_fixture)
+        invalid["routes"][0]["target_port"] = 70000
+        with self.assertRaises(ValidationError):
+            validate(invalid, self.metadata_schema)
 
 
 if __name__ == "__main__":

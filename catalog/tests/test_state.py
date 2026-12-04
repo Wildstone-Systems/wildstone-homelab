@@ -1,11 +1,11 @@
 import unittest
 
-from catalog.state import StateInput, classify_state
+from catalog.state import CatalogProvenance, StateInput, StateResult, classify_state
 
 
 DIGEST_A = "a" * 64
 DIGEST_B = "b" * 64
-PROVENANCE = ("example-app", "1", "c" * 64)
+PROVENANCE = CatalogProvenance("example-app", "1", "c" * 64)
 
 
 def valid_input(**changes):
@@ -24,43 +24,61 @@ def valid_input(**changes):
 
 
 class StateCheckpointTests(unittest.TestCase):
-    def test_six_valid_state_table_rows(self):
+    def test_five_distinct_valid_state_table_rows(self):
         rows = (
             (
-                "unstaged new candidate",
-                valid_input(head_present=False, head_valid=False, candidate_differs=True),
-                "pending",
+                "new candidate without valid HEAD",
+                valid_input(
+                    head_present=False,
+                    head_valid=False,
+                    candidate_differs=True,
+                    catalog_provenance=None,
+                    catalog_resolves=False,
+                    metadata_digest=None,
+                    head_digest=None,
+                    catalog_desired_digest=None,
+                ),
+                StateResult.PENDING,
             ),
             (
-                "staged or failed publication candidate",
-                valid_input(head_present=False, head_valid=False, candidate_differs=True),
-                "pending",
+                "valid HEAD with candidate differences",
+                valid_input(candidate_differs=True),
+                StateResult.DIRTY,
             ),
-            ("valid HEAD with candidate differences", valid_input(candidate_differs=True), "dirty"),
-            ("exact bundled catalog match", valid_input(), "managed"),
+            ("exact bundled catalog match", valid_input(), StateResult.MANAGED),
             (
                 "local customization preserving provenance",
                 valid_input(catalog_desired_digest=DIGEST_B),
-                "modified",
+                StateResult.MODIFIED,
             ),
             (
                 "clean local project",
                 valid_input(catalog_provenance=None, catalog_resolves=False, catalog_desired_digest=None),
-                "custom",
+                StateResult.CUSTOM,
             ),
         )
         for name, evidence, expected in rows:
             with self.subTest(name=name):
-                self.assertEqual(classify_state(evidence), expected)
+                self.assertIs(classify_state(evidence), expected)
 
     def test_invalid_precedes_pending_and_dirty(self):
         for changes in (
-            {"input_valid": False, "head_present": False, "head_valid": False, "candidate_differs": True},
+            {
+                "input_valid": False,
+                "head_present": False,
+                "head_valid": False,
+                "candidate_differs": True,
+                "catalog_provenance": None,
+                "catalog_resolves": False,
+                "metadata_digest": None,
+                "head_digest": None,
+                "catalog_desired_digest": None,
+            },
             {"input_valid": False, "candidate_differs": True},
             {"head_valid": False, "candidate_differs": True},
         ):
             with self.subTest(changes=changes):
-                self.assertEqual(classify_state(valid_input(**changes)), "invalid")
+                self.assertIs(classify_state(valid_input(**changes)), StateResult.INVALID)
 
     def test_invalid_digest_or_catalog_evidence_is_not_a_durable_state(self):
         cases = (
@@ -71,12 +89,59 @@ class StateCheckpointTests(unittest.TestCase):
         )
         for changes in cases:
             with self.subTest(changes=changes):
-                self.assertEqual(classify_state(valid_input(**changes)), "invalid")
+                self.assertIs(classify_state(valid_input(**changes)), StateResult.INVALID)
 
-    def test_input_record_is_frozen(self):
+    def test_malformed_scalar_types_fail_closed(self):
+        cases = (
+            {"head_present": "yes"},
+            {"head_valid": 1},
+            {"candidate_differs": 0},
+            {"catalog_resolves": "true"},
+            {"input_valid": 1},
+            {"metadata_digest": "a"},
+            {"head_digest": "a"},
+            {"catalog_desired_digest": "a"},
+            {"catalog_provenance": ()},
+            {"catalog_provenance": CatalogProvenance("Example", "1", "c" * 64)},
+            {"catalog_provenance": CatalogProvenance("example-app", "01", "c" * 64)},
+            {"catalog_provenance": CatalogProvenance("example-app", "1", "C" * 64)},
+        )
+        for changes in cases:
+            with self.subTest(changes=changes):
+                self.assertIs(classify_state(valid_input(**changes)), StateResult.INVALID)
+
+    def test_contradictory_head_and_catalog_combinations_fail_closed(self):
+        cases = (
+            {"head_present": False, "head_valid": True},
+            {"head_present": False, "head_valid": False, "candidate_differs": False},
+            {
+                "head_present": False,
+                "head_valid": False,
+                "candidate_differs": True,
+                "metadata_digest": None,
+                "head_digest": None,
+            },
+            {"catalog_provenance": None, "catalog_resolves": True, "catalog_desired_digest": None},
+            {"catalog_provenance": None, "catalog_resolves": False},
+        )
+        for changes in cases:
+            with self.subTest(changes=changes):
+                self.assertIs(classify_state(valid_input(**changes)), StateResult.INVALID)
+
+    def test_classifier_returns_only_closed_state_members(self):
+        result = classify_state(valid_input())
+        self.assertIsInstance(result, StateResult)
+        self.assertEqual(
+            {member.value for member in StateResult},
+            {"invalid", "pending", "dirty", "managed", "modified", "custom"},
+        )
+
+    def test_input_records_are_frozen(self):
         evidence = valid_input()
         with self.assertRaises((AttributeError, TypeError)):
             evidence.head_present = False
+        with self.assertRaises((AttributeError, TypeError)):
+            PROVENANCE.project_id = "changed"
 
 
 if __name__ == "__main__":
