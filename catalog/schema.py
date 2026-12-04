@@ -140,6 +140,29 @@ def _paths_casefold_overlap(paths: list[str]) -> bool:
     return False
 
 
+def _is_credential_environment_name(name: str) -> bool:
+    normalized = name.upper()
+    if normalized.endswith("_FILE"):
+        return False
+    if normalized in {"SECRET_KEY_BASE", "AWS_SECRET_ACCESS_KEY"}:
+        return True
+    parts = tuple(normalized.split("_"))
+    suffixes = (
+        ("PASSWORD",),
+        ("PASS",),
+        ("PASSWD",),
+        ("SECRET",),
+        ("TOKEN",),
+        ("ACCESS", "TOKEN"),
+        ("API", "KEY"),
+        ("ACCESS", "KEY"),
+        ("PRIVATE", "KEY"),
+        ("CREDENTIAL",),
+        ("CREDENTIALS",),
+    )
+    return any(len(parts) >= len(suffix) and parts[-len(suffix):] == suffix for suffix in suffixes)
+
+
 def _validate_environment(environment: Any) -> None:
     if environment is None:
         return
@@ -155,7 +178,6 @@ def _validate_environment(environment: Any) -> None:
     else:
         raise ValidationError("invalid rendered environment")
 
-    secret_name = re.compile(r"(?:^|_)(?:password|passwd|token|secret|api_key|private_key|credential)(?:_|$)", re.IGNORECASE)
     reference = re.compile(r"(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})")
     credential_url = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@")
     credential_dsn = re.compile(r"(?:^|[;\s])(?:password|passwd|pwd)\s*=\s*[^;\s]+", re.IGNORECASE)
@@ -167,7 +189,7 @@ def _validate_environment(environment: Any) -> None:
         text = "" if value is None else str(value)
         is_reference = reference.fullmatch(text) is not None
         if text and not is_reference and (
-            secret_name.search(name) is not None
+            _is_credential_environment_name(name)
             or credential_url.search(text) is not None
             or credential_dsn.search(text) is not None
         ):

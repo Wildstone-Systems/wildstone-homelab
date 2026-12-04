@@ -92,6 +92,27 @@ class SchemaPositiveTests(unittest.TestCase):
                     fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
                 )
                 self.assertEqual(metadata.project_name, "example-app")
+    def test_secret_environment_name_classifier_accepts_noncredential_suffixes(self):
+        environments = (
+            {"TOKEN_EXPIRY": "3600"},
+            {"PASSWORD_MIN_LENGTH": "12"},
+            {"SECRET_ROTATION_INTERVAL": "86400"},
+            {"API_KEY_HEADER": "X-Api-Key"},
+            {"DB_PASS_FILE": "/run/config/db-pass"},
+            ["ACCESS_KEY_FILE=/run/config/access-key"],
+        )
+        for environment in environments:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                model_path = project / "compose.rendered.json"
+                model = json.loads(model_path.read_text(encoding="utf-8"))
+                model["services"]["app"]["environment"] = environment
+                model_path.write_text(json.dumps(model), encoding="utf-8")
+                metadata = ProjectMetadata.from_json(
+                    fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                )
+                self.assertEqual(metadata.project_name, "example-app")
 
 
 class SchemaNegativeTests(unittest.TestCase):
@@ -318,6 +339,37 @@ class SchemaNegativeTests(unittest.TestCase):
                     ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
                 self.assertEqual(str(raised.exception), "secret runtime paths must not enter rendered files")
                 self.assertNotIn(runtime_path, str(raised.exception))
+
+    def test_rejects_secret_environment_name_boundaries_and_suffixes(self):
+        names = (
+            "ACCESS_KEY",
+            "DB_PASS",
+            "APP_PASSWORD",
+            "SERVICE_PASSWD",
+            "SESSION_TOKEN",
+            "APP_SECRET",
+            "CLIENT_API_KEY",
+            "SIGNING_PRIVATE_KEY",
+            "SERVICE_CREDENTIAL",
+            "SERVICE_CREDENTIALS",
+            "SECRET_KEY_BASE",
+            "AWS_SECRET_ACCESS_KEY",
+        )
+        for name in names:
+            for environment in ({name: "literal-value"}, [f"{name}=literal-value"]):
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    project = write_project(root)
+                    model_path = project / "compose.rendered.json"
+                    model = json.loads(model_path.read_text(encoding="utf-8"))
+                    model["services"]["app"]["environment"] = environment
+                    model_path.write_text(json.dumps(model), encoding="utf-8")
+                    with self.subTest(name=name, kind=type(environment).__name__), self.assertRaises(ValidationError) as raised:
+                        ProjectMetadata.from_json(
+                            fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                        )
+                    self.assertIn("projected plaintext", str(raised.exception))
+                    self.assertNotIn("literal-value", str(raised.exception))
 
     def test_rejects_rendered_plaintext_environment_and_credential_urls(self):
         environments = (
