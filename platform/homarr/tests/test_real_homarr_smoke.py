@@ -20,24 +20,33 @@ class RealSmokeHarnessContract(unittest.TestCase):
             "SECRET_ENCRYPTION_KEY_FILE",
             "AUTH_SECRET_FILE",
             "api/auth/providers",
-            "X-Forwarded-Proto",
-            "X-Forwarded-Host",
+            "production-shaped TLS and forwarded origin callback",
             "client_secret_basic",
-            "code_challenge_method=S256",
+            "code_challenge_method", "S256", "code_verifier",
             "ThreadingHTTPServer",
-            "token_observation",
-            "auth_observation",
+            "observations",
+            "authenticated protected access",
+            "first external administrator",
+            "local logout invalidated session",
+            "second fresh login",
+            "ordinary user denied administration board",
+            "admin user rendered Arcane tile",
+            "Caddy-routed independent app",
+            "Arcane-equivalent authenticated recovery surface",
+            "docker compose up",
+            "SSH-2.0-Wildstone-isolated-boundary",
             "network\", \"inspect",
             "force-recreate",
             "persistence",
-            "homarr-down",
-            "docker rm -f",
-            "docker network rm",
+            "Homarr was stopped",
+            '"docker", "rm", "-f"',
+            '"docker", "network", "rm"',
             "cleanup",
         ):
             self.assertIn(phrase, source)
         for forbidden in ("docker system prune", "docker container prune", "docker network prune", "--filter label="):
             self.assertNotIn(forbidden, source)
+        self.assertNotIn("invalid_grant", source)
 
 
 if __name__ == "__main__":

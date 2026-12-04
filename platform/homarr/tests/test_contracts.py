@@ -33,13 +33,15 @@ class HomarrIntegrationContractTests(unittest.TestCase):
 
     def test_admin_arcane_visibility_uses_a_separate_private_board(self) -> None:
         policy = json.loads((PROJECT / "boards.fixture.json").read_text())
-        self.assertEqual("homarr-admins", policy["external_admin_group"])
+        self.assertEqual("wildstone_owners", policy["external_admin_group"])
         household, admin = policy["boards"]
         self.assertEqual("household", household["slug"])
         self.assertNotIn("arcane", json.dumps(household).lower())
+        self.assertGreaterEqual(len(household["items"]), 3)
+        self.assertEqual({"Jellyfin", "Photos", "Recipes"}, {item["name"] for item in household["items"]})
         self.assertEqual("administration", admin["slug"])
         self.assertFalse(admin["public"])
-        self.assertEqual([{"group": "homarr-admins", "level": "view"}], admin["access"])
+        self.assertEqual([{"group": "wildstone_owners", "level": "view"}], admin["access"])
         self.assertEqual(
             [{"type": "app", "name": "Arcane", "url": "https://arcane.wildstone.home.arpa"}],
             admin["items"],
@@ -62,6 +64,9 @@ class HomarrIntegrationContractTests(unittest.TestCase):
             "board-level ACLs, not tile-level or section-level ACLs",
             "separate private administrator board",
             "supported onboarding UI",
+            "wildstone_owners",
+            "Jellyfin", "Photos", "Recipes",
+            "real browser sessions",
             "no direct database editing",
             "client_secret_basic",
             "PKCE S256",

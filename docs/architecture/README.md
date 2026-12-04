@@ -62,9 +62,10 @@ route is `wildstone.home.arpa` to `household-hub:7575`.
 Homarr consumes the existing household OIDC contract and has no root, SSH,
 Docker, Caddy, or Arcane authority. Homarr v2.15.0 has board-level ACLs, not
 tile-level ACLs. The shared household board therefore contains no Arcane item;
-a separate private administrator board grants the external Homarr administrator
-group view access to one URL-only Arcane tile. Arcane still requires its separate
-local login.
+a separate private administrator board grants `wildstone_owners` view access to
+one URL-only Arcane tile. The shared board grants the built-in `everyone` group
+view access to URL-only Jellyfin, Photos, and Recipes items. Arcane still requires
+its separate local login.
 
 Homarr failure does not gate other explicit application routes, Arcane, SSH, or
 direct Compose recovery. Secret projection remains one complete identity

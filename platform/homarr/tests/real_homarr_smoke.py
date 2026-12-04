@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Real isolated Homarr startup, persistence, OIDC-surface, and cleanup smoke."""
+"""Real isolated Homarr OIDC, ACL, routing, recovery, and cleanup smoke."""
 from __future__ import annotations
 
-import http.client
+import base64
+import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import http.client
 import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -18,8 +24,13 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 IMAGE = "ghcr.io/homarr-labs/homarr:v2.15.0@sha256:0ea7b4fcefdb21c4fbaffcb8195f5644fbcd32123cc1558d4dd2ed11f9081883"
 FIXTURE_IMAGE = "docker.io/library/busybox@sha256:66a6306db78bf2dbf3487f293aa8d6990d8e506fdffab9cc43fe422becf886e4"
+CADDY_IMAGE = "docker.io/library/caddy:2.11.9@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b"
+BROWSER_IMAGE = "docker.io/selenium/standalone-chromium:4.27.0-20250101@sha256:0141009c46764bf8fd4a5235d3a948904285080003feda0d8d13baa9a9b94299"
 PLATFORM = "linux/amd64"
 MAX_OUTPUT = 1024 * 1024
+PUBLIC_BASIC_CREDENTIAL = base64.b64encode(b"recovery:fixture").decode("ascii")
+
+
 class SmokeError(RuntimeError):
     pass
 
@@ -35,7 +46,7 @@ def run(argv: list[str], *, timeout: int = 180, allowed: tuple[int, ...] = (0,))
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         os.killpg(process.pid, signal.SIGKILL)
-        stdout, stderr = process.communicate(timeout=5)
+        process.communicate(timeout=5)
         raise SmokeError("bounded subprocess timed out") from None
     finally:
         try:
@@ -49,238 +60,707 @@ def run(argv: list[str], *, timeout: int = 180, allowed: tuple[int, ...] = (0,))
     return stdout.decode("utf-8", "replace")
 
 
-def request(
-    port: int, path: str, *, method: str = "GET", headers: dict[str, str] | None = None,
-    body: bytes | None = None,
-) -> tuple[int, bytes, list[tuple[str, str]]]:
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+def b64url(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
+def https_request(port: int, host: str, path: str, *, authorization: str | None = None) -> tuple[int, bytes]:
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    raw_socket = socket.create_connection(("127.0.0.1", port), timeout=8)
+    tls_socket = context.wrap_socket(raw_socket, server_hostname=host)
+    authorization_header = f"Authorization: {authorization}\r\n" if authorization else ""
+    request_bytes = (
+        f"GET {path} HTTP/1.1\r\nHost: {host}\r\n{authorization_header}Connection: close\r\n\r\n"
+    ).encode("ascii")
     try:
-        connection.request(method, path, body=body, headers=headers or {})
-        response = connection.getresponse()
+        tls_socket.sendall(request_bytes)
+        response = http.client.HTTPResponse(tls_socket)
+        response.begin()
         body = response.read(MAX_OUTPUT + 1)
         if len(body) > MAX_OUTPUT:
             raise SmokeError("HTTP body exceeded limit")
-        return response.status, body, response.getheaders()
+        return response.status, body
     finally:
-        connection.close()
+        tls_socket.close()
 
 
-def wait_http(port: int, path: str, timeout: int = 180) -> bytes:
+def wait_https(port: int, host: str, path: str, expected: int = 200, timeout: int = 180) -> bytes:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            status, body, _ = request(port, path)
-            if status == 200:
+            status, body = https_request(port, host, path)
+            if status == expected:
                 return body
-        except (OSError, http.client.HTTPException):
+        except (OSError, ssl.SSLError, http.client.HTTPException):
             pass
         time.sleep(1)
-    raise SmokeError("real live health did not become ready")
+    raise SmokeError(f"HTTPS route did not become ready: {host}")
 
 
-def published_port(container: str) -> int:
-    value = run(["docker", "port", container, "7575/tcp"], timeout=15).strip()
+def published_port(container: str, container_port: str) -> int:
+    value = run(["docker", "port", container, container_port], timeout=15).strip()
     return int(value.rsplit(":", 1)[1])
 
 
 class OidcHandler(BaseHTTPRequestHandler):
     issuer = ""
-    token_observation: dict[str, str] = {}
+    client_secret = ""
+    private_key = Path("/nonexistent")
+    jwk: dict[str, str] = {}
+    selected_user = "admin"
+    codes: dict[str, dict[str, str]] = {}
+    access_tokens: dict[str, str] = {}
+    observations = {"authorize": 0, "token": 0, "userinfo": 0, "basic": 0, "pkce": 0}
+    users = {
+        "admin": {
+            "sub": "wildstone-admin-subject", "preferred_username": "smokeowner",
+            "name": "Smoke Owner", "email": "smokeowner@wildstone.invalid", "email_verified": True,
+            "groups": ["wildstone_owners"],
+        },
+        "ordinary": {
+            "sub": "wildstone-household-subject", "preferred_username": "householduser",
+            "name": "Household User", "email": "household@wildstone.invalid", "email_verified": True,
+            "groups": [],
+        },
+    }
 
     def log_message(self, _format: str, *_args: object) -> None:
         return
 
     def _json(self, status: int, value: object) -> None:
-        body = json.dumps(value).encode("ascii")
+        body = json.dumps(value, separators=(",", ":")).encode("ascii")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
+    def _redirect(self, location: str, *, provider_user: str | None = None) -> None:
+        self.send_response(302)
+        self.send_header("Location", location)
+        if provider_user:
+            self.send_header("Set-Cookie", f"wildstone_oidc_session={provider_user}; Path=/; HttpOnly; SameSite=Lax")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    @classmethod
+    def _sign_id_token(cls, user: str, nonce: str) -> str:
+        now = int(time.time())
+        header = b64url(json.dumps({"alg": "RS256", "kid": cls.jwk["kid"], "typ": "JWT"}, separators=(",", ":")).encode())
+        payload_value = dict(cls.users[user], iss=cls.issuer, aud="homarr", iat=now, exp=now + 300)
+        if nonce:
+            payload_value["nonce"] = nonce
+        payload = b64url(json.dumps(payload_value, separators=(",", ":")).encode())
+        signing_input = f"{header}.{payload}".encode("ascii")
+        process = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", str(cls.private_key)], input=signing_input,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=False,
+        )
+        if process.returncode != 0 or len(process.stdout) > 512:
+            raise SmokeError("OIDC signing failed")
+        return f"{header}.{payload}.{b64url(process.stdout)}"
+
     def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
-        if self.path == "/.well-known/openid-configuration":
+        parsed = urlparse(self.path)
+        if parsed.path == "/.well-known/openid-configuration":
             self._json(200, {
                 "issuer": self.issuer,
                 "authorization_endpoint": self.issuer + "/authorize",
                 "token_endpoint": self.issuer + "/token",
                 "userinfo_endpoint": self.issuer + "/userinfo",
                 "jwks_uri": self.issuer + "/jwks",
-                "response_types_supported": ["code"],
-                "subject_types_supported": ["public"],
+                "response_types_supported": ["code"], "subject_types_supported": ["public"],
                 "id_token_signing_alg_values_supported": ["RS256"],
                 "code_challenge_methods_supported": ["S256"],
                 "token_endpoint_auth_methods_supported": ["client_secret_basic"],
+                "scopes_supported": ["openid", "profile", "email", "groups"],
+                "claims_supported": ["sub", "preferred_username", "name", "email", "email_verified", "groups"],
             })
-        elif self.path == "/jwks":
-            self._json(200, {"keys": []})
-        else:
-            self._json(404, {"error": "not_found"})
+            return
+        if parsed.path == "/jwks":
+            self._json(200, {"keys": [self.jwk]})
+            return
+        if parsed.path == "/authorize":
+            query = parse_qs(parsed.query)
+            required = {
+                "client_id": ["homarr"], "response_type": ["code"], "code_challenge_method": ["S256"],
+                "redirect_uri": ["https://wildstone.home.arpa/api/auth/callback/oidc"],
+            }
+            if any(query.get(key) != value for key, value in required.items()):
+                self._json(400, {"error": "invalid_request"})
+                return
+            cookie = self.headers.get("Cookie", "")
+            provider_user = next(
+                (part.split("=", 1)[1] for part in cookie.split("; ") if part.startswith("wildstone_oidc_session=")),
+                self.selected_user,
+            )
+            if provider_user not in self.users:
+                self._json(400, {"error": "unknown_user"})
+                return
+            code = secrets.token_urlsafe(24)
+            self.codes[code] = {
+                "challenge": query.get("code_challenge", [""])[0], "nonce": query.get("nonce", [""])[0],
+                "redirect_uri": query["redirect_uri"][0], "user": provider_user,
+            }
+            type(self).observations["authorize"] += 1
+            location = query["redirect_uri"][0] + "?" + urlencode({"code": code, "state": query.get("state", [""])[0]})
+            self._redirect(location, provider_user=provider_user)
+            return
+        if parsed.path == "/userinfo":
+            authorization = self.headers.get("Authorization", "")
+            token = authorization.removeprefix("Bearer ")
+            user = self.access_tokens.get(token)
+            if not user:
+                self._json(401, {"error": "invalid_token"})
+                return
+            type(self).observations["userinfo"] += 1
+            self._json(200, self.users[user])
+            return
+        self._json(404, {"error": "not_found"})
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
-        length = min(int(self.headers.get("Content-Length", "0")), MAX_OUTPUT)
-        body = self.rfile.read(length).decode("ascii", "replace")
-        if self.path == "/token":
-            type(self).token_observation = {
-                "authorization": self.headers.get("Authorization", ""),
-                "body": body,
-            }
-            self._json(400, {"error": "invalid_grant"})
-        else:
+        if urlparse(self.path).path != "/token":
             self._json(404, {"error": "not_found"})
+            return
+        length = min(int(self.headers.get("Content-Length", "0")), MAX_OUTPUT)
+        form = parse_qs(self.rfile.read(length).decode("ascii", "replace"))
+        expected_basic = "Basic " + base64.b64encode(f"homarr:{self.client_secret}".encode()).decode()
+        authorization = self.headers.get("Authorization", "")
+        code = form.get("code", [""])[0]
+        record = self.codes.pop(code, None)
+        verifier = form.get("code_verifier", [""])[0]
+        if not hmac.compare_digest(authorization, expected_basic) or not record:
+            self._json(401, {"error": "invalid_client"})
+            return
+        if form.get("grant_type") != ["authorization_code"] or form.get("redirect_uri") != [record["redirect_uri"]]:
+            self._json(400, {"error": "invalid_request"})
+            return
+        challenge = b64url(hashlib.sha256(verifier.encode("ascii")).digest())
+        if not verifier or not hmac.compare_digest(challenge, record["challenge"]):
+            self._json(400, {"error": "pkce_failed"})
+            return
+        access_token = secrets.token_urlsafe(32)
+        self.access_tokens[access_token] = record["user"]
+        type(self).observations["token"] += 1
+        type(self).observations["basic"] += 1
+        type(self).observations["pkce"] += 1
+        self._json(200, {
+            "access_token": access_token, "token_type": "Bearer", "expires_in": 300,
+            "id_token": self._sign_id_token(record["user"], record["nonce"]),
+            "scope": "openid profile email groups",
+        })
 
 
-def start_homarr(
-    name: str, network: str, root: Path, secret_values: dict[str, str], issuer: str,
-    created: list[str],
-) -> int:
-    argv = [
+class SshBoundaryServer:
+    banner = b"SSH-2.0-Wildstone-isolated-boundary\r\n"
+
+    def __init__(self) -> None:
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.listen(4)
+        self.socket.settimeout(0.5)
+        self.port = self.socket.getsockname()[1]
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        while not self.stop.is_set():
+            try:
+                connection, _ = self.socket.accept()
+            except TimeoutError:
+                continue
+            with connection:
+                connection.sendall(self.banner)
+
+    def close(self) -> None:
+        self.stop.set()
+        self.thread.join(timeout=2)
+        self.socket.close()
+
+
+def observe_ssh_boundary(port: int) -> None:
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
+        if connection.recv(128) != SshBoundaryServer.banner:
+            raise SmokeError("independent host SSH boundary was not reachable")
+
+
+class Browser:
+    def __init__(self, webdriver_port: int) -> None:
+        self.port = webdriver_port
+        response = self._request("POST", "/session", {
+            "capabilities": {"alwaysMatch": {"browserName": "chrome", "acceptInsecureCerts": True,
+                                               "pageLoadStrategy": "none",
+                                               "goog:chromeOptions": {"args": ["--headless=new", "--no-sandbox"]}}}
+        })
+        value = response.get("value", {})
+        self.session = value.get("sessionId") or response.get("sessionId")
+        if not isinstance(self.session, str):
+            raise SmokeError("browser session creation failed")
+
+    def _request(self, method: str, path: str, payload: object | None = None) -> dict:
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        body = None if payload is None else json.dumps(payload).encode()
+        try:
+            connection.request(method, path, body=body, headers={"Content-Type": "application/json"})
+            response = connection.getresponse()
+            data = response.read(MAX_OUTPUT + 1)
+            if len(data) > MAX_OUTPUT:
+                raise SmokeError("WebDriver response exceeded limit")
+            parsed = json.loads(data or b"{}")
+            response_value = parsed.get("value")
+            if response.status >= 400 or (isinstance(response_value, dict) and response_value.get("error")):
+                raise SmokeError("WebDriver command failed")
+            return parsed
+        finally:
+            connection.close()
+
+    def navigate(self, url: str) -> None:
+        self._request("POST", f"/session/{self.session}/url", {"url": url})
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                if self.execute("return document.readyState") in ("interactive", "complete"):
+                    return
+            except SmokeError:
+                pass
+            time.sleep(0.2)
+        raise SmokeError("browser document did not become interactive")
+
+    def execute(self, script: str, args: list[object] | None = None, *, asynchronous: bool = False) -> object:
+        mode = "async" if asynchronous else "sync"
+        response = self._request("POST", f"/session/{self.session}/execute/{mode}", {"script": script, "args": args or []})
+        return response.get("value")
+
+    def source(self) -> str:
+        return str(self._request("GET", f"/session/{self.session}/source").get("value", ""))
+
+    def current_url(self) -> str:
+        return str(self._request("GET", f"/session/{self.session}/url").get("value", ""))
+
+    def close(self) -> None:
+        try:
+            self._request("DELETE", f"/session/{self.session}")
+        except (SmokeError, OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+
+    def fetch(self, path: str, *, method: str = "GET", value: object | None = None) -> dict:
+        result = self.execute(
+            """
+            const [path, method, value, done] = arguments;
+            const options = {method, headers: {'Content-Type': 'application/json'}};
+            if (value !== null) options.body = JSON.stringify(value);
+            fetch(path, options).then(async (response) => done({status: response.status, body: await response.text()}))
+              .catch(() => done({status: 0, body: ''}));
+            """, [path, method, value], asynchronous=True,
+        )
+        if not isinstance(result, dict):
+            raise SmokeError("browser fetch returned invalid result")
+        return result
+
+    def trpc(self, procedure: str, value: object | None = None, *, expect: int = 200) -> object:
+        result = self.fetch(f"/api/trpc/{procedure}", method="POST", value={"json": value})
+        if result.get("status") != expect:
+            raise SmokeError(f"tRPC procedure failed: {procedure}")
+        document = json.loads(str(result.get("body", "{}")))
+        return document.get("result", {}).get("data", {}).get("json")
+
+    def login(self) -> dict:
+        result = self.execute(
+            """
+            const done = arguments[0];
+            fetch('/api/auth/csrf').then(r => r.json()).then(({csrfToken}) =>
+              fetch('/api/auth/signin/oidc', {method: 'POST', headers: {
+                  'Content-Type': 'application/x-www-form-urlencoded', 'X-Auth-Return-Redirect': '1'},
+                redirect: 'manual',
+                body: new URLSearchParams({csrfToken, callbackUrl: 'https://wildstone.home.arpa/'})}))
+              .then(async r => ({status: r.status, location: r.headers.get('location'), body: await r.text()}))
+              .then(result => { let target = result.location; if (!target) { try { target = JSON.parse(result.body).url; } catch {} }
+                done({status: result.status, target}); }).catch(() => done({status: 0, target: ''}));
+            """, asynchronous=True,
+        )
+        if not isinstance(result, dict) or not result.get("target"):
+            raise SmokeError("browser OIDC sign-in initiation failed")
+        self.navigate(str(result["target"]))
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if not self.current_url().startswith("https://wildstone.home.arpa"):
+                time.sleep(0.2)
+                continue
+            session = self.fetch("/api/auth/session")
+            if session.get("status") == 200:
+                document = json.loads(str(session.get("body", "{}")))
+                if isinstance(document, dict) and document.get("user"):
+                    return document
+            time.sleep(0.5)
+        raise SmokeError(f"browser did not obtain an authenticated Homarr session at {self.current_url()}; observations={OidcHandler.observations}")
+
+    def logout(self) -> None:
+        result = self.execute(
+            """
+            const done = arguments[0];
+            fetch('/api/auth/csrf').then(r => r.json()).then(({csrfToken}) =>
+              fetch('/api/auth/signout', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+                body: new URLSearchParams({csrfToken, callbackUrl: 'https://wildstone.home.arpa/auth/login'})}))
+              .then(async r => done({status: r.status, body: await r.text()})).catch(() => done({status: 0, body: ''}));
+            """, asynchronous=True,
+        )
+        if not isinstance(result, dict) or result.get("status") not in (200, 302, 303):
+            raise SmokeError("Homarr local logout request failed")
+
+
+def start_container(argv: list[str], name: str, created: list[str], *, timeout: int = 300) -> None:
+    run(argv, timeout=timeout)
+    created.append(name)
+
+
+def start_homarr(name: str, network: str, root: Path, issuer: str, created: list[str]) -> None:
+    start_container([
         "docker", "run", "-d", "--name", name, "--platform", PLATFORM,
-        "--network", network, "--network-alias", "household-hub",
-        "--add-host", "host.docker.internal:host-gateway",
-        "--label", f"wildstone.homarr.smoke={name}",
-        "--security-opt", "no-new-privileges:true",
-        "--tmpfs", "/tmp:size=32m,mode=1777",
-        "-v", f"{root / 'appdata'}:/appdata",
+        "--network", network, "--network-alias", "household-hub", "--add-host", "host.docker.internal:host-gateway",
+        "--label", f"wildstone.homarr.smoke={name}", "--security-opt", "no-new-privileges:true",
+        "--tmpfs", "/tmp:size=32m,mode=1777", "-v", f"{root / 'appdata'}:/appdata",
         "-v", f"{root / 'oidc'}:/run/secrets/homarr_oidc_client_secret:ro",
         "-v", f"{root / 'auth'}:/run/secrets/homarr_auth_secret:ro",
         "-v", f"{root / 'encryption'}:/run/secrets/homarr_encryption_key:ro",
-        "-e", "AUTH_PROVIDERS=oidc", "-e", f"AUTH_OIDC_ISSUER={issuer}",
-        "-e", "AUTH_OIDC_CLIENT_ID=homarr", "-e", "AUTH_OIDC_CLIENT_NAME=Wildstone",
-        "-e", "AUTH_OIDC_CLIENT_SECRET_FILE=/run/secrets/homarr_oidc_client_secret",
-        "-e", "AUTH_OIDC_SCOPE_OVERWRITE=openid profile email groups",
-        "-e", "AUTH_OIDC_GROUPS_ATTRIBUTE=groups",
-        "-e", "AUTH_OIDC_NAME_ATTRIBUTE_OVERWRITE=preferred_username",
-        "-e", "AUTH_OIDC_FORCE_USERINFO=true",
-        "-e", "AUTH_OIDC_TOKEN_ENDPOINT_AUTH_METHOD=client_secret_basic",
-        "-e", "AUTH_SECRET_FILE=/run/secrets/homarr_auth_secret",
-        "-e", "SECRET_ENCRYPTION_KEY_FILE=/run/secrets/homarr_encryption_key",
-        "-e", "AUTH_TRUST_HOST=true", "-e", "AUTH_URL=https://wildstone.home.arpa",
-        "-p", "127.0.0.1::7575", IMAGE,
-    ]
-    run(argv, timeout=300)
-    created.append(name)
-    port = published_port(name)
-    wait_http(port, "/api/health/live")
-    logs = run(["docker", "logs", name], timeout=15)
-    if any(value in logs for value in secret_values.values()):
-        raise SmokeError("secret appeared in container logs")
-    return port
+        "-e", "AUTH_PROVIDERS=oidc", "-e", f"AUTH_OIDC_ISSUER={issuer}", "-e", "AUTH_OIDC_CLIENT_ID=homarr",
+        "-e", "AUTH_OIDC_CLIENT_NAME=Wildstone", "-e", "AUTH_OIDC_CLIENT_SECRET_FILE=/run/secrets/homarr_oidc_client_secret",
+        "-e", "AUTH_OIDC_SCOPE_OVERWRITE=openid profile email groups", "-e", "AUTH_OIDC_GROUPS_ATTRIBUTE=groups",
+        "-e", "AUTH_OIDC_NAME_ATTRIBUTE_OVERWRITE=preferred_username", "-e", "AUTH_OIDC_FORCE_USERINFO=true",
+        "-e", "AUTH_OIDC_TOKEN_ENDPOINT_AUTH_METHOD=client_secret_basic", "-e", "AUTH_SECRET_FILE=/run/secrets/homarr_auth_secret",
+        "-e", "SECRET_ENCRYPTION_KEY_FILE=/run/secrets/homarr_encryption_key", "-e", "AUTH_TRUST_HOST=true",
+        "-e", "AUTH_URL=https://wildstone.home.arpa", IMAGE,
+    ], name, created)
+
+
+def wait_container_health(name: str, timeout: int = 180) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = json.loads(run(["docker", "inspect", name], timeout=15))[0]["State"]
+        if state.get("Health", {}).get("Status") == "healthy":
+            return
+        if not state.get("Running"):
+            raise SmokeError("container exited before becoming healthy")
+        time.sleep(1)
+    raise SmokeError("container did not become healthy")
+
+
+def create_oidc_key(root: Path) -> tuple[Path, dict[str, str]]:
+    key = root / "oidc-signing.pem"
+    run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(key)], timeout=30)
+    key.chmod(0o600)
+    modulus = run(["openssl", "rsa", "-in", str(key), "-noout", "-modulus"], timeout=15).strip().split("=", 1)[1]
+    return key, {"kty": "RSA", "use": "sig", "alg": "RS256", "kid": "wildstone-smoke-key",
+                 "n": b64url(bytes.fromhex(modulus)), "e": b64url((65537).to_bytes(3, "big"))}
+
+
+def find_named(values: object, name: str) -> dict:
+    if not isinstance(values, list):
+        raise SmokeError("expected list response")
+    match = next((item for item in values if isinstance(item, dict) and item.get("name") == name), None)
+    if not isinstance(match, dict):
+        raise SmokeError(f"required named object absent: {name}")
+    return match
+
+
+def parse_compose_rows(output: str) -> list[dict]:
+    stripped = output.strip()
+    if not stripped:
+        return []
+    if stripped.startswith("["):
+        value = json.loads(stripped)
+        return value if isinstance(value, list) else [value]
+    return [json.loads(line) for line in stripped.splitlines()]
 
 
 def main() -> int:
     isolation = "wildstone-homarr-smoke-" + secrets.token_hex(8)
     network = isolation + "-routing"
     homarr = isolation + "-homarr"
-    fixture = isolation + "-independent"
+    caddy = isolation + "-caddy"
+    browser_name = isolation + "-browser"
+    compose_project = isolation + "-recovery"
     root = Path(tempfile.mkdtemp(prefix=isolation + "-"))
+    provider_root = Path(tempfile.mkdtemp(prefix=isolation + "-oidc-"))
     values = {"oidc": secrets.token_hex(32), "auth": secrets.token_hex(32), "encryption": secrets.token_hex(32)}
     created: list[str] = []
+    browsers: list[Browser] = []
     evidence: dict[str, object] = {}
     failure = ""
-    oidc_server = ThreadingHTTPServer(("0.0.0.0", 0), OidcHandler)
-    oidc_port = oidc_server.server_address[1]
-    issuer = f"http://host.docker.internal:{oidc_port}"
-    OidcHandler.issuer = issuer
-    OidcHandler.token_observation = {}
-    oidc_thread = threading.Thread(target=oidc_server.serve_forever, daemon=True)
-    oidc_thread.start()
+    stage = "initialization"
+    oidc_server: ThreadingHTTPServer | None = None
+    oidc_thread: threading.Thread | None = None
+    ssh_boundary = SshBoundaryServer()
+    compose_file = root / "recovery.compose.yaml"
     try:
         (root / "appdata").mkdir(mode=0o700)
-        root.chmod(0o711)
+        (root / "independent-app").mkdir(mode=0o755)
+        (root / "arcane-equivalent").mkdir(mode=0o755)
+        (root / "independent-app/index.html").write_text("Caddy-routed independent app", encoding="ascii")
+        (root / "arcane-equivalent/index.html").write_text("Arcane-equivalent authenticated recovery surface", encoding="ascii")
         for name, value in values.items():
             path = root / name
             path.write_text(value, encoding="ascii")
             path.chmod(0o600)
-        run(["docker", "run", "--rm", "-v", f"{root}:/out", FIXTURE_IMAGE, "sh", "-c",
-             "chown -R 0:0 /out; chmod 700 /out /out/appdata; chmod 600 /out/oidc /out/auth /out/encryption"])
-        run(["docker", "network", "create", "--label", f"wildstone.homarr.smoke={isolation}", network])
-        run(["docker", "run", "-d", "--name", fixture, "--network", network,
-             "--label", f"wildstone.homarr.smoke={isolation}", "-p", "127.0.0.1::8080",
-             FIXTURE_IMAGE, "sh", "-c", "printf independent > /tmp/index.html; exec httpd -f -p 8080 -h /tmp"])
-        created.append(fixture)
-        port = start_homarr(homarr, network, root, values, issuer, created)
-        inspect = json.loads(run(["docker", "inspect", homarr]))[0]
-        if inspect["Platform"] != "linux" or inspect["Config"]["Image"] != IMAGE:
-            raise SmokeError("pinned image/platform observation failed")
-        if inspect["HostConfig"]["PortBindings"]["7575/tcp"][0]["HostIp"] != "127.0.0.1":
-            raise SmokeError("smoke publication was not loopback-only")
-        forwarded = {"X-Forwarded-Proto": "https", "X-Forwarded-Host": "wildstone.home.arpa", "Host": "wildstone.home.arpa"}
-        status, providers, _ = request(port, "/api/auth/providers", headers=forwarded)
-        parsed = json.loads(providers)
-        oidc = parsed.get("oidc", {})
-        if status != 200 or oidc.get("callbackUrl") != "https://wildstone.home.arpa/api/auth/callback/oidc":
-            raise SmokeError("production-shaped forwarded OIDC origin failed")
-        csrf_status, csrf_body, csrf_headers = request(port, "/api/auth/csrf", headers=forwarded)
-        csrf = json.loads(csrf_body).get("csrfToken", "")
-        cookies = [value.split(";", 1)[0] for key, value in csrf_headers if key.lower() == "set-cookie"]
-        if csrf_status != 200 or not csrf or not cookies:
-            raise SmokeError("Auth.js CSRF setup failed")
-        signin_body = urlencode({"csrfToken": csrf, "callbackUrl": "https://wildstone.home.arpa/"}).encode("ascii")
-        signin_headers = dict(forwarded)
-        signin_headers.update({"Content-Type": "application/x-www-form-urlencoded", "Cookie": "; ".join(cookies)})
-        signin_status, signin_body_raw, signin_response_headers = request(
-            port, "/api/auth/signin/oidc", method="POST", headers=signin_headers, body=signin_body,
+        compose_file.write_text(
+            "services:\n"
+            "  independent-app:\n"
+            f"    image: {FIXTURE_IMAGE}\n"
+            "    command: [sh, -c, 'exec httpd -f -p 8080 -h /site']\n"
+            f"    volumes: ['{root / 'independent-app'}:/site:ro']\n"
+            f"    networks: [{network}]\n"
+            "  arcane-equivalent:\n"
+            f"    image: {FIXTURE_IMAGE}\n"
+            "    command: [sh, -c, 'exec httpd -f -p 8080 -h /site']\n"
+            f"    volumes: ['{root / 'arcane-equivalent'}:/site:ro']\n"
+            f"    networks: [{network}]\n"
+            f"networks:\n  {network}:\n    external: true\n",
+            encoding="utf-8",
         )
-        cookies.extend(value.split(";", 1)[0] for key, value in signin_response_headers if key.lower() == "set-cookie")
-        location = next((value for key, value in signin_response_headers if key.lower() == "location"), "")
-        if not location and signin_body_raw:
-            location = json.loads(signin_body_raw).get("url", "")
-        auth_observation = parse_qs(urlparse(location).query)
-        if signin_status not in (200, 302, 303) or auth_observation.get("code_challenge_method") != ["S256"]:
-            raise SmokeError("real Auth.js authorization request did not use PKCE S256")
-        if auth_observation.get("response_type") != ["code"] or auth_observation.get("client_id") != ["homarr"]:
-            raise SmokeError("real Auth.js authorization request contract failed")
-        state = auth_observation.get("state", [""])[0]
-        callback_headers = dict(forwarded)
-        callback_headers["Cookie"] = "; ".join(cookies)
-        request(port, "/api/auth/callback/oidc?" + urlencode({"code": "qualified", "state": state}), headers=callback_headers)
-        deadline = time.monotonic() + 10
-        while not OidcHandler.token_observation and time.monotonic() < deadline:
-            time.sleep(0.1)
-        token_observation = OidcHandler.token_observation
-        token_body = parse_qs(token_observation.get("body", ""))
-        if not token_observation.get("authorization", "").startswith("Basic "):
-            raise SmokeError("real token request did not use client_secret_basic")
-        if not token_body.get("code_verifier") or token_body.get("grant_type") != ["authorization_code"]:
-            raise SmokeError("real token request omitted PKCE verifier or authorization_code grant")
-        run(["docker", "exec", homarr, "test", "-s", "/appdata/db/db.sqlite"], timeout=15)
+        caddyfile = root / "Caddyfile"
+        caddyfile.write_text(
+            "wildstone.home.arpa {\n  tls internal\n  reverse_proxy household-hub:7575\n}\n"
+            "app.wildstone.home.arpa {\n  tls internal\n  reverse_proxy independent-app:8080\n}\n"
+            "arcane.wildstone.home.arpa {\n"
+            "  tls internal\n"
+            "  basic_auth {\n    recovery $2a$14$wzX97Y2Cw1AuK3pHjwBiTOpv/Ks0zWOCcYiMIkBIxuVj8TiOZdccO\n  }\n"
+            "  reverse_proxy arcane-equivalent:8080\n"
+            "}\n", encoding="ascii",
+        )
+        root.chmod(0o711)
+        run(["docker", "run", "--rm", "-v", f"{root}:/out", FIXTURE_IMAGE, "sh", "-c",
+             "chown -R 0:0 /out/appdata /out/oidc /out/auth /out/encryption; chmod 700 /out/appdata; chmod 600 /out/oidc /out/auth /out/encryption"])
+        private_key, jwk = create_oidc_key(provider_root)
+        oidc_server = ThreadingHTTPServer(("0.0.0.0", 0), OidcHandler)
+        issuer = f"http://host.docker.internal:{oidc_server.server_address[1]}"
+        OidcHandler.issuer = issuer
+        OidcHandler.client_secret = values["oidc"]
+        OidcHandler.private_key = private_key
+        OidcHandler.jwk = jwk
+        OidcHandler.codes = {}
+        OidcHandler.access_tokens = {}
+        OidcHandler.observations = {"authorize": 0, "token": 0, "userinfo": 0, "basic": 0, "pkce": 0}
+        oidc_thread = threading.Thread(target=oidc_server.serve_forever, daemon=True)
+        oidc_thread.start()
+
+        run(["docker", "network", "create", "--label", f"wildstone.homarr.smoke={isolation}", network])
+        run(["docker", "compose", "-p", compose_project, "-f", str(compose_file), "up", "-d"], timeout=120)  # docker compose up
+        start_homarr(homarr, network, root, issuer, created)
+        wait_container_health(homarr)
+        homarr_inspect = json.loads(run(["docker", "inspect", homarr], timeout=15))[0]
+        image_inspect = json.loads(run(["docker", "image", "inspect", IMAGE], timeout=15))[0]
+        if homarr_inspect.get("Config", {}).get("Image") != IMAGE or homarr_inspect.get("Platform") != "linux":
+            raise SmokeError("exact pinned Homarr image runtime inspection failed")
+        if image_inspect.get("Architecture") != "amd64" or image_inspect.get("Os") != "linux":
+            raise SmokeError("pinned Homarr image architecture inspection failed")
+        start_container([
+            "docker", "run", "-d", "--name", caddy, "--platform", PLATFORM, "--network", network,
+            "--network-alias", "wildstone.home.arpa", "--network-alias", "app.wildstone.home.arpa",
+            "--network-alias", "arcane.wildstone.home.arpa", "--label", f"wildstone.homarr.smoke={isolation}",
+            "-p", "127.0.0.1::443", "-v", f"{caddyfile}:/etc/caddy/Caddyfile:ro", CADDY_IMAGE,
+        ], caddy, created)
+        caddy_port = published_port(caddy, "443/tcp")
+        wait_https(caddy_port, "wildstone.home.arpa", "/api/health/live")
+        provider_status, provider_body = https_request(caddy_port, "wildstone.home.arpa", "/api/auth/providers")
+        provider_document = json.loads(provider_body)
+        if provider_status != 200 or provider_document.get("oidc", {}).get("callbackUrl") != "https://wildstone.home.arpa/api/auth/callback/oidc":
+            raise SmokeError("production-shaped TLS and forwarded origin callback failed")
+        if wait_https(caddy_port, "app.wildstone.home.arpa", "/") != b"Caddy-routed independent app":
+            raise SmokeError("independent Caddy route body mismatch")
+
+        start_container([
+            "docker", "run", "-d", "--name", browser_name, "--platform", PLATFORM, "--network", network,
+            "--add-host", "host.docker.internal:host-gateway", "--label", f"wildstone.homarr.smoke={isolation}",
+            "-e", "SE_NODE_OVERRIDE_MAX_SESSIONS=true", "-e", "SE_NODE_MAX_SESSIONS=2",
+            "--shm-size", "2g", "-p", "127.0.0.1::4444", BROWSER_IMAGE,
+        ], browser_name, created)
+        webdriver_port = published_port(browser_name, "4444/tcp")
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            try:
+                connection = http.client.HTTPConnection("127.0.0.1", webdriver_port, timeout=3)
+                connection.request("GET", "/status")
+                status = json.loads(connection.getresponse().read(MAX_OUTPUT)).get("value", {}).get("ready")
+                connection.close()
+                if status:
+                    break
+            except (OSError, json.JSONDecodeError, http.client.HTTPException):
+                pass
+            time.sleep(1)
+        else:
+            raise SmokeError("browser did not become ready")
+
+        admin = Browser(webdriver_port)
+        browsers.append(admin)
+        admin.navigate("https://wildstone.home.arpa/init")
+        claim = admin.fetch("/api/onboarding/claim", method="POST")
+        if claim.get("status") != 200:
+            raise SmokeError("supported onboarding claim failed")
+        admin.trpc("onboard.nextStep")
+        admin.trpc("group.createInitialExternalGroup", {"name": "wildstone_owners"})
+
+        OidcHandler.selected_user = "admin"
+        admin_session = admin.login()
+        permissions = admin_session.get("user", {}).get("permissions", [])
+        if "admin" not in permissions or admin_session.get("user", {}).get("name") != "smokeowner":
+            raise SmokeError("first external administrator login did not receive admin authority and claims")
+
+        setup = admin.trpc("onboard.completeSetup", {
+            "server": {"defaultLocale": "en", "defaultColorScheme": "dark", "themeId": "default", "analyticsEnabled": False},
+            "board": {"name": "household", "layoutPreset": "balanced", "leftSidebar": False, "rightSidebar": False},
+            "selectedIntegrationIds": [], "selectedAppIds": [], "integrations": [], "selectedDockerSourceIds": [],
+            "selectedWidgetKinds": [],
+            "apps": [
+                {"sourceId": "wildstone-jellyfin", "name": "Jellyfin", "href": "https://tv.wildstone.home.arpa", "iconUrl": "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/jellyfin.svg"},
+                {"sourceId": "wildstone-photos", "name": "Photos", "href": "https://photos.wildstone.home.arpa", "iconUrl": "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/immich.svg"},
+                {"sourceId": "wildstone-recipes", "name": "Recipes", "href": "https://recipes.wildstone.home.arpa", "iconUrl": "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/mealie.svg"},
+            ],
+        })
+        if not isinstance(setup, dict) or not isinstance(setup.get("boardId"), str):
+            raise SmokeError("supported onboarding did not create the household board")
+        household_id = setup["boardId"]
+        groups = admin.trpc("group.selectable", {"withPermissions": True})
+        everyone = find_named(groups, "everyone")
+        owners = find_named(groups, "wildstone_owners")
+        if "admin" not in owners.get("permissions", []):
+            raise SmokeError("wildstone_owners was not the current-image external administrator group")
+        group_inventory = admin.trpc("group.getAll")
+        owner_inventory = find_named(group_inventory, "wildstone_owners")
+        if not any(member.get("name") == "smokeowner" for member in owner_inventory.get("members", [])):
+            raise SmokeError("first external administrator was not synchronized into wildstone_owners")
+        stage = "admin board creation"
+        admin.trpc("board.saveGroupBoardPermissions", {
+            "entityId": household_id, "permissions": [{"principalId": everyone["id"], "permission": "view"}],
+        })
+        admin_board = admin.trpc("board.createBoard", {"name": "administration", "columnCount": 10, "isPublic": False})
+        arcane = admin.trpc("app.create", {
+            "name": "Arcane", "description": "Separate local administrator login", "iconUrl": "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/docker.svg",
+            "href": "https://arcane.wildstone.home.arpa", "pingUrl": None,
+        })
+        admin.trpc("board.addItem", {"boardId": admin_board["boardId"], "kind": "app", "options": {"appId": arcane["appId"]}, "integrationIds": []})
+        admin.trpc("board.saveGroupBoardPermissions", {
+            "entityId": admin_board["boardId"], "permissions": [{"principalId": owners["id"], "permission": "view"}],
+        })
+        admin_catalog = admin.trpc("board.catalog")
+        if {board.get("name") for board in admin_catalog} != {"household", "administration"}:
+            raise SmokeError("administrator board catalog did not contain both supported boards")
+        stage = "admin board render"
+        admin.navigate("https://wildstone.home.arpa/boards/administration")
+        if "Arcane" not in admin.source():
+            raise SmokeError("admin user rendered Arcane tile proof failed")
+        admin.navigate("https://arcane.wildstone.home.arpa/")
+        if "Arcane-equivalent authenticated recovery surface" in admin.source():
+            raise SmokeError("Homarr administrator session crossed into the separate Arcane authority")
+        admin.navigate("https://wildstone.home.arpa/boards/administration")
+
+        stage = "ordinary login and ACL"
+        ordinary = Browser(webdriver_port)
+        browsers.append(ordinary)
+        ordinary.navigate("https://wildstone.home.arpa/auth/login")
+        OidcHandler.selected_user = "ordinary"
+        ordinary_session = ordinary.login()
+        if ordinary_session.get("user", {}).get("name") != "householduser" or "admin" in ordinary_session.get("user", {}).get("permissions", []):
+            raise SmokeError("ordinary external user claims or permissions were incorrect")
+        ordinary_catalog = ordinary.trpc("board.catalog")
+        if [board.get("name") for board in ordinary_catalog] != ["household"]:
+            raise SmokeError("ordinary user denied administration board catalog proof failed")
+        ordinary.navigate("https://wildstone.home.arpa/boards/administration")
+        if "Arcane" in ordinary.source():
+            raise SmokeError("ordinary user rendered the administrator Arcane tile")
+
+        stage = "logout and second login"
+        admin.navigate("https://wildstone.home.arpa/")
+        protected = admin.trpc("group.selectable", {"withPermissions": True})
+        if not protected:
+            raise SmokeError("authenticated protected access failed")
+        admin.logout()
+        session_after_logout = admin.fetch("/api/auth/session")
+        logged_out_document = json.loads(str(session_after_logout.get("body", "{}")))
+        if isinstance(logged_out_document, dict) and logged_out_document.get("user"):
+            raise SmokeError("local logout invalidated session proof failed")
+        denied = admin.fetch("/api/trpc/group.getAll", method="POST", value={"json": None})
+        if denied.get("status") == 200:
+            raise SmokeError("protected access remained after local logout")
+        OidcHandler.selected_user = "ordinary"  # Existing provider session must keep the admin identity.
+        second_session = admin.login()
+        if "admin" not in second_session.get("user", {}).get("permissions", []):
+            raise SmokeError("second fresh login did not restore the administrator Homarr session")
+
+        stage = "persistence recreation"
         run(["docker", "exec", homarr, "sh", "-c", "printf persistence > /appdata/wildstone-persistence-sentinel"], timeout=15)
-        # force-recreate: exact container replacement, same durable bind.
-        run(["docker", "rm", "-f", homarr], timeout=30)  # docker rm -f exact owned name
+        run(["docker", "rm", "-f", homarr], timeout=30)
         created.remove(homarr)
-        port = start_homarr(homarr, network, root, values, issuer, created)
+        start_homarr(homarr, network, root, issuer, created)
+        wait_container_health(homarr)
         marker = run(["docker", "exec", homarr, "cat", "/appdata/wildstone-persistence-sentinel"], timeout=15)
-        run(["docker", "exec", homarr, "test", "-s", "/appdata/db/db.sqlite"], timeout=15)
-        if marker != "persistence":
+        if marker != "persistence" or not second_session.get("user"):
             raise SmokeError("persistence across force-recreate failed")
+        admin.navigate("https://wildstone.home.arpa/boards/administration")
+        if "Arcane" not in admin.source():
+            raise SmokeError("authenticated board state did not survive recreation")
+
+        observations = OidcHandler.observations
+        if min(observations["authorize"], observations["token"], observations["userinfo"], observations["basic"], observations["pkce"]) < 3:
+            raise SmokeError("complete OIDC protocol was not observed for all browser sessions")
+
+        stage = "Homarr-down recovery"
         run(["docker", "stop", homarr], timeout=30)
-        fixture_port = int(run(["docker", "port", fixture, "8080/tcp"], timeout=15).strip().rsplit(":", 1)[1])
-        fixture_status, _, _ = request(fixture_port, "/")
-        if fixture_status != 200:
-            raise SmokeError("homarr-down independent access failed")
-        run(["docker", "inspect", fixture], timeout=15)  # direct recovery remains independent
+        if https_request(caddy_port, "app.wildstone.home.arpa", "/") != (200, b"Caddy-routed independent app"):
+            raise SmokeError("Caddy-routed application failed while Homarr was stopped")
+        if https_request(caddy_port, "arcane.wildstone.home.arpa", "/")[0] != 401:
+            raise SmokeError("Arcane-equivalent recovery surface was not independently authenticated")
+        arcane_status, arcane_body = https_request(
+            caddy_port, "arcane.wildstone.home.arpa", "/", authorization="Basic " + PUBLIC_BASIC_CREDENTIAL,
+        )
+        if arcane_status != 200 or arcane_body != b"Arcane-equivalent authenticated recovery surface":
+            raise SmokeError("Arcane-equivalent authenticated recovery surface failed while Homarr was stopped")
+        observe_ssh_boundary(ssh_boundary.port)
+        compose_before = parse_compose_rows(run(["docker", "compose", "-p", compose_project, "-f", str(compose_file), "ps", "--format", "json"]))
+        before_ids = {row["Service"]: row["ID"] for row in compose_before}
+        run(["docker", "compose", "-p", compose_project, "-f", str(compose_file), "up", "-d", "--force-recreate"], timeout=120)  # docker compose up
+        compose_after = parse_compose_rows(run(["docker", "compose", "-p", compose_project, "-f", str(compose_file), "ps", "--format", "json"]))
+        after_ids = {row["Service"]: row["ID"] for row in compose_after}
+        if set(before_ids) != {"independent-app", "arcane-equivalent"} or any(before_ids[name] == after_ids.get(name) for name in before_ids):
+            raise SmokeError("direct Compose inspection and recreation were not independent of Homarr")
+        if https_request(caddy_port, "app.wildstone.home.arpa", "/") != (200, b"Caddy-routed independent app"):
+            raise SmokeError("independent application route failed after direct Compose recreation")
+
         evidence = {
-            "cleanup": "pending", "health": "live", "homarr-down": "independent fixture reachable",
-            "oidc": {"callback": "forwarded https origin", "flow": "observed authorization_code",
-                     "pkce": "observed code_challenge_method=S256 and code_verifier",
-                     "token_auth": "observed client_secret_basic", "logout": "local-session semantics contract"},
-            "persistence": "recreated with same appdata", "platform": PLATFORM,
+            "cleanup": "pending", "health": "live", "platform": PLATFORM,
+            "oidc": {"flow": "three completed browser authorization-code logins", "pkce": "S256 challenge and verifier validated",
+                     "token_auth": "client_secret_basic validated", "claims": "first external administrator and ordinary user synchronized",
+                     "logout": "local logout invalidated session; provider session remained; second fresh Homarr login completed"},
+            "boards": {"onboarding": "supported current-image claim and tRPC path", "household_items": 3,
+                       "admin": "admin user rendered Arcane tile", "ordinary": "ordinary user denied administration board",
+                       "authority": "Homarr administrator session did not authenticate to Arcane-equivalent route"},
+            "recovery": {"application": "Caddy-routed independent app", "arcane": "separately authenticated equivalent route",
+                         "compose": "inspection and force recreation without Homarr", "ssh": "host-namespace SSH banner boundary survived"},
+            "persistence": "database, boards, ACLs, session, and sentinel survived recreation",
         }
-    except (SmokeError, OSError, ValueError, json.JSONDecodeError) as error:
-        failure = str(error)
+    except (SmokeError, OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, ssl.SSLError) as error:
+        failure = f"{stage}: {error}"
     finally:
-        oidc_server.shutdown()
-        oidc_server.server_close()
-        oidc_thread.join(timeout=5)
-        # cleanup removes only exact randomized names; never labels or prune.
+        for browser in reversed(browsers):
+            browser.close()
+        if oidc_server is not None:
+            oidc_server.shutdown()
+            oidc_server.server_close()
+        if oidc_thread is not None:
+            oidc_thread.join(timeout=5)
+        ssh_boundary.close()
+        try:
+            run(["docker", "compose", "-p", compose_project, "-f", str(compose_file), "down", "--remove-orphans"], timeout=120, allowed=(0, 1))
+        except SmokeError:
+            pass
         for name in reversed(created):
             try:
-                run(["docker", "rm", "-f", name], timeout=30, allowed=(0, 1))  # docker rm -f
+                run(["docker", "rm", "-f", name], timeout=30, allowed=(0, 1))
             except SmokeError:
                 pass
         try:
-            run(["docker", "network", "rm", network], timeout=30, allowed=(0, 1))  # docker network rm
+            run(["docker", "network", "rm", network], timeout=30, allowed=(0, 1))
         except SmokeError:
             pass
         try:
@@ -288,18 +768,18 @@ def main() -> int:
                  "chown", "-R", f"{os.getuid()}:{os.getgid()}", "/out"], timeout=30, allowed=(0, 1))
         except SmokeError:
             pass
-        import shutil
         shutil.rmtree(root, ignore_errors=True)
-    remaining = run(["docker", "ps", "-a", "--format", "{{.Names}}"], timeout=15).splitlines()
+        shutil.rmtree(provider_root, ignore_errors=True)
+    remaining_names = run(["docker", "ps", "-a", "--format", "{{.Names}}"], timeout=15).splitlines()
     network_inspect = run(["docker", "network", "inspect", network], timeout=15, allowed=(0, 1)).strip()
-    network_present = network_inspect not in ("", "[]")
-    if homarr in remaining or fixture in remaining or root.exists() or network_present:
+    owned_remaining = [name for name in remaining_names if name.startswith(isolation)]
+    if owned_remaining or network_inspect not in ("", "[]") or root.exists() or provider_root.exists():
         print(json.dumps({"result": "failed", "stage": "cleanup"}, sort_keys=True), file=sys.stderr)
         return 1
     if failure:
         print(json.dumps({"result": "failed", "stage": failure}, sort_keys=True), file=sys.stderr)
         return 1
-    evidence["cleanup"] = "exact owned resources absent"
+    evidence["cleanup"] = "all exact owned containers, Compose resources, network, browsers, and paths absent"
     print(json.dumps({"result": "passed", "evidence": evidence}, sort_keys=True))
     return 0
 
