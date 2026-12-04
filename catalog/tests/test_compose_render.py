@@ -20,8 +20,10 @@ class ComposeQualificationTests(unittest.TestCase):
             text=True,
             check=True,
             env={},
+            timeout=10,
         ).stdout.strip()
-        self.assertTrue(version.startswith("2.40.3"), version)
+        normalized_version = version.split("+", 1)[0]
+        self.assertEqual("2.40.3", normalized_version)
 
         rendered = render_catalog_project(
             catalog_entry(), RenderBindings(SERVICE_ID, HOST_ID), FIXTURE_ROOT
@@ -60,6 +62,7 @@ class ComposeQualificationTests(unittest.TestCase):
                     text=True,
                     check=True,
                     env={},
+                    timeout=30,
                 )
                 model = json.loads(result.stdout)
                 outputs.append(

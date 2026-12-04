@@ -15,7 +15,7 @@ from catalog.render import (
     canonical_project_digest,
     render_catalog_project,
 )
-from catalog.schema import CatalogProject, ValidationError
+from catalog.schema import CatalogProject, ProjectMetadata, ValidationError
 from catalog.state import CatalogProvenance, StateInput, StateResult, classify_state
 
 
@@ -109,7 +109,7 @@ class DeterministicRenderTests(unittest.TestCase):
         )
         entry = replace(catalog_entry(), catalog_project_digest=inventory_digest(changed))
 
-        with self.assertRaisesRegex(ValidationError, "source Compose image"):
+        with self.assertRaisesRegex(ValidationError, "Compose image"):
             render_catalog_project(
                 entry,
                 RenderBindings(SERVICE_ID, HOST_ID),
@@ -132,7 +132,7 @@ class DeterministicRenderTests(unittest.TestCase):
             for item in source_inventory()
         )
         entry = replace(catalog_entry(), catalog_project_digest=inventory_digest(changed))
-        with self.assertRaisesRegex(ValidationError, "do not match normalized model"):
+        with self.assertRaisesRegex(ValidationError, "complete Compose model|do not match normalized model"):
             render_catalog_project(
                 entry,
                 RenderBindings(SERVICE_ID, HOST_ID),
@@ -189,6 +189,48 @@ class DeterministicRenderTests(unittest.TestCase):
                     FIXTURE_ROOT,
                     source_loader=lambda _root, _entry, files=changed: files,
                 )
+
+    def test_rejects_complete_model_drift_with_recomputed_catalog_digest(self):
+        changed = tuple(
+            RenderedFile(
+                item.path,
+                item.executable,
+                item.content.replace(b"      - infinity\n", b"      - forever\n"),
+            )
+            if item.path == "compose.yaml" else item
+            for item in source_inventory()
+        )
+        entry = replace(catalog_entry(), catalog_project_digest=inventory_digest(changed))
+        with self.assertRaisesRegex(ValidationError, "complete Compose model"):
+            render_catalog_project(
+                entry,
+                RenderBindings(SERVICE_ID, HOST_ID),
+                FIXTURE_ROOT,
+                source_loader=lambda _root, _entry: changed,
+            )
+
+    def test_rejects_privileged_source_drift_with_recomputed_catalog_digest(self):
+        image_line = (
+            b"    image: docker.io/library/busybox@sha256:"
+            b"66a6306db78bf2dbf3487f293aa8d6990d8e506fdffab9cc43fe422becf886e4\n"
+        )
+        changed = tuple(
+            RenderedFile(
+                item.path,
+                item.executable,
+                item.content.replace(image_line, image_line + b"    privileged: true\n"),
+            )
+            if item.path == "compose.yaml" else item
+            for item in source_inventory()
+        )
+        entry = replace(catalog_entry(), catalog_project_digest=inventory_digest(changed))
+        with self.assertRaisesRegex(ValidationError, "privileged|complete Compose model"):
+            render_catalog_project(
+                entry,
+                RenderBindings(SERVICE_ID, HOST_ID),
+                FIXTURE_ROOT,
+                source_loader=lambda _root, _entry: changed,
+            )
 
     def test_rejects_mutable_image_even_when_catalog_digest_is_recomputed(self):
         changed = []
@@ -277,21 +319,38 @@ class DeterministicRenderTests(unittest.TestCase):
         self.assertNotEqual(rendered.desired_configuration_sha256, baseline.desired_configuration_sha256)
         self.assertTrue(next(item for item in rendered.inventory if item.path == "compose.yaml").executable)
 
-    def test_metadata_and_normalized_model_are_source_only(self):
+    def test_only_metadata_is_excluded_from_published_desired_digest(self):
         rendered = render_catalog_project(
             catalog_entry(), RenderBindings(SERVICE_ID, HOST_ID), FIXTURE_ROOT
         )
         published_paths = {item.path for item in rendered.inventory}
         definitions = tuple(
-            item
-            for item in source_inventory()
-            if item.path not in {"project.metadata.json", "compose.rendered.json"}
+            item for item in source_inventory() if item.path != "project.metadata.json"
         )
 
-        self.assertNotIn("compose.rendered.json", published_paths)
+        self.assertIn("compose.rendered.json", published_paths)
         self.assertIn("project.metadata.json", published_paths)
         self.assertEqual(rendered.desired_configuration_sha256, inventory_digest(definitions))
         self.assertEqual(rendered.catalog_project_digest, inventory_digest(source_inventory()))
+
+    def test_published_inventory_validates_as_project_metadata(self):
+        rendered = render_catalog_project(
+            catalog_entry(), RenderBindings(SERVICE_ID, HOST_ID), FIXTURE_ROOT
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary) / "projects/render-project"
+            project.mkdir(parents=True)
+            for item in rendered.inventory:
+                destination = project / item.path
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(item.content)
+                destination.chmod(0o755 if item.executable else 0o644)
+            metadata = ProjectMetadata.from_json(
+                rendered.file_bytes("project.metadata.json"),
+                project,
+                {HOST_ID: {"render-project"}},
+            )
+        self.assertEqual(metadata.desired_configuration_sha256, rendered.desired_configuration_sha256)
 
     def test_metadata_is_excluded_from_its_own_desired_digest(self):
         original = source_inventory()
@@ -329,6 +388,33 @@ class DeterministicRenderTests(unittest.TestCase):
         )
         self.assertIs(classify_state(evidence), StateResult.MODIFIED)
 
+    def test_injected_loader_cannot_bypass_inventory_policy(self):
+        baseline = source_inventory()
+        oversized = (*baseline, RenderedFile("large.txt", False, b"x" * (4 * 1024 * 1024 + 1)))
+        too_many = (*baseline, *(RenderedFile(f"extra-{index}.txt", False, b"safe\n") for index in range(300)))
+        unsafe_yaml = (*baseline, RenderedFile("unsafe.yaml", False, b"value: {nested: true}\n"))
+        plaintext = (*baseline, RenderedFile("notes.txt", False, b"PASSWORD=literal-value\n"))
+        for inventory in (oversized, too_many, unsafe_yaml, plaintext):
+            entry = replace(catalog_entry(), catalog_project_digest=inventory_digest(inventory))
+            with self.subTest(files=len(inventory)), self.assertRaises(ValidationError):
+                render_catalog_project(
+                    entry,
+                    RenderBindings(SERVICE_ID, HOST_ID),
+                    FIXTURE_ROOT,
+                    source_loader=lambda _root, _entry, files=inventory: files,
+                )
+
+        for unsafe_root in ("/tmp/e\u0301", "/tmp/control\u0001root"):
+            with self.subTest(root=unsafe_root), self.assertRaisesRegex(
+                ValidationError, "canonical absolute path"
+            ):
+                render_catalog_project(
+                    catalog_entry(),
+                    RenderBindings(SERVICE_ID, HOST_ID),
+                    unsafe_root,
+                    source_loader=lambda _root, _entry: baseline,
+                )
+
     def test_rejects_same_content_inode_swap_after_file_open(self):
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary) / "render-project"
@@ -361,6 +447,8 @@ class DeterministicRenderTests(unittest.TestCase):
         cases = (
             {"service_id": SERVICE_ID + "\n", "designated_host": HOST_ID},
             {"service_id": SERVICE_ID, "designated_host": HOST_ID, "hostname": "evil"},
+            {"service_id": 1, "designated_host": HOST_ID},
+            {"service_id": SERVICE_ID, "designated_host": None},
         )
         for bindings in cases:
             with self.subTest(bindings=bindings), self.assertRaisesRegex(ValidationError, "unsafe render bindings"):

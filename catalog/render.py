@@ -7,12 +7,25 @@ import json
 import os
 import re
 import sys
+import tempfile
+import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable, Mapping
 
-from catalog.schema import CatalogProject, ValidationError, inventory_project_files
+from catalog.schema import (
+    MAX_PATH_CHARS,
+    MAX_PROJECT_DEPTH,
+    MAX_PROJECT_FILE_BYTES,
+    MAX_PROJECT_FILES,
+    MAX_PROJECT_OBJECTS,
+    MAX_PROJECT_TOTAL_BYTES,
+    VALIDATION_DEADLINE_SECONDS,
+    CatalogProject,
+    ValidationError,
+    inventory_project_files,
+)
 
 
 def _load_canonical_project_digest():
@@ -28,6 +41,20 @@ def _load_canonical_project_digest():
 
 
 canonical_project_digest = _load_canonical_project_digest()
+
+
+def _load_compose_bind_guard():
+    guard_path = Path(__file__).resolve().parents[1] / "platform/arcane/compose_bind_guard.py"
+    spec = importlib.util.spec_from_file_location("wildstone_arcane_compose_bind_guard", guard_path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load inherited Compose renderer")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+compose_bind_guard = _load_compose_bind_guard()
 
 
 _SERVICE_ID = re.compile(r"svc_[0-9a-f]{32}")
@@ -93,7 +120,12 @@ def _canonical_root(value: str | Path) -> Path:
     if not isinstance(spelling, str) or not spelling.startswith("/"):
         raise ValidationError("catalog source root must be a canonical absolute path")
     root = Path(spelling)
-    if root.as_posix() != spelling or any(part in {".", ".."} for part in root.parts):
+    if (
+        root.as_posix() != spelling
+        or unicodedata.normalize("NFC", spelling) != spelling
+        or any(part in {".", ".."} for part in root.parts)
+        or any(ord(character) < 32 or ord(character) == 127 for character in spelling)
+    ):
         raise ValidationError("catalog source root must be a canonical absolute path")
     return root
 
@@ -102,15 +134,17 @@ def _canonical_relative_path(value: str) -> str:
     if (
         not isinstance(value, str)
         or not value
+        or len(value) > MAX_PATH_CHARS
         or value.startswith("/")
         or value.endswith("/")
         or "//" in value
         or "\\" in value
         or unicodedata.normalize("NFC", value) != value
+        or any(ord(character) < 32 or ord(character) == 127 for character in value)
     ):
         raise ValidationError("unsafe rendered project path")
     path = PurePosixPath(value)
-    if any(part in {"", ".", ".."} for part in path.parts):
+    if len(path.parts) > MAX_PROJECT_DEPTH or any(part in {"", ".", ".."} for part in path.parts):
         raise ValidationError("unsafe rendered project path")
     return path.as_posix()
 
@@ -135,16 +169,102 @@ def _read_source_inventory(source_root: Path, _entry: CatalogProject) -> tuple[R
 def _validated_inventory(files: Iterable[RenderedFile]) -> tuple[RenderedFile, ...]:
     result: list[RenderedFile] = []
     seen: set[str] = set()
-    for item in files:
-        if not isinstance(item, RenderedFile) or type(item.executable) is not bool or not isinstance(item.content, bytes):
-            raise ValidationError("invalid catalog source inventory")
-        path = _canonical_relative_path(item.path)
-        folded = path.casefold()
-        if folded in seen:
-            raise ValidationError("duplicate catalog source path")
-        seen.add(folded)
-        result.append(RenderedFile(path, item.executable, _lf_bytes(item.content)))
+    directories: set[tuple[str, ...]] = set()
+    total_bytes = 0
+    deadline = time.monotonic() + VALIDATION_DEADLINE_SECONDS
+    try:
+        for item in files:
+            if time.monotonic() > deadline:
+                raise ValidationError("catalog source inventory exceeded work budget")
+            if len(result) >= MAX_PROJECT_FILES:
+                raise ValidationError("catalog source inventory exceeds v1 bounds")
+            if not isinstance(item, RenderedFile) or type(item.executable) is not bool or not isinstance(item.content, bytes):
+                raise ValidationError("invalid catalog source inventory")
+            path = _canonical_relative_path(item.path)
+            parts = PurePosixPath(path).parts
+            directories.update(parts[:depth] for depth in range(1, len(parts)))
+            if len(result) + 1 + len(directories) > MAX_PROJECT_OBJECTS:
+                raise ValidationError("catalog source inventory exceeds v1 bounds")
+            folded = path.casefold()
+            if folded in seen:
+                raise ValidationError("duplicate catalog source path")
+            if len(item.content) > MAX_PROJECT_FILE_BYTES:
+                raise ValidationError("catalog source inventory exceeds v1 bounds")
+            total_bytes += len(item.content)
+            if total_bytes > MAX_PROJECT_TOTAL_BYTES:
+                raise ValidationError("catalog source inventory exceeds v1 bounds")
+            seen.add(folded)
+            result.append(RenderedFile(path, item.executable, _lf_bytes(item.content)))
+    except ValidationError:
+        raise
+    except Exception as exc:
+        raise ValidationError("invalid catalog source inventory") from exc
     return tuple(sorted(result, key=lambda item: item.path))
+
+
+def _write_private_file(root: Path, item: RenderedFile) -> None:
+    destination = root.joinpath(*PurePosixPath(item.path).parts)
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(
+        destination,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        0o700 if item.executable else 0o600,
+    )
+    try:
+        with os.fdopen(descriptor, "wb", closefd=True) as stream:
+            stream.write(item.content)
+            stream.flush()
+        descriptor = -1
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+def _materialize_validate_and_render(
+    source: tuple[RenderedFile, ...], project_name: str
+) -> tuple[tuple[RenderedFile, ...], bytes]:
+    if not isinstance(project_name, str) or _COMPOSE_SERVICE.fullmatch(project_name) is None:
+        raise ValidationError("unsafe Compose project name")
+    try:
+        with tempfile.TemporaryDirectory(prefix="wildstone-catalog-render-") as temporary:
+            private = Path(temporary)
+            private.chmod(0o700)
+            project = private / project_name
+            project.mkdir(mode=0o700)
+            for item in source:
+                _write_private_file(project, item)
+            retained = tuple(
+                RenderedFile(item.path, item.executable, item.content)
+                for item in inventory_project_files(project)
+            )
+            if retained != source:
+                raise ValidationError("catalog source changed during validation")
+            fixture = next(
+                (item for item in retained if item.path == "compose.fixture.env"),
+                None,
+            )
+            if fixture is None:
+                raise ValidationError("Compose fixture environment is required")
+            _write_private_file(project, RenderedFile(".env", False, fixture.content))
+            try:
+                model = compose_bind_guard.render(
+                    project / "compose.yaml",
+                    project,
+                    project,
+                    raw_paths=False,
+                    environment={"PATH": os.defpath},
+                )
+            except compose_bind_guard.GuardError as exc:
+                raise ValidationError("bounded local Compose render failed") from exc
+            canonical = (
+                json.dumps(model, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                + "\n"
+            ).encode("utf-8")
+            return retained, canonical
+    except ValidationError:
+        raise
+    except (MemoryError, OSError, StopIteration) as exc:
+        raise ValidationError("bounded local Compose render failed") from exc
 
 
 def _digest(inventory: Iterable[RenderedFile]) -> str:
@@ -188,6 +308,8 @@ def _validate_normalized_compose(content: bytes) -> dict[str, str]:
         image = service.get("image")
         if not isinstance(image, str) or _IMMUTABLE_IMAGE.fullmatch(image) is None:
             raise ValidationError("Compose image must use an immutable sha256 digest")
+        if service.get("privileged") is True:
+            raise ValidationError("privileged Compose services are forbidden")
         images[name] = image
     canonical = (json.dumps(model, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
     if content != canonical:
@@ -331,12 +453,26 @@ def render_catalog_project(
         bindings = RenderBindings(bindings["service_id"], bindings["designated_host"])
     if (
         not isinstance(bindings, RenderBindings)
+        or not isinstance(bindings.service_id, str)
+        or not isinstance(bindings.designated_host, str)
         or _SERVICE_ID.fullmatch(bindings.service_id) is None
         or _HOST_ID.fullmatch(bindings.designated_host) is None
     ):
         raise ValidationError("unsafe render bindings")
     root = _canonical_root(source_root)
-    source = _validated_inventory(source_loader(root, entry))
+    try:
+        loaded = source_loader(root, entry)
+    except ValidationError:
+        raise
+    except Exception as exc:
+        raise ValidationError("invalid catalog source inventory") from exc
+    source = _validated_inventory(loaded)
+    catalog_digest = _digest(source)
+    if catalog_digest != entry.catalog_project_digest:
+        raise ValidationError("catalog project digest mismatch")
+    source, actual_model = _materialize_validate_and_render(
+        source, entry.catalog_project_id
+    )
     metadata_path = entry.metadata_template
     templates = [item for item in source if item.path == metadata_path]
     if len(templates) != 1:
@@ -345,6 +481,9 @@ def render_catalog_project(
     if len(models) != 1:
         raise ValidationError("normalized Compose model is required")
     normalized_images = _validate_normalized_compose(models[0].content)
+    _validate_normalized_compose(actual_model)
+    if actual_model != models[0].content:
+        raise ValidationError("complete Compose model does not match reviewed artifact")
     compose_files = [item for item in source if item.path == "compose.yaml"]
     if len(compose_files) != 1:
         raise ValidationError("source Compose definition is required")
@@ -352,11 +491,7 @@ def render_catalog_project(
     if source_images != normalized_images:
         raise ValidationError("source Compose images do not match normalized model")
 
-    catalog_digest = _digest(source)
-    if catalog_digest != entry.catalog_project_digest:
-        raise ValidationError("catalog project digest mismatch")
-    source_only = {metadata_path, "compose.rendered.json"}
-    definitions = tuple(item for item in source if item.path not in source_only)
+    definitions = tuple(item for item in source if item.path != metadata_path)
     desired_digest = _digest(definitions)
     metadata = RenderedFile(
         metadata_path,

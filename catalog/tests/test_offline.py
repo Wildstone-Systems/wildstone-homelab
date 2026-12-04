@@ -15,10 +15,29 @@ from catalog.tests.test_render import (
 )
 
 
+REAL_POPEN = subprocess.Popen
+
+
+def allow_bounded_compose(calls):
+    def launch(command, *args, **kwargs):
+        if command[:2] != ["docker", "compose"]:
+            raise AssertionError("unexpected subprocess access attempted")
+        if not kwargs.get("start_new_session") or kwargs.get("stdin") is not subprocess.DEVNULL:
+            raise AssertionError("unbounded Compose subprocess")
+        environment = kwargs.get("env")
+        if environment != {"PATH": os.defpath}:
+            raise AssertionError("ambient Compose environment leaked")
+        calls.append(tuple(command))
+        return REAL_POPEN(command, *args, **kwargs)
+
+    return launch
+
+
 class OfflineRenderTests(unittest.TestCase):
     def test_default_filesystem_loader_is_offline_and_ambient_independent(self):
         entry = catalog_entry()
-        denied = AssertionError("network or subprocess access attempted")
+        denied = AssertionError("network or unexpected subprocess access attempted")
+        compose_calls = []
         previous_cwd = Path.cwd()
         previous_umask = os.umask(0o077)
         try:
@@ -26,7 +45,7 @@ class OfflineRenderTests(unittest.TestCase):
                 patch("socket.socket", side_effect=denied),
                 patch.object(urllib.request, "urlopen", side_effect=denied),
                 patch.object(subprocess, "run", side_effect=denied),
-                patch.object(subprocess, "Popen", side_effect=denied),
+                patch.object(subprocess, "Popen", side_effect=allow_bounded_compose(compose_calls)),
                 patch.dict(os.environ, {}, clear=True),
             ):
                 os.environ.update({"LC_ALL": "hostile-locale", "TZ": "hostile-zone"})
@@ -45,6 +64,7 @@ class OfflineRenderTests(unittest.TestCase):
             os.umask(previous_umask)
 
         self.assertEqual(first, second)
+        self.assertEqual(len(compose_calls), 2)
 
     def test_injected_vendored_inventory_renders_with_network_and_ambient_inputs_denied(self):
         entry = catalog_entry()
@@ -55,7 +75,8 @@ class OfflineRenderTests(unittest.TestCase):
             loader_calls.append((root, selected))
             return reversed(vendored)
 
-        denied = AssertionError("network or subprocess access attempted")
+        denied = AssertionError("network or unexpected subprocess access attempted")
+        compose_calls = []
         previous_cwd = Path.cwd()
         previous_umask = os.umask(0o077)
         try:
@@ -63,7 +84,7 @@ class OfflineRenderTests(unittest.TestCase):
                 patch("socket.socket", side_effect=denied),
                 patch.object(urllib.request, "urlopen", side_effect=denied),
                 patch.object(subprocess, "run", side_effect=denied),
-                patch.object(subprocess, "Popen", side_effect=denied),
+                patch.object(subprocess, "Popen", side_effect=allow_bounded_compose(compose_calls)),
                 patch.dict(os.environ, {"LC_ALL": "hostile-locale", "TZ": "hostile-zone"}, clear=True),
             ):
                 os.chdir("/")
@@ -86,6 +107,7 @@ class OfflineRenderTests(unittest.TestCase):
             os.umask(previous_umask)
 
         self.assertEqual(first, second)
+        self.assertEqual(len(compose_calls), 2)
         self.assertEqual(len(loader_calls), 2)
         self.assertTrue(all(root == FIXTURE_ROOT for root, _entry in loader_calls))
         self.assertTrue(all(selected == entry for _root, selected in loader_calls))

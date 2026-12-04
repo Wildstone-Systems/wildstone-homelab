@@ -278,7 +278,15 @@ def _run_compose(command: list[str], pass_fds: tuple[int, ...], *, environment: 
         process.stderr.close()
 
 
-def _render_open_input(compose_fd: int, project_directory: Path, env_fd: int | None, env_path: str, *, raw_paths: bool) -> dict[str, Any]:
+def _render_open_input(
+    compose_fd: int,
+    project_directory: Path,
+    env_fd: int | None,
+    env_path: str,
+    *,
+    raw_paths: bool,
+    environment: dict[str, str] | None = None,
+) -> dict[str, Any]:
     command = [
         "docker", "compose", "--env-file", env_path,
         "--project-directory", str(project_directory),
@@ -288,7 +296,11 @@ def _render_open_input(compose_fd: int, project_directory: Path, env_fd: int | N
         command.append("--no-path-resolution")
     command.extend(("--format", "json"))
     descriptors = (compose_fd,) if env_fd is None else (compose_fd, env_fd)
-    output = _run_compose(command, descriptors, environment=_compose_environment())
+    output = _run_compose(
+        command,
+        descriptors,
+        environment=_compose_environment() if environment is None else environment,
+    )
     try:
         model = json.loads(output)
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -298,12 +310,26 @@ def _render_open_input(compose_fd: int, project_directory: Path, env_fd: int | N
     return model
 
 
-def render(compose: Path, compose_root: Path, project_directory: Path, *, raw_paths: bool) -> dict[str, Any]:
+def render(
+    compose: Path,
+    compose_root: Path,
+    project_directory: Path,
+    *,
+    raw_paths: bool,
+    environment: dict[str, str] | None = None,
+) -> dict[str, Any]:
     compose_fd = _open_compose_input(compose, compose_root)
     env_fd: int | None = None
     try:
         env_fd, env_path = _open_environment(project_directory)
-        return _render_open_input(compose_fd, project_directory, env_fd, env_path, raw_paths=raw_paths)
+        return _render_open_input(
+            compose_fd,
+            project_directory,
+            env_fd,
+            env_path,
+            raw_paths=raw_paths,
+            environment=environment,
+        )
     finally:
         os.close(compose_fd)
         if env_fd is not None:

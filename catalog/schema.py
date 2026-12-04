@@ -1484,20 +1484,23 @@ class ProjectMetadata:
                 raise ValidationError("invalid Compose volumes")
             for volume in volumes:
                 _check_deadline(deadline)
+                allowed_volume_fields = {"type", "source", "target", "read_only", "bind"}
                 if (
                     not isinstance(volume, dict)
-                    or set(volume) != {"type", "source", "target", "read_only"}
+                    or not {"type", "source", "target"} <= set(volume)
+                    or set(volume) - allowed_volume_fields
                     or volume.get("type") != "bind"
                     or not isinstance(volume.get("source"), str)
                     or not isinstance(volume.get("target"), str)
-                    or type(volume.get("read_only")) is not bool
+                    or type(volume.get("read_only", False)) is not bool
+                    or ("bind" in volume and volume["bind"] != {})
                 ):
                     raise ValidationError("invalid normalized Compose volume")
                 source = _safe_absolute_path(volume["source"], "rendered mount source")
                 target = _safe_absolute_path(volume["target"], "rendered mount target")
                 rendered_sources.append(source)
                 rendered_targets.append(target)
-                collection = readonly_mounts if volume.get("read_only") is True else stateful_mounts
+                collection = readonly_mounts if volume.get("read_only", False) is True else stateful_mounts
                 if target in collection:
                     raise ValidationError("duplicate Compose mount target")
                 collection[target] = source
