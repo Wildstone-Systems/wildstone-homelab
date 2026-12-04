@@ -61,6 +61,56 @@ class StateCheckpointTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIs(classify_state(evidence), expected)
 
+    def test_pending_accepts_only_coherent_validated_candidate_provenance(self):
+        pending = {
+            "head_present": False,
+            "head_valid": False,
+            "candidate_differs": True,
+            "metadata_digest": None,
+            "head_digest": None,
+        }
+        valid_cases = (
+            {
+                **pending,
+                "catalog_provenance": PROVENANCE,
+                "catalog_resolves": True,
+                "catalog_desired_digest": DIGEST_A,
+            },
+            {
+                **pending,
+                "catalog_provenance": None,
+                "catalog_resolves": False,
+                "catalog_desired_digest": None,
+            },
+        )
+        for changes in valid_cases:
+            with self.subTest(valid=changes):
+                self.assertIs(classify_state(valid_input(**changes)), StateResult.PENDING)
+
+        invalid_cases = (
+            {
+                **pending,
+                "catalog_provenance": (),
+                "catalog_resolves": True,
+                "catalog_desired_digest": DIGEST_A,
+            },
+            {
+                **pending,
+                "catalog_provenance": CatalogProvenance("example-app", "1", "C" * 64),
+                "catalog_resolves": True,
+                "catalog_desired_digest": DIGEST_A,
+            },
+            {
+                **pending,
+                "catalog_provenance": PROVENANCE,
+                "catalog_resolves": True,
+                "catalog_desired_digest": "a",
+            },
+        )
+        for changes in invalid_cases:
+            with self.subTest(invalid=changes):
+                self.assertIs(classify_state(valid_input(**changes)), StateResult.INVALID)
+
     def test_invalid_precedes_pending_and_dirty(self):
         for changes in (
             {
@@ -120,6 +170,7 @@ class StateCheckpointTests(unittest.TestCase):
                 "candidate_differs": True,
                 "metadata_digest": None,
                 "head_digest": None,
+                "catalog_resolves": False,
             },
             {"catalog_provenance": None, "catalog_resolves": True, "catalog_desired_digest": None},
             {"catalog_provenance": None, "catalog_resolves": False},

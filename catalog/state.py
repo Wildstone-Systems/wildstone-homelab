@@ -78,11 +78,17 @@ def classify_state(evidence: StateInput) -> StateResult:
         if (
             evidence.head_valid
             or not evidence.candidate_differs
-            or evidence.catalog_provenance is not None
-            or evidence.catalog_resolves
             or evidence.metadata_digest is not None
             or evidence.head_digest is not None
-            or evidence.catalog_desired_digest is not None
+        ):
+            return StateResult.INVALID
+        if evidence.catalog_provenance is None:
+            if evidence.catalog_resolves or evidence.catalog_desired_digest is not None:
+                return StateResult.INVALID
+        elif (
+            not _valid_provenance(evidence.catalog_provenance)
+            or not evidence.catalog_resolves
+            or not _valid_digest(evidence.catalog_desired_digest)
         ):
             return StateResult.INVALID
         return StateResult.PENDING
