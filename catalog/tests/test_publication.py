@@ -174,6 +174,17 @@ class PublicationPrepareTests(unittest.TestCase):
         )
         path.chmod(0o640)
 
+    def _write_sibling(self, name: str, service_id: str) -> Path:
+        sibling = self.repo / "projects" / name
+        sibling.mkdir()
+        metadata = sibling / "project.metadata.json"
+        metadata.write_text(
+            json.dumps({"service_id": service_id}, sort_keys=True),
+            encoding="utf-8",
+        )
+        metadata.chmod(0o640)
+        return metadata
+
     def test_prepare_requires_exact_catalog_authority_for_custom(self) -> None:
         plan = Publication().prepare(self._request())
         self.assertIsNone(plan.catalog_project_digest)
@@ -763,7 +774,7 @@ class PublicationPrepareTests(unittest.TestCase):
             (project / "project.metadata.json").write_bytes(payload)
             (project / "project.metadata.json").chmod(0o640)
             payloads.append(payload)
-        charged_bytes = 2 * sum(map(len, payloads))
+        charged_bytes = 8 * sum(map(len, payloads))
         limits = OperationLimits(filesystem_bytes=charged_bytes)
         budget = OperationBudget.start(limits)
         namespace = publication_module._ProjectsNamespace.open(self.repo, budget)
@@ -874,6 +885,259 @@ class PublicationPrepareTests(unittest.TestCase):
         finally:
             if plan is not None:
                 plan.cleanup()
+
+    def test_final_sibling_scan_refuses_earlier_same_inode_metadata_mutation(self) -> None:
+        earlier = self._write_sibling(
+            "alpha-app", "svc_11111111111111111111111111111111",
+        )
+        self._write_sibling("omega-app", "svc_33333333333333333333333333333333")
+        final_started = False
+        mutated = False
+        real_inventory = publication_module.inventory_project_files
+
+        def begin_final(_candidate: Path) -> None:
+            nonlocal final_started
+            final_started = True
+
+        def mutate_earlier(root: Path, *args: object, **kwargs: object):
+            nonlocal mutated
+            result = real_inventory(root, *args, **kwargs)
+            if final_started and Path(root).name == "omega-app" and not mutated:
+                earlier.write_text(
+                    json.dumps({"service_id": "svc_22222222222222222222222222222222"}, sort_keys=True),
+                    encoding="utf-8",
+                )
+                earlier.chmod(0o640)
+                mutated = True
+            return result
+
+        plan = None
+        try:
+            with mock.patch.object(
+                publication_module, "inventory_project_files", side_effect=mutate_earlier,
+            ), self.assertRaisesRegex(
+                PublicationError, r"^publication preparation refused$",
+            ):
+                plan = Publication(before_return_hook=begin_final).prepare(self._request())
+        finally:
+            if plan is not None:
+                plan.cleanup()
+        self.assertTrue(mutated)
+        self.assertEqual([], list(self.transactions.iterdir()))
+
+    def test_final_sibling_scan_refuses_earlier_mutate_and_restore(self) -> None:
+        original = "svc_11111111111111111111111111111111"
+        earlier = self._write_sibling("alpha-app", original)
+        self._write_sibling("omega-app", "svc_33333333333333333333333333333333")
+        final_started = False
+        mutated = False
+        real_inventory = publication_module.inventory_project_files
+
+        def begin_final(_candidate: Path) -> None:
+            nonlocal final_started
+            final_started = True
+
+        def mutate_and_restore(root: Path, *args: object, **kwargs: object):
+            nonlocal mutated
+            result = real_inventory(root, *args, **kwargs)
+            if final_started and Path(root).name == "omega-app" and not mutated:
+                earlier.write_text(
+                    json.dumps({"service_id": "svc_22222222222222222222222222222222"}, sort_keys=True),
+                    encoding="utf-8",
+                )
+                earlier.write_text(
+                    json.dumps({"service_id": original}, sort_keys=True),
+                    encoding="utf-8",
+                )
+                earlier.chmod(0o640)
+                mutated = True
+            return result
+
+        plan = None
+        try:
+            with mock.patch.object(
+                publication_module, "inventory_project_files", side_effect=mutate_and_restore,
+            ), self.assertRaisesRegex(
+                PublicationError, r"^publication preparation refused$",
+            ):
+                plan = Publication(before_return_hook=begin_final).prepare(self._request())
+        finally:
+            if plan is not None:
+                plan.cleanup()
+        self.assertTrue(mutated)
+        self.assertEqual([], list(self.transactions.iterdir()))
+
+    def test_final_sibling_scan_refuses_mutation_during_reverse_validation(self) -> None:
+        self._write_sibling("alpha-app", "svc_11111111111111111111111111111111")
+        later = self._write_sibling(
+            "omega-app", "svc_33333333333333333333333333333333",
+        )
+        final_started = False
+        alpha_revalidations = 0
+        mutated = False
+        real_revalidate = publication_module._TreeSnapshot.revalidate
+
+        def begin_final(_candidate: Path) -> None:
+            nonlocal final_started
+            final_started = True
+
+        def mutate_during_reverse(snapshot):
+            nonlocal alpha_revalidations, mutated
+            result = real_revalidate(snapshot)
+            if final_started and snapshot.root.name == "alpha-app":
+                alpha_revalidations += 1
+                if alpha_revalidations == 3:
+                    later.write_text(
+                        json.dumps({"service_id": "svc_44444444444444444444444444444444"}, sort_keys=True),
+                        encoding="utf-8",
+                    )
+                    later.chmod(0o640)
+                    mutated = True
+            return result
+
+        plan = None
+        try:
+            with mock.patch.object(
+                publication_module._TreeSnapshot, "revalidate",
+                autospec=True, side_effect=mutate_during_reverse,
+            ), self.assertRaisesRegex(
+                PublicationError, r"^publication preparation refused$",
+            ):
+                plan = Publication(before_return_hook=begin_final).prepare(self._request())
+        finally:
+            if plan is not None:
+                plan.cleanup()
+        self.assertTrue(mutated)
+        self.assertEqual([], list(self.transactions.iterdir()))
+
+    def test_final_sibling_scan_refuses_replacement_and_removal_during_reverse(self) -> None:
+        for action in ("replace", "remove"):
+            with self.subTest(action=action):
+                # Each subcase needs an isolated repository namespace.
+                with tempfile.TemporaryDirectory(dir=self.root) as case_root:
+                    case = Path(case_root)
+                    repository = case / "repo"
+                    transactions = case / "transactions"
+                    source = case / "source"
+                    shutil.copytree(self.repo, repository)
+                    shutil.copytree(self.source, source)
+                    transactions.mkdir(mode=0o700)
+                    earlier = repository / "projects" / "alpha-app"
+                    later = repository / "projects" / "omega-app"
+                    earlier.mkdir()
+                    later.mkdir()
+                    for sibling, service in (
+                        (earlier, "svc_11111111111111111111111111111111"),
+                        (later, "svc_33333333333333333333333333333333"),
+                    ):
+                        metadata = sibling / "project.metadata.json"
+                        metadata.write_text(
+                            json.dumps({"service_id": service}, sort_keys=True),
+                            encoding="utf-8",
+                        )
+                        metadata.chmod(0o640)
+                    final_started = False
+                    alpha_revalidations = 0
+                    changed = False
+                    real_revalidate = publication_module._TreeSnapshot.revalidate
+
+                    def begin_final(_candidate: Path) -> None:
+                        nonlocal final_started
+                        final_started = True
+
+                    def change_namespace(snapshot):
+                        nonlocal alpha_revalidations, changed
+                        result = real_revalidate(snapshot)
+                        if final_started and snapshot.root.name == "alpha-app":
+                            alpha_revalidations += 1
+                            if alpha_revalidations == 3:
+                                held = repository / "projects" / "omega-held"
+                                later.rename(held)
+                                if action == "replace":
+                                    later.mkdir()
+                                    (later / "foreign-sentinel").write_text(
+                                        "preserve\n", encoding="utf-8",
+                                    )
+                                changed = True
+                        return result
+
+                    request = self._request(
+                        source_directory=source,
+                        repository_root=repository,
+                        transaction_root=transactions,
+                    )
+                    before = len(list(Path("/proc/self/fd").iterdir()))
+                    with mock.patch.object(
+                        publication_module._TreeSnapshot, "revalidate",
+                        autospec=True, side_effect=change_namespace,
+                    ), self.assertRaisesRegex(
+                        PublicationError, r"^publication preparation refused$",
+                    ):
+                        Publication(before_return_hook=begin_final).prepare(request)
+                    self.assertTrue(changed)
+                    self.assertEqual(before, len(list(Path("/proc/self/fd").iterdir())))
+                    self.assertEqual([], list(transactions.iterdir()))
+                    if action == "replace":
+                        self.assertEqual(
+                            "preserve\n",
+                            (later / "foreign-sentinel").read_text(encoding="utf-8"),
+                        )
+
+    def test_sibling_scan_closes_retained_fds_on_success_baseexception_and_budget(self) -> None:
+        self._write_sibling("alpha-app", "svc_11111111111111111111111111111111")
+        self._write_sibling("omega-app", "svc_33333333333333333333333333333333")
+        budget = OperationBudget.start(OperationLimits())
+        namespace = publication_module._ProjectsNamespace.open(self.repo, budget)
+        try:
+            baseline = len(list(Path("/proc/self/fd").iterdir()))
+            publication_module._bounded_existing_projects(
+                namespace, "custom-app", SERVICE_ID,
+                {HOST_ID: ("custom-app",)}, budget,
+            )
+            self.assertEqual(baseline, len(list(Path("/proc/self/fd").iterdir())))
+
+            conflict = self.repo / "projects" / "alpha-app" / "project.metadata.json"
+            conflict.write_text(
+                json.dumps({"service_id": SERVICE_ID}, sort_keys=True),
+                encoding="utf-8",
+            )
+            conflict.chmod(0o640)
+            with self.assertRaisesRegex(
+                PublicationError, r"^publication preparation refused$",
+            ):
+                publication_module._bounded_existing_projects(
+                    namespace, "custom-app", SERVICE_ID,
+                    {HOST_ID: ("custom-app",)}, budget,
+                )
+            self.assertEqual(baseline, len(list(Path("/proc/self/fd").iterdir())))
+
+            with mock.patch.object(
+                publication_module._TreeSnapshot, "revalidate",
+                side_effect=KeyboardInterrupt,
+            ), self.assertRaises(KeyboardInterrupt):
+                publication_module._bounded_existing_projects(
+                    namespace, "custom-app", SERVICE_ID,
+                    {HOST_ID: ("custom-app",)}, budget,
+                )
+            self.assertEqual(baseline, len(list(Path("/proc/self/fd").iterdir())))
+        finally:
+            namespace.close()
+
+        limited = OperationBudget.start(OperationLimits(filesystem_entries=4))
+        limited_namespace = publication_module._ProjectsNamespace.open(self.repo, limited)
+        try:
+            baseline = len(list(Path("/proc/self/fd").iterdir()))
+            with self.assertRaisesRegex(
+                PublicationError, r"^publication preparation refused$",
+            ):
+                publication_module._bounded_existing_projects(
+                    limited_namespace, "custom-app", SERVICE_ID,
+                    {HOST_ID: ("custom-app",)}, limited,
+                )
+            self.assertEqual(5, limited.filesystem_entries)
+            self.assertEqual(baseline, len(list(Path("/proc/self/fd").iterdir())))
+        finally:
+            limited_namespace.close()
 
     def test_final_namespace_revalidation_refuses_case_collision_and_service_conflict(self) -> None:
         sibling = self.repo / "projects" / "existing-app"
@@ -1002,6 +1266,28 @@ class PublicationPrepareTests(unittest.TestCase):
                 snapshot.revalidate()
         finally:
             snapshot.close()
+
+        metadata_tree = self.root / "metadata-sweep-tree"
+        metadata_tree.mkdir()
+        metadata_file = metadata_tree / "item"
+        metadata_file.write_text("safe\n", encoding="utf-8")
+        metadata_file.chmod(0o640)
+        metadata_snapshot = publication_module._TreeSnapshot.capture_once(
+            metadata_tree, operation_budget=OperationBudget.start(OperationLimits()),
+        )
+        try:
+            metadata_snapshot.operation_budget = OperationBudget.start(
+                OperationLimits(filesystem_entries=0),
+            )
+            before = len(list(Path("/proc/self/fd").iterdir()))
+            with self.assertRaisesRegex(
+                ValidationError, r"^publication work budget exhausted$",
+            ):
+                metadata_snapshot.revalidate_metadata()
+            self.assertEqual(1, metadata_snapshot.operation_budget.filesystem_entries)
+            self.assertEqual(before, len(list(Path("/proc/self/fd").iterdir())))
+        finally:
+            metadata_snapshot.close()
 
         oversized_projects = self.root / "oversized-repo"
         (oversized_projects / "projects").mkdir(parents=True)

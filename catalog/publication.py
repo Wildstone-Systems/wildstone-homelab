@@ -286,6 +286,43 @@ class _TreeSnapshot:
         finally:
             observed.close()
 
+    def revalidate_metadata(self) -> None:
+        if _object_identity(os.fstat(self.root_fd)) != self.root_identity:
+            raise ValidationError("project root changed during validation")
+        observed: dict[str, tuple[int, int, int, int, int, int, int]] = {}
+        object_count = 0
+
+        def walk(directory_fd: int, prefix: tuple[str, ...], depth: int) -> None:
+            nonlocal object_count
+            if depth > MAX_PROJECT_DEPTH:
+                raise ValidationError("project inventory exceeds v1 bounds")
+            with os.scandir(directory_fd) as entries:
+                names = _bounded_entry_names(
+                    entries,
+                    local_limit=MAX_PROJECT_OBJECTS - object_count,
+                    operation_budget=self.operation_budget,
+                )
+            for name in names:
+                if self.operation_budget is not None:
+                    self.operation_budget.charge_validation_object()
+                object_count += 1
+                descriptor = os.open(name, _OPEN_FILE, dir_fd=directory_fd)
+                try:
+                    info = os.fstat(descriptor)
+                    relative = "/".join((*prefix, name))
+                    observed[relative] = _object_identity(info)
+                    if stat.S_ISDIR(info.st_mode):
+                        walk(descriptor, (*prefix, name), depth + 1)
+                    elif not stat.S_ISREG(info.st_mode):
+                        raise ValidationError("unsafe project object")
+                finally:
+                    os.close(descriptor)
+
+        walk(self.root_fd, (), 0)
+        expected = {name: identity for name, (identity, _digest) in self.records.items()}
+        if observed != expected:
+            raise ValidationError("project namespace changed during validation")
+
     @classmethod
     def capture_once(
         cls, root: Path, *, root_descriptor: int | None = None,
@@ -887,32 +924,62 @@ def _bounded_existing_projects(
         operation_budget.charge_filesystem_entry()
     if any(_PROJECT.fullmatch(name) is None or name == "managed" for name in names):
         raise PublicationError("publication preparation refused")
-    for name in names:
-        existing = namespace.repository / "projects" / name
-        child_fd = -1
-        try:
-            child_fd = namespace.open_child(name)
-            inventory = inventory_project_files(
-                existing, root_descriptor=child_fd,
-                operation_budget=operation_budget,
-            )
-            metadata_files = [item for item in inventory if item.path == "project.metadata.json"]
-            if len(metadata_files) != 1:
-                raise ValidationError("project metadata is missing")
-            document = load_bounded_json(metadata_files[0].content)
-        except (OSError, ValidationError) as exc:
-            raise PublicationError("publication preparation refused") from exc
-        finally:
-            if child_fd >= 0:
-                os.close(child_fd)
-        if not isinstance(document, dict):
-            raise PublicationError("publication preparation refused")
-        other_service = document.get("service_id")
-        if name == project_name:
-            if other_service != service_id:
+    retained: list[tuple[int, _TreeSnapshot]] = []
+    try:
+        for name in names:
+            existing = namespace.repository / "projects" / name
+            child_fd = -1
+            snapshot: _TreeSnapshot | None = None
+            try:
+                child_fd = namespace.open_child(name)
+                snapshot = _TreeSnapshot.capture(
+                    existing, root_descriptor=child_fd,
+                    operation_budget=operation_budget,
+                )
+                inventory = inventory_project_files(
+                    existing, root_descriptor=child_fd,
+                    operation_budget=operation_budget,
+                )
+                snapshot.revalidate()
+                metadata_files = [
+                    item for item in inventory if item.path == "project.metadata.json"
+                ]
+                if len(metadata_files) != 1:
+                    raise ValidationError("project metadata is missing")
+                document = load_bounded_json(metadata_files[0].content)
+            except (OSError, ValidationError) as exc:
+                if snapshot is not None:
+                    snapshot.close()
+                if child_fd >= 0:
+                    os.close(child_fd)
+                raise PublicationError("publication preparation refused") from exc
+            except BaseException:
+                if snapshot is not None:
+                    snapshot.close()
+                if child_fd >= 0:
+                    os.close(child_fd)
+                raise
+            retained.append((child_fd, snapshot))
+            child_fd = -1
+            snapshot = None
+            if not isinstance(document, dict):
                 raise PublicationError("publication preparation refused")
-        elif other_service == service_id:
-            raise PublicationError("publication preparation refused")
+            other_service = document.get("service_id")
+            if name == project_name:
+                if other_service != service_id:
+                    raise PublicationError("publication preparation refused")
+            elif other_service == service_id:
+                raise PublicationError("publication preparation refused")
+        for _child_fd, snapshot in reversed(retained):
+            snapshot.revalidate()
+        for _child_fd, snapshot in retained:
+            snapshot.revalidate_metadata()
+    except (OSError, ValidationError) as exc:
+        raise PublicationError("publication preparation refused") from exc
+    finally:
+        for child_fd, snapshot in reversed(retained):
+            snapshot.close()
+            os.close(child_fd)
 
 
 def _canonical_compose_model(
