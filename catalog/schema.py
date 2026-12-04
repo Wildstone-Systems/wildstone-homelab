@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -30,17 +32,19 @@ MAX_HOST_ASSIGNMENTS = 1024
 MAX_PROJECT_FILES = 256
 MAX_PROJECT_FILE_BYTES = 4 * 1024 * 1024
 MAX_PROJECT_TOTAL_BYTES = 16 * 1024 * 1024
+MAX_OPERATION_PROJECT_FILES = 4096
+MAX_OPERATION_PROJECT_BYTES = 64 * 1024 * 1024
 MAX_PROJECT_DEPTH = 16
 MAX_COLLECTION_ITEMS = 256
 MAX_JSON_DEPTH = 32
 MAX_PATH_CHARS = 1024
 MAX_TEXT_CHARS = 128
-# One inventory charges two root operations plus initial/revalidation work for
-# every object and at most objects+1 directories: 2 + 2*(N + N+1).
-# A validation can inventory at most 256 catalog projects or current+sibling
-# project roots, so the operation ceiling preserves every declared v1 maximum.
+# Object work counts descriptor opens/enumerations, independently from byte and
+# file budgets. One inventory charges two root operations plus initial and
+# revalidation work for every object and at most objects+1 directories:
+# 2 + 2*(N + N+1). Up to 256 roots may be inspected in one operation.
 _MAX_OBJECT_WORK_PER_INVENTORY = 4 * MAX_PROJECT_FILES + 4
-MAX_PROJECT_OBJECT_WORK = MAX_COLLECTION_ITEMS * _MAX_OBJECT_WORK_PER_INVENTORY
+MAX_OPERATION_OBJECT_WORK = MAX_COLLECTION_ITEMS * _MAX_OBJECT_WORK_PER_INVENTORY
 VALIDATION_DEADLINE_SECONDS = 2.0
 _READ_CHUNK_BYTES = 64 * 1024
 
@@ -66,6 +70,9 @@ def _check_deadline(deadline: float) -> None:
 @dataclass
 class _ValidationBudget:
     deadline: float
+    max_operation_project_files: int = MAX_OPERATION_PROJECT_FILES
+    max_operation_project_bytes: int = MAX_OPERATION_PROJECT_BYTES
+    max_operation_object_work: int = MAX_OPERATION_OBJECT_WORK
     project_files: int = 0
     project_bytes: int = 0
     object_work: int = 0
@@ -73,14 +80,17 @@ class _ValidationBudget:
     def charge_object(self) -> None:
         _check_deadline(self.deadline)
         self.object_work += 1
-        if self.object_work > MAX_PROJECT_OBJECT_WORK:
+        if self.object_work > self.max_operation_object_work:
             raise ValidationError("project inventory exceeds v1 bounds")
 
     def charge_file(self, size: int) -> None:
         _check_deadline(self.deadline)
         self.project_files += 1
         self.project_bytes += size
-        if self.project_files > MAX_PROJECT_FILES or self.project_bytes > MAX_PROJECT_TOTAL_BYTES:
+        if (
+            self.project_files > self.max_operation_project_files
+            or self.project_bytes > self.max_operation_project_bytes
+        ):
             raise ValidationError("project inventory exceeds v1 bounds")
 
 
@@ -290,9 +300,9 @@ def _validate_environment(environment: Any) -> None:
     for name, value in entries:
         if not isinstance(name, str) or not name:
             raise ValidationError("invalid rendered environment")
-        if value is not None and not isinstance(value, (str, int, float, bool)):
+        if value is not None and not isinstance(value, str):
             raise ValidationError("invalid rendered environment")
-        text = "" if value is None else str(value)
+        text = "" if value is None else value
         is_reference = reference.fullmatch(text) is not None
         has_credential_value = credential_url.search(text) is not None or credential_dsn.search(text) is not None
         if text and not is_reference and _is_credential_file_environment_name(name):
@@ -326,6 +336,18 @@ def _canonical_exposed_port(value: Any) -> int:
     return _canonical_compose_port(value, "exposed")
 
 
+def _canonical_host_ip(value: Any) -> bool:
+    if not isinstance(value, str) or not value or "%" in value:
+        return False
+    if any(ord(character) < 32 or ord(character) == 127 for character in value):
+        return False
+    try:
+        parsed = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return str(parsed) == value
+
+
 def _validated_compose_ports(service: dict[str, Any]) -> set[int]:
     exposed = service.get("expose", [])
     published = service.get("ports", [])
@@ -345,10 +367,31 @@ def _validated_compose_ports(service: dict[str, Any]) -> set[int]:
             raise ValidationError("invalid Compose published port")
         if "mode" in entry and entry["mode"] not in {"host", "ingress"}:
             raise ValidationError("invalid Compose published port")
-        for field in ("host_ip", "app_protocol", "name"):
-            if field in entry and (not isinstance(entry[field], str) or not entry[field] or not entry[field].isascii()):
+        if "host_ip" in entry and not _canonical_host_ip(entry["host_ip"]):
+            raise ValidationError("invalid Compose published port")
+        for field in ("app_protocol", "name"):
+            if field in entry and (
+                not isinstance(entry[field], str)
+                or not entry[field]
+                or not entry[field].isascii()
+                or any(ord(character) < 32 or ord(character) == 127 for character in entry[field])
+            ):
                 raise ValidationError("invalid Compose published port")
     return result
+
+
+def _canonical_project_root(value: str | Path) -> Path:
+    try:
+        spelling = os.fspath(value)
+    except TypeError as exc:
+        raise ValidationError("project_root must use canonical absolute POSIX spelling") from exc
+    if not isinstance(spelling, str):
+        raise ValidationError("project_root must use canonical absolute POSIX spelling")
+    try:
+        _safe_absolute_path(spelling, "project root")
+    except ValidationError as exc:
+        raise ValidationError("project_root must use canonical absolute POSIX spelling") from exc
+    return Path(spelling)
 
 
 def _open_real_directory(path: Path) -> int:
@@ -445,6 +488,7 @@ def _same_project_object(observed: os.stat_result, expected: os.stat_result) -> 
 def _revalidate_project_namespace(
     root_fd: int,
     snapshots: dict[str, os.stat_result],
+    digests: dict[str, bytes],
     children: dict[tuple[str, ...], tuple[str, ...]],
     budget: _ValidationBudget,
 ) -> None:
@@ -475,6 +519,10 @@ def _revalidate_project_namespace(
                     raise ValidationError("project namespace changed during validation")
                 if stat.S_ISDIR(expected.st_mode):
                     verify(child_fd, relative_parts)
+                elif stat.S_ISREG(expected.st_mode):
+                    content = _read_regular_file(child_fd, expected, budget.deadline)
+                    if hashlib.sha256(content).digest() != digests[relative]:
+                        raise ValidationError("project file changed during validation")
             finally:
                 os.close(child_fd)
 
@@ -488,6 +536,7 @@ def _inventory_project(root: Path, budget: _ValidationBudget) -> dict[str, bytes
     root_identity = os.fstat(root_fd)
     inventory: dict[str, bytes] = {}
     snapshots: dict[str, os.stat_result] = {}
+    digests: dict[str, bytes] = {}
     children: dict[tuple[str, ...], tuple[str, ...]] = {}
     seen: set[str] = set()
     total_bytes = 0
@@ -534,6 +583,7 @@ def _inventory_project(root: Path, budget: _ValidationBudget) -> dict[str, bytes
                         raise ValidationError("project inventory exceeds v1 bounds")
                     budget.charge_file(observed.st_size)
                     content = _read_regular_file(child_fd, observed, deadline)
+                    digests[relative] = hashlib.sha256(content).digest()
                     total_bytes += len(content)
                     if _contains_projected_plaintext(content, deadline):
                         raise ValidationError("projected plaintext is forbidden")
@@ -545,7 +595,7 @@ def _inventory_project(root: Path, budget: _ValidationBudget) -> dict[str, bytes
 
     try:
         scan(root_fd, (), 0)
-        _revalidate_project_namespace(root_fd, snapshots, children, budget)
+        _revalidate_project_namespace(root_fd, snapshots, digests, children, budget)
         budget.charge_object()
         reopened_fd = _open_real_directory(root)
         try:
@@ -863,13 +913,19 @@ class ProjectMetadata:
             assignment_count += len(assignments)
             if len(assignments) > MAX_COLLECTION_ITEMS or assignment_count > MAX_HOST_ASSIGNMENTS:
                 raise ValidationError("known-host registry exceeds v1 bounds")
+            seen_assignments: set[str] = set()
             for assignment in assignments:
-                _string(assignment, _ID, "host project assignment")
+                normalized_assignment = _string(assignment, _ID, "host project assignment")
+                if isinstance(assignments, (list, tuple)):
+                    folded_assignment = normalized_assignment.casefold()
+                    if folded_assignment in seen_assignments:
+                        raise ValidationError("duplicate host project assignment")
+                    seen_assignments.add(folded_assignment)
         assignments = known_hosts.get(designated_host)
         if assignments is None or project_name not in assignments:
             raise ValidationError("designated_host is unknown or unassigned")
 
-        root = Path(project_root)
+        root = _canonical_project_root(project_root)
         if root.name != project_name or root.parent.name != "projects":
             raise ValidationError("project root must be exactly projects/<project_name>")
         inventory = _inventory_project(root, budget)
@@ -980,7 +1036,6 @@ class ProjectMetadata:
             if len(values) != len(set(values)):
                 raise ValidationError(f"duplicate {label}")
 
-        root = Path(project_root)
         siblings = root.parent if root.parent != root else None
         if siblings is not None and siblings.is_dir():
             sibling_paths = list(islice(siblings.glob("*/project.metadata.json"), MAX_PROJECT_FILES + 1))
