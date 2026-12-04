@@ -6,8 +6,10 @@ import json
 import os
 import re
 import stat
+import time
 import unicodedata
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -19,6 +21,22 @@ _SERVICE_ID = re.compile(r"svc_[0-9a-f]{32}")
 _HOST_ID = re.compile(r"host_[0-9a-f]{32}")
 _GIT_OBJECT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _DNS = re.compile(r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_SERVICE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?")
+
+# Version-1 hostile-input budgets. These are contract limits, not tuning knobs.
+MAX_RAW_JSON_BYTES = 1024 * 1024
+MAX_KNOWN_HOSTS = 256
+MAX_HOST_ASSIGNMENTS = 1024
+MAX_PROJECT_FILES = 256
+MAX_PROJECT_FILE_BYTES = 4 * 1024 * 1024
+MAX_PROJECT_TOTAL_BYTES = 16 * 1024 * 1024
+MAX_PROJECT_DEPTH = 16
+MAX_COLLECTION_ITEMS = 256
+MAX_JSON_DEPTH = 32
+MAX_PATH_CHARS = 1024
+MAX_TEXT_CHARS = 128
+VALIDATION_DEADLINE_SECONDS = 2.0
+_READ_CHUNK_BYTES = 64 * 1024
 
 
 class ValidationError(ValueError):
@@ -29,42 +47,81 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
-            raise ValidationError(f"duplicate JSON key: {key}")
+            raise ValidationError("duplicate JSON object key")
         result[key] = value
     return result
 
 
-def _load(raw: str | bytes) -> Any:
+def _check_deadline(deadline: float) -> None:
+    if time.monotonic() > deadline:
+        raise ValidationError("validation exceeded v1 work budget")
+
+
+def _validate_json_shape(value: Any, deadline: float, depth: int = 0) -> None:
+    _check_deadline(deadline)
+    if depth > MAX_JSON_DEPTH:
+        raise ValidationError("JSON document exceeds v1 bounds")
+    if isinstance(value, dict):
+        if len(value) > MAX_COLLECTION_ITEMS:
+            raise ValidationError("JSON document exceeds v1 bounds")
+        for item in value.values():
+            _validate_json_shape(item, deadline, depth + 1)
+    elif isinstance(value, list):
+        if len(value) > MAX_COLLECTION_ITEMS:
+            raise ValidationError("JSON document exceeds v1 bounds")
+        for item in value:
+            _validate_json_shape(item, deadline, depth + 1)
+
+
+def _load(raw: str | bytes, deadline: float | None = None) -> Any:
     if not isinstance(raw, (str, bytes)):
         raise ValidationError("JSON input must be text or bytes")
+    deadline = time.monotonic() + VALIDATION_DEADLINE_SECONDS if deadline is None else deadline
     try:
-        return json.loads(raw, object_pairs_hook=_reject_duplicate_keys)
+        raw_size = len(raw) if isinstance(raw, bytes) else len(raw.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValidationError("invalid JSON") from exc
+    if raw_size > MAX_RAW_JSON_BYTES:
+        raise ValidationError("JSON input exceeds v1 bounds")
+    try:
+        value = json.loads(
+            raw,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=lambda _value: (_ for _ in ()).throw(ValidationError("invalid JSON")),
+        )
     except ValidationError:
         raise
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValidationError("invalid JSON") from exc
+    _validate_json_shape(value, deadline)
+    return value
 
 
 def _object(value: Any, keys: set[str], path: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValidationError(f"{path} must be an object")
-    missing = keys - value.keys()
-    unknown = value.keys() - keys
-    if missing:
-        raise ValidationError(f"{path} missing fields: {sorted(missing)}")
-    if unknown:
-        raise ValidationError(f"{path} unknown fields: {sorted(unknown)}")
+    if keys - value.keys() or value.keys() - keys:
+        raise ValidationError(f"invalid object fields at {path}")
     return value
 
 
 def _array(value: Any, path: str) -> list[Any]:
     if not isinstance(value, list):
         raise ValidationError(f"{path} must be an array")
+    if len(value) > MAX_COLLECTION_ITEMS:
+        raise ValidationError(f"{path} exceeds v1 bounds")
     return value
 
 
 def _string(value: Any, pattern: re.Pattern[str] | None, path: str) -> str:
     if not isinstance(value, str) or not value or (pattern is not None and pattern.fullmatch(value) is None):
+        raise ValidationError(f"invalid {path}")
+    return value
+
+
+def _bounded_text(value: Any, path: str, maximum: int = MAX_TEXT_CHARS) -> str:
+    value = _string(value, None, path)
+    if len(value) > maximum or any(ord(character) < 32 or ord(character) == 127 for character in value):
         raise ValidationError(f"invalid {path}")
     return value
 
@@ -90,7 +147,8 @@ def _schema_version(value: Any) -> int:
 def _safe_relative_path(value: Any, path: str) -> str:
     value = _string(value, None, path)
     if (
-        unicodedata.normalize("NFC", value) != value
+        len(value) > MAX_PATH_CHARS
+        or unicodedata.normalize("NFC", value) != value
         or "\\" in value
         or value.startswith("/")
         or "//" in value
@@ -106,7 +164,8 @@ def _safe_relative_path(value: Any, path: str) -> str:
 def _safe_absolute_path(value: Any, path: str) -> str:
     value = _string(value, None, path)
     if (
-        not value.startswith("/")
+        len(value) > MAX_PATH_CHARS
+        or not value.startswith("/")
         or value == "/"
         or "//" in value
         or "\\" in value
@@ -148,6 +207,7 @@ def _has_credential_name_suffix(normalized: str) -> bool:
         ("PASSWORD",),
         ("PASS",),
         ("PASSWD",),
+        ("PWD",),
         ("SECRET",),
         ("TOKEN",),
         ("ACCESS", "TOKEN"),
@@ -198,7 +258,7 @@ def _validate_environment(environment: Any) -> None:
         raise ValidationError("invalid rendered environment")
 
     reference = re.compile(r"(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})")
-    credential_url = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@")
+    credential_url = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@]*:[^\s/@]+@")
     credential_dsn = re.compile(r"(?:^|[;\s])(?:password|passwd|pwd)\s*=\s*[^;\s]+", re.IGNORECASE)
     for name, value in entries:
         if not isinstance(name, str) or not name:
@@ -219,7 +279,7 @@ def _validate_environment(environment: Any) -> None:
             raise ValidationError("rendered environment contains projected plaintext")
 
 
-def _open_real_directory(path: Path) -> None:
+def _open_real_directory(path: Path) -> int:
     absolute = Path(os.path.abspath(path))
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open("/", flags)
@@ -231,47 +291,138 @@ def _open_real_directory(path: Path) -> None:
                 raise ValidationError("project root must not contain symlinks") from exc
             os.close(descriptor)
             descriptor = child
-            if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
-                raise ValidationError("project root must be a real directory")
+        if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise ValidationError("project root must be a real directory")
+        result = descriptor
+        descriptor = -1
+        return result
     finally:
-        os.close(descriptor)
+        if descriptor >= 0:
+            os.close(descriptor)
 
 
-def _validate_project_tree(root: Path) -> None:
-    _open_real_directory(root)
-    if not root.is_dir():
-        raise ValidationError("project root must be a directory")
+def _contains_projected_plaintext(content: bytes, deadline: float) -> bool:
+    _check_deadline(deadline)
+    if b"-----BEGIN " in content:
+        return True
+    text = content.decode("utf-8", errors="ignore")
+    credential_url = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@]*:[^\s/@]+@")
+    credential_dsn = re.compile(r"(?:^|[;\s])(?:password|passwd|pwd)\s*=\s*[^;\s]+", re.IGNORECASE)
+    if credential_url.search(text) is not None or credential_dsn.search(text) is not None:
+        return True
+    _check_deadline(deadline)
+    assignment = re.compile(
+        r"(?im)(?:^|[\s,{])['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?\s*[:=]\s*['\"]?([^'\"\s,}\]]+)"
+    )
+    reference = re.compile(r"(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})")
+    for match in assignment.finditer(text):
+        _check_deadline(deadline)
+        name, value = match.groups()
+        if value and reference.fullmatch(value) is None and _is_credential_environment_name(name):
+            return True
+    return False
+
+
+def _validate_project_entry_name(relative: str) -> None:
+    _safe_relative_path(relative, "project inventory path")
+    parts = {part.casefold() for part in Path(relative).parts}
+    basename = Path(relative).name.casefold()
+    forbidden = {".git", ".env", "data", "database", "databases", "log", "logs", "runtime", "socket", "sockets", "volume", "volumes", "backup", "backups"}
+    if parts & forbidden or basename.startswith(".env.") or basename.endswith((".db", ".sqlite", ".sqlite3", ".log", ".sock")):
+        raise ValidationError("forbidden project inventory category")
+    if re.search(r"(?:^|[-_.])(key|token|password)(?:[-_.]|$)", basename):
+        raise ValidationError("forbidden project inventory category")
+
+
+def _read_regular_file(descriptor: int, expected: os.stat_result, deadline: float) -> bytes:
+    if expected.st_size > MAX_PROJECT_FILE_BYTES:
+        raise ValidationError("project inventory exceeds v1 bounds")
+    chunks: list[bytes] = []
+    remaining = expected.st_size
+    while remaining:
+        _check_deadline(deadline)
+        chunk = os.read(descriptor, min(_READ_CHUNK_BYTES, remaining))
+        if not chunk:
+            raise ValidationError("project object changed during validation")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    if os.read(descriptor, 1):
+        raise ValidationError("project object changed during validation")
+    observed = os.fstat(descriptor)
+    if (observed.st_dev, observed.st_ino, observed.st_size) != (expected.st_dev, expected.st_ino, expected.st_size):
+        raise ValidationError("project object changed during validation")
+    return b"".join(chunks)
+
+
+def _inventory_project(root: Path, deadline: float) -> dict[str, bytes]:
+    root_fd = _open_real_directory(root)
+    root_identity = os.fstat(root_fd)
+    inventory: dict[str, bytes] = {}
     seen: set[str] = set()
-    forbidden_components = {".git", ".env", "data", "database", "databases", "log", "logs", "runtime", "socket", "sockets", "volume", "volumes", "backup", "backups"}
-    for directory, directories, files in os.walk(root, followlinks=False):
-        current = Path(directory)
-        for name in [*directories, *files]:
-            path = current / name
-            relative = path.relative_to(root).as_posix()
-            _safe_relative_path(relative, "project file path")
+    total_bytes = 0
+    object_count = 0
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+
+    def scan(directory_fd: int, prefix: tuple[str, ...], depth: int) -> None:
+        nonlocal total_bytes, object_count
+        _check_deadline(deadline)
+        if depth > MAX_PROJECT_DEPTH:
+            raise ValidationError("project inventory exceeds v1 bounds")
+        try:
+            with os.scandir(directory_fd) as entries:
+                names = sorted(entry.name for entry in islice(entries, MAX_PROJECT_FILES + 1))
+        except OSError as exc:
+            raise ValidationError("unreadable project inventory") from exc
+        if len(names) > MAX_PROJECT_FILES:
+            raise ValidationError("project inventory exceeds v1 bounds")
+        for name in names:
+            _check_deadline(deadline)
+            object_count += 1
+            if object_count > MAX_PROJECT_FILES:
+                raise ValidationError("project inventory exceeds v1 bounds")
+            relative = "/".join((*prefix, name))
+            _validate_project_entry_name(relative)
             folded = relative.casefold()
             if folded in seen:
-                raise ValidationError("case-colliding project paths")
+                raise ValidationError("case-colliding project inventory paths")
             seen.add(folded)
-            parts = {part.casefold() for part in Path(relative).parts}
-            basename = path.name.casefold()
-            if parts & forbidden_components or basename.startswith(".env.") or basename.endswith((".db", ".sqlite", ".sqlite3", ".log", ".sock")):
-                raise ValidationError("runtime or data path is forbidden")
-            if re.search(r"(?:^|[-_.])(key|token|password)(?:[-_.]|$)", basename):
-                raise ValidationError("secret-shaped file name is forbidden")
             try:
-                mode = path.lstat().st_mode
+                child_fd = os.open(name, flags, dir_fd=directory_fd)
             except OSError as exc:
-                raise ValidationError("unreadable project object") from exc
-            if stat.S_ISLNK(mode) or (not stat.S_ISDIR(mode) and not stat.S_ISREG(mode)):
-                raise ValidationError("non-regular project object")
-            if stat.S_ISREG(mode):
-                try:
-                    content = path.read_bytes()
-                except OSError as exc:
-                    raise ValidationError("unreadable project file") from exc
-                if b"-----BEGIN " in content or re.search(rb"(?i)(?:password|token|secret|api[_-]?key)\s*[:=]\s*[^$\s]", content):
-                    raise ValidationError("projected plaintext is forbidden")
+                raise ValidationError("unsafe project object") from exc
+            try:
+                observed = os.fstat(child_fd)
+                if stat.S_ISDIR(observed.st_mode):
+                    scan(child_fd, (*prefix, name), depth + 1)
+                elif stat.S_ISREG(observed.st_mode) and observed.st_nlink == 1:
+                    if len(inventory) >= MAX_PROJECT_FILES:
+                        raise ValidationError("project inventory exceeds v1 bounds")
+                    if observed.st_size > MAX_PROJECT_FILE_BYTES or total_bytes + observed.st_size > MAX_PROJECT_TOTAL_BYTES:
+                        raise ValidationError("project inventory exceeds v1 bounds")
+                    content = _read_regular_file(child_fd, observed, deadline)
+                    total_bytes += len(content)
+                    if _contains_projected_plaintext(content, deadline):
+                        raise ValidationError("projected plaintext is forbidden")
+                    inventory[relative] = content
+                else:
+                    raise ValidationError("unsafe project object")
+            finally:
+                os.close(child_fd)
+
+    try:
+        scan(root_fd, (), 0)
+        _check_deadline(deadline)
+        reopened_fd = _open_real_directory(root)
+        try:
+            reopened = os.fstat(reopened_fd)
+            retained = os.fstat(root_fd)
+            if (reopened.st_dev, reopened.st_ino) != (root_identity.st_dev, root_identity.st_ino) or (retained.st_dev, retained.st_ino) != (root_identity.st_dev, root_identity.st_ino):
+                raise ValidationError("project root changed during validation")
+        finally:
+            os.close(reopened_fd)
+        return inventory
+    finally:
+        os.close(root_fd)
 
 
 @dataclass(frozen=True)
@@ -292,9 +443,11 @@ class BundledCatalog:
 
     @classmethod
     def from_json(cls, raw: str | bytes, source_root: str | Path) -> "BundledCatalog":
-        document = _object(_load(raw), {"schema_version", "catalog_id", "catalog_version", "projects"}, "catalog")
+        deadline = time.monotonic() + VALIDATION_DEADLINE_SECONDS
+        document = _object(_load(raw, deadline), {"schema_version", "catalog_id", "catalog_version", "projects"}, "catalog")
         projects = []
         for index, item in enumerate(_array(document["projects"], "catalog.projects")):
+            _check_deadline(deadline)
             value = _object(
                 item,
                 {"catalog_project_id", "catalog_project_version", "catalog_project_digest", "template_root", "metadata_template"},
@@ -326,14 +479,14 @@ class BundledCatalog:
                     raise ValidationError("overlapping template roots")
         source = Path(source_root)
         for project in projects:
+            _check_deadline(deadline)
             template = source.joinpath(*project.template_root.split("/"))
             try:
-                mode = template.lstat().st_mode
+                _inventory_project(template, deadline)
+            except ValidationError:
+                raise
             except OSError as exc:
-                raise ValidationError("catalog template root is missing") from exc
-            if not stat.S_ISDIR(mode):
-                raise ValidationError("catalog template root must be a real directory")
-            _validate_project_tree(template)
+                raise ValidationError("catalog template root is unavailable") from exc
         return cls(
             _schema_version(document["schema_version"]),
             _string(document["catalog_id"], _ID, "catalog_id"),
@@ -438,13 +591,14 @@ class ProjectMetadata:
         project_root: str | Path,
         known_hosts: Mapping[str, object],
     ) -> "ProjectMetadata":
+        deadline = time.monotonic() + VALIDATION_DEADLINE_SECONDS
         keys = {
             "schema_version", "service_id", "project_name", "designated_host",
             "desired_configuration_sha256", "catalog", "routes", "required_mounts",
             "persistent_storage", "secret_references", "health_checks", "recovery",
             "backup", "evidence",
         }
-        document = _object(_load(raw), keys, "metadata")
+        document = _object(_load(raw, deadline), keys, "metadata")
         catalog = document["catalog"]
         reference = None
         if catalog is not None:
@@ -457,6 +611,7 @@ class ProjectMetadata:
 
         routes = []
         for index, item in enumerate(_array(document["routes"], "metadata.routes")):
+            _check_deadline(deadline)
             route = _object(item, {"hostname", "target_service", "target_port", "visibility", "homarr"}, f"route[{index}]")
             homarr = _object(route["homarr"], {"label", "visibility"}, f"route[{index}].homarr")
             visibility = _string(route["visibility"], None, "route.visibility")
@@ -468,11 +623,12 @@ class ProjectMetadata:
                 _string(route["target_service"], None, "route.target_service"),
                 _integer(route["target_port"], "route.target_port"),
                 visibility,
-                HomarrLink(_string(homarr["label"], None, "homarr.label"), homarr_visibility),
+                HomarrLink(_bounded_text(homarr["label"], "homarr.label"), homarr_visibility),
             ))
 
         mounts = []
         for index, item in enumerate(_array(document["required_mounts"], "metadata.required_mounts")):
+            _check_deadline(deadline)
             mount = _object(item, {"source", "target", "read_only", "create_host_path"}, f"required_mount[{index}]")
             create = _boolean(mount["create_host_path"], "create_host_path")
             if create:
@@ -486,6 +642,7 @@ class ProjectMetadata:
 
         storage = []
         for index, item in enumerate(_array(document["persistent_storage"], "metadata.persistent_storage")):
+            _check_deadline(deadline)
             entry = _object(item, {"id", "kind", "source", "target"}, f"persistent_storage[{index}]")
             if entry["kind"] != "bind":
                 raise ValidationError("persistent storage kind must be bind")
@@ -498,6 +655,7 @@ class ProjectMetadata:
 
         secrets = []
         for index, item in enumerate(_array(document["secret_references"], "metadata.secret_references")):
+            _check_deadline(deadline)
             secret = _object(item, {"name", "runtime_path"}, f"secret_reference[{index}]")
             secrets.append(SecretReference(
                 _string(secret["name"], _ID, "secret.name"),
@@ -506,6 +664,7 @@ class ProjectMetadata:
 
         health_checks = []
         for index, item in enumerate(_array(document["health_checks"], "metadata.health_checks")):
+            _check_deadline(deadline)
             health = _object(item, {"service", "kind"}, f"health_check[{index}]")
             if health["kind"] != "compose-health":
                 raise ValidationError("unsupported health check kind")
@@ -534,14 +693,14 @@ class ProjectMetadata:
         backup = Backup(
             consistency,
             "required",
-            _string(backup_value["retention"], None, "backup.retention"),
+            _bounded_text(backup_value["retention"], "backup.retention"),
             tuple(_string(item, None, "backup.artifact") for item in _array(backup_value["artifacts"], "backup.artifacts")),
         )
 
         evidence_value = _object(document["evidence"], {"service_id", "configuration_commit", "latest_restore_evidence"}, "metadata.evidence")
         latest = evidence_value["latest_restore_evidence"]
         if latest is not None:
-            latest = _string(latest, None, "evidence.latest_restore_evidence")
+            latest = _bounded_text(latest, "evidence.latest_restore_evidence", MAX_PATH_CHARS)
         evidence = Evidence(
             _string(evidence_value["service_id"], _SERVICE_ID, "evidence.service_id"),
             _string(evidence_value["configuration_commit"], _GIT_OBJECT, "evidence.configuration_commit"),
@@ -556,10 +715,17 @@ class ProjectMetadata:
         designated_host = _string(document["designated_host"], _HOST_ID, "designated_host")
         if not isinstance(known_hosts, Mapping):
             raise ValidationError("known-host registry is required")
+        if len(known_hosts) > MAX_KNOWN_HOSTS:
+            raise ValidationError("known-host registry exceeds v1 bounds")
+        assignment_count = 0
         for host_id, assignments in known_hosts.items():
+            _check_deadline(deadline)
             _string(host_id, _HOST_ID, "known host id")
             if isinstance(assignments, (str, bytes)) or not isinstance(assignments, (set, frozenset, list, tuple)):
-                raise ValidationError("host assignments must be a bounded sequence")
+                raise ValidationError("invalid host assignments")
+            assignment_count += len(assignments)
+            if len(assignments) > MAX_COLLECTION_ITEMS or assignment_count > MAX_HOST_ASSIGNMENTS:
+                raise ValidationError("known-host registry exceeds v1 bounds")
             for assignment in assignments:
                 _string(assignment, _ID, "host project assignment")
         assignments = known_hosts.get(designated_host)
@@ -569,7 +735,7 @@ class ProjectMetadata:
         root = Path(project_root)
         if root.name != project_name or root.parent.name != "projects":
             raise ValidationError("project root must be exactly projects/<project_name>")
-        _validate_project_tree(root)
+        inventory = _inventory_project(root, deadline)
         secret_root = f"/run/wildstone/secrets/current/{project_name}"
         for secret in secrets:
             if secret.runtime_path != f"{secret_root}/{secret.name}":
@@ -586,19 +752,26 @@ class ProjectMetadata:
         for collection, label in ((all_sources, "mount sources"), (all_targets, "mount targets")):
             if _paths_casefold_overlap(collection):
                 raise ValidationError(f"case-colliding or overlapping {label}")
-        model_path = root / "compose.rendered.json"
         try:
-            model = _load(model_path.read_bytes())
-        except OSError as exc:
+            rendered_bytes = inventory["compose.rendered.json"]
+        except KeyError as exc:
             raise ValidationError("rendered Compose model is required") from exc
+        model = _load(rendered_bytes, deadline)
         if not isinstance(model, dict) or not isinstance(model.get("services"), dict) or not model["services"]:
             raise ValidationError("invalid rendered Compose model")
         forbidden_runtime_paths = {secret.runtime_path for secret in secrets}
         if _contains_forbidden_text(model, forbidden_runtime_paths):
             raise ValidationError("secret runtime paths must not enter rendered files")
+        _check_deadline(deadline)
         compose_services = model["services"]
+        service_names = list(compose_services)
+        if (
+            any(not isinstance(name, str) or _SERVICE_NAME.fullmatch(name) is None for name in service_names)
+            or len({name.casefold() for name in service_names}) != len(service_names)
+        ):
+            raise ValidationError("invalid or case-colliding Compose service name")
         for name, service in compose_services.items():
-            _string(name, None, "Compose service name")
+            _check_deadline(deadline)
             if not isinstance(service, dict):
                 raise ValidationError("invalid Compose service")
             _validate_environment(service.get("environment"))
@@ -607,6 +780,7 @@ class ProjectMetadata:
                 raise ValidationError("Compose images must be pinned by lowercase sha256 digest")
 
         for route in routes:
+            _check_deadline(deadline)
             service = compose_services.get(route.target_service)
             if not isinstance(service, dict):
                 raise ValidationError("route targets unknown Compose service")
@@ -635,12 +809,21 @@ class ProjectMetadata:
         rendered_sources: list[str] = []
         rendered_targets: list[str] = []
         for service in compose_services.values():
+            _check_deadline(deadline)
             volumes = service.get("volumes", [])
             if not isinstance(volumes, list):
                 raise ValidationError("invalid Compose volumes")
             for volume in volumes:
-                if not isinstance(volume, dict) or not isinstance(volume.get("target"), str) or not isinstance(volume.get("source"), str):
-                    raise ValidationError("invalid Compose volume")
+                _check_deadline(deadline)
+                if (
+                    not isinstance(volume, dict)
+                    or set(volume) != {"type", "source", "target", "read_only"}
+                    or volume.get("type") != "bind"
+                    or not isinstance(volume.get("source"), str)
+                    or not isinstance(volume.get("target"), str)
+                    or type(volume.get("read_only")) is not bool
+                ):
+                    raise ValidationError("invalid normalized Compose volume")
                 source = _safe_absolute_path(volume["source"], "rendered mount source")
                 target = _safe_absolute_path(volume["target"], "rendered mount target")
                 rendered_sources.append(source)
@@ -672,12 +855,17 @@ class ProjectMetadata:
         root = Path(project_root)
         siblings = root.parent if root.parent != root else None
         if siblings is not None and siblings.is_dir():
-            for metadata_path in siblings.glob("*/project.metadata.json"):
+            sibling_paths = list(islice(siblings.glob("*/project.metadata.json"), MAX_PROJECT_FILES + 1))
+            if len(sibling_paths) > MAX_PROJECT_FILES:
+                raise ValidationError("sibling metadata exceeds v1 bounds")
+            for metadata_path in sibling_paths:
+                _check_deadline(deadline)
                 if metadata_path.parent == root:
                     continue
                 try:
-                    other = _object(_load(metadata_path.read_bytes()), keys, "sibling metadata")
-                except (OSError, ValidationError) as exc:
+                    sibling_inventory = _inventory_project(metadata_path.parent, deadline)
+                    other = _object(_load(sibling_inventory["project.metadata.json"], deadline), keys, "sibling metadata")
+                except (OSError, KeyError, ValidationError) as exc:
                     raise ValidationError("invalid sibling metadata") from exc
                 if other.get("service_id") == service_id or other.get("project_name") == project_name:
                     raise ValidationError("duplicate service_id or project_name")
@@ -691,6 +879,7 @@ class ProjectMetadata:
                     if other_route["hostname"].casefold() in current_hostnames:
                         raise ValidationError("conflicting route hostname")
 
+        _check_deadline(deadline)
         return cls(
             _schema_version(document["schema_version"]),
             service_id,

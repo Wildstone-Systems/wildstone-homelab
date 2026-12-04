@@ -65,6 +65,10 @@ def validate(instance, schema, path="$"):
                 validate(value, properties[key], f"{path}.{key}")
 
     if isinstance(instance, list):
+        if len(instance) < schema.get("minItems", 0):
+            raise ValidationError(f"{path}: array is too short")
+        if "maxItems" in schema and len(instance) > schema["maxItems"]:
+            raise ValidationError(f"{path}: array is too long")
         if schema.get("uniqueItems"):
             canonical = [json.dumps(item, sort_keys=True, separators=(",", ":")) for item in instance]
             if len(canonical) != len(set(canonical)):
@@ -76,6 +80,8 @@ def validate(instance, schema, path="$"):
     if isinstance(instance, str):
         if len(instance) < schema.get("minLength", 0):
             raise ValidationError(f"{path}: string is too short")
+        if "maxLength" in schema and len(instance) > schema["maxLength"]:
+            raise ValidationError(f"{path}: string is too long")
         if "pattern" in schema and re.search(schema["pattern"], instance) is None:
             raise ValidationError(f"{path}: string does not match pattern")
 

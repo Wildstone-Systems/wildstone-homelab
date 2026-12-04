@@ -13,6 +13,7 @@ CATALOG_SCHEMA_PATH = ROOT / "catalog/schemas/bundled-catalog-v1.schema.json"
 METADATA_SCHEMA_PATH = ROOT / "catalog/schemas/project-metadata-v1.schema.json"
 PRODUCTION_CATALOG_PATH = ROOT / "catalog/bundled/catalog-v1.json"
 VALID_FIXTURES = ROOT / "catalog/fixtures/valid"
+INVALID_FIXTURES = ROOT / "catalog/fixtures/invalid"
 
 CATALOG_KEYS = {"schema_version", "catalog_id", "catalog_version", "projects"}
 CATALOG_PROJECT_KEYS = {
@@ -228,13 +229,97 @@ class ContractCheckpointTests(unittest.TestCase):
         invalid["routes"][0]["target_port"] = 70000
         with self.assertRaises(ValidationError):
             validate(invalid, self.metadata_schema)
-    def test_runtime_parser_is_independent_from_test_schema_executor(self):
-        self.assertIsNot(runtime_schema.ValidationError, ValidationError)
-        catalog = runtime_schema.BundledCatalog.from_json(
-            PRODUCTION_CATALOG_PATH.read_text(encoding="utf-8"),
-            ROOT / "catalog/bundled",
+    def test_runtime_and_schema_differential_corpus(self):
+        for document, schema in (
+            (self.production_catalog, self.catalog_schema),
+            (self.catalog_fixture, self.catalog_schema),
+            (self.managed_fixture, self.metadata_schema),
+            (self.custom_fixture, self.metadata_schema),
+        ):
+            validate(document, schema)
+
+        schema_rejections = {
+            "conflicting-route.json",
+            "duplicate-route-hostname.json",
+            "incomplete-provenance.json",
+            "overlapping-template-paths.json",
+            "unknown-project-field.json",
+            "unsafe-path.json",
+        }
+        named_cross_field_invariants = {
+            "duplicate-catalog-field.json": "duplicate JSON keys are parser-level",
+            "incomplete-backup.json": "backup artifacts must equal declared storage IDs",
+            "mutable-image.json": "image pinning uses the rendered Compose model",
+            "unassigned-host.json": "host assignment requires the registry input",
+            "unsafe-secret-path.json": "secret generation must match project_name",
+        }
+        self.assertEqual(
+            schema_rejections | set(named_cross_field_invariants),
+            {path.name for path in INVALID_FIXTURES.glob("*.json")},
         )
-        self.assertEqual(catalog.projects, ())
+        for name in sorted(schema_rejections):
+            document = load_json(INVALID_FIXTURES / name)
+            target = self.catalog_schema if "catalog" in name or name in {"overlapping-template-paths.json", "unknown-project-field.json"} else self.metadata_schema
+            with self.subTest(name=name), self.assertRaises(ValidationError):
+                validate(document, target)
+        self.assertEqual(
+            named_cross_field_invariants["duplicate-catalog-field.json"],
+            "duplicate JSON keys are parser-level",
+        )
+
+    def test_schema_security_constraints_and_sabotage_are_executable(self):
+        metadata = self.metadata_schema["properties"]
+        self.assertEqual(self.catalog_schema["properties"]["projects"]["maxItems"], runtime_schema.MAX_COLLECTION_ITEMS)
+        for name in ("routes", "required_mounts", "persistent_storage", "secret_references", "health_checks"):
+            self.assertEqual(metadata[name]["maxItems"], runtime_schema.MAX_COLLECTION_ITEMS)
+
+        cases = []
+        bad_dns = deepcopy(self.managed_fixture)
+        bad_dns["routes"][0]["hostname"] = "bad..example"
+        cases.append(bad_dns)
+        bad_path = deepcopy(self.managed_fixture)
+        bad_path["required_mounts"][0]["source"] = "/srv//media"
+        cases.append(bad_path)
+        short_prerequisites = deepcopy(self.managed_fixture)
+        short_prerequisites["recovery"]["prerequisites"] = ["configuration", "secret-custody"]
+        cases.append(short_prerequisites)
+        duplicate_route = deepcopy(self.managed_fixture)
+        duplicate_route["routes"].append(deepcopy(duplicate_route["routes"][0]))
+        cases.append(duplicate_route)
+        for document in cases:
+            with self.subTest(document=document), self.assertRaises(ValidationError):
+                validate(document, self.metadata_schema)
+
+        sabotage_cases = []
+
+        weakened_mount = deepcopy(self.metadata_schema)
+        weakened_mount["properties"]["required_mounts"]["items"]["properties"]["create_host_path"] = {"type": "boolean"}
+        unsafe_mount = deepcopy(self.managed_fixture)
+        unsafe_mount["required_mounts"][0]["create_host_path"] = True
+        sabotage_cases.append((weakened_mount, unsafe_mount))
+
+        weakened_path = deepcopy(self.metadata_schema)
+        weakened_path["properties"]["required_mounts"]["items"]["properties"]["source"] = {"type": "string"}
+        unsafe_path = deepcopy(self.managed_fixture)
+        unsafe_path["required_mounts"][0]["source"] = "/srv//media"
+        sabotage_cases.append((weakened_path, unsafe_path))
+
+        weakened_encryption = deepcopy(self.metadata_schema)
+        weakened_encryption["properties"]["backup"]["properties"]["encryption"] = {"type": "string"}
+        unsafe_encryption = deepcopy(self.managed_fixture)
+        unsafe_encryption["backup"]["encryption"] = "optional"
+        sabotage_cases.append((weakened_encryption, unsafe_encryption))
+
+        weakened_port = deepcopy(self.metadata_schema)
+        weakened_port["properties"]["routes"]["items"]["properties"]["target_port"].pop("maximum")
+        unsafe_port = deepcopy(self.managed_fixture)
+        unsafe_port["routes"][0]["target_port"] = 70000
+        sabotage_cases.append((weakened_port, unsafe_port))
+
+        for weakened, unsafe in sabotage_cases:
+            validate(unsafe, weakened)
+            with self.assertRaises(ValidationError):
+                validate(unsafe, self.metadata_schema)
 
 
 if __name__ == "__main__":

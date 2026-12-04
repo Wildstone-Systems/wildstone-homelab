@@ -1,0 +1,244 @@
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from catalog import schema
+from catalog.schema import BundledCatalog, ProjectMetadata, ValidationError
+from catalog.tests.test_schema import HOST, PINNED_IMAGE, fixture_text, write_project
+
+
+class HostileValidationTests(unittest.TestCase):
+    def test_rejects_file_swapped_to_symlink_at_open_boundary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            outside = root / "outside.yaml"
+            outside.write_text("services: {}\n", encoding="utf-8")
+            original_open = os.open
+            swapped = False
+
+            def swap_then_open(path, flags, *args, **kwargs):
+                nonlocal swapped
+                if path == "compose.yaml" and kwargs.get("dir_fd") is not None and not swapped:
+                    swapped = True
+                    (project / "compose.yaml").unlink()
+                    (project / "compose.yaml").symlink_to(outside)
+                return original_open(path, flags, *args, **kwargs)
+
+            with patch("catalog.schema.os.open", side_effect=swap_then_open):
+                with self.assertRaisesRegex(ValidationError, "unsafe project object"):
+                    ProjectMetadata.from_json(
+                        fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                    )
+            self.assertTrue(swapped)
+
+    def test_compose_model_is_parsed_from_retained_inventory_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            raw = fixture_text("project-managed.json")
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("pathname reopen")):
+                parsed = ProjectMetadata.from_json(raw, project, {HOST: {"example-app"}})
+            self.assertEqual(parsed.project_name, "example-app")
+
+    def test_rejects_project_root_identity_change_after_scan(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            replacement = root / "replacement"
+            replacement.mkdir()
+            original = schema._open_real_directory
+            calls = 0
+
+            def changed_root(path):
+                nonlocal calls
+                calls += 1
+                return original(replacement if calls == 2 else path)
+
+            with patch("catalog.schema._open_real_directory", side_effect=changed_root):
+                with self.assertRaisesRegex(ValidationError, "project root changed"):
+                    ProjectMetadata.from_json(
+                        fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                    )
+
+    def test_rejects_oversize_file_before_reading_contents(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            huge = project / "innocent.txt"
+            with huge.open("wb") as handle:
+                handle.truncate(32 * 1024 * 1024)
+            original_read = os.read
+            bytes_requested = 0
+
+            def recording_read(descriptor, size):
+                nonlocal bytes_requested
+                bytes_requested += size
+                return original_read(descriptor, size)
+
+            with patch("catalog.schema.os.read", side_effect=recording_read):
+                with self.assertRaisesRegex(ValidationError, "project inventory exceeds v1 bounds"):
+                    ProjectMetadata.from_json(
+                        fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                    )
+            self.assertLess(bytes_requested, 32 * 1024 * 1024)
+
+    def test_rejects_raw_json_host_count_file_count_and_depth_bounds(self):
+        production = json.dumps({
+            "schema_version": 1,
+            "catalog_id": "wildstone-bundled",
+            "catalog_version": "1",
+            "projects": [],
+        })
+        with self.assertRaisesRegex(ValidationError, "JSON input exceeds v1 bounds"):
+            BundledCatalog.from_json(production + " " * (schema.MAX_RAW_JSON_BYTES + 1), Path("."))
+
+        over_collection = json.dumps({
+            "schema_version": 1,
+            "catalog_id": "wildstone-bundled",
+            "catalog_version": "1",
+            "projects": [None] * (schema.MAX_COLLECTION_ITEMS + 1),
+        })
+        with self.assertRaisesRegex(ValidationError, "JSON document exceeds v1 bounds"):
+            BundledCatalog.from_json(over_collection, Path("."))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            registry = {HOST: {"example-app"}}
+            registry.update({f"host_{index:032x}": {"other-app"} for index in range(schema.MAX_KNOWN_HOSTS + 1)})
+            with self.assertRaisesRegex(ValidationError, "known-host registry exceeds v1 bounds"):
+                ProjectMetadata.from_json(fixture_text("project-managed.json"), project, registry)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            for index in range(schema.MAX_PROJECT_FILES + 1):
+                (project / f"safe-{index}.txt").write_text("safe\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValidationError, "project inventory exceeds v1 bounds"):
+                ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            nested = project
+            for index in range(schema.MAX_PROJECT_DEPTH + 1):
+                nested = nested / f"level-{index}"
+                nested.mkdir()
+            (nested / "safe.txt").write_text("safe\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValidationError, "project inventory exceeds v1 bounds"):
+                ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
+
+        nested: object = "leaf"
+        for _ in range(schema.MAX_JSON_DEPTH + 1):
+            nested = {"nested": nested}
+        deeply_nested = json.dumps({
+            "schema_version": 1,
+            "catalog_id": "wildstone-bundled",
+            "catalog_version": "1",
+            "projects": [],
+            "unknown": nested,
+        })
+        with self.assertRaisesRegex(ValidationError, "JSON document exceeds v1 bounds"):
+            BundledCatalog.from_json(deeply_nested, Path("."))
+
+    def test_rejects_when_monotonic_validation_budget_is_exhausted(self):
+        raw = json.dumps({
+            "schema_version": 1,
+            "catalog_id": "wildstone-bundled",
+            "catalog_version": "1",
+            "projects": [],
+        })
+        with patch("catalog.schema.time.monotonic", side_effect=(0.0, 10.0)):
+            with self.assertRaisesRegex(ValidationError, "work budget"):
+                BundledCatalog.from_json(raw, Path("."))
+
+    def test_rejects_additional_credential_content_without_leaking(self):
+        contents = (
+            "DB_PWD=literal-value\n",
+            "DB_PASS=literal-value\n",
+            "ACCESS_KEY=literal-value\n",
+            "CACHE_URL=redis://:literal-value@cache.invalid/0\n",
+            "DATABASE_DSN=host=db.invalid password=literal-value\n",
+        )
+        for content in contents:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                (project / "settings.conf").write_text(content, encoding="utf-8")
+                with self.subTest(kind=content.split("=", 1)[0]):
+                    with self.assertRaises(ValidationError) as raised:
+                        ProjectMetadata.from_json(
+                            fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                        )
+                    self.assertIn("projected plaintext", str(raised.exception))
+                    self.assertNotIn("literal-value", str(raised.exception))
+
+    def test_redacts_duplicate_and_unknown_object_keys(self):
+        hostile = "password" + "x" * 2048
+        duplicate = '{"schema_version":1,"schema_version":1,"catalog_id":"safe","catalog_version":"1","projects":[]}'
+        unknown = json.dumps({
+            "schema_version": 1,
+            "catalog_id": "safe",
+            "catalog_version": "1",
+            "projects": [],
+            hostile: "literal-value",
+        })
+        cases = (
+            ("duplicate", duplicate.replace("schema_version", hostile)),
+            ("unknown", unknown),
+        )
+        for kind, raw in cases:
+            with self.subTest(kind=kind):
+                with self.assertRaises(ValidationError) as raised:
+                    BundledCatalog.from_json(raw, Path("."))
+                message = str(raised.exception)
+                self.assertNotIn(hostile, message)
+                self.assertNotIn("literal-value", message)
+                self.assertLessEqual(len(message), 160)
+
+    def test_rejects_normalized_volume_type_confusion(self):
+        mutations = (
+            {"read_only": 1},
+            {"type": "volume"},
+            {"type": 1},
+            {"unexpected": "value"},
+        )
+        for mutation in mutations:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                model_path = project / "compose.rendered.json"
+                model = json.loads(model_path.read_text(encoding="utf-8"))
+                model["services"]["app"]["volumes"][1].update(mutation)
+                model_path.write_text(json.dumps(model), encoding="utf-8")
+                with self.subTest(mutation=tuple(mutation)), self.assertRaisesRegex(
+                    ValidationError, "invalid normalized Compose volume"
+                ):
+                    ProjectMetadata.from_json(
+                        fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                    )
+
+    def test_rejects_case_colliding_or_noncanonical_compose_services(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            model_path = project / "compose.rendered.json"
+            model = json.loads(model_path.read_text(encoding="utf-8"))
+            model["services"]["APP"] = {
+                "image": PINNED_IMAGE,
+                "expose": [],
+                "volumes": [],
+            }
+            model_path.write_text(json.dumps(model), encoding="utf-8")
+            with self.assertRaisesRegex(ValidationError, "invalid or case-colliding Compose service name"):
+                ProjectMetadata.from_json(
+                    fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
