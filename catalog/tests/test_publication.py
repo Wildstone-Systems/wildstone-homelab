@@ -1323,7 +1323,10 @@ class PublicationPrepareTests(unittest.TestCase):
             r"^publication preparation recovery required$",
         ):
             plan.cleanup()
-        self.assertEqual(before - 4, len(list(Path("/proc/self/fd").iterdir())))
+        # Task 6 retains descriptor-bound source and candidate snapshots until
+        # publication or cleanup, in addition to the session and repository
+        # namespace descriptors.
+        self.assertEqual(before - 6, len(list(Path("/proc/self/fd").iterdir())))
         self.assertEqual(0, stat.S_IMODE(session.stat().st_mode) & 0o333)
 
     def test_request_boundary_rejects_behavioral_objects_without_invoking_them(self) -> None:
