@@ -24,6 +24,11 @@ _HOST_ID = re.compile(r"host_[0-9a-f]{32}")
 _GIT_OBJECT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _DNS = re.compile(r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _SERVICE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?")
+_ENV_REFERENCE = re.compile(r"(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})")
+_CREDENTIAL_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@]*:[^\s/@]+@")
+_CREDENTIAL_DSN = re.compile(r"(?:^|[;\s])(?:password|passwd|pwd)\s*=\s*[^;\s]+", re.IGNORECASE)
+_SOURCE_ASSIGNMENT = re.compile(r"\s*(?:-\s*)?(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*(.*?)\s*")
+_HOST_PROJECTION_ROOT = "/run/wildstone/secrets/current"
 
 # Version-1 hostile-input budgets. These are contract limits, not tuning knobs.
 MAX_RAW_JSON_BYTES = 1024 * 1024
@@ -281,6 +286,20 @@ def _valid_secret_file_reference(value: str) -> bool:
     return True
 
 
+def _credential_entry_violation(name: str, value: str | None) -> str | None:
+    text = "" if value is None else value
+    if not text or _ENV_REFERENCE.fullmatch(text) is not None:
+        return None
+    has_credential_value = _CREDENTIAL_URL.search(text) is not None or _CREDENTIAL_DSN.search(text) is not None
+    if _is_credential_file_environment_name(name):
+        if has_credential_value or not _valid_secret_file_reference(text):
+            return "file"
+        return None
+    if _is_credential_environment_name(name) or has_credential_value:
+        return "plaintext"
+    return None
+
+
 def _validate_environment(environment: Any) -> None:
     if environment is None:
         return
@@ -296,25 +315,15 @@ def _validate_environment(environment: Any) -> None:
     else:
         raise ValidationError("invalid rendered environment")
 
-    reference = re.compile(r"(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})")
-    credential_url = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@]*:[^\s/@]+@")
-    credential_dsn = re.compile(r"(?:^|[;\s])(?:password|passwd|pwd)\s*=\s*[^;\s]+", re.IGNORECASE)
     for name, value in entries:
         if not isinstance(name, str) or not name:
             raise ValidationError("invalid rendered environment")
         if value is not None and not isinstance(value, str):
             raise ValidationError("invalid rendered environment")
-        text = "" if value is None else value
-        is_reference = reference.fullmatch(text) is not None
-        has_credential_value = credential_url.search(text) is not None or credential_dsn.search(text) is not None
-        if text and not is_reference and _is_credential_file_environment_name(name):
-            if has_credential_value or not _valid_secret_file_reference(text):
-                raise ValidationError("invalid rendered secret file reference")
-            continue
-        if text and not is_reference and (
-            _is_credential_environment_name(name)
-            or has_credential_value
-        ):
+        violation = _credential_entry_violation(name, value)
+        if violation == "file":
+            raise ValidationError("invalid rendered secret file reference")
+        if violation == "plaintext":
             raise ValidationError("rendered environment contains projected plaintext")
 
 
@@ -423,44 +432,31 @@ def _contains_projected_plaintext(content: bytes, deadline: float) -> bool:
     if b"-----BEGIN " in content:
         return True
     text = content.decode("utf-8", errors="ignore")
-    credential_url = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@]*:[^\s/@]+@")
-    credential_dsn = re.compile(r"(?:^|[;\s])(?:password|passwd|pwd)\s*=\s*[^;\s]+", re.IGNORECASE)
-    if credential_url.search(text) is not None or credential_dsn.search(text) is not None:
-        return True
-    _check_deadline(deadline)
-    assignment = re.compile(
-        r"(?im)(?:^|[\s,{])['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?\s*[:=]\s*['\"]?([^'\"\s,}\]]+)"
-    )
-    reference = re.compile(r"(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})")
-    for match in assignment.finditer(text):
+    for line in text.splitlines():
         _check_deadline(deadline)
-        name, value = match.groups()
-        if value and reference.fullmatch(value) is None and _is_credential_environment_name(name):
+        if _HOST_PROJECTION_ROOT in line:
+            return True
+        match = _SOURCE_ASSIGNMENT.fullmatch(line)
+        if match is not None:
+            name, value = match.groups()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            violation = _credential_entry_violation(name, value or None)
+            if violation is not None:
+                return True
+            if _is_credential_environment_name(name) or _is_credential_file_environment_name(name):
+                continue
+        if _CREDENTIAL_URL.search(line) is not None or _CREDENTIAL_DSN.search(line) is not None:
             return True
     return False
 
 
 def _contains_structured_plaintext(value: Any, deadline: float) -> bool:
-    reference = re.compile(r"(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})")
-    credential_url = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@]*:[^\s/@]+@")
-    credential_dsn = re.compile(r"(?:^|[;\s])(?:password|passwd|pwd)\s*=\s*[^;\s]+", re.IGNORECASE)
-    string_assignment = re.compile(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*(.*?)\s*")
-
     def entry_contains_plaintext(name: str, item: Any) -> bool:
-        is_credential_name = _is_credential_environment_name(name)
-        is_credential_file = _is_credential_file_environment_name(name)
-        if not is_credential_name and not is_credential_file:
-            return False
-        if item is None or item == "":
-            return False
-        if not isinstance(item, str):
-            return True
-        if reference.fullmatch(item) is not None:
-            return False
-        has_credential_value = credential_url.search(item) is not None or credential_dsn.search(item) is not None
-        if is_credential_file:
-            return has_credential_value or not _valid_secret_file_reference(item)
-        return True
+        if not isinstance(item, (str, type(None))):
+            return _is_credential_environment_name(name) or _is_credential_file_environment_name(name)
+        return _credential_entry_violation(name, item) is not None
 
     def scan(item: Any) -> bool:
         _check_deadline(deadline)
@@ -468,7 +464,7 @@ def _contains_structured_plaintext(value: Any, deadline: float) -> bool:
             if "-----BEGIN " in item:
                 return True
             for line in item.splitlines():
-                match = string_assignment.fullmatch(line)
+                match = _SOURCE_ASSIGNMENT.fullmatch(line)
                 if match is not None:
                     name, assigned = match.groups()
                     assigned = assigned.strip("'\"")
@@ -476,7 +472,7 @@ def _contains_structured_plaintext(value: Any, deadline: float) -> bool:
                         if entry_contains_plaintext(name, assigned):
                             return True
                         continue
-                if credential_url.search(line) is not None or credential_dsn.search(line) is not None:
+                if _CREDENTIAL_URL.search(line) is not None or _CREDENTIAL_DSN.search(line) is not None:
                     return True
             return False
         if isinstance(item, list):

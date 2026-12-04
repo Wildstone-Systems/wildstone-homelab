@@ -113,6 +113,28 @@ class SchemaPositiveTests(unittest.TestCase):
                 )
                 self.assertEqual(metadata.project_name, "example-app")
 
+    def test_source_compose_secret_references_are_order_independent(self):
+        environments = (
+            "      FEATURE_FLAG: enabled\n      PASSWORD: ${PASSWORD}\n      OPTIONAL:\n",
+            "      OPTIONAL:\n      PASSWORD: ${PASSWORD}\n      FEATURE_FLAG: enabled\n",
+            "      PASSWORD:\n      FEATURE_FLAG: enabled\n      OPTIONAL:\n",
+            "      - FEATURE_FLAG=enabled\n      - PASSWORD=${PASSWORD}\n      - OPTIONAL\n",
+            "      - OPTIONAL\n      - PASSWORD=$PASSWORD\n      - FEATURE_FLAG=enabled\n",
+            "      - OPTIONAL\n      - PASSWORD=\n      - FEATURE_FLAG=enabled\n",
+        )
+        for environment in environments:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                (project / "compose.yaml").write_text(
+                    "services:\n  app:\n    image: pinned\n    environment:\n" + environment,
+                    encoding="utf-8",
+                )
+                metadata = ProjectMetadata.from_json(
+                    fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                )
+                self.assertEqual(metadata.project_name, "example-app")
+
     def test_generic_json_secret_scanning_is_structural_and_order_independent(self):
         documents = (
             {"FEATURE_FLAG": "enabled", "PASSWORD": "${PASSWORD}", "OPTIONAL": None},
@@ -451,6 +473,37 @@ class SchemaNegativeTests(unittest.TestCase):
                         )
                     self.assertIn("projected plaintext", str(raised.exception))
                     self.assertNotIn("literal-value", str(raised.exception))
+
+    def test_rejects_source_compose_credentials_in_any_order(self):
+        environments = []
+        for name in ("PASSWORD", "DB_PASS", "ACCESS_KEY", "PWD"):
+            environments.extend((
+                f"      FEATURE_FLAG: enabled\n      {name}: projected-value\n      OPTIONAL:\n",
+                f"      OPTIONAL:\n      {name}: projected-value\n      FEATURE_FLAG: enabled\n",
+                f"      - FEATURE_FLAG=enabled\n      - {name}=projected-value\n      - OPTIONAL\n",
+                f"      - OPTIONAL\n      - {name}=projected-value\n      - FEATURE_FLAG=enabled\n",
+            ))
+        environments.extend((
+            "      FEATURE_FLAG: enabled\n      DATABASE_URL: redis://fixture-user:***@cache.invalid/0\n",
+            "      OPTIONAL:\n      DATABASE_DSN: host=db.invalid password=projected-value\n",
+            "      PROJECTION: /run/wildstone/secrets/current/example-app/password\n",
+        ))
+        for environment in environments:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                (project / "compose.yaml").write_text(
+                    "services:\n  app:\n    image: pinned\n    environment:\n" + environment,
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValidationError) as raised:
+                    ProjectMetadata.from_json(
+                        fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                    )
+                message = str(raised.exception)
+                self.assertEqual(message, "projected plaintext is forbidden")
+                self.assertNotIn("projected-value", message)
+                self.assertNotIn("fixture-user", message)
 
     def test_rejects_structured_rendered_credential_scalars_outside_environment(self):
         values = (
