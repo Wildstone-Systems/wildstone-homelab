@@ -343,6 +343,49 @@ class HostileValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "project inventory exceeds v1 bounds"):
             byte_budget.charge_file(1)
 
+    def test_catalog_revalidates_all_template_snapshots_before_return(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            projects = []
+            for index, project_id in enumerate(("app-one", "app-two"), start=1):
+                template = root / "projects" / project_id
+                template.mkdir(parents=True)
+                (template / "safe.txt").write_text(f"value-{index}\n", encoding="utf-8")
+                projects.append({
+                    "catalog_project_id": project_id,
+                    "catalog_project_version": "1",
+                    "catalog_project_digest": f"{index}" * 64,
+                    "template_root": f"projects/{project_id}",
+                    "metadata_template": "project.metadata.json",
+                })
+            document = {
+                "schema_version": 1,
+                "catalog_id": "wildstone-bundled",
+                "catalog_version": "1",
+                "projects": projects,
+            }
+            target = root / "projects/app-one/safe.txt"
+            original_inventory = schema._inventory_project
+            inventories = 0
+            rewritten = False
+
+            def rewrite_first_template_after_second_inventory(path, budget):
+                nonlocal inventories, rewritten
+                result = original_inventory(path, budget)
+                inventories += 1
+                if inventories == 2:
+                    original = target.read_bytes()
+                    changed = original.replace(b"value-1", b"value-9")
+                    self.assertEqual(len(changed), len(original))
+                    target.write_bytes(changed)
+                    rewritten = True
+                return result
+
+            with patch("catalog.schema._inventory_project", side_effect=rewrite_first_template_after_second_inventory):
+                with self.assertRaisesRegex(ValidationError, "project file changed"):
+                    BundledCatalog.from_json(json.dumps(document), root)
+            self.assertTrue(rewritten)
+
     def test_project_object_cap_is_independent_from_regular_file_cap(self):
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary) / "projects/example-app"
@@ -360,7 +403,10 @@ class HostileValidationTests(unittest.TestCase):
     def test_injected_snapshot_boundary_accepts_max_siblings_and_rejects_one_more(self):
         max_objects = 8
         max_siblings = 3
-        max_work = (1 + max_siblings) * (6 * max_objects + 8)
+        max_work = (
+            (1 + max_siblings) * (6 * max_objects + 8)
+            + 2 * ((1 + max_siblings) + 2) + 1
+        )
         budget_type = schema._ValidationBudget
 
         def bounded_budget(deadline):
@@ -401,7 +447,7 @@ class HostileValidationTests(unittest.TestCase):
                 )
                 self.assertEqual(parsed.project_name, "example-app")
                 add_sibling(max_siblings + 1)
-                with self.assertRaisesRegex(ValidationError, "sibling project limit"):
+                with self.assertRaisesRegex(ValidationError, "sibling namespace limit"):
                     ProjectMetadata.from_json(
                         fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
                     )
@@ -409,7 +455,11 @@ class HostileValidationTests(unittest.TestCase):
     def test_snapshot_revalidation_object_work_ceiling_matches_declared_maxima(self):
         expected_inventory_count = 1 + schema.MAX_SIBLING_PROJECTS
         expected_work_per_inventory = 6 * schema.MAX_PROJECT_OBJECTS + 8
-        self.assertEqual(schema.MAX_OPERATION_OBJECT_WORK, expected_inventory_count * expected_work_per_inventory)
+        expected_parent_namespace_work = 2 * ((1 + schema.MAX_SIBLING_PROJECTS) + 2) + 1
+        self.assertEqual(
+            schema.MAX_OPERATION_OBJECT_WORK,
+            expected_inventory_count * expected_work_per_inventory + expected_parent_namespace_work,
+        )
 
     def test_accepts_declared_maximum_catalog_projects_and_files(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -466,6 +516,110 @@ class HostileValidationTests(unittest.TestCase):
             schema._inventory_project(project_roots[1], budget)
             with self.assertRaisesRegex(ValidationError, "project inventory exceeds v1 bounds"):
                 schema._inventory_project(project_roots[2], budget)
+
+    def test_rejects_sibling_inserted_during_final_primary_revalidation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            original_revalidate = schema._ProjectInventory.revalidate
+            inserted = False
+
+            def insert_duplicate_before_primary_revalidation(inventory, budget):
+                nonlocal inserted
+                if inventory.root == project and not inserted:
+                    write_project(
+                        root,
+                        metadata_text=fixture_text("project-managed.json"),
+                        project_name="late-app",
+                    )
+                    inserted = True
+                return original_revalidate(inventory, budget)
+
+            with patch.object(
+                schema._ProjectInventory,
+                "revalidate",
+                autospec=True,
+                side_effect=insert_duplicate_before_primary_revalidation,
+            ):
+                with self.assertRaisesRegex(ValidationError, "sibling namespace changed"):
+                    ProjectMetadata.from_json(
+                        fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                    )
+            self.assertTrue(inserted)
+
+    def test_rejects_removed_or_replaced_sibling_directories(self):
+        for mutation in ("removed", "replaced"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                sibling_document = json.loads(fixture_text("project-managed.json"))
+                sibling_document["service_id"] = "svc_ffffffffffffffffffffffffffffffff"
+                sibling_document["project_name"] = "sibling-app"
+                sibling_document["evidence"]["service_id"] = sibling_document["service_id"]
+                sibling_document["routes"][0]["hostname"] = "sibling.wildstone.home.arpa"
+                sibling = write_project(
+                    root,
+                    metadata_text=json.dumps(sibling_document),
+                    project_name="sibling-app",
+                )
+                original_revalidate = schema._ProjectInventory.revalidate
+                changed = False
+
+                def mutate_before_primary_revalidation(inventory, budget):
+                    nonlocal changed
+                    if inventory.root == project and not changed:
+                        sibling.rename(root / f"{mutation}-sibling")
+                        if mutation == "replaced":
+                            write_project(
+                                root,
+                                metadata_text=json.dumps(sibling_document),
+                                project_name="sibling-app",
+                            )
+                        changed = True
+                    return original_revalidate(inventory, budget)
+
+                with patch.object(
+                    schema._ProjectInventory,
+                    "revalidate",
+                    autospec=True,
+                    side_effect=mutate_before_primary_revalidation,
+                ):
+                    with self.assertRaisesRegex(ValidationError, "sibling namespace changed"):
+                        ProjectMetadata.from_json(
+                            fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                        )
+                self.assertTrue(changed)
+
+    def test_rejects_invalid_sibling_namespace_entries_without_fd_leaks(self):
+        fd_root = Path("/proc/self/fd")
+        baseline = len(tuple(fd_root.iterdir()))
+        for kind in ("noncanonical", "symlink", "regular-file"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                projects = project.parent
+                if kind == "noncanonical":
+                    (projects / "Bad_Name").mkdir()
+                elif kind == "symlink":
+                    (projects / "linked-app").symlink_to(project, target_is_directory=True)
+                else:
+                    (projects / "ordinary-file").write_text("safe\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValidationError, "invalid sibling namespace entry"):
+                    ProjectMetadata.from_json(
+                        fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                    )
+        self.assertEqual(len(tuple(fd_root.iterdir())), baseline)
+
+    def test_rejects_oversized_sibling_namespace_before_semantic_discovery(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            for index in range(schema.MAX_SIBLING_PROJECTS + 1):
+                (project.parent / f"extra-{index:03d}").mkdir()
+            with self.assertRaisesRegex(ValidationError, "sibling namespace limit"):
+                ProjectMetadata.from_json(
+                    fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                )
 
     def test_rejects_mutated_sibling_snapshot_without_fd_leaks(self):
         fd_root = Path("/proc/self/fd")

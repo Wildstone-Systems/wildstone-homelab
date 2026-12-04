@@ -59,9 +59,16 @@ MAX_TEXT_CHARS = 128
 # 2 + 2*(O+D) <= 4O+4; final root/namespace/content revalidation costs
 # 2 + O+D <= 2O+3; one bounded semantic dispatch costs 1. ProjectMetadata may
 # consult one primary plus 255 siblings, so the finite ceiling covers 256 full
-# (6O+8)-unit lifecycles. The 30-second deadline remains independently enforced.
+# (6O+8)-unit lifecycles. ProjectMetadata also snapshots and revalidates the
+# projects/ parent: each pass costs one root open, one enumeration, and one unit
+# per primary/sibling entry; final validation also reopens the parent pathname.
+# The 30-second deadline remains independently enforced.
 _MAX_OBJECT_WORK_PER_INVENTORY = 6 * MAX_PROJECT_OBJECTS + 8
-MAX_OPERATION_OBJECT_WORK = (1 + MAX_SIBLING_PROJECTS) * _MAX_OBJECT_WORK_PER_INVENTORY
+_MAX_SIBLING_NAMESPACE_WORK = 2 * ((1 + MAX_SIBLING_PROJECTS) + 2) + 1
+MAX_OPERATION_OBJECT_WORK = (
+    (1 + MAX_SIBLING_PROJECTS) * _MAX_OBJECT_WORK_PER_INVENTORY
+    + _MAX_SIBLING_NAMESPACE_WORK
+)
 # A full 64 MiB operation is read and SHA-256 digested twice. Thirty seconds
 # preserves a conservative CI/host I/O margin while keeping validation finite.
 VALIDATION_DEADLINE_SECONDS = 30.0
@@ -532,6 +539,39 @@ def _parse_source_assignment(line: str) -> tuple[str, str | None, bool] | None:
     return name, assigned or None, balanced
 
 
+def _contains_yaml_explicit_mapping(content: bytes, deadline: float) -> bool:
+    text = content.decode("utf-8", errors="ignore")
+    for line in text.splitlines():
+        _check_deadline(deadline)
+        quote: str | None = None
+        index = 0
+        while index < len(line):
+            if index % 4096 == 0:
+                _check_deadline(deadline)
+            character = line[index]
+            if quote == '"' and character == "\\" and index + 1 < len(line):
+                index += 2
+                continue
+            if quote == "'" and character == "'" and index + 1 < len(line) and line[index + 1] == "'":
+                index += 2
+                continue
+            if character in "'\"":
+                if quote is None:
+                    quote = character
+                elif quote == character:
+                    quote = None
+                index += 1
+                continue
+            if quote is None and character == "#":
+                break
+            token_start = index == 0 or line[index - 1].isspace() or line[index - 1] == "-"
+            token_end = index + 1 == len(line) or line[index + 1].isspace()
+            if quote is None and token_start and token_end and character in "?:":
+                return True
+            index += 1
+    return False
+
+
 def _contains_unsupported_yaml_syntax(content: bytes, deadline: float) -> bool:
     text = content.decode("utf-8", errors="ignore")
     for line in text.splitlines():
@@ -863,6 +903,8 @@ def _inventory_project(root: Path, budget: _ValidationBudget) -> _ProjectInvento
                     contains_plaintext = False
                     suffix = Path(relative).suffix.casefold()
                     if suffix in _YAML_DEFINITION_SUFFIXES:
+                        if _contains_yaml_explicit_mapping(content, deadline):
+                            raise ValidationError("explicit-key YAML syntax is forbidden")
                         if _contains_unsupported_yaml_syntax(content, deadline):
                             raise ValidationError("unsupported YAML syntax is forbidden")
                         if _contains_unquoted_yaml_flow(content, deadline):
@@ -895,6 +937,92 @@ def _inventory_project(root: Path, budget: _ValidationBudget) -> _ProjectInvento
         return _ProjectInventory(inventory, root, root_identity, snapshots, digests, children)
     finally:
         os.close(root_fd)
+
+
+@dataclass(frozen=True)
+class _SiblingNamespace:
+    root: Path
+    root_identity: os.stat_result
+    entries: dict[str, os.stat_result]
+    primary_name: str
+
+    @property
+    def sibling_names(self) -> tuple[str, ...]:
+        return tuple(name for name in sorted(self.entries) if name != self.primary_name)
+
+    def revalidate(self, budget: _ValidationBudget) -> None:
+        budget.charge_object()
+        root_fd = _open_real_directory(self.root)
+        try:
+            if not _same_project_object(os.fstat(root_fd), self.root_identity):
+                raise ValidationError("sibling namespace changed during validation")
+            observed = _read_sibling_namespace(root_fd, budget)
+            if set(observed) != set(self.entries):
+                raise ValidationError("sibling namespace changed during validation")
+            for name, expected in self.entries.items():
+                if not _same_project_object(observed[name], expected):
+                    raise ValidationError("sibling namespace changed during validation")
+            budget.charge_object()
+            reopened_fd = _open_real_directory(self.root)
+            try:
+                if not _same_project_object(os.fstat(reopened_fd), self.root_identity):
+                    raise ValidationError("sibling namespace changed during validation")
+            finally:
+                os.close(reopened_fd)
+        finally:
+            os.close(root_fd)
+
+
+def _read_sibling_namespace(root_fd: int, budget: _ValidationBudget) -> dict[str, os.stat_result]:
+    budget.charge_object()
+    maximum_entries = 1 + MAX_SIBLING_PROJECTS
+    try:
+        with os.scandir(root_fd) as directory_entries:
+            names = sorted(entry.name for entry in islice(directory_entries, maximum_entries + 1))
+    except OSError as exc:
+        raise ValidationError("invalid sibling namespace") from exc
+    if len(names) > maximum_entries:
+        raise ValidationError("sibling namespace limit exceeded")
+    if len({name.casefold() for name in names}) != len(names):
+        raise ValidationError("invalid sibling namespace entry")
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    entries: dict[str, os.stat_result] = {}
+    for name in names:
+        budget.charge_object()
+        if _ID.fullmatch(name) is None:
+            raise ValidationError("invalid sibling namespace entry")
+        try:
+            child_fd = os.open(name, flags, dir_fd=root_fd)
+        except OSError as exc:
+            raise ValidationError("invalid sibling namespace entry") from exc
+        try:
+            observed = os.fstat(child_fd)
+            if not stat.S_ISDIR(observed.st_mode):
+                raise ValidationError("invalid sibling namespace entry")
+            entries[name] = observed
+        finally:
+            os.close(child_fd)
+    return entries
+
+
+def _snapshot_sibling_namespace(
+    root: Path,
+    primary_inventory: _ProjectInventory,
+    budget: _ValidationBudget,
+) -> _SiblingNamespace:
+    budget.charge_object()
+    parent = root.parent
+    parent_fd = _open_real_directory(parent)
+    try:
+        parent_identity = os.fstat(parent_fd)
+        entries = _read_sibling_namespace(parent_fd, budget)
+        primary = entries.get(root.name)
+        if primary is None or not _same_project_object(primary, primary_inventory.root_identity):
+            raise ValidationError("invalid sibling namespace")
+        return _SiblingNamespace(parent, parent_identity, entries, root.name)
+    finally:
+        os.close(parent_fd)
 
 
 @dataclass(frozen=True)
@@ -951,15 +1079,19 @@ class BundledCatalog:
             for right in paths[left_index + 1:]:
                 if left.startswith(right + "/") or right.startswith(left + "/"):
                     raise ValidationError("overlapping template roots")
+        template_inventories: list[_ProjectInventory] = []
         for project in projects:
             _check_deadline(deadline)
             template = source.joinpath(*project.template_root.split("/"))
             try:
-                _inventory_project(template, budget)
+                template_inventories.append(_inventory_project(template, budget))
             except ValidationError:
                 raise
             except OSError as exc:
                 raise ValidationError("catalog template root is unavailable") from exc
+        _check_deadline(deadline)
+        for template_inventory in template_inventories:
+            template_inventory.revalidate(budget)
         return cls(
             _schema_version(document["schema_version"]),
             _string(document["catalog_id"], _ID, "catalog_id"),
@@ -1216,6 +1348,7 @@ class ProjectMetadata:
         if root.name != project_name or root.parent.name != "projects":
             raise ValidationError("project root must be exactly projects/<project_name>")
         inventory = _inventory_project(root, budget)
+        sibling_namespace = _snapshot_sibling_namespace(root, inventory, budget)
         budget.charge_object()  # bounded primary semantic dispatch
         sibling_inventories: list[_ProjectInventory] = []
         secret_root = f"/run/wildstone/secrets/current/{project_name}"
@@ -1327,32 +1460,26 @@ class ProjectMetadata:
             if len(values) != len(set(values)):
                 raise ValidationError(f"duplicate {label}")
 
-        siblings = root.parent if root.parent != root else None
-        if siblings is not None and siblings.is_dir():
-            candidates = islice(siblings.glob("*/project.metadata.json"), MAX_SIBLING_PROJECTS + 2)
-            sibling_paths = [path for path in candidates if path.parent != root]
-            if len(sibling_paths) > MAX_SIBLING_PROJECTS:
-                raise ValidationError("sibling project limit exceeded")
-            for metadata_path in sibling_paths:
-                _check_deadline(deadline)
-                try:
-                    sibling_inventory = _inventory_project(metadata_path.parent, budget)
-                    budget.charge_object()  # bounded sibling semantic dispatch
-                    other = _object(_load(sibling_inventory["project.metadata.json"], deadline), keys, "sibling metadata")
-                    sibling_inventories.append(sibling_inventory)
-                except (OSError, KeyError, ValidationError) as exc:
-                    raise ValidationError("invalid sibling metadata") from exc
-                if other.get("service_id") == service_id or other.get("project_name") == project_name:
-                    raise ValidationError("duplicate service_id or project_name")
-                other_routes = other.get("routes")
-                if not isinstance(other_routes, list):
-                    raise ValidationError("invalid sibling routes")
-                current_hostnames = {route.hostname.casefold() for route in routes}
-                for other_route in other_routes:
-                    if not isinstance(other_route, dict) or not isinstance(other_route.get("hostname"), str):
-                        raise ValidationError("invalid sibling route")
-                    if other_route["hostname"].casefold() in current_hostnames:
-                        raise ValidationError("conflicting route hostname")
+        for sibling_name in sibling_namespace.sibling_names:
+            _check_deadline(deadline)
+            try:
+                sibling_inventory = _inventory_project(root.parent / sibling_name, budget)
+                budget.charge_object()  # bounded sibling semantic dispatch
+                other = _object(_load(sibling_inventory["project.metadata.json"], deadline), keys, "sibling metadata")
+                sibling_inventories.append(sibling_inventory)
+            except (OSError, KeyError, ValidationError) as exc:
+                raise ValidationError("invalid sibling metadata") from exc
+            if other.get("service_id") == service_id or other.get("project_name") == project_name:
+                raise ValidationError("duplicate service_id or project_name")
+            other_routes = other.get("routes")
+            if not isinstance(other_routes, list):
+                raise ValidationError("invalid sibling routes")
+            current_hostnames = {route.hostname.casefold() for route in routes}
+            for other_route in other_routes:
+                if not isinstance(other_route, dict) or not isinstance(other_route.get("hostname"), str):
+                    raise ValidationError("invalid sibling route")
+                if other_route["hostname"].casefold() in current_hostnames:
+                    raise ValidationError("conflicting route hostname")
 
         _check_deadline(deadline)
         # Semantic validation may execute attacker-controlled hooks or simply take
@@ -1361,6 +1488,7 @@ class ProjectMetadata:
         for sibling_inventory in sibling_inventories:
             sibling_inventory.revalidate(budget)
         inventory.revalidate(budget)
+        sibling_namespace.revalidate(budget)
         return cls(
             _schema_version(document["schema_version"]),
             service_id,

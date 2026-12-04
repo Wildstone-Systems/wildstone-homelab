@@ -185,7 +185,7 @@ class SchemaPositiveTests(unittest.TestCase):
             "compose.override.yaml": "services:\n  app:\n    environment:\n      PASSWORD: ${PASSWORD}\n",
             "compose.override.yml": "services:\n  app:\n    labels:\n      note: \"ordinary {braces} [brackets] !tag &anchor *alias <<:\"\n",
             "reviewed/config.yaml": "credentials:\n  DB_PASS: ${DB_PASS}\n",
-            "reviewed/config.yml": "note: 'ordinary [brackets] {braces} !tag &anchor *alias <<:'\n# ignored: &anchor *alias !tag <<: {PWD: literal}\n",
+            "reviewed/config.yml": "note: 'ordinary [brackets] {braces} !tag &anchor *alias <<: ? explicit : value'\n# ignored: ? PASSWORD\n# : projected-value\n# ignored: &anchor *alias !tag <<: {PWD: literal}\n",
         }
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -601,6 +601,22 @@ class SchemaNegativeTests(unittest.TestCase):
                 self.assertEqual(message, "flow-style YAML collections are forbidden")
                 self.assertNotIn("projected-value", message)
                 self.assertNotIn("fixture-user", message)
+
+    def test_rejects_yaml_explicit_key_and_value_constructs(self):
+        sources = (
+            "services:\n  app:\n    environment:\n      ? PASSWORD\n      : projected-value\n",
+            "services:\n  app:\n    environment:\n      : projected-value\n",
+        )
+        for source in sources:
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                (project / "compose.override.yaml").write_text(source, encoding="utf-8")
+                with self.assertRaisesRegex(ValidationError, "explicit-key YAML syntax") as raised:
+                    ProjectMetadata.from_json(
+                        fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                    )
+                self.assertNotIn("projected-value", str(raised.exception))
 
     def test_rejects_unsupported_yaml_escape_alias_anchor_tag_and_merge_syntax(self):
         definitions = {
