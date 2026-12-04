@@ -146,12 +146,18 @@ def run(
             else:
                 process.stdin.close()
 
-        while selector.get_map():
+        while True:
             now = time.monotonic()
             if now >= deadline:
                 raise SmokeError("bounded subprocess timed out [REDACTED]")
 
-            for key, _mask in selector.select(min(0.05, deadline - now)):
+            if selector.get_map():
+                events = selector.select(min(0.05, deadline - now))
+            else:
+                time.sleep(min(0.01, deadline - now))
+                events = ()
+
+            for key, _mask in events:
                 if key.data == "stdin":
                     try:
                         written = os.write(
@@ -181,7 +187,8 @@ def run(
                     raise SmokeError("bounded subprocess output exceeded limit [REDACTED]")
                 key.data.extend(chunk)
 
-            if _direct_child_exited(process):
+            child_exited = _direct_child_exited(process)
+            if child_exited:
                 if not group_term_sent and _group_exists(process_group):
                     _signal_group(process_group, signal.SIGTERM)
                     group_term_sent = True
@@ -190,6 +197,8 @@ def run(
                     )
                 elif group_term_sent and time.monotonic() >= group_kill_at and _group_exists(process_group):
                     _signal_group(process_group, signal.SIGKILL)
+                if not selector.get_map():
+                    break
 
     finally:
         selector.close()

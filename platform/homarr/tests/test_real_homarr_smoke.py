@@ -137,6 +137,49 @@ class StreamingSubprocessTests(unittest.TestCase):
         self.assertEqual(str(raised.exception), "bounded subprocess timed out [REDACTED]")
         self.assertNotIn(marker, str(raised.exception))
 
+    def test_early_pipe_close_waits_for_successful_child_completion(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "complete"
+            script = (
+                "import os,pathlib,sys,time; "
+                "[os.close(fd) for fd in (0,1,2)]; "
+                "time.sleep(.2); pathlib.Path(sys.argv[1]).write_text('complete')"
+            )
+            output = SMOKE.run([sys.executable, "-c", script, str(marker)], timeout=2)
+            self.assertEqual(output, "")
+            self.assertEqual(marker.read_text(), "complete")
+
+    def test_early_pipe_close_still_times_out_and_retires_full_group(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "pids"
+            descendant_script = (
+                "import os,signal,time; "
+                "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+                "[os.close(fd) for fd in (0,1,2)]; time.sleep(30)"
+            )
+            script = (
+                "import os,pathlib,subprocess,sys,time; "
+                "child=subprocess.Popen([sys.executable,'-c',sys.argv[2]],"
+                "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
+                "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()}:{child.pid}'); "
+                "[os.close(fd) for fd in (0,1,2)]; time.sleep(30)"
+            )
+            pids: list[int] = []
+            try:
+                with self.assertRaises(SMOKE.SmokeError) as raised:
+                    SMOKE.run([
+                        sys.executable, "-c", script, str(pid_file), descendant_script,
+                    ], timeout=0.2)
+                self.assertEqual(str(raised.exception), "bounded subprocess timed out [REDACTED]")
+                pids = [int(value) for value in pid_file.read_text().split(":")]
+                self.assertTrue(all(not Path(f"/proc/{pid}").exists() for pid in pids))
+            finally:
+                if not pids and pid_file.exists():
+                    pids = [int(value) for value in pid_file.read_text().split(":")]
+                for pid in pids:
+                    if Path(f"/proc/{pid}").exists():
+                        os.kill(pid, signal.SIGKILL)
+
     def test_successful_parent_cannot_orphan_pipe_detached_sigterm_ignoring_descendant(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             pid_file = Path(directory) / "descendant.pid"
