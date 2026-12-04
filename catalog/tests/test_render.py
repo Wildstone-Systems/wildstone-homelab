@@ -94,6 +94,102 @@ class DeterministicRenderTests(unittest.TestCase):
                 source_loader=lambda _root, _entry: without_model,
             )
 
+    def test_rejects_mutable_source_image_when_catalog_digest_is_recomputed(self):
+        changed = tuple(
+            RenderedFile(
+                item.path,
+                item.executable,
+                item.content.replace(
+                    b"docker.io/library/busybox@sha256:66a6306db78bf2dbf3487f293aa8d6990d8e506fdffab9cc43fe422becf886e4",
+                    b"busybox:latest",
+                ),
+            )
+            if item.path == "compose.yaml" else item
+            for item in source_inventory()
+        )
+        entry = replace(catalog_entry(), catalog_project_digest=inventory_digest(changed))
+
+        with self.assertRaisesRegex(ValidationError, "source Compose image"):
+            render_catalog_project(
+                entry,
+                RenderBindings(SERVICE_ID, HOST_ID),
+                FIXTURE_ROOT,
+                source_loader=lambda _root, _entry: changed,
+            )
+
+    def test_rejects_pinned_source_image_that_differs_from_normalized_model(self):
+        different = b"docker.io/library/busybox@sha256:" + b"a" * 64
+        changed = tuple(
+            RenderedFile(
+                item.path,
+                item.executable,
+                item.content.replace(
+                    b"docker.io/library/busybox@sha256:66a6306db78bf2dbf3487f293aa8d6990d8e506fdffab9cc43fe422becf886e4",
+                    different,
+                ),
+            )
+            if item.path == "compose.yaml" else item
+            for item in source_inventory()
+        )
+        entry = replace(catalog_entry(), catalog_project_digest=inventory_digest(changed))
+        with self.assertRaisesRegex(ValidationError, "do not match normalized model"):
+            render_catalog_project(
+                entry,
+                RenderBindings(SERVICE_ID, HOST_ID),
+                FIXTURE_ROOT,
+                source_loader=lambda _root, _entry: changed,
+            )
+
+    def test_accepts_quoted_pinned_source_image_with_comment(self):
+        image = b"docker.io/library/busybox@sha256:66a6306db78bf2dbf3487f293aa8d6990d8e506fdffab9cc43fe422becf886e4"
+        changed = tuple(
+            RenderedFile(
+                item.path,
+                item.executable,
+                item.content.replace(image, b'"' + image + b'" # reviewed image'),
+            )
+            if item.path == "compose.yaml" else item
+            for item in source_inventory()
+        )
+        entry = replace(catalog_entry(), catalog_project_digest=inventory_digest(changed))
+        rendered = render_catalog_project(
+            entry,
+            RenderBindings(SERVICE_ID, HOST_ID),
+            FIXTURE_ROOT,
+            source_loader=lambda _root, _entry: changed,
+        )
+        self.assertIn(b'"' + image + b'" # reviewed image', rendered.file_bytes("compose.yaml"))
+
+    def test_rejects_missing_variable_tagged_or_duplicate_source_images(self):
+        pinned_line = (
+            b"    image: docker.io/library/busybox@sha256:"
+            b"66a6306db78bf2dbf3487f293aa8d6990d8e506fdffab9cc43fe422becf886e4\n"
+        )
+        replacements = (
+            b"    build: .\n",
+            b"    image: ${IMAGE}\n",
+            b"    image: !reviewed docker.io/library/busybox@sha256:" + b"a" * 64 + b"\n",
+            pinned_line + pinned_line,
+        )
+        for replacement in replacements:
+            changed = tuple(
+                RenderedFile(
+                    item.path,
+                    item.executable,
+                    item.content.replace(pinned_line, replacement),
+                )
+                if item.path == "compose.yaml" else item
+                for item in source_inventory()
+            )
+            entry = replace(catalog_entry(), catalog_project_digest=inventory_digest(changed))
+            with self.subTest(replacement=replacement), self.assertRaises(ValidationError):
+                render_catalog_project(
+                    entry,
+                    RenderBindings(SERVICE_ID, HOST_ID),
+                    FIXTURE_ROOT,
+                    source_loader=lambda _root, _entry, files=changed: files,
+                )
+
     def test_rejects_mutable_image_even_when_catalog_digest_is_recomputed(self):
         changed = []
         for item in source_inventory():

@@ -163,7 +163,7 @@ def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _validate_normalized_compose(content: bytes) -> None:
+def _validate_normalized_compose(content: bytes) -> dict[str, str]:
     try:
         model = json.loads(content, object_pairs_hook=_unique_json_object)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -176,6 +176,7 @@ def _validate_normalized_compose(content: bytes) -> None:
     ):
         raise ValidationError("invalid normalized Compose model shape")
     services = model["services"]
+    images: dict[str, str] = {}
     for name, service in services.items():
         if (
             not isinstance(name, str)
@@ -187,9 +188,91 @@ def _validate_normalized_compose(content: bytes) -> None:
         image = service.get("image")
         if not isinstance(image, str) or _IMMUTABLE_IMAGE.fullmatch(image) is None:
             raise ValidationError("Compose image must use an immutable sha256 digest")
+        images[name] = image
     canonical = (json.dumps(model, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
     if content != canonical:
         raise ValidationError("normalized Compose model must use canonical JSON")
+    return images
+
+
+def _strip_source_yaml_comment(line: str) -> str:
+    quote: str | None = None
+    index = 0
+    while index < len(line):
+        character = line[index]
+        if quote == '"' and character == "\\" and index + 1 < len(line):
+            index += 2
+            continue
+        if quote == "'" and character == "'" and index + 1 < len(line) and line[index + 1] == "'":
+            index += 2
+            continue
+        if character in "'\"":
+            if quote is None:
+                quote = character
+            elif quote == character:
+                quote = None
+        elif character == "#" and quote is None:
+            return line[:index]
+        index += 1
+    if quote is not None:
+        raise ValidationError("ambiguous source Compose image syntax")
+    return line
+
+
+def _source_compose_images(content: bytes) -> dict[str, str]:
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValidationError("invalid source Compose") from exc
+    services_found = False
+    in_services = False
+    current_service: str | None = None
+    images: dict[str, str | None] = {}
+    for raw_line in text.splitlines():
+        if "\t" in raw_line:
+            raise ValidationError("ambiguous source Compose image syntax")
+        line = _strip_source_yaml_comment(raw_line).rstrip()
+        if not line.strip():
+            continue
+        indentation = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if indentation == 0:
+            if stripped == "services:":
+                if services_found:
+                    raise ValidationError("ambiguous source Compose services")
+                services_found = True
+                in_services = True
+                current_service = None
+            elif in_services:
+                in_services = False
+                current_service = None
+            continue
+        if not in_services:
+            continue
+        if indentation == 2:
+            if not stripped.endswith(":") or stripped.count(":") != 1:
+                raise ValidationError("ambiguous source Compose service syntax")
+            service = stripped[:-1]
+            if _COMPOSE_SERVICE.fullmatch(service) is None or service in images:
+                raise ValidationError("ambiguous source Compose service syntax")
+            images[service] = None
+            current_service = service
+            continue
+        if indentation == 4 and current_service is not None and stripped.startswith("image"):
+            key, separator, value = stripped.partition(":")
+            if key != "image" or not separator or images[current_service] is not None:
+                raise ValidationError("ambiguous source Compose image syntax")
+            value = value.strip()
+            if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
+                value = value[1:-1]
+            elif value.startswith(("'", '"')) or value.endswith(("'", '"')):
+                raise ValidationError("ambiguous source Compose image syntax")
+            if _IMMUTABLE_IMAGE.fullmatch(value) is None:
+                raise ValidationError("source Compose image must use an immutable sha256 digest")
+            images[current_service] = value
+    if not services_found or not images or any(image is None for image in images.values()):
+        raise ValidationError("every source Compose service must declare one image")
+    return {service: image for service, image in images.items() if image is not None}
 
 
 def _render_metadata(
@@ -261,7 +344,13 @@ def render_catalog_project(
     models = [item for item in source if item.path == "compose.rendered.json"]
     if len(models) != 1:
         raise ValidationError("normalized Compose model is required")
-    _validate_normalized_compose(models[0].content)
+    normalized_images = _validate_normalized_compose(models[0].content)
+    compose_files = [item for item in source if item.path == "compose.yaml"]
+    if len(compose_files) != 1:
+        raise ValidationError("source Compose definition is required")
+    source_images = _source_compose_images(compose_files[0].content)
+    if source_images != normalized_images:
+        raise ValidationError("source Compose images do not match normalized model")
 
     catalog_digest = _digest(source)
     if catalog_digest != entry.catalog_project_digest:
