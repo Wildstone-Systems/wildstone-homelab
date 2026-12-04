@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import tempfile
 import unittest
@@ -26,6 +27,56 @@ def write_sized_catalog_project(root: Path, project_id: str, sizes: tuple[int, .
 
 
 class HostileValidationTests(unittest.TestCase):
+    def test_bounded_json_rejects_exponent_overflow_as_redacted_validation(self):
+        for raw in (b"1e9999", b"-1e9999"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValidationError, "^invalid JSON$"):
+                schema.load_bounded_json(raw)
+        with patch.object(
+            schema.json,
+            "loads",
+            return_value={"nested": [float("inf"), float("-inf"), float("nan")]},
+        ):
+            with self.assertRaisesRegex(ValidationError, "^invalid JSON$"):
+                schema.load_bounded_json(b"{}")
+
+    def test_bounded_json_rejects_numeric_conversion_failures(self):
+        for converter, raw in (("int", b"1"), ("float", b"1.0")):
+            with self.subTest(converter=converter), patch(
+                f"builtins.{converter}", side_effect=ValueError("untrusted detail")
+            ), self.assertRaisesRegex(ValidationError, "^invalid JSON$"):
+                schema.load_bounded_json(raw)
+        with patch.object(schema.json, "loads", side_effect=OverflowError("untrusted detail")):
+            with self.assertRaisesRegex(ValidationError, "^invalid JSON$"):
+                schema.load_bounded_json(b"1.0")
+
+    def test_bounded_json_rejects_integer_digit_overflow_as_redacted_validation(self):
+        with self.assertRaisesRegex(ValidationError, "^invalid JSON$"):
+            schema.load_bounded_json(b"9" * 5_000)
+
+    def test_bounded_json_rejects_numbers_above_deterministic_token_limits(self):
+        hostile_numbers = (
+            b"9" * 129,
+            ("0." + ("1" * 127)).encode(),
+        )
+        for raw in hostile_numbers:
+            with self.subTest(size=len(raw)), self.assertRaisesRegex(
+                ValidationError, "^invalid JSON$"
+            ):
+                schema.load_bounded_json(raw)
+
+    def test_bounded_json_accepts_finite_numeric_boundaries(self):
+        integer = "9" * 128
+        fraction = "0." + ("1" * 126)
+        raw = (
+            f"[{integer},-{integer},1.7976931348623157e308,-1.7976931348623157e308,"
+            f"5e-324,-5e-324,{fraction},-{fraction}]"
+        ).encode()
+
+        values = schema.load_bounded_json(raw)
+
+        self.assertEqual(values[:2], [int(integer), -int(integer)])
+        self.assertTrue(all(math.isfinite(value) for value in values[2:]))
+
     def test_rejects_file_swapped_to_symlink_at_open_boundary(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

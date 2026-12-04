@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import stat
@@ -52,6 +53,8 @@ MAX_OPERATION_PROJECT_BYTES = 64 * 1024 * 1024
 MAX_PROJECT_DEPTH = 16
 MAX_COLLECTION_ITEMS = 256
 MAX_JSON_DEPTH = 32
+MAX_JSON_INTEGER_DIGITS = 128
+MAX_JSON_FLOAT_CHARS = 128
 MAX_PATH_CHARS = 1024
 MAX_TEXT_CHARS = 128
 # Object work is independent from regular-file and byte budgets. For O namespace
@@ -86,6 +89,27 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise ValidationError("duplicate JSON object key")
         result[key] = value
     return result
+
+
+def _parse_json_integer(token: str) -> int:
+    if len(token.removeprefix("-")) > MAX_JSON_INTEGER_DIGITS:
+        raise ValidationError("invalid JSON")
+    try:
+        return int(token)
+    except (MemoryError, OverflowError, ValueError) as exc:
+        raise ValidationError("invalid JSON") from exc
+
+
+def _parse_json_float(token: str) -> float:
+    if len(token.removeprefix("-")) > MAX_JSON_FLOAT_CHARS:
+        raise ValidationError("invalid JSON")
+    try:
+        value = float(token)
+    except (MemoryError, OverflowError, ValueError) as exc:
+        raise ValidationError("invalid JSON") from exc
+    if not math.isfinite(value):
+        raise ValidationError("invalid JSON")
+    return value
 
 
 def _check_deadline(deadline: float) -> None:
@@ -134,6 +158,8 @@ def _validate_json_shape(value: Any, deadline: float, depth: int = 0) -> None:
             raise ValidationError("JSON document exceeds v1 bounds")
         for item in value:
             _validate_json_shape(item, deadline, depth + 1)
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise ValidationError("invalid JSON")
 
 
 def _load(raw: str | bytes, deadline: float | None = None) -> Any:
@@ -151,10 +177,12 @@ def _load(raw: str | bytes, deadline: float | None = None) -> Any:
             raw,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=lambda _value: (_ for _ in ()).throw(ValidationError("invalid JSON")),
+            parse_int=_parse_json_integer,
+            parse_float=_parse_json_float,
         )
     except ValidationError:
         raise
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, OverflowError, ValueError) as exc:
         raise ValidationError("invalid JSON") from exc
     _validate_json_shape(value, deadline)
     return value
@@ -166,7 +194,14 @@ def load_bounded_json(raw: str | bytes) -> Any:
         return _load(raw)
     except ValidationError as exc:
         raise ValidationError("invalid JSON") from exc
-    except (MemoryError, RecursionError, UnicodeError, json.JSONDecodeError) as exc:
+    except (
+        MemoryError,
+        RecursionError,
+        UnicodeError,
+        json.JSONDecodeError,
+        OverflowError,
+        ValueError,
+    ) as exc:
         raise ValidationError("invalid JSON") from exc
 
 
