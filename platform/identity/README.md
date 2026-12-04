@@ -65,7 +65,7 @@ It also has no Caddy route. Authelia alone joins `wildstone-routing` as
 ## Secret custody and projection
 
 Use only the repository's `bootstrap.secret_custody` interface. The `identity`
-document contains exactly these nine files:
+document contains exactly these twelve files:
 
 - `/run/wildstone/secrets/current/identity/lldap-bind-password`
 - `/run/wildstone/secrets/current/identity/lldap-jwt-secret`
@@ -76,10 +76,16 @@ document contains exactly these nine files:
 - `/run/wildstone/secrets/current/identity/authelia-oidc-hmac-secret`
 - `/run/wildstone/secrets/current/identity/authelia-oidc-jwks.pem`
 - `/run/wildstone/secrets/current/identity/homarr-oidc-client-secret-digest`
+- `/run/wildstone/secrets/current/identity/homarr-oidc-client-secret`
+- `/run/wildstone/secrets/current/identity/homarr-auth-secret`
+- `/run/wildstone/secrets/current/identity/homarr-encryption-key`
 
-The Homarr digest is one-way provider configuration; issue #372 separately owns
-the relying party's plaintext client secret. The Owner password is transient TTY
-input and is never part of this document.
+The Homarr digest is one-way provider configuration consumed by identity. Homarr
+owns and alone mounts the matching plaintext client secret plus its stable auth
+and encryption secrets. They share this document only because projection replaces
+`current` atomically: reseal and project one complete identity generation and
+must not seal or project a partial Homarr-only identity document. The Owner
+password is transient TTY input and is never part of this document.
 
 The accepted v1 shape is exactly
 `{"schema_version":1,"files":[{"path":"identity/<artifact>","content":"<nonempty private value>"}]}`:
@@ -112,6 +118,9 @@ ARTIFACTS = (
     "identity/authelia-oidc-hmac-secret",
     "identity/authelia-oidc-jwks.pem",
     "identity/homarr-oidc-client-secret-digest",
+    "identity/homarr-oidc-client-secret",
+    "identity/homarr-auth-secret",
+    "identity/homarr-encryption-key",
 )
 JWKS_PATH = "identity/authelia-oidc-jwks.pem"
 PEM_BEGIN = "-----BEGIN PRIVATE KEY-----"
@@ -174,7 +183,7 @@ with (
         else:
             value = getpass.getpass(f"{path}: ", stream=tty_output)
         if not value:
-            print("all nine identity artifacts must be nonempty", file=sys.stderr)
+            print("all twelve identity artifacts must be nonempty", file=sys.stderr)
             raise SystemExit(1)
         files.append({"path": path, "content": value})
 json.dump({"schema_version": 1, "files": files}, sys.stdout, separators=(",", ":"))
@@ -199,7 +208,10 @@ for secret in \
   /run/wildstone/secrets/current/identity/authelia-reset-password-jwt-secret \
   /run/wildstone/secrets/current/identity/authelia-oidc-hmac-secret \
   /run/wildstone/secrets/current/identity/authelia-oidc-jwks.pem \
-  /run/wildstone/secrets/current/identity/homarr-oidc-client-secret-digest
+  /run/wildstone/secrets/current/identity/homarr-oidc-client-secret-digest \
+  /run/wildstone/secrets/current/identity/homarr-oidc-client-secret \
+  /run/wildstone/secrets/current/identity/homarr-auth-secret \
+  /run/wildstone/secrets/current/identity/homarr-encryption-key
 do
   test -f "$secret" || exit 1
   test "$(stat -Lc '%U:%G %a' "$secret")" = 'root:root 600' || exit 1
@@ -625,7 +637,7 @@ python3 -m bootstrap.secret_custody \
   --identity /srv/wildstone-recovery/staged-config/custody/age.key \
   --runtime /srv/wildstone-recovery/staged-secrets project identity
 test "$(find /srv/wildstone-recovery/staged-secrets/current/identity \
-  -maxdepth 1 -type f | wc -l)" -eq 9
+  -maxdepth 1 -type f | wc -l)" -eq 12
 ```
 
 Stop here. There is no restore command that writes over live or in-place state,

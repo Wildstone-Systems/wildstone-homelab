@@ -52,13 +52,34 @@ backup custody. Executable operation, ownership, credential-lifecycle, backup,
 and staged-restore procedures are in
 [`platform/arcane/README.md`](../../platform/arcane/README.md).
 
+### Homarr household-hub boundary
+
+`platform/homarr` owns the digest-pinned household hub. Its durable `/appdata`
+state is `/srv/wildstone/platform/homarr/appdata`; it publishes no host port and
+joins only external `wildstone-routing` as `household-hub`. Caddy's explicit
+route is `wildstone.home.arpa` to `household-hub:7575`.
+
+Homarr consumes the existing household OIDC contract and has no root, SSH,
+Docker, Caddy, or Arcane authority. Homarr v2.15.0 has board-level ACLs, not
+tile-level ACLs. The shared household board therefore contains no Arcane item;
+a separate private administrator board grants the external Homarr administrator
+group view access to one URL-only Arcane tile. Arcane still requires its separate
+local login.
+
+Homarr failure does not gate other explicit application routes, Arcane, SSH, or
+direct Compose recovery. Secret projection remains one complete identity
+generation: identity consumes only the client-secret digest while Homarr alone
+mounts the matching plaintext and stable Homarr auth/encryption secrets.
+Executable operation and onboarding procedures are in
+[`platform/homarr/README.md`](../../platform/homarr/README.md).
+
 ### Identity project boundary
 
 `platform/identity` owns one Compose project containing LLDAP and Authelia.
 LLDAP state persists at `/srv/wildstone/platform/identity/lldap`; Authelia state
 persists at `/srv/wildstone/platform/identity/authelia`. Reviewed SOPS
 ciphertext remains in the host-local configuration Git repository, while the
-nine root-owned plaintext files are projected only beneath
+twelve root-owned plaintext files are projected only beneath
 `/run/wildstone/secrets/current/identity` and are regenerated rather than backed
 up as ordinary files.
 

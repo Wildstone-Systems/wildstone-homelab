@@ -1,0 +1,12 @@
+{
+  "persistence": [
+    {"service": "homarr", "target": "/appdata"}
+  ],
+  "secrets": [
+    {"service": "homarr", "name": "homarr_oidc_client_secret"},
+    {"service": "homarr", "name": "homarr_auth_secret"},
+    {"service": "homarr", "name": "homarr_encryption_key"}
+  ],
+  "media": [],
+  "published_ports": []
+}

@@ -1,0 +1,61 @@
+name: wildstone-homarr
+
+services:
+  homarr:
+    image: ghcr.io/homarr-labs/homarr:v2.15.0@sha256:0ea7b4fcefdb21c4fbaffcb8195f5644fbcd32123cc1558d4dd2ed11f9081883
+    platform: linux/amd64
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    environment:
+      AUTH_PROVIDERS: oidc
+      AUTH_OIDC_ISSUER: https://auth.wildstone.home.arpa
+      AUTH_OIDC_CLIENT_ID: homarr
+      AUTH_OIDC_CLIENT_NAME: Wildstone
+      AUTH_OIDC_CLIENT_SECRET_FILE: /run/secrets/homarr_oidc_client_secret
+      AUTH_OIDC_SCOPE_OVERWRITE: openid profile email groups
+      AUTH_OIDC_GROUPS_ATTRIBUTE: groups
+      AUTH_OIDC_NAME_ATTRIBUTE_OVERWRITE: preferred_username
+      AUTH_OIDC_FORCE_USERINFO: "true"
+      AUTH_OIDC_TOKEN_ENDPOINT_AUTH_METHOD: client_secret_basic
+      AUTH_SECRET_FILE: /run/secrets/homarr_auth_secret
+      SECRET_ENCRYPTION_KEY_FILE: /run/secrets/homarr_encryption_key
+      AUTH_TRUST_HOST: "true"
+      AUTH_URL: https://wildstone.home.arpa
+    secrets:
+      - homarr_oidc_client_secret
+      - homarr_auth_secret
+      - homarr_encryption_key
+    volumes:
+      - type: bind
+        source: ${HOMARR_APPDATA_PATH:-/srv/wildstone/platform/homarr/appdata}
+        target: /appdata
+        bind:
+          create_host_path: false
+    expose:
+      - "7575"
+    networks:
+      routing:
+        aliases:
+          - household-hub
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:7575/api/health/live', { method: 'HEAD', signal: AbortSignal.timeout(4000) }).then((response) => { process.exitCode = Number(!response.ok); }).catch(() => { process.exitCode = 1; })"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+networks:
+  routing:
+    name: ${WILDSTONE_ROUTING_NETWORK:-wildstone-routing}
+    external: true
+
+secrets:
+  homarr_oidc_client_secret:
+    file: ${HOMARR_OIDC_CLIENT_SECRET_FILE:-/run/wildstone/secrets/current/identity/homarr-oidc-client-secret}
+  homarr_auth_secret:
+    file: ${HOMARR_AUTH_SECRET_FILE:-/run/wildstone/secrets/current/identity/homarr-auth-secret}
+  homarr_encryption_key:
+    file: ${HOMARR_ENCRYPTION_KEY_FILE:-/run/wildstone/secrets/current/identity/homarr-encryption-key}
