@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "certificate_mode": "internal",
+  "routes": [
+    {
+      "name": "arcane",
+      "host": "arcane.wildstone.home.arpa",
+      "upstream": "wildstone-arcane:3552"
+    }
+  ]
+}

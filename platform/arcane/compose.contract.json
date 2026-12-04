@@ -1,0 +1,20 @@
+{
+  "persistence": [
+    {
+      "service": "arcane",
+      "target": "/app/data"
+    }
+  ],
+  "secrets": [
+    {
+      "service": "arcane",
+      "name": "arcane_encryption_key"
+    },
+    {
+      "service": "arcane",
+      "name": "arcane_admin_password"
+    }
+  ],
+  "media": [],
+  "published_ports": []
+}
