@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wildstone.home.arpa/schemas/bundled-catalog-v1.schema.json",
+  "title": "Wildstone bundled catalog v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "catalog_id", "catalog_version", "projects"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "catalog_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
+    },
+    "catalog_version": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,9}$"
+    },
+    "projects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "catalog_project_id",
+          "catalog_project_version",
+          "catalog_project_digest",
+          "template_root",
+          "metadata_template"
+        ],
+        "properties": {
+          "catalog_project_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
+          },
+          "catalog_project_version": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,9}$"
+          },
+          "catalog_project_digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "template_root": {
+            "type": "string",
+            "pattern": "^projects/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
+          },
+          "metadata_template": {"const": "project.metadata.json"}
+        }
+      }
+    }
+  }
+}

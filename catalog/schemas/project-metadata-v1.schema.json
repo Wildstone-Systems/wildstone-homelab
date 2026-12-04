@@ -1,0 +1,162 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wildstone.home.arpa/schemas/project-metadata-v1.schema.json",
+  "title": "Wildstone project metadata v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "service_id", "project_name", "designated_host",
+    "desired_configuration_sha256", "catalog", "routes", "required_mounts",
+    "persistent_storage", "secret_references", "health_checks", "recovery",
+    "backup", "evidence"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "service_id": {"type": "string", "pattern": "^svc_[0-9a-f]{32}$"},
+    "project_name": {
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
+    },
+    "designated_host": {"type": "string", "pattern": "^host_[0-9a-f]{32}$"},
+    "desired_configuration_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "catalog": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "version", "digest"],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
+            },
+            "version": {"type": "string", "pattern": "^[1-9][0-9]{0,9}$"},
+            "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          }
+        },
+        {"type": "null"}
+      ]
+    },
+    "routes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["hostname", "target_service", "target_port", "visibility", "homarr"],
+        "properties": {
+          "hostname": {"type": "string", "pattern": "^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$"},
+          "target_service": {"type": "string", "minLength": 1},
+          "target_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+          "visibility": {"type": "string", "enum": ["household"]},
+          "homarr": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["label", "visibility"],
+            "properties": {
+              "label": {"type": "string", "minLength": 1},
+              "visibility": {"type": "string", "enum": ["household"]}
+            }
+          }
+        }
+      }
+    },
+    "required_mounts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source", "target", "read_only", "create_host_path"],
+        "properties": {
+          "source": {"type": "string", "pattern": "^/"},
+          "target": {"type": "string", "pattern": "^/"},
+          "read_only": {"type": "boolean"},
+          "create_host_path": {"const": false}
+        }
+      }
+    },
+    "persistent_storage": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "kind", "source", "target"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
+          },
+          "kind": {"const": "bind"},
+          "source": {"type": "string", "pattern": "^/"},
+          "target": {"type": "string", "pattern": "^/"}
+        }
+      }
+    },
+    "secret_references": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "runtime_path"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
+          },
+          "runtime_path": {"type": "string", "pattern": "^/run/wildstone/secrets/current/"}
+        }
+      }
+    },
+    "health_checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["service", "kind"],
+        "properties": {
+          "service": {"type": "string", "minLength": 1},
+          "kind": {"const": "compose-health"}
+        }
+      }
+    },
+    "recovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["prerequisites", "restore_order", "single_writer"],
+      "properties": {
+        "prerequisites": {
+          "type": "array",
+          "items": {"type": "string", "enum": ["configuration", "secret-custody", "application-data"]},
+          "uniqueItems": true
+        },
+        "restore_order": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "single_writer": {"const": true}
+      }
+    },
+    "backup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["consistency", "encryption", "retention", "artifacts"],
+      "properties": {
+        "consistency": {"type": "string", "enum": ["stop", "snapshot", "application-export"]},
+        "encryption": {"const": "required"},
+        "retention": {"type": "string", "minLength": 1},
+        "artifacts": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service_id", "configuration_commit", "latest_restore_evidence"],
+      "properties": {
+        "service_id": {"type": "string", "pattern": "^svc_[0-9a-f]{32}$"},
+        "configuration_commit": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+        "latest_restore_evidence": {
+          "oneOf": [
+            {"type": "string", "minLength": 1},
+            {"type": "null"}
+          ]
+        }
+      }
+    }
+  }
+}
