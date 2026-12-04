@@ -5,8 +5,10 @@ from __future__ import annotations
 import re
 import json
 import os
+import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -17,6 +19,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 README = ROOT / "platform" / "arcane" / "README.md"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from catalog.render import canonical_project_digest
+
+HOST_ID = "host_0123456789abcdef0123456789abcdef"
+IMAGE = "docker.io/library/busybox@sha256:" + "1" * 64
 
 
 def read_runbook() -> str:
@@ -28,6 +37,73 @@ def shell_blocks(text: str) -> str:
     return re.sub(r"\\\n\s*", "", blocks)
 
 
+def write_custom_project(project: Path, name: str, service_id: str) -> str:
+    project.mkdir(parents=True, exist_ok=True)
+    compose = f"services:\n  app:\n    image: {IMAGE}\n"
+    rendered = {"services": {"app": {"image": IMAGE}}}
+    (project / "compose.yaml").write_text(compose, encoding="utf-8")
+    (project / "compose.rendered.json").write_text(
+        json.dumps(rendered, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    desired = canonical_project_digest([
+        ("compose.rendered.json", False, (project / "compose.rendered.json").read_bytes()),
+        ("compose.yaml", False, (project / "compose.yaml").read_bytes()),
+    ])
+    metadata = {
+        "schema_version": 1,
+        "service_id": service_id,
+        "project_name": name,
+        "designated_host": HOST_ID,
+        "desired_configuration_sha256": desired,
+        "catalog": None,
+        "routes": [],
+        "required_mounts": [],
+        "persistent_storage": [],
+        "secret_references": [],
+        "health_checks": [],
+        "recovery": {
+            "prerequisites": ["configuration", "secret-custody", "application-data"],
+            "restore_order": [],
+            "single_writer": True,
+        },
+        "backup": {
+            "consistency": "stop",
+            "encryption": "required",
+            "retention": "operator-policy",
+            "artifacts": [],
+        },
+        "evidence": {
+            "service_id": service_id,
+            "configuration_commit": "0" * 40,
+            "latest_restore_evidence": None,
+        },
+    }
+    (project / "project.metadata.json").write_text(
+        json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    return desired
+
+
+def write_ownership_inputs(repo: Path, assignments: list[str]) -> tuple[Path, Path]:
+    catalog = repo / "catalog/bundled/catalog-v1.json"
+    catalog.parent.mkdir(parents=True, exist_ok=True)
+    catalog.write_text(json.dumps({
+        "schema_version": 1,
+        "catalog_id": "test-catalog",
+        "catalog_version": "1",
+        "projects": [],
+    }), encoding="utf-8")
+    known_hosts = repo / "platform/arcane/known-hosts.json"
+    known_hosts.parent.mkdir(parents=True, exist_ok=True)
+    known_hosts.write_text(json.dumps({
+        "schema_version": 1,
+        "hosts": {HOST_ID: assignments},
+    }), encoding="utf-8")
+    return catalog, known_hosts
+
+
 class ArcaneRunbookContracts(unittest.TestCase):
     def test_root_session_and_private_layout_are_exact(self) -> None:
         text = read_runbook()
@@ -36,7 +112,7 @@ class ArcaneRunbookContracts(unittest.TestCase):
         for path in (
             "/srv/wildstone/platform/arcane/data",
             "/srv/wildstone/platform/arcane/projects",
-            "/srv/wildstone/config/projects/managed",
+            "/srv/wildstone/config/projects",
             "/srv/wildstone/config/platform/arcane",
             "/run/wildstone/secrets",
         ):
@@ -201,9 +277,12 @@ class ArcaneRunbookContracts(unittest.TestCase):
             "direct Docker socket",
             "ARCANE_AUTO_UPDATE=false",
             "Git Sync",
-            "wildstone-managed",
+            "managed",
+            "custom-project",
+            "custom",
             "modified",
-            "arcane-local",
+            "dirty",
+            "pending",
             "Caddy",
             "ARCANE_TRUSTED_PROXIES",
         ):
@@ -218,23 +297,24 @@ class ArcaneRunbookContracts(unittest.TestCase):
         commands = shell_blocks(text)
         status = (
             "python3 platform/arcane/ownership.py status --repo /srv/wildstone/config "
-            "--manifest /srv/wildstone/config/platform/arcane/ownership.json "
-            "--arcane-local-root /srv/wildstone/platform/arcane/projects"
+            "--catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json "
+            "--known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json "
+            "--host-id \"$WILDSTONE_HOST_ID\""
         )
         self.assertGreaterEqual(commands.count(status), 4)
-        self.assertIn("git -C /srv/wildstone/config status --short -- projects/managed/", commands)
-        self.assertIn("git -C /srv/wildstone/config diff --no-ext-diff -- projects/managed/", commands)
+        self.assertIn("git -C /srv/wildstone/config status --short -- projects/", commands)
+        self.assertIn("git -C /srv/wildstone/config diff --no-ext-diff -- projects/", commands)
         self.assertIn("git -C /srv/wildstone/config diff --binary --", commands)
         self.assertIn("git -C /srv/wildstone/config restore --source=\"$reviewed_commit\" --staged --worktree --", commands)
         self.assertRegex(text, r"(?is)Keep modified.{0,240}(?:leave|preserve).{0,80}bytes")
-        self.assertRegex(text, r"(?is)Adopt.{0,500}baseline_sha256.{0,300}(?:one|same).{0,100}commit")
+        self.assertRegex(text, r"(?is)Adopt.{0,500}desired_configuration_sha256.{0,300}(?:one|same).{0,100}commit")
         self.assertRegex(text, r"(?is)Arcane-local adoption.{0,600}(?:exclude|reject|never).{0,160}(?:secrets|state)")
         self.assertNotRegex(commands, r"(?im)git\s+(?:-C\s+\S+\s+)?reset\s+--hard|git\s+(?:-C\s+\S+\s+)?clean\b|git\s+(?:-C\s+\S+\s+)?push\b")
 
     def test_managed_and_local_adoption_are_executable_and_validated(self) -> None:
         text = read_runbook()
         commands = shell_blocks(text)
-        self.assertIn("docker compose -f /srv/wildstone/config/projects/managed/<project>/compose.yaml config", commands)
+        self.assertIn("docker compose -f /srv/wildstone/config/projects/<project>/compose.yaml config", commands)
         self.assertIn("python3 tools/architecture/check_compose.py", commands)
         local = re.search(r"```bash\n# arcane-local-adoption-script\n(.*?)```", text, re.DOTALL)
         self.assertIsNotNone(local)
@@ -243,11 +323,11 @@ class ArcaneRunbookContracts(unittest.TestCase):
             "timeout 120 docker compose",
             "stop",
             "allowlist",
-            "install -m 0600",
+            "project.metadata.json",
             '-f "$destination/compose.yaml" config',
             "observed_sha256",
             "mv -- \"$source_root\" \"$preserved_source\"",
-            "ownership.json",
+            "known-hosts.json",
             "ownership.py status",
             'git -C "$repo" commit',
             "up -d --wait --wait-timeout 180",
@@ -255,7 +335,7 @@ class ArcaneRunbookContracts(unittest.TestCase):
             self.assertIn(value, body)
         self.assertNotRegex(body, r"(?im)\b(?:cp|rsync)\b[^\n]*(?:/\.|\*)")
         self.assertRegex(text, r"(?is)preserve.{0,200}(?:Arcane-local|source).{0,200}separate destructive approval")
-        validate = body.index("OwnershipManifest.from_json")
+        validate = body.index("ProjectMetadata.from_json")
         stage = body.index('git -C /srv/wildstone/config add --')
         commit = body.index('git -C "$repo" commit')
         status = body.index("python3 platform/arcane/ownership.py status", commit)
@@ -263,48 +343,41 @@ class ArcaneRunbookContracts(unittest.TestCase):
         self.assertEqual([validate, stage, commit, status, deploy], sorted((validate, stage, commit, status, deploy)))
         self.assertNotIn("ownership.py status", body[body.index("sudoedit"):commit])
 
-    def test_adoption_manifest_state_transition_is_clean_only_after_joint_commit(self) -> None:
+    def test_adoption_metadata_state_transition_is_clean_only_after_joint_commit(self) -> None:
         ownership = ROOT / "platform" / "arcane" / "ownership.py"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repo = root / "repo"
-            local = root / "local"
-            project = repo / "projects" / "managed" / "adopted"
-            project.mkdir(parents=True)
-            local.mkdir()
-            (project / "compose.yaml").write_text("services:\n  demo:\n    image: example.invalid/demo@sha256:" + "1" * 64 + "\n")
+            project = repo / "projects" / "adopted"
+            write_custom_project(project, "adopted", "svc_11111111111111111111111111111111")
+            catalog, known_hosts = write_ownership_inputs(repo, ["adopted"])
             subprocess.run(["git", "init", "-q", str(repo)], check=True)
             subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True)
             subprocess.run(["git", "-C", str(repo), "config", "user.name", "test"], check=True)
-            sys_path = str(ownership.parent)
-            digest = subprocess.run(
-                ["python3", "-c", "import pathlib,sys;sys.path.insert(0,sys.argv[1]);from ownership import canonical_project_digest;p=pathlib.Path(sys.argv[2]);print(canonical_project_digest([('compose.yaml',False,(p/'compose.yaml').read_bytes())]))", sys_path, str(project)],
-                text=True, capture_output=True, check=True,
-            ).stdout.strip()
-            manifest = repo / "platform" / "arcane" / "ownership.json"
-            manifest.parent.mkdir(parents=True)
-            manifest.write_text(json.dumps({"schema_version": 1, "managed_root": "projects/managed", "arcane_local_root": str(local), "projects": [{"name": "adopted", "relative_path": "adopted", "designated_host": "arcane-host.home.arpa", "baseline_sha256": digest}]}))
-            subprocess.run(["git", "-C", str(repo), "add", "projects/managed/adopted", "platform/arcane/ownership.json"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
             staged = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--name-only"], text=True, capture_output=True, check=True).stdout.splitlines()
-            self.assertEqual(["platform/arcane/ownership.json", "projects/managed/adopted/compose.yaml"], sorted(staged))
-            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "adopt definition and manifest"], check=True)
-            after = subprocess.run(["python3", str(ownership), "status", "--repo", str(repo), "--manifest", str(manifest), "--arcane-local-root", str(local)], capture_output=True)
+            self.assertIn("projects/adopted/project.metadata.json", staged)
+            self.assertIn("projects/adopted/compose.yaml", staged)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "adopt custom project"], check=True)
+            after = subprocess.run([
+                "python3", str(ownership), "status", "--repo", str(repo),
+                "--catalog", str(catalog), "--known-hosts", str(known_hosts),
+                "--host-id", HOST_ID,
+            ], capture_output=True)
             self.assertEqual(0, after.returncode, after.stderr.decode())
+            record = json.loads(after.stdout)["projects"][0]
+            self.assertEqual("custom-project", record["ownership"])
+            self.assertEqual("custom", record["state"])
 
-    def test_adoption_manifest_validation_refuses_other_relative_path_before_commit(self) -> None:
+    def test_adoption_metadata_validation_refuses_other_project_binding_before_commit(self) -> None:
         text = read_runbook()
         script = re.search(r"```bash\n# arcane-local-adoption-script\n(.*?)```", text, re.DOTALL).group(1)
-        validation = re.search(r"# arcane-adoption-manifest-validation\n(.*?)\nPY", script, re.DOTALL).group(1)
-        ownership_dir = ROOT / "platform" / "arcane"
+        validation = re.search(r"# arcane-adoption-metadata-validation\n(.*?)\nPY", script, re.DOTALL).group(1)
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory) / "repo"
-            destination = repo / "projects" / "managed" / "adopted"
-            destination.mkdir(parents=True)
-            other = repo / "projects" / "managed" / "other"; other.mkdir()
-            manifest = repo / "platform" / "arcane" / "ownership.json"; manifest.parent.mkdir(parents=True)
-            digest = "a" * 64
-            manifest.write_text(json.dumps({"schema_version": 1, "managed_root": "projects/managed", "arcane_local_root": str(Path(directory) / "local"), "projects": [{"name": "adopted", "relative_path": "other", "designated_host": "arcane-host.home.arpa", "baseline_sha256": digest}]}))
-            (Path(directory) / "local").mkdir()
+            destination = repo / "projects" / "adopted"
+            digest = write_custom_project(destination, "other", "svc_22222222222222222222222222222222")
+            _catalog, known_hosts = write_ownership_inputs(repo, ["other"])
             subprocess.run(["git", "init", "-q", str(repo)], check=True)
             subprocess.run(["git", "-C", str(repo), "config", "user.email", "arcane-test@example.invalid"], check=True)
             subprocess.run(["git", "-C", str(repo), "config", "user.name", "Arcane Test"], check=True)
@@ -312,7 +385,18 @@ class ArcaneRunbookContracts(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "commit", "-qm", "baseline"], check=True)
             before = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, text=True, capture_output=True).stdout.strip()
             deployed = repo / "deployment-invoked"
-            command = ["bash", "-c", 'python3 -c "$1" "$2" "$3" "$4" "$5" "$6" "$7" && git -C "$5" commit --allow-empty -m adoption && touch "$8"', "bash", validation, str(manifest), digest, "adopted", str(repo), str(destination), str(ownership_dir), str(deployed)]
+            validation = validation.replace(
+                'sys.path.insert(0, "/srv/wildstone/config")',
+                f'sys.path.insert(0, "{ROOT}")',
+            ).replace(
+                'Path("/srv/wildstone/config/projects")',
+                f'Path("{repo / "projects"}")',
+            )
+            command = [
+                "python3", "-c", validation,
+                str(destination / "project.metadata.json"), digest, "adopted",
+                str(destination), str(known_hosts), HOST_ID,
+            ]
             result = subprocess.run(command, capture_output=True)
             self.assertNotEqual(0, result.returncode)
             after = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, text=True, capture_output=True).stdout.strip()
@@ -444,13 +528,13 @@ class ArcaneRunbookContracts(unittest.TestCase):
         self.assertIn('git -C "$repo" diff --cached --name-only -z', source)
         self.assertIn('git -C "$repo" commit -m "ops(arcane): adopt $project" --only --', source)
         with tempfile.TemporaryDirectory() as directory:
-            repo = Path(directory); manifest = repo / "platform/arcane/ownership.json"; project = repo / "projects/managed/demo"; unrelated = repo / "unrelated.txt"
-            manifest.parent.mkdir(parents=True); project.mkdir(parents=True); manifest.write_text("before\n"); unrelated.write_text("before\n")
+            repo = Path(directory); project = repo / "projects/demo"; metadata = project / "project.metadata.json"; unrelated = repo / "unrelated.txt"
+            project.mkdir(parents=True); metadata.write_text("before\n"); unrelated.write_text("before\n")
             subprocess.run(["git", "init", "-q", str(repo)], check=True); subprocess.run(["git", "-C", str(repo), "config", "user.email", "arcane-test@example.invalid"], check=True); subprocess.run(["git", "-C", str(repo), "config", "user.name", "Arcane Test"], check=True)
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True); subprocess.run(["git", "-C", str(repo), "commit", "-qm", "baseline"], check=True)
             pre = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, capture_output=True, check=True).stdout.strip()
-            manifest.write_text("after\n"); (project / "compose.yaml").write_text("services: {}\n"); unrelated.write_text("contaminated\n")
-            subprocess.run(["git", "-C", str(repo), "add", "platform/arcane/ownership.json", "projects/managed/demo", "unrelated.txt"], check=True)
+            metadata.write_text("after\n"); (project / "compose.yaml").write_text("services: {}\n"); unrelated.write_text("contaminated\n")
+            subprocess.run(["git", "-C", str(repo), "add", "projects/demo", "unrelated.txt"], check=True)
             command = source.replace('/srv/wildstone/config', str(repo))
             result = subprocess.run(["bash", "-c", f'set -Eeuo pipefail; repo={repo}; project=demo; pre_head={pre}; {command}'], text=True, capture_output=True)
             self.assertNotEqual(0, result.returncode)
@@ -459,7 +543,7 @@ class ArcaneRunbookContracts(unittest.TestCase):
 
     def test_adoption_recovery_classifies_fresh_head_before_mutation(self) -> None:
         script = re.search(r"```bash\n# arcane-local-adoption-script\n(.*?)```", read_runbook(), re.DOTALL).group(1)
-        commit = 'git -C "$repo" commit -m "ops(arcane): adopt $project" --only -- "projects/managed/$project" platform/arcane/ownership.json'
+        commit = 'git -C "$repo" commit -m "ops(arcane): adopt $project" --only -- "projects/$project"'
         marker = "# adoption-fault-after-commit"
         self.assertRegex(script, re.escape(commit) + r"\n" + re.escape(marker))
         self.assertNotIn("commit_succeeded", script)
@@ -470,24 +554,26 @@ class ArcaneRunbookContracts(unittest.TestCase):
 
     def test_adoption_unexpected_head_preserves_all_bytes_for_manual_recovery(self) -> None:
         script = re.search(r"```bash\n# arcane-local-adoption-script\n(.*?)```", read_runbook(), re.DOTALL).group(1)
+        expected = "expected_adoption_commit() {" + re.search(r"expected_adoption_commit\(\) \{(.*?)\n\}", script, re.DOTALL).group(1) + "\n}"
         recovery = "adoption_recover() {" + re.search(r"adoption_recover\(\) \{(.*?)\n\}", script, re.DOTALL).group(1) + "\n}"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory); repo = root / "repo"; manifest = repo / "platform/arcane/ownership.json"
-            destination = repo / "projects/managed/demo"; preserved = root / "preserved/demo"; source = root / "local/demo"; quarantine = root / "quarantine"; state = root / "state"
-            manifest.parent.mkdir(parents=True); destination.mkdir(parents=True); preserved.mkdir(parents=True); state.mkdir()
-            payload = b"services:\n  app:\n    image: busybox@sha256:" + b"1" * 64 + b"\n"
-            (destination / "compose.yaml").write_bytes(payload); (preserved / "compose.yaml").write_bytes(payload)
-            manifest.write_text(json.dumps({"schema_version": 1, "managed_root": "projects/managed", "arcane_local_root": str(root / "local"), "projects": []}))
+            root = Path(directory); repo = root / "repo"
+            destination = repo / "projects/demo"; preserved = root / "preserved/demo"; source = root / "local/demo"; quarantine = root / "quarantine"; state = root / "state"
+            write_custom_project(destination, "demo", "svc_44444444444444444444444444444444")
+            shutil.copytree(destination, preserved)
+            catalog, known_hosts = write_ownership_inputs(repo, ["demo"])
+            state.mkdir()
+            payload = (destination / "compose.yaml").read_bytes()
             subprocess.run(["git", "init", "-q", str(repo)], check=True); subprocess.run(["git", "-C", str(repo), "config", "user.email", "arcane-test@example.invalid"], check=True); subprocess.run(["git", "-C", str(repo), "config", "user.name", "Arcane Test"], check=True)
-            subprocess.run(["git", "-C", str(repo), "add", "platform/arcane/ownership.json"], check=True); subprocess.run(["git", "-C", str(repo), "commit", "-qm", "baseline"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True); subprocess.run(["git", "-C", str(repo), "commit", "-qm", "baseline"], check=True)
             pre_head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, capture_output=True, check=True).stdout.strip(); pre_index = subprocess.run(["git", "-C", str(repo), "write-tree"], text=True, capture_output=True, check=True).stdout.strip()
             subprocess.run(["git", "-C", str(repo), "commit", "--allow-empty", "-qm", "concurrent unexpected commit"], check=True)
             unexpected = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, capture_output=True, check=True).stdout.strip()
-            (state / "ownership.before").write_bytes(manifest.read_bytes())
             body = f'''set -Eeuo pipefail
-repo={repo!s}; manifest={manifest!s}; source_root={source!s}; destination={destination!s}; preserved_source={preserved!s}; quarantine_root={quarantine!s}; recovery_root={state!s}; project=demo
+repo={repo!s}; project=demo; source_root={source!s}; destination={destination!s}; preserved_source={preserved!s}; quarantine_root={quarantine!s}; recovery_root={state!s}; catalog={catalog!s}; known_hosts={known_hosts!s}; host_id={HOST_ID}
 arcane_compose=(true)
-pre_head={pre_head}; pre_index={pre_index}; manifest_mode=644; adoption_complete=0; adoption_phase=source-moved; writers_stopped=1; observed_sha256={'a'*64}
+pre_head={pre_head}; pre_index={pre_index}; adoption_complete=0; adoption_phase=source-moved; writers_stopped=1; observed_sha256={'a'*64}
+{expected}
 {recovery}
 trap adoption_recover ERR EXIT
 false
@@ -503,7 +589,7 @@ false
         self.assertIn("trap adoption_recover ERR EXIT", script)
         phases = (
             "# adoption-fault-after-copy", "# adoption-fault-after-source-move",
-            "# adoption-fault-after-manifest-edit", "# adoption-fault-after-git-add",
+            "# adoption-fault-after-metadata-edit", "# adoption-fault-after-git-add",
             "# adoption-fault-after-commit", "# adoption-fault-after-status",
             "# adoption-fault-after-deploy", "# adoption-fault-after-ps",
             "concurrent-unrelated-add", "manager-recreation-race",
@@ -512,27 +598,23 @@ false
         for marker in phases:
             with self.subTest(marker=marker), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory); repo = root / "repo"; source = root / "local" / "demo"
-                destination = repo / "projects" / "managed" / "demo"; preserved = root / "preserved" / "demo"
-                quarantine = root / "quarantine"; allowlist = root / "allowlist"; manifest = repo / "platform" / "arcane" / "ownership.json"
-                source.mkdir(parents=True); manifest.parent.mkdir(parents=True); (root / "local").mkdir(exist_ok=True)
-                payload = b"services:\n  app:\n    image: busybox@sha256:" + b"1" * 64 + b"\n"
-                (source / "compose.yaml").write_bytes(payload); os.chmod(source / "compose.yaml", 0o600); allowlist.write_text("compose.yaml\n")
-                existing = repo / "projects" / "managed" / "existing"
-                existing.mkdir(parents=True)
-                existing_payload = b"services: {}\n"
-                (existing / "compose.yaml").write_bytes(existing_payload)
-                existing_digest = subprocess.run(["python3", "-c", "import sys;sys.path.insert(0,sys.argv[1]);from ownership import canonical_project_digest;print(canonical_project_digest([('compose.yaml',False,b'services: {}\\n')]))", str(ROOT / "platform/arcane")], text=True, capture_output=True, check=True).stdout.strip()
-                baseline_manifest = {"schema_version": 1, "managed_root": "projects/managed", "arcane_local_root": str(root / "local"), "projects": [{"name": "existing", "relative_path": "existing", "designated_host": "arcane-host.home.arpa", "baseline_sha256": existing_digest}]}
-                manifest.write_text(json.dumps(baseline_manifest))
+                destination = repo / "projects" / "demo"; preserved = root / "preserved" / "demo"
+                quarantine = root / "quarantine"; allowlist = root / "allowlist"
+                digest = write_custom_project(source, "demo", "svc_33333333333333333333333333333333")
+                edited = root / "edited-metadata.json"
+                edited.write_bytes((source / "project.metadata.json").read_bytes())
+                (source / "project.metadata.json").unlink()
+                payload = (source / "compose.yaml").read_bytes()
+                for path in source.iterdir():
+                    os.chmod(path, 0o600)
+                allowlist.write_text("compose.rendered.json\ncompose.yaml\n")
+                catalog, known_hosts = write_ownership_inputs(repo, ["demo"])
                 (repo / "unrelated.txt").write_text("before\n")
                 subprocess.run(["git", "init", "-q", str(repo)], check=True)
                 subprocess.run(["git", "-C", str(repo), "config", "user.email", "arcane-test@example.invalid"], check=True)
                 subprocess.run(["git", "-C", str(repo), "config", "user.name", "Arcane Test"], check=True)
                 subprocess.run(["git", "-C", str(repo), "add", "."], check=True); subprocess.run(["git", "-C", str(repo), "commit", "-qm", "baseline"], check=True)
                 baseline_head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, capture_output=True, check=True).stdout.strip()
-                digest = subprocess.run(["python3", "-c", "import pathlib,sys;sys.path.insert(0,sys.argv[1]);from ownership import canonical_project_digest;p=pathlib.Path(sys.argv[2]);print(canonical_project_digest([('compose.yaml',False,(p/'compose.yaml').read_bytes())]))", str(ROOT / "platform/arcane"), str(source)], text=True, capture_output=True, check=True).stdout.strip()
-                edited = root / "edited.json"
-                edited.write_text(json.dumps({**baseline_manifest, "projects": [*baseline_manifest["projects"], {"name": "demo", "relative_path": "demo", "designated_host": "arcane-host.home.arpa", "baseline_sha256": digest}]}))
                 bindir = root / "bin"; bindir.mkdir(); docker = bindir / "docker"
                 docker.write_text("""#!/bin/sh
 echo "$*" >> "$DOCKER_LOG"
@@ -551,18 +633,19 @@ exit 0
                 candidate = script.replace("cd /srv/wildstone", f"cd {ROOT}")
                 replacements = {
                     'source_root="/srv/wildstone/platform/arcane/projects/$project"': f'source_root="{source}"',
-                    'destination="/srv/wildstone/config/projects/managed/$project"': f'destination="{destination}"',
+                    'destination="/srv/wildstone/config/projects/$project"': f'destination="{destination}"',
                     'preserved_source="/srv/wildstone/platform/arcane/adoption-sources/$project"': f'preserved_source="{preserved}"',
                     'quarantine_root="/srv/wildstone/platform/arcane/adoption-quarantine"': f'quarantine_root="{quarantine}"',
                     'allowlist="/run/wildstone/${project}.adoption-allowlist"': f'allowlist="{allowlist}"',
                     'repo=/srv/wildstone/config': f'repo="{repo}"',
                     'recovery_root="/run/wildstone/arcane-adoption-$project.$$"': f'recovery_root="{root / "recovery"}"',
-                    'sudoedit /srv/wildstone/config/platform/arcane/ownership.json': 'install -m "$manifest_mode" "$EDITED_MANIFEST" "$manifest"',
+                    'sudoedit "$metadata"': 'install -m 0600 "$EDITED_METADATA" "$metadata"',
                     'python3 platform/arcane/compose_bind_guard.py': 'true',
-                    '/srv/wildstone/config/platform/arcane/ownership.json': str(manifest),
                     '/srv/wildstone/config': str(repo),
                     '/srv/wildstone/platform/arcane/projects': str(root / "local"),
                     'sys.path.insert(0, "/srv/wildstone/platform/arcane")': f'sys.path.insert(0, "{ROOT / "platform/arcane"}")',
+                    'sys.path.insert(0, "' + str(repo) + '")': f'sys.path.insert(0, "{ROOT}")',
+                    'Path("' + str(repo / "projects") + '")': f'Path("{repo / "projects"}")',
                     '/srv/wildstone/platform/arcane': str(ROOT / "platform/arcane"),
                     'python3 tools/architecture/check_compose.py': 'true # isolated fixture',
                     '/run/lock': str(root / "lockdir"),
@@ -582,19 +665,24 @@ exit 0
                 elif marker == "precommit-restoration-failure":
                     candidate = candidate.replace(
                         "# adoption-fault-after-source-move",
-                        "# adoption-fault-after-source-move\nrm -f \"$recovery_root/ownership.before\"\nfalse",
+                        "# adoption-fault-after-source-move\nmv \"$preserved_source\" \"$preserved_source.blocked\"\nfalse",
                     )
                 elif marker == "late-final-collision":
+                    (repo / ".git" / "info" / "exclude").write_text("projects/collision/\n")
                     candidate = candidate.replace(
                         "# adoption-fault-after-arcane-restart",
-                        "# adoption-fault-after-arcane-restart\ninstall -d \"$source_root\"\ncp \"$preserved_source/compose.yaml\" \"$source_root/compose.yaml\"",
+                        "# adoption-fault-after-arcane-restart\n"
+                        "install -d \"$source_root\" \"$repo/projects/collision\"\n"
+                        "cp \"$preserved_source/compose.yaml\" \"$source_root/compose.yaml\"\n"
+                        "cp \"$preserved_source/compose.yaml\" \"$repo/projects/collision/compose.yaml\"\n"
+                        "cp \"$metadata\" \"$repo/projects/collision/project.metadata.json\"",
                     )
                 else:
                     candidate = candidate.replace(marker, marker + "\nfalse")
                 local_running = root / "local-running"; managed_running = root / "managed-running"
                 manager_running = root / "manager-running"; manager_running.touch()
                 manager_stopped = root / "manager-stopped"; docker_log = root / "docker.log"
-                env = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"], "EDITED_MANIFEST": str(edited), "LOCAL_ROOT": str(root / "local"), "MANAGED_ROOT": str(destination), "LOCAL_RUNNING": str(local_running), "MANAGED_RUNNING": str(managed_running), "MANAGER_RUNNING": str(manager_running), "MANAGER_STOPPED": str(manager_stopped), "DOCKER_LOG": str(docker_log), "RECREATED": str(recreated)}
+                env = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"], "EDITED_METADATA": str(edited), "WILDSTONE_HOST_ID": HOST_ID, "LOCAL_ROOT": str(root / "local"), "MANAGED_ROOT": str(destination), "LOCAL_RUNNING": str(local_running), "MANAGED_RUNNING": str(managed_running), "MANAGER_RUNNING": str(manager_running), "MANAGER_STOPPED": str(manager_stopped), "DOCKER_LOG": str(docker_log), "RECREATED": str(recreated)}
                 script_file = root / "adopt.sh"; script_file.write_text(candidate)
                 result = subprocess.run(["bash", str(script_file)], input="demo\n", text=True, env=env, capture_output=True)
                 self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
@@ -614,17 +702,20 @@ exit 0
                     self.assertIn("final ownership status failed after Arcane restart", result.stderr)
                     continue
                 if not post_commit:
-                    self.assertEqual(baseline_head, current_head); self.assertTrue(source.exists()); self.assertFalse(destination.exists()); self.assertFalse(preserved.exists())
+                    self.assertEqual(baseline_head, current_head); self.assertFalse(destination.exists())
+                    if marker == "precommit-restoration-failure":
+                        self.assertFalse(source.exists()); self.assertFalse(preserved.exists()); self.assertTrue(Path(str(preserved) + ".blocked").exists())
+                    else:
+                        self.assertTrue(source.exists()); self.assertFalse(preserved.exists())
                     self.assertEqual(not failed_recovery, local_running.exists(), result.stdout + result.stderr)
                     quarantined = list(quarantine.glob("demo.partial.*")); self.assertEqual(1, len(quarantined)); self.assertEqual(payload, (quarantined[0] / "compose.yaml").read_bytes())
-                    reviewed = quarantined[0] / "reviewed-ownership.json"
+                    reviewed = quarantined[0] / "project.metadata.json"
                     if marker in phases[2:4] or marker == "concurrent-unrelated-add": self.assertEqual(edited.read_bytes(), reviewed.read_bytes())
-                    elif marker == "precommit-restoration-failure": self.assertEqual(manifest.read_bytes(), reviewed.read_bytes())
                     else: self.assertFalse(reviewed.exists())
-                    self.assertEqual(baseline_manifest, json.loads(manifest.read_text()))
+                    self.assertEqual({HOST_ID: ["demo"]}, json.loads(known_hosts.read_text())["hosts"])
                 else:
                     self.assertNotEqual(baseline_head, current_head, result.stdout + result.stderr); self.assertFalse(source.exists()); self.assertTrue(destination.exists()); self.assertTrue(preserved.exists()); self.assertTrue(managed_running.exists()); self.assertFalse(local_running.exists())
-                    ownership = subprocess.run(["python3", str(ROOT / "platform/arcane/ownership.py"), "status", "--repo", str(repo), "--manifest", str(manifest), "--arcane-local-root", str(root / "local")], capture_output=True)
+                    ownership = subprocess.run(["python3", str(ROOT / "platform/arcane/ownership.py"), "status", "--repo", str(repo), "--catalog", str(catalog), "--known-hosts", str(known_hosts), "--host-id", HOST_ID], capture_output=True)
                     self.assertEqual(0, ownership.returncode, ownership.stderr.decode())
 
     def test_current_password_rotation_client_executes_without_secret_output(self) -> None:

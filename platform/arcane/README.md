@@ -35,7 +35,7 @@ sudo -i
 cd /srv/wildstone
 install -d -o root -g root -m 0700 /srv/wildstone/platform/arcane/data
 install -d -o root -g root -m 0700 /srv/wildstone/platform/arcane/projects
-install -d -o root -g root -m 0700 /srv/wildstone/config/projects/managed
+install -d -o root -g root -m 0700 /srv/wildstone/config/projects
 install -d -o root -g root -m 0700 /srv/wildstone/config/platform/arcane
 install -d -o root -g root -m 0700 /run/wildstone/secrets
 test -e /srv/wildstone/config/platform/arcane/compose.env || install -o root -g root -m 0600 /dev/null /srv/wildstone/config/platform/arcane/compose.env
@@ -409,7 +409,7 @@ PY
   test -n "$container_id"
   test "$(docker inspect --format '{{.State.Health.Status}}' "$container_id")" = healthy
   "${compose[@]}" logs --since 10m --tail 200 arcane
-  python3 platform/arcane/ownership.py status --repo /srv/wildstone/config --manifest /srv/wildstone/config/platform/arcane/ownership.json --arcane-local-root /srv/wildstone/platform/arcane/projects
+  python3 platform/arcane/ownership.py status --repo /srv/wildstone/config --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json --host-id "$WILDSTONE_HOST_ID"
   qualification_suite
 }
 rollback_image() {
@@ -470,21 +470,24 @@ Image rollback preserves `/srv/wildstone/platform/arcane/data` unchanged.
 
 ## Ownership status and deliberate decisions
 
-Local Git is authoritative for reviewed managed definitions. The read-only
+Local Git is authoritative for reviewed canonical definitions. The read-only
 reporter derives these states:
 
-- `wildstone-managed`: manifest baseline equals committed `HEAD`, index and
-  worktree are clean.
-- `modified`: tracked, staged, untracked, renamed, deleted, mode, or content
+- `managed`: a catalog-backed project exactly matches its separate catalog
+  provenance and desired digest, with clean index and worktree evidence.
+- `modified`: a catalog-backed definition is cleanly committed but differs from
+  its catalog provenance.
+- `custom`: a cleanly committed project intentionally has no catalog provenance.
+- `dirty`: tracked, staged, untracked, renamed, deleted, mode, or content
   differences exist. This is evidence, never persisted ownership.
-- `arcane-local`: a project is under the disjoint Arcane-local root and absent
-  from the managed manifest. It has no automatic backup or recovery promise.
+- `pending`: a validated canonical project exists without verified HEAD
+  publication. It has no automatic backup or recovery promise.
 
 Run status before and after every managed edit or deployment review. Exit 0 is
 clean, 1 is modified, and 2 is invalid or unsafe:
 
 ```bash
-python3 platform/arcane/ownership.py status --repo /srv/wildstone/config --manifest /srv/wildstone/config/platform/arcane/ownership.json --arcane-local-root /srv/wildstone/platform/arcane/projects
+python3 platform/arcane/ownership.py status --repo /srv/wildstone/config --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json --host-id "$WILDSTONE_HOST_ID"
 ```
 
 ### Keep modified
@@ -493,37 +496,40 @@ Leave the bytes untouched, retain the path-only `modified` report, and do not
 refresh deployment from the baseline. Keeping a modification is not adoption.
 
 ```bash
-python3 platform/arcane/ownership.py status --repo /srv/wildstone/config --manifest /srv/wildstone/config/platform/arcane/ownership.json --arcane-local-root /srv/wildstone/platform/arcane/projects
+python3 platform/arcane/ownership.py status --repo /srv/wildstone/config --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json --host-id "$WILDSTONE_HOST_ID"
 ```
 
 ### Diff privately
 
-Replace `<project>` only after checking it is the named canonical manifest path.
+Replace `<project>` only after checking it is the named canonical metadata path.
 Diffs can contain configuration values and stay in the private terminal; CI and
 smoke evidence receive only paths/statuses.
 
 ```bash
-git -C /srv/wildstone/config status --short -- projects/managed/<project>
-git -C /srv/wildstone/config diff --no-ext-diff -- projects/managed/<project>
+git -C /srv/wildstone/config status --short -- projects/<project>
+git -C /srv/wildstone/config diff --no-ext-diff -- projects/<project>
 ```
 
-### Adopt a managed edit
+### Adopt a reviewed custom edit
 
 Render and validate the named project. Run status and take its read-only
-`observed_sha256` as the proposed `baseline_sha256`; review that exact digest,
-the project definition, and the ownership manifest together. Stage and commit
-the project and manifest in one local-Git commit. No push is implied. Require
-status to return clean before deployment.
+`observed_sha256` as the proposed `desired_configuration_sha256`; review that
+exact digest, the project definition, and canonical `project.metadata.json`
+together. Clear catalog provenance because a locally adopted definition is
+custom, then stage and commit the definition and metadata in the same local-Git
+commit. No push is implied. Require final state `custom` and clean status before
+deployment. Catalog-backed projects remain `managed` only while their separate
+provenance and desired digest exactly match the bundled catalog.
 
 ```bash
-docker compose -f /srv/wildstone/config/projects/managed/<project>/compose.yaml config
+docker compose -f /srv/wildstone/config/projects/<project>/compose.yaml config
 python3 tools/architecture/check_compose.py
-python3 platform/arcane/ownership.py status --repo /srv/wildstone/config --manifest /srv/wildstone/config/platform/arcane/ownership.json --arcane-local-root /srv/wildstone/platform/arcane/projects
-git -C /srv/wildstone/config diff -- projects/managed/<project> platform/arcane/ownership.json
-git -C /srv/wildstone/config add -- projects/managed/<project> platform/arcane/ownership.json
-git -C /srv/wildstone/config diff --cached -- projects/managed/<project> platform/arcane/ownership.json
-git -C /srv/wildstone/config commit -m 'ops(arcane): adopt reviewed managed project'
-python3 platform/arcane/ownership.py status --repo /srv/wildstone/config --manifest /srv/wildstone/config/platform/arcane/ownership.json --arcane-local-root /srv/wildstone/platform/arcane/projects
+python3 platform/arcane/ownership.py status --repo /srv/wildstone/config --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json --host-id "$WILDSTONE_HOST_ID"
+git -C /srv/wildstone/config diff -- projects/<project>
+git -C /srv/wildstone/config add -- projects/<project>
+git -C /srv/wildstone/config diff --cached -- projects/<project>
+git -C /srv/wildstone/config commit -m 'ops(arcane): adopt reviewed custom project'
+python3 platform/arcane/ownership.py status --repo /srv/wildstone/config --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json --host-id "$WILDSTONE_HOST_ID"
 ```
 
 ### Adopt an Arcane-local project
@@ -596,7 +602,7 @@ printf 'Reviewed project slug: ' >&2
 read -r project
 case "$project" in ''|*[!a-z0-9_-]*) echo 'invalid project slug' >&2; exit 2 ;; esac
 source_root="/srv/wildstone/platform/arcane/projects/$project"
-destination="/srv/wildstone/config/projects/managed/$project"
+destination="/srv/wildstone/config/projects/$project"
 preserved_source="/srv/wildstone/platform/arcane/adoption-sources/$project"
 quarantine_root="/srv/wildstone/platform/arcane/adoption-quarantine"
 allowlist="/run/wildstone/${project}.adoption-allowlist"
@@ -605,7 +611,10 @@ test -f "$allowlist"
 test ! -e "$destination"
 test ! -e "$preserved_source"
 repo=/srv/wildstone/config
-manifest="$repo/platform/arcane/ownership.json"
+catalog="$repo/catalog/bundled/catalog-v1.json"
+known_hosts="$repo/platform/arcane/known-hosts.json"
+host_id="${WILDSTONE_HOST_ID:?set the enrolled observing host ID}"
+metadata="$destination/project.metadata.json"
 recovery_root="/run/wildstone/arcane-adoption-$project.$$"
 candidate_root="$recovery_root/candidate"
 bind_baseline="$recovery_root/compose-binds.json"
@@ -615,10 +624,8 @@ pre_head="$(git -C "$repo" rev-parse HEAD)"
 pre_index="$(git -C "$repo" write-tree)"
 pre_worktree="$(git -C "$repo" status --porcelain=v1 -z | sha256sum | cut -d' ' -f1)"
 test "$pre_worktree" = "$(printf '' | sha256sum | cut -d' ' -f1)"
-manifest_mode="$(stat -Lc '%a' "$manifest")"
 python3 platform/arcane/compose_bind_guard.py preflight --compose "$source_root/compose.yaml" --source-project-directory "$source_root" --destination-project-directory "$destination" --baseline "$bind_baseline"
 install -d -o root -g root -m 0700 "$recovery_root"
-install -o root -g root -m 0600 "$manifest" "$recovery_root/ownership.before"
 adoption_phase=prepared
 adoption_complete=0
 writers_stopped=0
@@ -644,8 +651,8 @@ verify_direct_compose_running() {
   test -n "$running_ids"
 }
 verify_recovered_ownership() {
-  expected_ownership="$1"
-  python3 platform/arcane/ownership.py status --repo "$repo" --manifest "$manifest" --arcane-local-root /srv/wildstone/platform/arcane/projects |
+  expected_state="$1"
+  python3 platform/arcane/ownership.py status --repo "$repo" --catalog "$catalog" --known-hosts "$known_hosts" --host-id "$host_id" |
     python3 -c 'import json,sys
 expected, project = sys.argv[1:]
 report = json.load(sys.stdin)
@@ -653,8 +660,8 @@ matches = [item for item in report.get("projects", []) if str(item.get("name", "
 if report.get("result") != "clean" or len(matches) != 1:
     raise SystemExit(1)
 item = matches[0]
-if item.get("ownership") != expected or item.get("state") != "clean":
-    raise SystemExit(1)' "$expected_ownership" "$project"
+if item.get("ownership") != "custom-project" or item.get("state") != expected:
+    raise SystemExit(1)' "$expected_state" "$project"
 }
 expected_adoption_commit() {
   candidate_head="$1"
@@ -662,12 +669,12 @@ expected_adoption_commit() {
   test -z "$(git -C "$repo" status --porcelain=v1)" || return 1
   test "$(git -C "$repo" write-tree)" = "$(git -C "$repo" rev-parse "$candidate_head^{tree}")" || return 1
   changed="$(git -C "$repo" diff --name-only "$pre_head" "$candidate_head")"
-  printf '%s\n' "$changed" | grep -Fx 'platform/arcane/ownership.json' >/dev/null || return 1
-  printf '%s\n' "$changed" | grep -Fx "projects/managed/$project/compose.yaml" >/dev/null || return 1
+  printf '%s\n' "$changed" | grep -Fx "projects/$project/compose.yaml" >/dev/null || return 1
+  printf '%s\n' "$changed" | grep -Fx "projects/$project/project.metadata.json" >/dev/null || return 1
   while IFS= read -r changed_path; do
-    case "$changed_path" in platform/arcane/ownership.json|"projects/managed/$project/"*) ;; *) return 1 ;; esac
+    case "$changed_path" in "projects/$project/"*) ;; *) return 1 ;; esac
   done <<< "$changed"
-  python3 platform/arcane/ownership.py status --repo "$repo" --manifest "$manifest" --arcane-local-root /srv/wildstone/platform/arcane/projects >/dev/null || return 1
+  python3 platform/arcane/ownership.py status --repo "$repo" --catalog "$catalog" --known-hosts "$known_hosts" --host-id "$host_id" >/dev/null || return 1
 }
 adoption_recover() {
   trigger_status=$?
@@ -690,7 +697,7 @@ adoption_recover() {
     else
       stop_arcane_and_verify || true
       echo 'manual recovery required: unexpected adoption HEAD; no ownership path was moved or removed' >&2
-      echo 'inspect HEAD, its parent, git status, the managed definition, preserved source, and ownership manifest; keep both byte sets until reviewed' >&2
+      echo 'inspect HEAD, its parent, git status, the managed definition, preserved source, and project metadata; keep both byte sets until reviewed' >&2
       echo 'Arcane remains stopped to prevent a second writer; do not restart it while ownership is unresolved or managed/local duplicate names exist' >&2
       echo 'reacquire /run/lock/wildstone-arcane-adoption.lock, resolve to one ownership root, require ownership.py status to be clean, then use the exact platform/arcane Compose project to restart Arcane' >&2
       echo 'safe restart only after that proof: docker compose --env-file /srv/wildstone/config/platform/arcane/compose.env -f platform/arcane/compose.yaml up -d --wait --wait-timeout 180 arcane' >&2
@@ -705,7 +712,7 @@ adoption_recover() {
     test "$(git -C "$repo" rev-parse HEAD)" = "$current_head" || recovery_invariants=1
     test "$(git -C "$repo" write-tree)" = "$(git -C "$repo" rev-parse HEAD^{tree})" || recovery_invariants=1
     test -z "$(git -C "$repo" status --porcelain=v1)" || recovery_invariants=1
-    verify_recovered_ownership wildstone-managed || recovery_invariants=1
+    verify_recovered_ownership custom || recovery_invariants=1
     if (( recovery_invariants == 0 )); then
       timeout 180 docker compose -p "$project" -f "$destination/compose.yaml" up -d --wait --wait-timeout 180 || recovery_invariants=1
       verify_direct_compose_running "$destination/compose.yaml" || recovery_invariants=1
@@ -718,13 +725,8 @@ adoption_recover() {
       install -d -o root -g root -m 0700 "$quarantine_root"
       quarantine="$quarantine_root/$project.partial.$adoption_phase.$$"
       mv -- "$destination" "$quarantine" || recovery_invariants=1
-      if ! cmp -s "$manifest" "$recovery_root/ownership.before"; then
-        install -m 0600 "$manifest" "$quarantine/reviewed-ownership.json" || recovery_invariants=1
-      fi
     fi
-    install -m "$manifest_mode" "$recovery_root/ownership.before" "$manifest" || recovery_invariants=1
-    git -C "$repo" rm --cached -r --ignore-unmatch -- "projects/managed/$project" || recovery_invariants=1
-    git -C "$repo" add -- platform/arcane/ownership.json || recovery_invariants=1
+    git -C "$repo" rm --cached -r --ignore-unmatch -- "projects/$project" || recovery_invariants=1
     test "$(git -C "$repo" rev-parse HEAD)" = "$pre_head" || recovery_invariants=1
     test "$(git -C "$repo" write-tree)" = "$pre_index" || recovery_invariants=1
     test -z "$(git -C "$repo" status --porcelain=v1)" || recovery_invariants=1
@@ -735,7 +737,6 @@ adoption_recover() {
     test -f "$source_root/compose.yaml" || recovery_invariants=1
     test ! -e "$destination" || recovery_invariants=1
     test ! -e "$preserved_source" || recovery_invariants=1
-    verify_recovered_ownership arcane-local || recovery_invariants=1
     if (( recovery_invariants == 0 )); then
       timeout 180 docker compose -p "$project" -f "$source_root/compose.yaml" up -d --wait --wait-timeout 180 || recovery_invariants=1
       verify_direct_compose_running "$source_root/compose.yaml" || recovery_invariants=1
@@ -751,7 +752,6 @@ adoption_recover() {
     release_adoption_lock
     exit 70
   fi
-  rm -f -- "$recovery_root/ownership.before"
   rm -r -- "$candidate_root"
   rm -f -- "$bind_baseline"
   rmdir -- "$recovery_root"
@@ -803,53 +803,60 @@ install -d -o root -g root -m 0700 "$(dirname "$preserved_source")"
 mv -- "$source_root" "$preserved_source"
 adoption_phase=source-moved
 # adoption-fault-after-source-move
-sudoedit /srv/wildstone/config/platform/arcane/ownership.json
-adoption_phase=manifest-edited
-# adoption-fault-after-manifest-edit
-python3 - /srv/wildstone/config/platform/arcane/ownership.json "$observed_sha256" "$project" /srv/wildstone/config "$destination" /srv/wildstone/platform/arcane <<'PY'
-# arcane-adoption-manifest-validation
-import sys
-from pathlib import Path, PurePosixPath
-sys.path.insert(0, sys.argv[6])
-from ownership import OwnershipManifest
-path, expected_digest, project = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-repo, destination = Path(sys.argv[4]).absolute(), Path(sys.argv[5]).absolute()
-expected_destination = repo / "projects" / "managed" / project
+sudoedit "$metadata"
+adoption_phase=metadata-edited
+# adoption-fault-after-metadata-edit
+python3 - "$metadata" "$observed_sha256" "$project" "$destination" "$known_hosts" "$host_id" <<'PY'
+# arcane-adoption-metadata-validation
+import json, sys
+from pathlib import Path
+sys.path.insert(0, "/srv/wildstone/config")
+from catalog.schema import ProjectMetadata
+metadata_path, expected_digest, project = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+destination, known_hosts_path, host_id = Path(sys.argv[4]).absolute(), Path(sys.argv[5]), sys.argv[6]
+expected_destination = Path("/srv/wildstone/config/projects") / project
 if destination != expected_destination or destination.resolve(strict=True) != expected_destination:
-    raise SystemExit("refuse: adoption destination is not the canonical managed path")
-manifest = OwnershipManifest.from_json(path.read_bytes(), repo)
-matches = [item for item in manifest.projects if item.name == project]
+    raise SystemExit("refuse: adoption destination is not the canonical project path")
+registry_document = json.loads(known_hosts_path.read_text(encoding="utf-8"))
+if set(registry_document) != {"schema_version", "hosts"} or registry_document["schema_version"] != 1:
+    raise SystemExit("refuse: invalid known-host registry")
+known_hosts = registry_document["hosts"]
+assigned_hosts = sorted(host for host, projects in known_hosts.items() if project in projects)
+if assigned_hosts != [host_id]:
+    raise SystemExit("refuse: project must be assigned exactly to the observing host")
+metadata = ProjectMetadata.from_json(metadata_path.read_bytes(), destination, known_hosts)
 if (
-    len(matches) != 1
-    or matches[0].relative_path != PurePosixPath(project)
-    or matches[0].baseline_sha256 != expected_digest
+    metadata.project_name != project
+    or metadata.designated_host != host_id
+    or metadata.desired_configuration_sha256 != expected_digest
+    or metadata.catalog is not None
 ):
-    raise SystemExit("refuse: manifest entry does not match reviewed definition")
+    raise SystemExit("refuse: metadata does not match reviewed custom definition")
 PY
-git -C /srv/wildstone/config add -- "projects/managed/$project" platform/arcane/ownership.json
+git -C /srv/wildstone/config add -- "projects/$project"
 adoption_phase=git-added
 # adoption-fault-after-git-add
-git -C /srv/wildstone/config diff --cached -- "projects/managed/$project" platform/arcane/ownership.json
+git -C /srv/wildstone/config diff --cached -- "projects/$project"
 # adoption-precommit-validation
 test "$(git -C "$repo" rev-parse HEAD)" = "$pre_head"
 test -z "$(git -C "$repo" diff --name-only)"
 test -z "$(git -C "$repo" ls-files --others --exclude-standard)"
-seen_manifest=0
+seen_metadata=0
 seen_compose=0
 cached_count=0
 while IFS= read -r -d '' cached_path; do
   cached_count=$((cached_count + 1))
   case "$cached_path" in
-    platform/arcane/ownership.json) seen_manifest=1 ;;
-    "projects/managed/$project/compose.yaml") seen_compose=1 ;;
-    "projects/managed/$project/"*) ;;
+    "projects/$project/compose.yaml") seen_compose=1 ;;
+    "projects/$project/project.metadata.json") seen_metadata=1 ;;
+    "projects/$project/"*) ;;
     *) echo 'refuse: unrelated staged path appeared during adoption' >&2; false ;;
   esac
 done < <(git -C "$repo" diff --cached --name-only -z)
 test "$cached_count" -ge 2
-test "$seen_manifest" -eq 1
+test "$seen_metadata" -eq 1
 test "$seen_compose" -eq 1
-git -C "$repo" commit -m "ops(arcane): adopt $project" --only -- "projects/managed/$project" platform/arcane/ownership.json
+git -C "$repo" commit -m "ops(arcane): adopt $project" --only -- "projects/$project"
 # adoption-fault-after-commit
 committed_head="$(git -C "$repo" rev-parse HEAD)"
 if ! expected_adoption_commit "$committed_head"; then
@@ -857,7 +864,7 @@ if ! expected_adoption_commit "$committed_head"; then
   false
 fi
 adoption_phase=committed
-python3 platform/arcane/ownership.py status --repo /srv/wildstone/config --manifest /srv/wildstone/config/platform/arcane/ownership.json --arcane-local-root /srv/wildstone/platform/arcane/projects
+python3 platform/arcane/ownership.py status --repo /srv/wildstone/config --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json --host-id "$WILDSTONE_HOST_ID"
 adoption_phase=status-verified
 # adoption-fault-after-status
 docker compose -p "$project" -f "$destination/compose.yaml" up -d --wait --wait-timeout 180
@@ -869,14 +876,13 @@ adoption_phase=inspected
 restart_arcane_and_verify "$destination/compose.yaml"
 adoption_phase=arcane-restarted
 # adoption-fault-after-arcane-restart
-if ! python3 platform/arcane/ownership.py status --repo "$repo" --manifest "$manifest" --arcane-local-root /srv/wildstone/platform/arcane/projects; then
+if ! python3 platform/arcane/ownership.py status --repo "$repo" --catalog "$catalog" --known-hosts "$known_hosts" --host-id "$host_id"; then
   stop_arcane_and_verify || true
   echo 'manual recovery required: final ownership status failed after Arcane restart; Arcane was stopped again' >&2
   false
 fi
 adoption_complete=1
 trap - ERR EXIT
-rm -f -- "$recovery_root/ownership.before"
 rm -r -- "$candidate_root"
 rm -f -- "$bind_baseline"
 rmdir -- "$recovery_root"
@@ -884,8 +890,7 @@ release_adoption_lock
 ```
 
 The private editor must add the canonical managed path and the exact displayed
-`observed_sha256` together; abort if final status is not `wildstone-managed` and
-clean. Moving the stopped source outside the Arcane-local root avoids declaring
+`observed_sha256` together; abort if final status is not `custom-project` in state `custom` and clean. Moving the stopped source outside the Arcane-local root avoids declaring
 the same name under both ownership classes while preserving every source byte.
 The same Compose project name makes the managed launch the only writer. Verify
 every service is healthy before closing the change. Preserve the complete source
@@ -893,7 +898,7 @@ under `adoption-sources` pending a separate destructive approval; this adoption
 never deletes it. The procedure records a clean pre-adoption HEAD, index tree,
 and worktree before stopping anything. Before the joint commit succeeds, the
 ERR/EXIT recovery trap quarantines the partial managed copy and any reviewed
-manifest bytes, restores the manifest and index exactly to that recorded state,
+metadata bytes, restores the index exactly to that recorded state,
 moves the preserved source back to its exact Arcane-local path, and restarts it
 directly with Compose. After the commit succeeds, ownership has changed: the
 trap never removes the committed managed destination and never recreates a
@@ -903,8 +908,8 @@ and directly starts or retains the managed Compose project for an explicit
 retry. Recovery classifies this boundary from a fresh `HEAD`, not an in-memory
 flag: a changed `HEAD` is post-commit only when its sole parent is the recorded
 pre-adoption `HEAD`, its clean index/worktree exactly match the commit tree, its
-change set is limited to the canonical managed destination and ownership
-manifest, and ownership validation proves the expected path and digest. Any
+change set is limited to the canonical project destination, and custody
+validation proves its metadata path, known-host assignment, and desired digest. Any
 other `HEAD`, parent, tree, index, or worktree is manual recovery: the trap
 moves or removes neither byte set, keeps Arcane stopped, and prints stable
 inspection and restart-decision commands. Normal pre-commit recovery restores
@@ -926,16 +931,16 @@ commit; never silently reconcile.
 ```bash
 set -Eeuo pipefail
 umask 077
-git -C /srv/wildstone/config diff --binary -- projects/managed/<project> platform/arcane/ownership.json > /media/offline/arcane-managed-review.patch
+git -C /srv/wildstone/config diff --binary -- projects/<project> > /media/offline/arcane-project-review.patch
 read -r raw_reviewed_commit
 reviewed_commit="$(git -C /srv/wildstone/config rev-parse --verify --end-of-options "${raw_reviewed_commit}^{commit}")"
-git -C /srv/wildstone/config cat-file -e -- "$reviewed_commit:projects/managed/<project>/compose.yaml"
-git -C /srv/wildstone/config cat-file -e -- "$reviewed_commit:platform/arcane/ownership.json"
-git -C /srv/wildstone/config restore --source="$reviewed_commit" --staged --worktree -- projects/managed/<project> platform/arcane/ownership.json
-python3 platform/arcane/ownership.py status --repo /srv/wildstone/config --manifest /srv/wildstone/config/platform/arcane/ownership.json --arcane-local-root /srv/wildstone/platform/arcane/projects
-docker compose -f /srv/wildstone/config/projects/managed/<project>/compose.yaml config
-git -C /srv/wildstone/config diff --cached -- projects/managed/<project> platform/arcane/ownership.json
-git -C /srv/wildstone/config commit -m "ops(arcane): restore managed project from $reviewed_commit"
+git -C /srv/wildstone/config cat-file -e -- "$reviewed_commit:projects/<project>/compose.yaml"
+git -C /srv/wildstone/config cat-file -e -- "$reviewed_commit:projects/<project>/project.metadata.json"
+git -C /srv/wildstone/config restore --source="$reviewed_commit" --staged --worktree -- projects/<project>
+python3 platform/arcane/ownership.py status --repo /srv/wildstone/config --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json --host-id "$WILDSTONE_HOST_ID"
+docker compose -f /srv/wildstone/config/projects/<project>/compose.yaml config
+git -C /srv/wildstone/config diff --cached -- projects/<project>
+git -C /srv/wildstone/config commit -m "ops(arcane): restore project from $reviewed_commit"
 ```
 
 ## Encrypted backup and staged restore
@@ -1120,9 +1125,9 @@ ssh operator@arcane-host.home.arpa
 sudo -i
 cd /srv/wildstone
 docker compose --env-file /srv/wildstone/config/platform/arcane/compose.env -f platform/arcane/compose.yaml ps
-docker compose -f /srv/wildstone/config/projects/managed/<project>/compose.yaml ps
-docker compose -f /srv/wildstone/config/projects/managed/<project>/compose.yaml stop
-docker compose -f /srv/wildstone/config/projects/managed/<project>/compose.yaml up -d --wait --wait-timeout 180
+docker compose -f /srv/wildstone/config/projects/<project>/compose.yaml ps
+docker compose -f /srv/wildstone/config/projects/<project>/compose.yaml stop
+docker compose -f /srv/wildstone/config/projects/<project>/compose.yaml up -d --wait --wait-timeout 180
 docker compose --env-file /srv/wildstone/config/platform/arcane/compose.env -f platform/arcane/compose.yaml stop arcane
 docker compose --env-file /srv/wildstone/config/platform/arcane/compose.env -f platform/arcane/compose.yaml up -d arcane
 docker compose --env-file /srv/wildstone/config/platform/arcane/compose.env -f platform/arcane/compose.yaml up -d --force-recreate arcane
