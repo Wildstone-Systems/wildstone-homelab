@@ -272,11 +272,11 @@ def _validate_repository(repo: Path, budget: GitBudget) -> None:
 
 
 def _head_inventory(
-    repo: Path, project_path: PurePosixPath, budget: GitBudget
+    repo: Path, head_oid: str, project_path: PurePosixPath, budget: GitBudget
 ) -> list[tuple[str, bool, bytes]]:
     prefix = project_path.as_posix()
     raw = _git(
-        repo, ["ls-tree", "-rz", "--full-tree", "HEAD", "--", prefix], budget
+        repo, ["ls-tree", "-rz", "--full-tree", head_oid, "--", prefix], budget
     )
     inventory: list[tuple[str, bool, bytes]] = []
     seen: set[str] = set()
@@ -793,8 +793,25 @@ def _known_hosts(raw: bytes) -> dict[str, tuple[str, ...]]:
         raise OwnershipError("invalid known-host registry") from error
 
 
-def _head_project_names(repo: Path, budget: GitBudget) -> set[str]:
-    root = _git(repo, ["ls-tree", "-z", "--full-tree", "HEAD", "--", "projects"], budget)
+def _resolve_head(repo: Path, budget: GitBudget) -> str:
+    try:
+        head_oid = _git(
+            repo, ["rev-parse", "--verify", "HEAD^{commit}"], budget
+        ).decode("ascii").strip()
+    except UnicodeDecodeError as error:
+        raise GitError("invalid HEAD identity") from error
+    if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", head_oid) is None:
+        raise GitError("invalid HEAD identity")
+    return head_oid
+
+
+def _require_head_unchanged(repo: Path, expected: str, budget: GitBudget) -> None:
+    if _resolve_head(repo, budget) != expected:
+        raise OwnershipError("HEAD changed during scan")
+
+
+def _head_project_names(repo: Path, head_oid: str, budget: GitBudget) -> set[str]:
+    root = _git(repo, ["ls-tree", "-z", "--full-tree", head_oid, "--", "projects"], budget)
     root_records = [record for record in root.split(b"\0") if record]
     if not root_records:
         return set()
@@ -807,7 +824,7 @@ def _head_project_names(repo: Path, budget: GitBudget) -> set[str]:
         raise GitError("invalid git tree output") from error
     if root_path != b"projects" or root_mode != b"040000" or root_kind != b"tree":
         raise OwnershipError("unsupported project namespace object")
-    raw = _git(repo, ["ls-tree", "-z", "HEAD:projects"], budget)
+    raw = _git(repo, ["ls-tree", "-z", f"{head_oid}:projects"], budget)
     names: set[str] = set()
     folded: set[str] = set()
     for record in raw.split(b"\0"):
@@ -931,7 +948,7 @@ def build_report(
         repo_fd = _open_absolute_directory(repo, "unsafe repository")
         _reject_symlink_components(repo)
         _validate_repository(repo, git_budget)
-        _git(repo, ["rev-parse", "--verify", "HEAD^{commit}"], git_budget)
+        head_oid = _resolve_head(repo, git_budget)
 
         known = _known_hosts(
             _read_bounded_file(known_hosts_path, MAX_MANIFEST_BYTES, "invalid known-host registry")
@@ -941,6 +958,8 @@ def build_report(
             and re.fullmatch(r"host_[0-9a-f]{32}", host_id) is not None
             and host_id in known
         )
+        if not observing_valid:
+            raise OwnershipError("observing host is invalid or unenrolled")
         catalog_raw = _read_bounded_file(
             catalog_path, MAX_MANIFEST_BYTES, "invalid bundled catalog"
         )
@@ -952,11 +971,13 @@ def build_report(
             (item.catalog_project_id, item.catalog_project_version, item.catalog_project_digest): item
             for item in catalog.projects
         }
+        _require_head_unchanged(repo, head_oid, git_budget)
 
         projects_fd = _open_directory_at(repo_fd, ("projects",), "unsafe project namespace")
         projects_identity = os.fstat(projects_fd)
         index_namespace_raw, index_projects = _index_namespace_evidence(repo, git_budget)
-        head_names = _head_project_names(repo, git_budget)
+        head_names = _head_project_names(repo, head_oid, git_budget)
+        _require_head_unchanged(repo, head_oid, git_budget)
         _require_index_namespace_unchanged(repo, index_namespace_raw, git_budget)
         filesystem_error = False
         try:
@@ -964,6 +985,7 @@ def build_report(
         except OwnershipError:
             filesystem_names, invalid_names = set(), []
             filesystem_error = True
+        _require_head_unchanged(repo, head_oid, git_budget)
         _require_index_namespace_unchanged(repo, index_namespace_raw, git_budget)
         all_names = sorted(
             head_names | filesystem_names | set(index_projects),
@@ -978,8 +1000,9 @@ def build_report(
         for name in sorted(head_names):
             try:
                 committed_inventories[name] = _head_inventory(
-                    repo, PurePosixPath("projects") / name, git_budget
+                    repo, head_oid, PurePosixPath("projects") / name, git_budget
                 )
+                _require_head_unchanged(repo, head_oid, git_budget)
                 _require_index_namespace_unchanged(
                     repo, index_namespace_raw, git_budget
                 )
@@ -1005,6 +1028,7 @@ def build_report(
 
         records: list[dict] = []
         identities: dict[str, tuple[int, int]] = {}
+        worktree_snapshots: dict[str, list[tuple[str, bool, bytes]]] = {}
         service_records: dict[str, list[dict]] = {}
         any_changed = False
         any_invalid = bool(invalid_names) or filesystem_error or bool(inventory_errors)
@@ -1040,6 +1064,7 @@ def build_report(
                             os.fstat(project_fd).st_dev, os.fstat(project_fd).st_ino
                         )
                         candidate_inventory = _worktree_inventory_fd(project_fd, fs_budget)
+                        worktree_snapshots[name] = candidate_inventory
                         metadata_root = repo / "projects" / name
                     elif name in index_candidate_inventories:
                         candidate_inventory = index_candidate_inventories[name]
@@ -1074,7 +1099,7 @@ def build_report(
                     "service_id": metadata.service_id,
                 })
                 service_records.setdefault(metadata.service_id, []).append(record)
-                if not observing_valid or metadata.designated_host != host_id:
+                if metadata.designated_host != host_id:
                     raise OwnershipError("observing host is invalid or unassigned")
 
                 provenance = None
@@ -1102,6 +1127,7 @@ def build_report(
                     catalog_desired = rendered.desired_configuration_sha256
 
                 if committed is None:
+                    _require_head_unchanged(repo, head_oid, git_budget)
                     _require_index_namespace_unchanged(
                         repo, index_namespace_raw, git_budget
                     )
@@ -1135,6 +1161,7 @@ def build_report(
                     info = os.fstat(project_fd)
                     identities[name] = (info.st_dev, info.st_ino)
                     worktree = _worktree_inventory_fd(project_fd, fs_budget)
+                    worktree_snapshots[name] = worktree
                     observed_digest = canonical_project_digest(
                         item for item in worktree if item[0] != "project.metadata.json"
                     )
@@ -1145,6 +1172,7 @@ def build_report(
                     repo, index_namespace_raw, git_budget
                 )
                 ignored = _ignored_paths(repo, project_path, git_budget)
+                _require_head_unchanged(repo, head_oid, git_budget)
                 _require_project_index_unchanged(
                     repo, project_path, index_raw, git_budget
                 )
@@ -1155,6 +1183,7 @@ def build_report(
                     project_path, committed, index_entries, worktree, ignored, git_budget
                 )
                 candidate_differs = bool(changes) or observed_digest != head_digest
+                _require_head_unchanged(repo, head_oid, git_budget)
                 _require_project_index_unchanged(
                     repo, project_path, index_raw, git_budget
                 )
@@ -1238,6 +1267,7 @@ def build_report(
                 os.close(namespace_fd)
 
         try:
+            _require_head_unchanged(repo, head_oid, git_budget)
             _require_index_namespace_unchanged(
                 repo, index_namespace_raw, git_budget
             )
@@ -1247,6 +1277,40 @@ def build_report(
                 record["changes"] = []
                 record["observed_sha256"] = None
                 record["state"] = "invalid"
+
+        for name, expected_snapshot in worktree_snapshots.items():
+            verification_fd: int | None = None
+            final_fd: int | None = None
+            try:
+                verification_fd = _open_directory_at(
+                    projects_fd, (name,), "unsafe canonical project"
+                )
+                info = os.fstat(verification_fd)
+                if (info.st_dev, info.st_ino) != identities[name]:
+                    raise OwnershipError("project namespace changed")
+                current_snapshot = _worktree_inventory_fd(
+                    verification_fd, fs_budget
+                )
+                if current_snapshot != expected_snapshot:
+                    raise OwnershipError("project worktree changed during scan")
+                final_fd = _open_directory_at(
+                    projects_fd, (name,), "unsafe canonical project"
+                )
+                final_info = os.fstat(final_fd)
+                if (final_info.st_dev, final_info.st_ino) != identities[name]:
+                    raise OwnershipError("project namespace changed")
+            except (OSError, OwnershipError):
+                any_invalid = True
+                for record in records:
+                    if record["relative_path"] == f"projects/{name}":
+                        record["changes"] = []
+                        record["observed_sha256"] = None
+                        record["state"] = "invalid"
+            finally:
+                if final_fd is not None:
+                    os.close(final_fd)
+                if verification_fd is not None:
+                    os.close(verification_fd)
 
         records.sort(key=lambda item: item["relative_path"].encode("utf-8"))
         if any_invalid:

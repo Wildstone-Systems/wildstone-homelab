@@ -98,6 +98,13 @@ class OwnershipReportTests(unittest.TestCase):
             capture_output=True, text=True, timeout=5,
         )
 
+    def alternate_head_oid(self) -> tuple[str, str]:
+        original = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("commit", "--allow-empty", "-qm", "alternate head")
+        alternate = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("reset", "--hard", "-q", original)
+        return original, alternate
+
     def write_known_hosts(self) -> None:
         self.known_hosts_path.write_text(
             json.dumps(self.known_hosts, sort_keys=True), encoding="utf-8"
@@ -324,9 +331,47 @@ class OwnershipReportTests(unittest.TestCase):
     def test_malformed_and_unknown_observing_hosts_fail_closed(self) -> None:
         for host in ("not-a-host", "host_99999999999999999999999999999999"):
             with self.subTest(host=host):
-                report, exit_code = self.status(host)
-                self.assertEqual(2, exit_code)
-                self.assert_invalid_record(report)
+                with self.assertRaisesRegex(ownership.OwnershipError, "observing host"):
+                    self.status(host)
+
+    def make_empty_namespace(self) -> None:
+        self.git("rm", "-qr", "projects/render-project")
+        self.git("commit", "-qm", "empty namespace")
+        (self.repo / "projects").mkdir(exist_ok=True)
+        self.known_hosts["hosts"][HOST_ID] = []
+        self.write_known_hosts()
+
+    def test_malformed_observing_host_fails_with_empty_namespace(self) -> None:
+        self.make_empty_namespace()
+        result = self.cli("malformed-host")
+        self.assertEqual(2, result.returncode)
+        self.assertEqual("ownership status invalid\n", result.stderr)
+        self.assertEqual("invalid", json.loads(result.stdout)["result"])
+
+    def test_unknown_observing_host_fails_with_empty_namespace(self) -> None:
+        self.make_empty_namespace()
+        result = self.cli("host_99999999999999999999999999999999")
+        self.assertEqual(2, result.returncode)
+        self.assertEqual("ownership status invalid\n", result.stderr)
+        self.assertEqual("invalid", json.loads(result.stdout)["result"])
+
+    def test_head_mutation_with_empty_namespace_is_invalid(self) -> None:
+        self.make_empty_namespace()
+        original, alternate = self.alternate_head_oid()
+        real_names = ownership._filesystem_project_names
+        mutated = False
+
+        def mutate(projects_fd, budget):
+            nonlocal mutated
+            result = real_names(projects_fd, budget)
+            self.git("update-ref", "HEAD", alternate, original)
+            mutated = True
+            return result
+
+        with mock.patch.object(ownership, "_filesystem_project_names", side_effect=mutate):
+            with self.assertRaisesRegex(ownership.OwnershipError, "HEAD changed"):
+                self.status()
+        self.assertTrue(mutated)
 
     def test_project_assigned_to_other_host_fails_closed(self) -> None:
         self.known_hosts["hosts"][HOST_ID] = []
@@ -568,6 +613,76 @@ class OwnershipReportTests(unittest.TestCase):
             report, exit_code = self.status()
 
         self.assertTrue(mutated)
+        self.assertEqual(2, exit_code)
+        self.assert_invalid_record(report)
+
+    def test_head_mutation_during_ignored_scan_invalidates_project(self) -> None:
+        original, alternate = self.alternate_head_oid()
+        real_ignored = ownership._ignored_paths
+        mutated = False
+
+        def mutate(repo, project_path, budget):
+            nonlocal mutated
+            ignored = real_ignored(repo, project_path, budget)
+            if not mutated:
+                self.git("update-ref", "HEAD", alternate, original)
+                mutated = True
+            return ignored
+
+        with mock.patch.object(ownership, "_ignored_paths", side_effect=mutate):
+            report, exit_code = self.status()
+
+        self.assertTrue(mutated)
+        self.assertEqual(2, exit_code)
+        self.assert_invalid_record(report)
+
+    def test_head_mutation_invalidates_every_project(self) -> None:
+        second = self.create_custom_project("head-race-second")
+        self.git("add", str(second.relative_to(self.repo)))
+        self.git("commit", "-qm", "second project")
+        original, alternate = self.alternate_head_oid()
+        real_ignored = ownership._ignored_paths
+        mutated = False
+
+        def mutate(repo, project_path, budget):
+            nonlocal mutated
+            ignored = real_ignored(repo, project_path, budget)
+            if not mutated:
+                self.git("update-ref", "HEAD", alternate, original)
+                mutated = True
+            return ignored
+
+        with mock.patch.object(ownership, "_ignored_paths", side_effect=mutate):
+            report, exit_code = self.status()
+
+        self.assertEqual(2, exit_code)
+        self.assertEqual(2, len(report["projects"]))
+        self.assertEqual({"invalid"}, {record["state"] for record in report["projects"]})
+
+    def test_same_inode_worktree_mutation_after_scan_is_invalid(self) -> None:
+        target = self.project / "compose.contract.json"
+        identity = (target.stat().st_dev, target.stat().st_ino)
+        original = target.read_bytes()
+        replacement = bytes((byte ^ 1) if index == 0 else byte for index, byte in enumerate(original))
+        real_ignored = ownership._ignored_paths
+        mutated = False
+
+        def mutate(repo, project_path, budget):
+            nonlocal mutated
+            ignored = real_ignored(repo, project_path, budget)
+            with target.open("r+b") as stream:
+                stream.write(replacement)
+                stream.flush()
+                os.fsync(stream.fileno())
+            mutated = True
+            return ignored
+
+        with mock.patch.object(ownership, "_ignored_paths", side_effect=mutate):
+            report, exit_code = self.status()
+
+        self.assertTrue(mutated)
+        self.assertEqual(identity, (target.stat().st_dev, target.stat().st_ino))
+        self.assertEqual(len(original), target.stat().st_size)
         self.assertEqual(2, exit_code)
         self.assert_invalid_record(report)
 
