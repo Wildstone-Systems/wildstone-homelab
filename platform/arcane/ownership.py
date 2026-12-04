@@ -202,7 +202,7 @@ def _reject_symlink_components(path: Path) -> None:
         current = current / part
         try:
             if stat.S_ISLNK(current.lstat().st_mode):
-                raise OwnershipError("invalid ownership manifest")
+                raise OwnershipError("unsafe repository")
         except FileNotFoundError:
             continue
 
@@ -327,6 +327,20 @@ def _worktree_inventory_fd(
     inventory: list[tuple[str, bool, bytes]] = []
     total_bytes = 0
 
+    def file_identity(info: os.stat_result) -> tuple[int, ...]:
+        return (
+            info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode),
+            stat.S_IMODE(info.st_mode), info.st_nlink, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns,
+        )
+
+    def directory_identity(info: os.stat_result) -> tuple[int, ...]:
+        return (
+            info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode),
+            stat.S_IMODE(info.st_mode), info.st_nlink,
+            info.st_mtime_ns, info.st_ctime_ns,
+        )
+
     def scan(directory_fd: int, relative_dir: PurePosixPath, depth: int) -> None:
         nonlocal total_bytes
         budget.remaining()
@@ -367,11 +381,30 @@ def _worktree_inventory_fd(
                 except OSError as error:
                     raise OwnershipError("unsafe managed project") from error
                 try:
+                    opened_directory = os.fstat(child_fd)
+                    if (
+                        not stat.S_ISDIR(opened_directory.st_mode)
+                        or directory_identity(opened_directory) != directory_identity(info)
+                    ):
+                        raise OwnershipError("unsafe managed project")
                     scan(child_fd, relative, depth + 1)
+                    final_directory = os.fstat(child_fd)
+                    current_directory = os.stat(
+                        name, dir_fd=directory_fd, follow_symlinks=False
+                    )
+                    if (
+                        directory_identity(final_directory) != directory_identity(opened_directory)
+                        or directory_identity(current_directory) != directory_identity(opened_directory)
+                    ):
+                        raise OwnershipError("unsafe managed project")
                 finally:
                     os.close(child_fd)
             elif stat.S_ISREG(info.st_mode):
-                if len(inventory) >= 10_000 or info.st_size > 16 * 1024 * 1024:
+                if (
+                    len(inventory) >= 10_000
+                    or info.st_size > 16 * 1024 * 1024
+                    or info.st_nlink != 1
+                ):
                     raise OwnershipError("managed project inventory limit exceeded")
                 budget.add_file()
                 try:
@@ -384,7 +417,11 @@ def _worktree_inventory_fd(
                     raise OwnershipError("unsafe managed project") from error
                 try:
                     opened = os.fstat(descriptor)
-                    if not stat.S_ISREG(opened.st_mode):
+                    if (
+                        not stat.S_ISREG(opened.st_mode)
+                        or opened.st_nlink != 1
+                        or file_identity(opened) != file_identity(info)
+                    ):
                         raise OwnershipError("unsafe managed project")
                     chunks: list[bytes] = []
                     while True:
@@ -397,6 +434,15 @@ def _worktree_inventory_fd(
                         total_bytes += len(chunk)
                         if total_bytes > 64 * 1024 * 1024:
                             raise OwnershipError("managed project inventory limit exceeded")
+                    final = os.fstat(descriptor)
+                    current = os.stat(
+                        name, dir_fd=directory_fd, follow_symlinks=False
+                    )
+                    if (
+                        file_identity(final) != file_identity(opened)
+                        or file_identity(current) != file_identity(opened)
+                    ):
+                        raise OwnershipError("unsafe managed project")
                 finally:
                     os.close(descriptor)
                 inventory.append(
@@ -452,56 +498,91 @@ def _index_evidence(
     return raw, entries
 
 
-def _manifest_index_evidence(
-    repo: Path, manifest_path: str, budget: GitBudget
-) -> tuple[bytes, IndexEntry]:
-    raw = _git(
-        repo, ["ls-files", "--stage", "-z", "--", manifest_path], budget
+def _require_project_index_unchanged(
+    repo: Path, project_path: PurePosixPath, expected: bytes, budget: GitBudget
+) -> None:
+    current = _git(
+        repo,
+        ["ls-files", "--stage", "-z", "--", project_path.as_posix()],
+        budget,
     )
-    records = [record for record in raw.split(b"\0") if record]
-    if len(records) != 1:
-        raise OwnershipError("ownership manifest differs from HEAD")
-    budget.add_index_entry()
-    try:
-        metadata, encoded_path = records[0].split(b"\t", 1)
-        mode_raw, object_id_raw, stage_raw = metadata.split(b" ", 2)
-        indexed_path = encoded_path.decode("utf-8")
-        mode = mode_raw.decode("ascii")
-        object_id = object_id_raw.decode("ascii")
-        stage = int(stage_raw)
-    except (UnicodeDecodeError, ValueError) as error:
-        raise GitError("invalid git index output") from error
-    if (
-        indexed_path != manifest_path
-        or stage != 0
-        or mode not in {"100644", "100755"}
-    ):
-        raise OwnershipError("ownership manifest differs from HEAD")
-    return raw, IndexEntry(mode, object_id)
+    if current != expected:
+        raise OwnershipError("project index changed during scan")
 
 
-def _head_manifest_entry(
-    repo: Path, manifest_path: str, budget: GitBudget
-) -> IndexEntry:
-    raw = _git(
-        repo, ["ls-tree", "--full-tree", "-z", "HEAD", "--", manifest_path], budget
-    )
-    records = [record for record in raw.split(b"\0") if record]
-    if len(records) != 1:
-        raise OwnershipError("ownership manifest differs from HEAD")
-    budget.remaining()
-    try:
-        metadata, encoded_path = records[0].split(b"\t", 1)
-        mode_raw, kind_raw, object_id_raw = metadata.split(b" ", 2)
-        tree_path = encoded_path.decode("utf-8")
-        mode = mode_raw.decode("ascii")
-        kind = kind_raw.decode("ascii")
-        object_id = object_id_raw.decode("ascii")
-    except (UnicodeDecodeError, ValueError) as error:
-        raise GitError("invalid git tree output") from error
-    if tree_path != manifest_path or kind != "blob" or mode not in {"100644", "100755"}:
-        raise OwnershipError("ownership manifest differs from HEAD")
-    return IndexEntry(mode, object_id)
+def _index_namespace_evidence(
+    repo: Path, budget: GitBudget
+) -> tuple[bytes, dict[str, dict[str, IndexEntry]]]:
+    """Inventory every regular index entry below the canonical namespace."""
+    raw = _git(repo, ["ls-files", "--stage", "-z", "--", "projects"], budget)
+    projects: dict[str, dict[str, IndexEntry]] = {}
+    names_by_fold: dict[str, str] = {}
+    paths_by_fold: dict[str, set[str]] = {}
+    prefix = "projects/"
+    for record in raw.split(b"\0"):
+        if not record:
+            continue
+        budget.add_index_entry()
+        try:
+            metadata, encoded_path = record.split(b"\t", 1)
+            mode_raw, object_id_raw, stage_raw = metadata.split(b" ", 2)
+            full_path = encoded_path.decode("utf-8")
+            mode = mode_raw.decode("ascii")
+            object_id = object_id_raw.decode("ascii")
+            stage = int(stage_raw)
+        except (UnicodeDecodeError, ValueError) as error:
+            raise GitError("invalid git index output") from error
+        if stage != 0 or mode not in {"100644", "100755"} or not full_path.startswith(prefix):
+            raise OwnershipError("unsupported project namespace index")
+        try:
+            relative = _relative_path(full_path[len(prefix) :])
+        except (UnicodeError, ValueError) as error:
+            raise OwnershipError("unsafe project namespace index") from error
+        if len(relative.parts) < 2:
+            raise OwnershipError("unsafe project namespace index")
+        name = relative.parts[0]
+        if re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?", name) is None:
+            raise OwnershipError("unsafe project namespace index")
+        folded_name = name.casefold()
+        prior_name = names_by_fold.setdefault(folded_name, name)
+        if prior_name != name:
+            raise OwnershipError("ambiguous project namespace index")
+        project_relative = PurePosixPath(*relative.parts[1:]).as_posix()
+        folded_path = project_relative.casefold()
+        folded_paths = paths_by_fold.setdefault(name, set())
+        if folded_path in folded_paths:
+            raise OwnershipError("unsafe project index")
+        folded_paths.add(folded_path)
+        projects.setdefault(name, {})[project_relative] = IndexEntry(mode, object_id)
+    return raw, projects
+
+
+def _require_index_namespace_unchanged(
+    repo: Path, expected: bytes, budget: GitBudget
+) -> None:
+    current = _git(repo, ["ls-files", "--stage", "-z", "--", "projects"], budget)
+    if current != expected:
+        raise OwnershipError("project index changed during scan")
+
+
+def _index_inventory(
+    repo: Path, entries: dict[str, IndexEntry], budget: GitBudget
+) -> list[tuple[str, bool, bytes]]:
+    inventory: list[tuple[str, bool, bytes]] = []
+    for relative, entry in sorted(entries.items(), key=lambda item: item[0].encode("utf-8")):
+        try:
+            size_raw = _git(repo, ["cat-file", "-s", entry.object_id], budget)
+            blob_size = int(size_raw.strip())
+        except (UnicodeError, ValueError) as error:
+            raise GitError("invalid git object size") from error
+        budget.add_blob(blob_size)
+        content = _git(repo, ["cat-file", "blob", entry.object_id], budget)
+        if len(content) != blob_size:
+            raise GitError("invalid git blob output")
+        inventory.append((relative, entry.mode == "100755", content))
+    if not inventory:
+        raise OwnershipError("project index has no regular files")
+    return inventory
 
 
 def _ignored_paths(
@@ -874,28 +955,52 @@ def build_report(
 
         projects_fd = _open_directory_at(repo_fd, ("projects",), "unsafe project namespace")
         projects_identity = os.fstat(projects_fd)
+        index_namespace_raw, index_projects = _index_namespace_evidence(repo, git_budget)
         head_names = _head_project_names(repo, git_budget)
+        _require_index_namespace_unchanged(repo, index_namespace_raw, git_budget)
         filesystem_error = False
         try:
             filesystem_names, invalid_names = _filesystem_project_names(projects_fd, fs_budget)
         except OwnershipError:
             filesystem_names, invalid_names = set(), []
             filesystem_error = True
-        all_names = sorted(head_names | filesystem_names, key=lambda item: item.encode("utf-8"))
+        _require_index_namespace_unchanged(repo, index_namespace_raw, git_budget)
+        all_names = sorted(
+            head_names | filesystem_names | set(index_projects),
+            key=lambda item: item.encode("utf-8"),
+        )
         if len(all_names) + len(invalid_names) > MAX_PROJECTS:
             raise OwnershipError("project namespace limit exceeded")
 
         committed_inventories: dict[str, list[tuple[str, bool, bytes]]] = {}
+        index_candidate_inventories: dict[str, list[tuple[str, bool, bytes]]] = {}
         inventory_errors: set[str] = set()
         for name in sorted(head_names):
             try:
                 committed_inventories[name] = _head_inventory(
                     repo, PurePosixPath("projects") / name, git_budget
                 )
+                _require_index_namespace_unchanged(
+                    repo, index_namespace_raw, git_budget
+                )
             except OwnershipError:
                 committed_inventories[name] = []
                 inventory_errors.add(name)
-        head_snapshot = _materialize_head_projects(committed_inventories)
+        for name in sorted(set(index_projects) - head_names - filesystem_names):
+            try:
+                index_candidate_inventories[name] = _index_inventory(
+                    repo, index_projects[name], git_budget
+                )
+                _require_index_namespace_unchanged(
+                    repo, index_namespace_raw, git_budget
+                )
+            except OwnershipError:
+                index_candidate_inventories[name] = []
+                inventory_errors.add(name)
+        snapshot_inventories = {
+            **committed_inventories, **index_candidate_inventories
+        }
+        head_snapshot = _materialize_head_projects(snapshot_inventories)
         snapshot_projects = Path(head_snapshot.name) / "projects"
 
         records: list[dict] = []
@@ -927,20 +1032,30 @@ def build_report(
                     if metadata.desired_configuration_sha256 != head_digest:
                         raise OwnershipError("project metadata digest mismatch")
                 else:
-                    project_fd = _open_directory_at(
-                        projects_fd, (name,), "unsafe canonical project"
+                    if name in filesystem_names:
+                        project_fd = _open_directory_at(
+                            projects_fd, (name,), "unsafe canonical project"
+                        )
+                        identities[name] = (
+                            os.fstat(project_fd).st_dev, os.fstat(project_fd).st_ino
+                        )
+                        candidate_inventory = _worktree_inventory_fd(project_fd, fs_budget)
+                        metadata_root = repo / "projects" / name
+                    elif name in index_candidate_inventories:
+                        candidate_inventory = index_candidate_inventories[name]
+                        metadata_root = snapshot_projects / name
+                    else:
+                        raise OwnershipError("project observation unavailable")
+                    _require_index_namespace_unchanged(
+                        repo, index_namespace_raw, git_budget
                     )
-                    identities[name] = (
-                        os.fstat(project_fd).st_dev, os.fstat(project_fd).st_ino
-                    )
-                    candidate_inventory = _worktree_inventory_fd(project_fd, fs_budget)
                     metadata_items = [
                         item for item in candidate_inventory if item[0] == "project.metadata.json"
                     ]
                     if len(metadata_items) != 1:
                         raise OwnershipError("project metadata is missing")
                     metadata = ProjectMetadata.from_json(
-                        metadata_items[0][2], repo / "projects" / name, known
+                        metadata_items[0][2], metadata_root, known
                     )
                     definitions = [
                         item for item in candidate_inventory if item[0] != "project.metadata.json"
@@ -987,6 +1102,9 @@ def build_report(
                     catalog_desired = rendered.desired_configuration_sha256
 
                 if committed is None:
+                    _require_index_namespace_unchanged(
+                        repo, index_namespace_raw, git_budget
+                    )
                     state = classify_state(StateInput(
                         head_present=False,
                         head_valid=False,
@@ -1005,6 +1123,9 @@ def build_report(
                     continue
 
                 index_raw, index_entries = _index_evidence(repo, project_path, git_budget)
+                _require_index_namespace_unchanged(
+                    repo, index_namespace_raw, git_budget
+                )
                 worktree: list[tuple[str, bool, bytes]] = []
                 observed_digest: str | None = None
                 if name in filesystem_names:
@@ -1020,11 +1141,26 @@ def build_report(
                 index_raw_after, _ = _index_evidence(repo, project_path, git_budget)
                 if index_raw_after != index_raw:
                     raise OwnershipError("project index changed during scan")
+                _require_index_namespace_unchanged(
+                    repo, index_namespace_raw, git_budget
+                )
                 ignored = _ignored_paths(repo, project_path, git_budget)
+                _require_project_index_unchanged(
+                    repo, project_path, index_raw, git_budget
+                )
+                _require_index_namespace_unchanged(
+                    repo, index_namespace_raw, git_budget
+                )
                 changes = _derive_changes(
                     project_path, committed, index_entries, worktree, ignored, git_budget
                 )
                 candidate_differs = bool(changes) or observed_digest != head_digest
+                _require_project_index_unchanged(
+                    repo, project_path, index_raw, git_budget
+                )
+                _require_index_namespace_unchanged(
+                    repo, index_namespace_raw, git_budget
+                )
                 state = classify_state(StateInput(
                     head_present=True,
                     head_valid=True,
@@ -1100,6 +1236,17 @@ def build_report(
         finally:
             if namespace_fd is not None:
                 os.close(namespace_fd)
+
+        try:
+            _require_index_namespace_unchanged(
+                repo, index_namespace_raw, git_budget
+            )
+        except OwnershipError:
+            any_invalid = True
+            for record in records:
+                record["changes"] = []
+                record["observed_sha256"] = None
+                record["state"] = "invalid"
 
         records.sort(key=lambda item: item["relative_path"].encode("utf-8"))
         if any_invalid:

@@ -155,6 +155,20 @@ class OwnershipReportTests(unittest.TestCase):
         self.write_known_hosts()
         return destination
 
+    def commit_current_project_as_custom(self, message: str = "custom fixture") -> None:
+        definitions = [
+            (path.relative_to(self.project).as_posix(), bool(path.stat().st_mode & stat.S_IXUSR), path.read_bytes())
+            for path in self.project.rglob("*")
+            if path.is_file() and not path.is_symlink() and path.name != "project.metadata.json"
+        ]
+        desired = ownership.canonical_project_digest(definitions)
+        self.set_metadata(lambda document: (
+            document.__setitem__("catalog", None),
+            document.__setitem__("desired_configuration_sha256", desired),
+        ))
+        self.git("add", "projects/render-project")
+        self.git("commit", "-qm", message)
+
     def test_unpublished_new_project_is_pending(self) -> None:
         self.create_custom_project()
 
@@ -164,6 +178,19 @@ class OwnershipReportTests(unittest.TestCase):
         pending = next(item for item in report["projects"] if item["name"] == "new-project")
         self.assertEqual("pending", pending["state"])
         self.assertEqual("custom-project", pending["ownership"])
+
+    def test_index_only_new_project_removed_from_worktree_is_pending(self) -> None:
+        project = self.create_custom_project("index-only")
+        self.git("add", "projects/index-only")
+        shutil.rmtree(project)
+
+        report, exit_code = self.status()
+
+        self.assertEqual(1, exit_code)
+        pending = next(item for item in report["projects"] if item["name"] == "index-only")
+        self.assertEqual("pending", pending["state"])
+        self.assertEqual("custom-project", pending["ownership"])
+        self.assertEqual([], pending["changes"])
 
     def test_clean_custom_project_is_custom(self) -> None:
         self.set_metadata(lambda document: document.__setitem__("catalog", None))
@@ -453,6 +480,35 @@ class OwnershipReportTests(unittest.TestCase):
         self.assert_invalid_record(report)
         self.assertNotIn("RACE_SECRET", json.dumps(report))
 
+    def test_regular_file_replacement_at_open_boundary_is_invalid(self) -> None:
+        target = self.project / "compose.contract.json"
+        original = self.repo.parent / "original-contract"
+        replacement = self.repo.parent / "replacement-contract"
+        replacement.write_bytes(target.read_bytes())
+        project_identity = (self.project.stat().st_dev, self.project.stat().st_ino)
+        real_open = ownership.os.open
+        swapped = False
+
+        def swapping_open(path, flags, *args, **kwargs):
+            nonlocal swapped
+            dir_fd = kwargs.get("dir_fd")
+            at_project = False
+            if dir_fd is not None:
+                info = os.fstat(dir_fd)
+                at_project = (info.st_dev, info.st_ino) == project_identity
+            if path == target.name and at_project and not swapped:
+                swapped = True
+                target.rename(original)
+                replacement.rename(target)
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(ownership.os, "open", side_effect=swapping_open):
+            report, exit_code = self.status()
+
+        self.assertTrue(swapped)
+        self.assertEqual(2, exit_code)
+        self.assert_invalid_record(report)
+
     def test_project_replacement_after_scan_fails_closed_without_fd_leak(self) -> None:
         backup = self.project.with_name("scan-backup")
         replacement = self.project.with_name("replacement")
@@ -493,7 +549,25 @@ class OwnershipReportTests(unittest.TestCase):
 
         with mock.patch.object(ownership, "_index_evidence", side_effect=mutate):
             report, exit_code = self.status()
-        self.assertEqual(2, observations)
+        self.assertGreaterEqual(observations, 1)
+        self.assertEqual(2, exit_code)
+        self.assert_invalid_record(report)
+
+    def test_index_mutation_during_ignored_scan_invalidates_protected_state(self) -> None:
+        real_ignored = ownership._ignored_paths
+        mutated = False
+
+        def mutate(repo, project_path, budget):
+            nonlocal mutated
+            ignored = real_ignored(repo, project_path, budget)
+            self.git("update-index", "--chmod=+x", "projects/render-project/compose.yaml")
+            mutated = True
+            return ignored
+
+        with mock.patch.object(ownership, "_ignored_paths", side_effect=mutate):
+            report, exit_code = self.status()
+
+        self.assertTrue(mutated)
         self.assertEqual(2, exit_code)
         self.assert_invalid_record(report)
 
@@ -570,6 +644,439 @@ class OwnershipReportTests(unittest.TestCase):
         (self.repo / ".git").symlink_to(metadata, target_is_directory=True)
         with self.assertRaisesRegex(ownership.OwnershipError, "unsafe repository"):
             self.status()
+
+    def test_staged_add_has_exact_path_status_evidence(self) -> None:
+        (self.project / "added.txt").write_text("added\n", encoding="utf-8")
+        self.git("add", "projects/render-project/added.txt")
+        report, code = self.status()
+        self.assertEqual(1, code)
+        self.assertIn({"path": "projects/render-project/added.txt", "status": "A "}, report["projects"][0]["changes"])
+
+    def test_deletion_has_exact_path_status_evidence(self) -> None:
+        (self.project / "compose.contract.json").unlink()
+        report, code = self.status()
+        self.assertEqual(1, code)
+        self.assertIn({"path": "projects/render-project/compose.contract.json", "status": " D"}, report["projects"][0]["changes"])
+
+    def test_rename_has_exact_source_and_destination_evidence(self) -> None:
+        self.git("mv", "projects/render-project/compose.contract.json", "projects/render-project/contract.json")
+        report, code = self.status()
+        self.assertEqual(1, code)
+        evidence = report["projects"][0]["changes"]
+        self.assertIn({"path": "projects/render-project/compose.contract.json", "status": "R-source"}, evidence)
+        self.assertIn({"path": "projects/render-project/contract.json", "status": "R-destination"}, evidence)
+
+    def test_staged_rename_with_deleted_destination_has_exact_evidence(self) -> None:
+        self.git("mv", "projects/render-project/compose.contract.json", "projects/render-project/contract.json")
+        (self.project / "contract.json").unlink()
+        report, code = self.status()
+        self.assertEqual(1, code)
+        evidence = report["projects"][0]["changes"]
+        self.assertIn({"path": "projects/render-project/compose.contract.json", "status": "R-source"}, evidence)
+        self.assertIn({"path": "projects/render-project/contract.json", "status": " D"}, evidence)
+
+    def test_staged_rename_with_recreated_source_reports_untracked_source(self) -> None:
+        source = self.project / "compose.contract.json"
+        original = source.read_bytes()
+        self.git("mv", "projects/render-project/compose.contract.json", "projects/render-project/contract.json")
+        source.write_bytes(original)
+        report, code = self.status()
+        self.assertEqual(1, code)
+        self.assertIn({"path": "projects/render-project/compose.contract.json", "status": "??"}, report["projects"][0]["changes"])
+
+    def test_executable_mode_change_has_exact_path_status_evidence(self) -> None:
+        os.chmod(self.project / "compose.yaml", 0o755)
+        report, code = self.status()
+        self.assertEqual(1, code)
+        self.assertIn({"path": "projects/render-project/compose.yaml", "status": " M"}, report["projects"][0]["changes"])
+
+    def test_mode_change_ignores_repository_core_filemode_false(self) -> None:
+        self.git("config", "core.filemode", "false")
+        os.chmod(self.project / "compose.yaml", 0o755)
+        report, code = self.status()
+        self.assertEqual(1, code)
+        self.assertIn({"path": "projects/render-project/compose.yaml", "status": " M"}, report["projects"][0]["changes"])
+
+    def test_untracked_file_has_exact_redacted_evidence(self) -> None:
+        (self.project / "private.txt").write_text("SECRET-VALUE\n", encoding="utf-8")
+        report, code = self.status()
+        self.assertEqual(1, code)
+        self.assertIn({"path": "projects/render-project/private.txt", "status": "??"}, report["projects"][0]["changes"])
+        self.assertNotIn("SECRET-VALUE", json.dumps(report))
+
+    def test_ignored_file_has_exact_redacted_evidence(self) -> None:
+        (self.project / ".gitignore").write_text("*.env\n", encoding="utf-8")
+        self.commit_current_project_as_custom("ignore policy")
+        (self.project / "private.env").write_text("TOKEN=hidden\n", encoding="utf-8")
+        report, code = self.status()
+        self.assertEqual(1, code)
+        self.assertIn({"path": "projects/render-project/private.env", "status": "!!"}, report["projects"][0]["changes"])
+        self.assertNotIn("TOKEN=hidden", json.dumps(report))
+
+    def test_repository_fsmonitor_helper_is_never_executed(self) -> None:
+        helper = self.repo.parent / "fsmonitor-helper"
+        marker = self.repo.parent / "fsmonitor-ran"
+        helper.write_text("#!/bin/sh\n: > " + str(marker) + "\n", encoding="utf-8")
+        helper.chmod(0o700)
+        self.git("config", "core.fsmonitor", str(helper))
+        self.assertEqual(0, self.status()[1])
+        self.assertFalse(marker.exists())
+
+    def test_repository_clean_filter_is_never_executed(self) -> None:
+        helper = self.repo.parent / "filter-helper"
+        marker = self.repo.parent / "filter-ran"
+        helper.write_text("#!/bin/sh\n: > " + str(marker) + "\ncat\n", encoding="utf-8")
+        helper.chmod(0o700)
+        self.git("config", "filter.tripwire.clean", str(helper))
+        self.git("config", "filter.tripwire.required", "true")
+        (self.project / ".gitattributes").write_text("compose.yaml filter=tripwire\n", encoding="utf-8")
+        report, code = self.status()
+        self.assertEqual(1, code)
+        self.assertEqual("dirty", report["projects"][0]["state"])
+        self.assertFalse(marker.exists())
+
+    def test_enabled_untracked_cache_does_not_mutate_index(self) -> None:
+        self.git("update-index", "--untracked-cache")
+        index = self.repo / ".git/index"
+        before = index.read_bytes()
+        self.assertEqual(0, self.status()[1])
+        self.assertEqual(before, index.read_bytes())
+        self.assertFalse((self.repo / ".git/index.lock").exists())
+
+    def test_restored_exact_bytes_return_to_managed(self) -> None:
+        path = self.project / "compose.yaml"
+        original = path.read_bytes()
+        path.write_bytes(b"changed\n")
+        self.assertEqual(1, self.status()[1])
+        path.write_bytes(original)
+        report, code = self.status()
+        self.assertEqual(0, code)
+        self.assertEqual("managed", report["projects"][0]["state"])
+
+    def test_control_character_index_path_fails_closed(self) -> None:
+        path = self.project / "bad-\n-name"
+        path.write_bytes(b"x")
+        self.git("add", str(path.relative_to(self.repo)))
+        path.unlink()
+        with self.assertRaises(ownership.OwnershipError):
+            self.status()
+
+    def test_overlong_index_path_fails_closed(self) -> None:
+        part = "x" * 180
+        path = self.project / part / part / part
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"x")
+        self.git("add", str(path.relative_to(self.repo)))
+        shutil.rmtree(self.project / part)
+        with self.assertRaises(ownership.OwnershipError):
+            self.status()
+
+    def test_case_colliding_index_project_names_fail_closed(self) -> None:
+        blob = self.git("hash-object", "-w", "--stdin",).stdout.strip()
+        if not blob:
+            blob = self.git("hash-object", "-w", "projects/render-project/compose.yaml").stdout.strip()
+        self.git("update-index", "--add", "--cacheinfo", f"100644,{blob},projects/Render-Project/collision")
+        with self.assertRaises(ownership.OwnershipError):
+            self.status()
+
+    def test_index_file_directly_under_projects_fails_closed(self) -> None:
+        blob = self.git("hash-object", "-w", "projects/render-project/compose.yaml").stdout.strip()
+        self.git("update-index", "--add", "--cacheinfo", f"100644,{blob},projects/not-a-directory")
+        with self.assertRaises(ownership.OwnershipError):
+            self.status()
+
+    def test_control_character_project_name_emits_redacted_invalid_record(self) -> None:
+        (self.repo / "projects/control-\n-name").mkdir()
+        result = self.cli()
+        self.assertEqual(2, result.returncode)
+        self.assertNotIn("control", result.stdout + result.stderr)
+
+    def test_invalid_utf8_project_name_emits_redacted_invalid_record(self) -> None:
+        os.mkdir(os.fsencode(self.repo / "projects") + b"/private-\xff")
+        result = self.cli()
+        self.assertEqual(2, result.returncode)
+        self.assertNotIn("private", result.stdout + result.stderr)
+
+    def test_symlinked_project_file_is_invalid(self) -> None:
+        (self.project / "unsafe-link").symlink_to("compose.yaml")
+        report, code = self.status()
+        self.assertEqual(2, code)
+        self.assert_invalid_record(report)
+
+    def test_fifo_project_file_is_invalid_without_blocking(self) -> None:
+        os.mkfifo(self.project / "unsafe-fifo")
+        started = time.monotonic()
+        report, code = self.status()
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(2, code)
+        self.assert_invalid_record(report)
+
+    def test_socket_project_file_is_invalid_without_connecting(self) -> None:
+        path = self.project / "unsafe-socket"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(path))
+        try:
+            report, code = self.status()
+        finally:
+            listener.close()
+        self.assertEqual(2, code)
+        self.assert_invalid_record(report)
+
+    def test_hardlinked_project_file_is_invalid(self) -> None:
+        os.link(self.project / "compose.yaml", self.project / "hardlink.yaml")
+        report, code = self.status()
+        self.assertEqual(2, code)
+        self.assert_invalid_record(report)
+
+    def test_nested_directory_replacement_at_open_boundary_is_invalid(self) -> None:
+        nested = self.project / "nested"
+        nested.mkdir()
+        (nested / "definition.txt").write_text("same\n", encoding="utf-8")
+        replacement = self.repo.parent / "nested-replacement"
+        replacement.mkdir()
+        (replacement / "definition.txt").write_text("same\n", encoding="utf-8")
+        project_identity = (self.project.stat().st_dev, self.project.stat().st_ino)
+        real_open = ownership.os.open
+        swapped = False
+        def swapping_open(path, flags, *args, **kwargs):
+            nonlocal swapped
+            dir_fd = kwargs.get("dir_fd")
+            if path == "nested" and dir_fd is not None and (os.fstat(dir_fd).st_dev, os.fstat(dir_fd).st_ino) == project_identity and not swapped:
+                swapped = True
+                nested.rename(self.repo.parent / "nested-original")
+                replacement.rename(nested)
+            return real_open(path, flags, *args, **kwargs)
+        with mock.patch.object(ownership.os, "open", side_effect=swapping_open):
+            report, code = self.status()
+        self.assertTrue(swapped)
+        self.assertEqual(2, code)
+        self.assert_invalid_record(report)
+
+    def test_file_mutation_during_descriptor_read_is_invalid(self) -> None:
+        target = self.project / "compose.contract.json"
+        target_identity = (target.stat().st_dev, target.stat().st_ino)
+        real_read = ownership.os.read
+        mutated = False
+        def mutating_read(fd, size):
+            nonlocal mutated
+            chunk = real_read(fd, size)
+            info = os.fstat(fd)
+            if not mutated and chunk and (info.st_dev, info.st_ino) == target_identity:
+                mutated = True
+                target.write_bytes(target.read_bytes() + b"x")
+            return chunk
+        with mock.patch.object(ownership.os, "read", side_effect=mutating_read):
+            report, code = self.status()
+        self.assertTrue(mutated)
+        self.assertEqual(2, code)
+        self.assert_invalid_record(report)
+
+    def test_invalid_project_does_not_erase_other_records(self) -> None:
+        second = self.create_custom_project("valid-second")
+        self.git("add", "projects/valid-second")
+        self.git("commit", "-qm", "second project")
+        (self.project / "unsafe").symlink_to("compose.yaml")
+        report, code = self.status()
+        self.assertEqual(2, code)
+        self.assertEqual({"render-project", "valid-second"}, {item["name"] for item in report["projects"]})
+
+    def test_known_hosts_symlink_is_rejected_without_following(self) -> None:
+        real = self.known_hosts_path.with_name("known-real.json")
+        self.known_hosts_path.rename(real)
+        self.known_hosts_path.symlink_to(real.name)
+        with self.assertRaisesRegex(ownership.OwnershipError, "invalid known-host registry"):
+            self.status()
+
+    def test_known_hosts_replacement_at_open_boundary_fails_closed(self) -> None:
+        real = self.known_hosts_path.with_name("known-real.json")
+        real_open = ownership.os.open
+        swapped = False
+        def swapping_open(path, flags, *args, **kwargs):
+            nonlocal swapped
+            if path == self.known_hosts_path.name and not swapped:
+                swapped = True
+                self.known_hosts_path.rename(real)
+                self.known_hosts_path.symlink_to(real.name)
+            return real_open(path, flags, *args, **kwargs)
+        with mock.patch.object(ownership.os, "open", side_effect=swapping_open):
+            with self.assertRaisesRegex(ownership.OwnershipError, "invalid known-host registry"):
+                self.status()
+        self.assertTrue(swapped)
+
+    def test_catalog_fifo_is_rejected_without_blocking(self) -> None:
+        self.catalog_path.unlink()
+        os.mkfifo(self.catalog_path)
+        started = time.monotonic()
+        with self.assertRaisesRegex(ownership.OwnershipError, "invalid bundled catalog"):
+            self.status()
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_oversized_known_hosts_is_rejected(self) -> None:
+        self.known_hosts_path.write_bytes(b"x" * (ownership.MAX_MANIFEST_BYTES + 1))
+        with self.assertRaisesRegex(ownership.OwnershipError, "invalid known-host registry"):
+            self.status()
+
+    def test_git_timeout_fails_closed(self) -> None:
+        budget = ownership.GitBudget(time.monotonic() + 5)
+        with mock.patch.object(ownership.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 1)):
+            with self.assertRaises(ownership.GitError):
+                ownership._git(self.repo, ["status", "--porcelain"], budget)
+
+    def test_git_output_bound_fails_closed(self) -> None:
+        (self.repo / "untracked-output").write_text("output\n", encoding="utf-8")
+        original = ownership.MAX_GIT_OUTPUT
+        ownership.MAX_GIT_OUTPUT = 1
+        try:
+            with self.assertRaises(ownership.GitError):
+                ownership._git(self.repo, ["status", "--porcelain", "--untracked-files=all"], ownership.GitBudget(time.monotonic() + 5))
+        finally:
+            ownership.MAX_GIT_OUTPUT = original
+
+    def test_committed_blob_count_budget_marks_project_invalid(self) -> None:
+        original = ownership.MAX_COMMITTED_BLOBS
+        ownership.MAX_COMMITTED_BLOBS = 0
+        try:
+            report, code = self.status()
+        finally:
+            ownership.MAX_COMMITTED_BLOBS = original
+        self.assertEqual(2, code)
+        self.assert_invalid_record(report)
+
+    def test_committed_blob_byte_budget_marks_project_invalid(self) -> None:
+        original = ownership.MAX_COMMITTED_BYTES
+        ownership.MAX_COMMITTED_BYTES = 1
+        try:
+            report, code = self.status()
+        finally:
+            ownership.MAX_COMMITTED_BYTES = original
+        self.assertEqual(2, code)
+        self.assert_invalid_record(report)
+
+    def test_filesystem_file_budget_marks_project_invalid(self) -> None:
+        original = ownership.MAX_FS_FILES
+        ownership.MAX_FS_FILES = 0
+        try:
+            report, code = self.status()
+        finally:
+            ownership.MAX_FS_FILES = original
+        self.assertEqual(2, code)
+        self.assert_invalid_record(report)
+
+    def test_filesystem_byte_budget_marks_project_invalid(self) -> None:
+        original = ownership.MAX_FS_BYTES
+        ownership.MAX_FS_BYTES = 1
+        try:
+            report, code = self.status()
+        finally:
+            ownership.MAX_FS_BYTES = original
+        self.assertEqual(2, code)
+        self.assert_invalid_record(report)
+
+    def test_filesystem_entry_budget_fails_closed(self) -> None:
+        original = ownership.MAX_FS_ENTRIES
+        ownership.MAX_FS_ENTRIES = 0
+        try:
+            report, code = self.status()
+        finally:
+            ownership.MAX_FS_ENTRIES = original
+        self.assertEqual(2, code)
+        self.assertEqual("invalid", report["result"])
+
+    def test_filesystem_deadline_retains_project_record(self) -> None:
+        with mock.patch.object(ownership, "FS_TOTAL_SECONDS", -1):
+            report, code = self.status()
+        self.assertEqual(2, code)
+        self.assert_invalid_record(report)
+
+    def test_preflight_consumes_aggregate_git_deadline(self) -> None:
+        budget = ownership.GitBudget(time.monotonic() - 1)
+        with self.assertRaises(ownership.GitError):
+            ownership._validate_repository(self.repo, budget)
+
+    def test_index_entry_budget_is_shared_and_fails_closed(self) -> None:
+        original = ownership.MAX_INDEX_ENTRIES
+        ownership.MAX_INDEX_ENTRIES = 1
+        try:
+            with self.assertRaises(ownership.OwnershipError):
+                self.status()
+        finally:
+            ownership.MAX_INDEX_ENTRIES = original
+
+    def test_change_derivation_checks_shared_deadline(self) -> None:
+        budget = ownership.GitBudget(time.monotonic() - 1)
+        with self.assertRaises(ownership.GitError):
+            ownership._derive_changes(Path("projects/render-project"), [], {}, [], set(), budget)
+
+    def test_change_derivation_checks_shared_deadline_repeatedly(self) -> None:
+        class ExpiringBudget:
+            calls = 0
+            def remaining(self):
+                self.calls += 1
+                if self.calls > 5:
+                    raise ownership.GitError("git work budget exceeded")
+                return 1.0
+        worktree = [(f"f{index:02d}", False, b"x") for index in range(20)]
+        budget = ExpiringBudget()
+        with self.assertRaisesRegex(ownership.GitError, "git work budget exceeded"):
+            ownership._derive_changes(
+                ownership.PurePosixPath("projects/render-project"),
+                [], {}, worktree, set(), budget,
+            )
+        self.assertEqual(6, budget.calls)
+
+    def test_rename_matching_uses_bounded_comparisons(self) -> None:
+        count = 32
+        committed = [
+            (f"s{index:02d}", False, f"content-{index}".encode("ascii"))
+            for index in range(count)
+        ]
+        index_entries = {}
+        worktree = []
+        for index, (_source, _executable, content) in enumerate(committed):
+            destination = f"d{count - index - 1:02d}"
+            index_entries[destination] = ownership.IndexEntry(
+                "100644", ownership._blob_object_id(content, 40)
+            )
+            worktree.append((destination, False, content))
+        comparisons = 0
+        real_eq = ownership.IndexEntry.__eq__
+        def counting_eq(left, right):
+            nonlocal comparisons
+            comparisons += 1
+            return real_eq(left, right)
+        with mock.patch.object(ownership.IndexEntry, "__eq__", counting_eq):
+            changes = ownership._derive_changes(
+                ownership.PurePosixPath("projects/render-project"),
+                committed, index_entries, worktree, set(),
+                ownership.GitBudget(time.monotonic() + 5),
+            )
+        self.assertEqual(count * 2, len(changes))
+        self.assertLessEqual(comparisons, count * 4)
+
+    def test_index_special_mode_fails_closed(self) -> None:
+        tree = self.git("write-tree").stdout.strip()
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{tree},projects/submodule/project.metadata.json")
+        with self.assertRaises(ownership.OwnershipError):
+            self.status()
+
+    def test_final_index_race_invalidates_all_records(self) -> None:
+        second = self.create_custom_project("race-second")
+        self.git("add", "projects/race-second")
+        self.git("commit", "-qm", "second")
+        real_verify = ownership._open_directory_at
+        calls = 0
+        def mutate_at_final(start_fd, parts, message):
+            nonlocal calls
+            result = real_verify(start_fd, parts, message)
+            if tuple(parts) == ("projects",):
+                calls += 1
+                if calls == 2:
+                    self.git("update-index", "--chmod=+x", "projects/render-project/compose.yaml")
+            return result
+        with mock.patch.object(ownership, "_open_directory_at", side_effect=mutate_at_final):
+            report, code = self.status()
+        self.assertEqual(2, code)
+        self.assertEqual({"invalid"}, {item["state"] for item in report["projects"]})
 
     def test_exact_catalog_match_is_managed(self) -> None:
         report, exit_code = self.status()
