@@ -1,11 +1,13 @@
 import json
 from copy import deepcopy
 import re
+import tempfile
 import unittest
 from pathlib import Path
 
 from catalog import schema as runtime_schema
 from catalog.tests.schema_validation import ValidationError, validate
+from catalog.tests.test_schema import HOST, fixture_text, write_project
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -266,6 +268,71 @@ class ContractCheckpointTests(unittest.TestCase):
             named_cross_field_invariants["duplicate-catalog-field.json"],
             "duplicate JSON keys are parser-level",
         )
+
+    def test_canonical_paths_match_runtime_and_schema(self):
+        path_properties = []
+        for collection in ("required_mounts", "persistent_storage"):
+            properties = self.metadata_schema["properties"][collection]["items"]["properties"]
+            path_properties.extend((properties["source"], properties["target"]))
+        path_properties.append(
+            self.metadata_schema["properties"]["secret_references"]["items"]["properties"]["runtime_path"]
+        )
+        path_properties.append(
+            self.catalog_schema["properties"]["projects"]["items"]["properties"]["template_root"]
+        )
+        for path_schema in path_properties:
+            self.assertEqual(path_schema.get("x-normalization"), "NFC")
+
+        valid = deepcopy(self.managed_fixture)
+        valid["required_mounts"][0]["source"] = "/srv/caf\u00e9"
+        validate(valid, self.metadata_schema)
+
+        invalid_paths = ("/srv/example-media/", "/srv/cafe\u0301")
+        path_locations = (
+            ("required_mounts", "source"),
+            ("required_mounts", "target"),
+            ("persistent_storage", "source"),
+            ("persistent_storage", "target"),
+        )
+        for collection, field in path_locations:
+            for unsafe_path in invalid_paths:
+                document = deepcopy(self.managed_fixture)
+                document[collection][0][field] = unsafe_path
+                with self.subTest(schema_field=f"{collection}.{field}", schema_path=unsafe_path), self.assertRaises(ValidationError):
+                    validate(document, self.metadata_schema)
+                with tempfile.TemporaryDirectory() as temporary:
+                    project = write_project(Path(temporary))
+                    with self.subTest(runtime_field=f"{collection}.{field}", runtime_path=unsafe_path), self.assertRaises(runtime_schema.ValidationError):
+                        runtime_schema.ProjectMetadata.from_json(
+                            json.dumps(document), project, {HOST: {"example-app"}}
+                        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            project = write_project(Path(temporary))
+            model_path = project / "compose.rendered.json"
+            model = json.loads(model_path.read_text(encoding="utf-8"))
+            for volume in model["services"]["app"]["volumes"]:
+                if volume["source"] == "/srv/example-media":
+                    volume["source"] = "/srv/caf\u00e9"
+            model_path.write_text(json.dumps(model), encoding="utf-8")
+            parsed = runtime_schema.ProjectMetadata.from_json(
+                json.dumps(valid), project, {HOST: {"example-app"}}
+            )
+            self.assertEqual(parsed.required_mounts[0].source, "/srv/caf\u00e9")
+
+        trailing_sabotage = deepcopy(self.metadata_schema)
+        source_schema = trailing_sabotage["properties"]["required_mounts"]["items"]["properties"]["source"]
+        source_schema.pop("pattern")
+        trailing = deepcopy(self.managed_fixture)
+        trailing["required_mounts"][0]["source"] = "/srv/example-media/"
+        validate(trailing, trailing_sabotage)
+
+        normalization_sabotage = deepcopy(self.metadata_schema)
+        source_schema = normalization_sabotage["properties"]["required_mounts"]["items"]["properties"]["source"]
+        source_schema.pop("x-normalization")
+        decomposed = deepcopy(self.managed_fixture)
+        decomposed["required_mounts"][0]["source"] = "/srv/cafe\u0301"
+        validate(decomposed, normalization_sabotage)
 
     def test_schema_security_constraints_and_sabotage_are_executable(self):
         metadata = self.metadata_schema["properties"]

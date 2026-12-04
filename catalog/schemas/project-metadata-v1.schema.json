@@ -143,13 +143,15 @@
         "properties": {
           "source": {
             "type": "string",
-            "pattern": "^/(?!.*//)(?!.*(?:/\\.{1,2})(?:/|$))(?!.*[\\u0000-\\u001f\\u007f])[^\\\\]+$",
-            "maxLength": 1024
+            "pattern": "^/(?!.*//)(?!.*(?:/\\.{1,2})(?:/|$))(?!.*[\\u0000-\\u001f\\u007f])(?!.*\\/$)[^\\\\]+$",
+            "maxLength": 1024,
+            "x-normalization": "NFC"
           },
           "target": {
             "type": "string",
-            "pattern": "^/(?!.*//)(?!.*(?:/\\.{1,2})(?:/|$))(?!.*[\\u0000-\\u001f\\u007f])[^\\\\]+$",
-            "maxLength": 1024
+            "pattern": "^/(?!.*//)(?!.*(?:/\\.{1,2})(?:/|$))(?!.*[\\u0000-\\u001f\\u007f])(?!.*\\/$)[^\\\\]+$",
+            "maxLength": 1024,
+            "x-normalization": "NFC"
           },
           "read_only": {
             "type": "boolean"
@@ -183,13 +185,15 @@
           },
           "source": {
             "type": "string",
-            "pattern": "^/(?!.*//)(?!.*(?:/\\.{1,2})(?:/|$))(?!.*[\\u0000-\\u001f\\u007f])[^\\\\]+$",
-            "maxLength": 1024
+            "pattern": "^/(?!.*//)(?!.*(?:/\\.{1,2})(?:/|$))(?!.*[\\u0000-\\u001f\\u007f])(?!.*\\/$)[^\\\\]+$",
+            "maxLength": 1024,
+            "x-normalization": "NFC"
           },
           "target": {
             "type": "string",
-            "pattern": "^/(?!.*//)(?!.*(?:/\\.{1,2})(?:/|$))(?!.*[\\u0000-\\u001f\\u007f])[^\\\\]+$",
-            "maxLength": 1024
+            "pattern": "^/(?!.*//)(?!.*(?:/\\.{1,2})(?:/|$))(?!.*[\\u0000-\\u001f\\u007f])(?!.*\\/$)[^\\\\]+$",
+            "maxLength": 1024,
+            "x-normalization": "NFC"
           }
         }
       },
@@ -213,7 +217,8 @@
           "runtime_path": {
             "type": "string",
             "pattern": "^/run/wildstone/secrets/current/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
-            "maxLength": 1024
+            "maxLength": 1024,
+            "x-normalization": "NFC"
           }
         }
       },

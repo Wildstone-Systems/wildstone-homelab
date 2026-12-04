@@ -2,6 +2,7 @@
 
 import json
 import re
+import unicodedata
 
 
 class ValidationError(ValueError):
@@ -78,6 +79,12 @@ def validate(instance, schema, path="$"):
                 validate(value, schema["items"], f"{path}[{index}]")
 
     if isinstance(instance, str):
+        normalization = schema.get("x-normalization")
+        if normalization is not None:
+            if normalization != "NFC":
+                raise ValidationError(f"{path}: unsupported normalization")
+            if unicodedata.normalize(normalization, instance) != instance:
+                raise ValidationError(f"{path}: string is not {normalization}-normalized")
         if len(instance) < schema.get("minLength", 0):
             raise ValidationError(f"{path}: string is too short")
         if "maxLength" in schema and len(instance) > schema["maxLength"]:
