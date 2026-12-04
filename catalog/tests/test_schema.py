@@ -180,6 +180,25 @@ class SchemaPositiveTests(unittest.TestCase):
             )
             self.assertEqual(metadata.project_name, "example-app")
 
+    def test_all_inventoried_yaml_definitions_allow_block_style_and_quoted_delimiters(self):
+        definitions = {
+            "compose.override.yaml": "services:\n  app:\n    environment:\n      PASSWORD: ${PASSWORD}\n",
+            "compose.override.yml": "services:\n  app:\n    labels:\n      note: \"ordinary {braces} [brackets]\"\n",
+            "reviewed/config.yaml": "credentials:\n  DB_PASS: ${DB_PASS}\n",
+            "reviewed/config.yml": "note: 'ordinary [brackets] {braces}'\n# ignored: {PWD: literal}\n",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            for relative, content in definitions.items():
+                definition = project / relative
+                definition.parent.mkdir(parents=True, exist_ok=True)
+                definition.write_text(content, encoding="utf-8")
+            metadata = ProjectMetadata.from_json(
+                fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+            )
+            self.assertEqual(metadata.project_name, "example-app")
+
     def test_generic_json_secret_scanning_is_structural_and_order_independent(self):
         documents = (
             {"FEATURE_FLAG": "enabled", "PASSWORD": "${PASSWORD}", "OPTIONAL": None},
@@ -569,6 +588,28 @@ class SchemaNegativeTests(unittest.TestCase):
                 self.assertEqual(message, "flow-style YAML collections are forbidden")
                 self.assertNotIn("projected-value", message)
                 self.assertNotIn("fixture-user", message)
+
+    def test_rejects_flow_collections_in_all_inventoried_yaml_definitions(self):
+        definitions = (
+            ("compose.override.yaml", "services:\n  app:\n    environment: {PASSWORD: projected-value}\n"),
+            ("compose.override.yml", 'services:\n  app:\n    environment: ["ACCESS_KEY=projected-value"]\n'),
+            ("reviewed/config.yaml", "credentials: {PWD: projected-value}\n"),
+            ("reviewed/config.yml", 'credentials: ["DB_PASS=projected-value"]\n'),
+        )
+        for relative, content in definitions:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                definition = project / relative
+                definition.parent.mkdir(parents=True, exist_ok=True)
+                definition.write_text(content, encoding="utf-8")
+                with self.assertRaises(ValidationError) as raised:
+                    ProjectMetadata.from_json(
+                        fixture_text("project-managed.json"), project, {HOST: {"example-app"}}
+                    )
+                message = str(raised.exception)
+                self.assertEqual(message, "flow-style YAML collections are forbidden")
+                self.assertNotIn("projected-value", message)
 
     def test_rejects_source_compose_quoted_literals_and_malformed_credentials(self):
         environments = (

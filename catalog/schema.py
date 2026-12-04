@@ -32,6 +32,9 @@ _MALFORMED_SOURCE_ASSIGNMENT = re.compile(
     r"\s*(?:-\s*)?['\"]?(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)['\"]?\s*[:=]"
 )
 _HOST_PROJECTION_ROOT = "/run/wildstone/secrets/current"
+# Every inventoried YAML file is rendering-capable source and must stay within
+# the v1 block-style safe subset, including overrides and nested definitions.
+_YAML_DEFINITION_SUFFIXES = frozenset({".yaml", ".yml"})
 
 # Version-1 hostile-input budgets. These are contract limits, not tuning knobs.
 MAX_RAW_JSON_BYTES = 1024 * 1024
@@ -771,12 +774,11 @@ def _inventory_project(root: Path, budget: _ValidationBudget) -> dict[str, bytes
                     digests[relative] = hashlib.sha256(content).digest()
                     total_bytes += len(content)
                     contains_plaintext = False
-                    if relative.casefold() in {"compose.yaml", "compose.yml"} and _contains_unquoted_yaml_flow(
-                        content, deadline
-                    ):
+                    suffix = Path(relative).suffix.casefold()
+                    if suffix in _YAML_DEFINITION_SUFFIXES and _contains_unquoted_yaml_flow(content, deadline):
                         raise ValidationError("flow-style YAML collections are forbidden")
                     if relative != "compose.rendered.json":
-                        if relative.casefold().endswith(".json"):
+                        if suffix == ".json":
                             contains_plaintext = _contains_structured_json_plaintext(content, deadline)
                         else:
                             contains_plaintext = _contains_projected_plaintext(content, deadline)
