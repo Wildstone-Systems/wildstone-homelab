@@ -23,6 +23,34 @@ EXHAUSTIVE_RECOVERY = os.environ.get("WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS") == "
 EXHAUSTIVE_REASON = "set WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS=1 for the complete 162-case recovery matrix"
 
 
+class ProcessDeath(BaseException):
+    pass
+
+
+FAILURE_CLASSES = (ProcessDeath, KeyboardInterrupt, SystemExit)
+SPECIAL_PRIMARY_EVENTS = {
+    "before_namespace_exchange", "after_namespace_exchange",
+    "before_namespace_rollback", "after_namespace_rollback",
+    "before_private_quarantine", "after_private_quarantine",
+    "before_host_authority_capture", "after_host_authority_capture",
+}
+MAIN_PRIMARY_EVENTS = tuple(
+    event for event in PUBLICATION_FAULT_BOUNDARIES
+    if event not in SPECIAL_PRIMARY_EVENTS
+)
+EXCHANGE_PRIMARY_EVENTS = ("before_namespace_exchange", "after_namespace_exchange")
+ROLLBACK_PRIMARY_EVENTS = ("before_namespace_rollback", "after_namespace_rollback")
+QUARANTINE_PRIMARY_EVENTS = ("before_private_quarantine", "after_private_quarantine")
+HOST_AUTHORITY_PRIMARY_EVENTS = (
+    "before_host_authority_capture", "after_host_authority_capture",
+)
+HOST_AUTHORITY_OBSERVED_CLASSES = FAILURE_CLASSES
+RECOVERY_REENTRY_EVENTS = (
+    "before_journal_cleanup_unlink", "after_journal_cleanup_unlink",
+    "before_journal_cleanup_dir_fsync", "after_journal_cleanup_dir_fsync",
+)
+
+
 class PublicationRecoveryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture = publication_tests.PublicationPrepareTests(
@@ -224,66 +252,81 @@ class PublicationRecoveryTests(unittest.TestCase):
         self.assertTrue((self.fixture.repo / "projects" / "custom-app").is_dir())
         self.assertEqual([], list(self.fixture.transactions.iterdir()))
 
-    def test_postcommit_host_authority_and_classification_death_retries_fresh(self) -> None:
-        class ProcessDeath(BaseException):
-            pass
+    def _assert_postcommit_recovery_boundary_converges(
+        self, event: str, exception: type[BaseException],
+    ) -> None:
+        fixture = publication_tests.PublicationPrepareTests(
+            "test_prepare_custom_project_is_read_only"
+        )
+        fixture.setUp()
+        try:
+            request = fixture._request()
+            known_hosts_path = fixture.root / "known-hosts-authority.json"
+            known_hosts_path.write_text(json.dumps({
+                "schema_version": 1,
+                "hosts": {request.observing_host: [request.project_name]},
+            }, sort_keys=True), encoding="utf-8")
+            plan = Publication().prepare(request)
 
+            def stop_publish(phase, _plan) -> None:
+                if phase == "before_phase_commit-verified":
+                    raise KeyboardInterrupt()
+
+            with self.assertRaises(PublicationRecoveryRequired):
+                Publication(_fault_injector=stop_publish).publish(plan)
+            recovery = RecoveryRequest(
+                repository_root=request.repository_root,
+                catalog_path=request.catalog_path,
+                catalog_source_root=request.catalog_source_root,
+                known_hosts_path=known_hosts_path,
+                observing_host=request.observing_host,
+                project_name=request.project_name,
+                transaction_root=request.transaction_root,
+            )
+            fired = False
+
+            def die(observed, _unused) -> None:
+                nonlocal fired
+                if observed == event and not fired:
+                    fired = True
+                    raise exception(event)
+
+            with self.assertRaises(exception):
+                Publication(_fault_injector=die).recover(recovery)
+            self.assertTrue(fired)
+            sessions = list(fixture.transactions.iterdir())
+            self.assertEqual(1, len(sessions))
+            self.assertTrue((sessions[0] / "journal.json").is_file())
+            self.assertEqual([], list(fixture.transactions.rglob(".recovery-*")))
+
+            result = Publication().recover(recovery)
+            self.assertEqual("recovered-postcommit", result.outcome)
+            self.assertEqual("2", fixture._git("rev-list", "--count", "HEAD").strip())
+            self.assertEqual("", fixture._git("status", "--porcelain=v1", "--ignored"))
+            self.assertTrue((fixture.repo / "projects" / request.project_name).is_dir())
+            self.assertEqual([], list(fixture.transactions.iterdir()))
+            self.assertEqual("no-journal", Publication().recover(recovery).outcome)
+            self.assertEqual("2", fixture._git("rev-list", "--count", "HEAD").strip())
+        finally:
+            fixture.tearDown()
+
+    @unittest.skipIf(EXHAUSTIVE_RECOVERY, "covered by exhaustive primary matrix")
+    def test_representative_postcommit_authority_and_classification_death_retries_fresh(self) -> None:
         events = (
-            "before_host_authority_capture", "after_host_authority_capture",
+            *HOST_AUTHORITY_PRIMARY_EVENTS,
             "before_classification_start", "after_classification_start",
             "before_classification_result", "after_classification_result",
         )
         for event in events:
             with self.subTest(event=event):
-                fixture = publication_tests.PublicationPrepareTests(
-                    "test_prepare_custom_project_is_read_only"
-                )
-                fixture.setUp()
-                try:
-                    request = fixture._request()
-                    known_hosts_path = fixture.root / "known-hosts-authority.json"
-                    known_hosts_path.write_text(json.dumps({
-                        "schema_version": 1,
-                        "hosts": {request.observing_host: [request.project_name]},
-                    }, sort_keys=True), encoding="utf-8")
-                    plan = Publication().prepare(request)
+                self._assert_postcommit_recovery_boundary_converges(event, ProcessDeath)
 
-                    def stop_publish(phase, _plan) -> None:
-                        if phase == "before_phase_commit-verified":
-                            raise KeyboardInterrupt()
-
-                    with self.assertRaises(PublicationRecoveryRequired):
-                        Publication(_fault_injector=stop_publish).publish(plan)
-                    recovery = RecoveryRequest(
-                        repository_root=request.repository_root,
-                        catalog_path=request.catalog_path,
-                        catalog_source_root=request.catalog_source_root,
-                        known_hosts_path=known_hosts_path,
-                        observing_host=request.observing_host,
-                        project_name=request.project_name,
-                        transaction_root=request.transaction_root,
-                    )
-                    fired = False
-
-                    def die(observed, _unused) -> None:
-                        nonlocal fired
-                        if observed == event and not fired:
-                            fired = True
-                            raise ProcessDeath(event)
-
-                    with self.assertRaises(ProcessDeath):
-                        Publication(_fault_injector=die).recover(recovery)
-                    self.assertTrue(fired)
-                    sessions = list(fixture.transactions.iterdir())
-                    self.assertEqual(1, len(sessions))
-                    self.assertTrue((sessions[0] / "journal.json").is_file())
-                    self.assertEqual([], list(fixture.transactions.rglob(".recovery-*")))
-                    result = Publication().recover(recovery)
-                    self.assertEqual("recovered-postcommit", result.outcome)
-                    self.assertEqual("2", fixture._git("rev-list", "--count", "HEAD").strip())
-                    self.assertEqual([], list(fixture.transactions.iterdir()))
-                finally:
-                    fixture.tearDown()
+    @unittest.skipUnless(EXHAUSTIVE_RECOVERY, EXHAUSTIVE_REASON)
+    def test_host_authority_boundaries_converge_for_all_death_classes(self) -> None:
+        for event in HOST_AUTHORITY_PRIMARY_EVENTS:
+            for exception in HOST_AUTHORITY_OBSERVED_CLASSES:
+                with self.subTest(event=event, exception=exception.__name__):
+                    self._assert_postcommit_recovery_boundary_converges(event, exception)
 
     def test_postcommit_classification_uses_retained_known_host_authority(self) -> None:
         plan = Publication().prepare(self.request)
@@ -379,10 +422,8 @@ class PublicationRecoveryTests(unittest.TestCase):
         )
         self.assertEqual("", self.fixture._git("status", "--porcelain=v1", "--ignored"))
 
+    @unittest.skipIf(EXHAUSTIVE_RECOVERY, "covered by exhaustive primary matrix")
     def test_representative_boundary_families_converge_in_fresh_instance(self) -> None:
-        class ProcessDeath(BaseException):
-            pass
-
         cases = (
             ("before_phase_prepared_journal_write", SystemExit, "no-journal"),
             ("after_phase_files-published_journal_write", KeyboardInterrupt, "recovered-precommit"),
@@ -485,21 +526,40 @@ class PublicationRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(54, len(PUBLICATION_FAULT_BOUNDARIES))
 
+    def test_primary_fault_matrix_case_ids_are_exact(self) -> None:
+        required = {
+            (event, exception.__name__)
+            for event in PUBLICATION_FAULT_BOUNDARIES
+            for exception in FAILURE_CLASSES
+        }
+        observed = [
+            (event, exception.__name__)
+            for events, exceptions in (
+                (MAIN_PRIMARY_EVENTS, FAILURE_CLASSES),
+                (EXCHANGE_PRIMARY_EVENTS, FAILURE_CLASSES),
+                (ROLLBACK_PRIMARY_EVENTS, FAILURE_CLASSES),
+                (QUARANTINE_PRIMARY_EVENTS, FAILURE_CLASSES),
+                (HOST_AUTHORITY_PRIMARY_EVENTS, HOST_AUTHORITY_OBSERVED_CLASSES),
+            )
+            for event in events
+            for exception in exceptions
+        ]
+        self.assertEqual(162, len(required))
+        self.assertEqual(len(observed), len(set(observed)), "duplicate primary case ID")
+        self.assertEqual(required, set(observed))
+        reentry = {
+            (event, exception.__name__)
+            for event in RECOVERY_REENTRY_EVENTS
+            for exception in FAILURE_CLASSES
+        }
+        self.assertEqual(12, len(reentry))
+
     @unittest.skipUnless(EXHAUSTIVE_RECOVERY, EXHAUSTIVE_REASON)
     def test_every_reachable_boundary_converges_for_all_three_death_classes(self) -> None:
-        class ProcessDeath(BaseException):
-            pass
-
-        excluded = {
-            "before_namespace_exchange", "after_namespace_exchange",
-            "before_namespace_rollback", "after_namespace_rollback",
-            "before_private_quarantine", "after_private_quarantine",
-            "before_host_authority_capture", "after_host_authority_capture",
-        }
-        events = tuple(event for event in PUBLICATION_FAULT_BOUNDARIES if event not in excluded)
+        events = MAIN_PRIMARY_EVENTS
         self.assertEqual(46, len(events))
         for event in events:
-            for exception in (ProcessDeath, KeyboardInterrupt, SystemExit):
+            for exception in FAILURE_CLASSES:
                 with self.subTest(event=event, exception=exception.__name__):
                     fixture = publication_tests.PublicationPrepareTests(
                         "test_prepare_custom_project_is_read_only"
@@ -569,11 +629,8 @@ class PublicationRecoveryTests(unittest.TestCase):
     def test_exchange_boundaries_converge_for_all_death_classes(self) -> None:
         from catalog.tests.test_publication_git import PublicationGitTests
 
-        class ProcessDeath(BaseException):
-            pass
-
-        for event in ("before_namespace_exchange", "after_namespace_exchange"):
-            for exception in (ProcessDeath, KeyboardInterrupt, SystemExit):
+        for event in EXCHANGE_PRIMARY_EVENTS:
+            for exception in FAILURE_CLASSES:
                 with self.subTest(event=event, exception=exception.__name__):
                     fixture = publication_tests.PublicationPrepareTests(
                         "test_prepare_custom_project_is_read_only"
@@ -634,11 +691,8 @@ class PublicationRecoveryTests(unittest.TestCase):
     def test_rollback_boundaries_preserve_unknown_state_for_all_death_classes(self) -> None:
         from catalog.tests.test_publication_git import PublicationGitTests
 
-        class ProcessDeath(BaseException):
-            pass
-
-        for event in ("before_namespace_rollback", "after_namespace_rollback"):
-            for exception in (ProcessDeath, KeyboardInterrupt, SystemExit):
+        for event in ROLLBACK_PRIMARY_EVENTS:
+            for exception in FAILURE_CLASSES:
                 with self.subTest(event=event, exception=exception.__name__):
                     fixture = publication_tests.PublicationPrepareTests(
                         "test_prepare_custom_project_is_read_only"
@@ -702,15 +756,8 @@ class PublicationRecoveryTests(unittest.TestCase):
 
     @unittest.skipUnless(EXHAUSTIVE_RECOVERY, EXHAUSTIVE_REASON)
     def test_recovery_journal_cleanup_boundaries_leave_sealed_evidence(self) -> None:
-        class ProcessDeath(BaseException):
-            pass
-
-        events = (
-            "before_journal_cleanup_unlink", "after_journal_cleanup_unlink",
-            "before_journal_cleanup_dir_fsync", "after_journal_cleanup_dir_fsync",
-        )
-        for event in events:
-            for exception in (ProcessDeath, KeyboardInterrupt, SystemExit):
+        for event in RECOVERY_REENTRY_EVENTS:
+            for exception in FAILURE_CLASSES:
                 with self.subTest(event=event, exception=exception.__name__):
                     fixture = publication_tests.PublicationPrepareTests(
                         "test_prepare_custom_project_is_read_only"
@@ -773,11 +820,8 @@ class PublicationRecoveryTests(unittest.TestCase):
 
     @unittest.skipUnless(EXHAUSTIVE_RECOVERY, EXHAUSTIVE_REASON)
     def test_private_quarantine_boundaries_converge_for_all_death_classes(self) -> None:
-        class ProcessDeath(BaseException):
-            pass
-
-        for event in ("before_private_quarantine", "after_private_quarantine"):
-            for exception in (ProcessDeath, KeyboardInterrupt, SystemExit):
+        for event in QUARANTINE_PRIMARY_EVENTS:
+            for exception in FAILURE_CLASSES:
                 with self.subTest(event=event, exception=exception.__name__):
                     fixture = publication_tests.PublicationPrepareTests(
                         "test_prepare_custom_project_is_read_only"
