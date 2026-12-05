@@ -606,20 +606,50 @@ This procedure does not stop or start the application and does not deploy it.
 set -Eeuo pipefail
 umask 077
 arcane_writable_root=/srv/wildstone/platform/arcane
-private_root=/srv/wildstone/private/catalog-publication
+source_custody_root=/srv/wildstone/private/catalog-source-custody
+transaction_root=/srv/wildstone/private/catalog-publication-transactions
 arcane_compose=(docker compose --env-file /srv/wildstone/config/platform/arcane/compose.env -f platform/arcane/compose.yaml)
 timeout 120 "${arcane_compose[@]}" stop arcane
 test -z "$("${arcane_compose[@]}" ps --status running -q arcane)"
 
-# Capture the final reviewed source only after the Manager writer is fenced.
-private_session="$private_root/source-$project-$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
-private_snapshot="$private_session/project"
-install -d -m 0700 "$private_session"
-test "$(stat -c %a "$private_session")" = 700
+# Establish two distinct private roots only after the Manager writer is fenced.
+# The transaction root is exclusively for publisher-created publication-* sessions.
+install -d -m 0700 "$source_custody_root" "$transaction_root"
+test ! -L "$source_custody_root"
+test ! -L "$transaction_root"
+test "$(stat -c %a "$source_custody_root")" = 700
+test "$(stat -c %a "$transaction_root")" = 700
+test -z "$(find "$transaction_root" -mindepth 1 -maxdepth 1 -print -quit)"
 arcane_real="$(realpath -e "$arcane_writable_root")"
-private_real="$(realpath -e "$private_session")"
-case "$private_real/" in "$arcane_real"/*) exit 73 ;; esac
-source_digest="$(python3 - "$source_root" <<'PY'
+custody_real="$(realpath -e "$source_custody_root")"
+transaction_real="$(realpath -e "$transaction_root")"
+test "$custody_real" != "$transaction_real"
+case "$custody_real/" in "$arcane_real"/*|"$transaction_real"/*) exit 73 ;; esac
+case "$transaction_real/" in "$arcane_real"/*|"$custody_real"/*) exit 73 ;; esac
+
+# Relocate the exact source on one filesystem. The helper opens retained directory
+# descriptors without following links, rejects case collisions, invokes renameat2(2) RENAME_NOREPLACE,
+# revalidates dev+ino+type+mode around the rename, and fsyncs both parents.
+source_device="$(stat -Lc %d "$source_root")"
+custody_device="$(stat -Lc %d "$source_custody_root")"
+test "$source_device" = "$custody_device"
+source_identity="$(stat -Lc '%d:%i:%F' "$source_root")"
+custody_session_id="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+custody_session="$source_custody_root/custody-$custody_session_id"
+relocated_source="$custody_session/source"
+python3 platform/arcane/source_custody.py relocate \
+  --source "$source_root" --arcane-root "$arcane_writable_root" \
+  --custody-root "$source_custody_root" --transaction-root "$transaction_root" \
+  --session-id "$custody_session_id"
+test ! -e "$source_root"
+relocated_identity="$(stat -Lc '%d:%i:%F' "$relocated_source")"
+test "$source_identity" = "$relocated_identity"
+test "$(stat -Lc %a "$relocated_source")" = 500
+relocated_real="$(realpath -e "$relocated_source")"
+case "$relocated_real/" in "$arcane_real"/*|"$transaction_real"/*) exit 73 ;; esac
+case "$relocated_real/" in "$custody_real"/*) : ;; *) exit 73 ;; esac
+test -z "$(find "$transaction_root" -mindepth 1 -maxdepth 1 -print -quit)"
+relocated_digest="$(python3 - "$relocated_source" <<'PY'
 import sys
 from pathlib import Path
 from catalog.schema import inventory_project_files
@@ -628,39 +658,23 @@ files = inventory_project_files(Path(sys.argv[1]))
 print(canonical_project_digest((item.path, item.executable, item.content) for item in files))
 PY
 )"
-python3 platform/arcane/safe_copy.py --source "$source_root" --destination "$private_snapshot" --allowlist "$allowlist"
-snapshot_real="$(realpath -e "$private_snapshot")"
-case "$snapshot_real/" in "$arcane_real"/*) exit 73 ;; esac
-# Retain exact snapshot object and canonical digest through publication/recovery.
-snapshot_identity="$(stat -Lc '%d:%i' "$private_snapshot")"
-snapshot_digest="$(python3 - "$private_snapshot" <<'PY'
-import sys
-from pathlib import Path
-from catalog.schema import inventory_project_files
-from catalog.render import canonical_project_digest
-root = Path(sys.argv[1])
-files = inventory_project_files(root)
-print(canonical_project_digest((item.path, item.executable, item.content) for item in files))
-PY
-)"
-test -n "$snapshot_digest"
-test "$source_digest" = "$snapshot_digest"
+test -n "$relocated_digest"
 
 python3 -m catalog publish \
   --repo /srv/wildstone/config \
   --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
   --known-hosts /srv/wildstone/config/known-hosts.json \
   --host "$host_id" --project "$project" \
-  --private-root "$private_root" \
-  --source "$private_snapshot" --allowlist "$allowlist" \
+  --private-root "$transaction_root" \
+  --source "$relocated_source" --allowlist "$allowlist" \
   --service-id "$service_id" \
   --catalog-source-root /srv/wildstone/config/catalog/bundled
 python3 -m catalog status \
   --repo /srv/wildstone/config \
   --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
   --known-hosts /srv/wildstone/config/known-hosts.json --host "$host_id"
-test "$snapshot_identity" = "$(stat -Lc '%d:%i' "$private_snapshot")"
-test "$snapshot_digest" = "$(python3 - "$private_snapshot" <<'PY'
+test "$relocated_identity" = "$(stat -Lc '%d:%i:%F' "$relocated_source")"
+test "$relocated_digest" = "$(python3 - "$relocated_source" <<'PY'
 import sys
 from pathlib import Path
 from catalog.schema import inventory_project_files
@@ -669,6 +683,7 @@ files = inventory_project_files(Path(sys.argv[1]))
 print(canonical_project_digest((item.path, item.executable, item.content) for item in files))
 PY
 )"
+test -z "$(find "$transaction_root" -mindepth 1 -maxdepth 1 -print -quit)"
 
 # On interruption run recovery under the same root lock before any other writer.
 python3 -m catalog recover \
@@ -676,9 +691,9 @@ python3 -m catalog recover \
   --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
   --known-hosts /srv/wildstone/config/known-hosts.json \
   --host "$host_id" --project "$project" \
-  --private-root "$private_root"
-test "$snapshot_identity" = "$(stat -Lc '%d:%i' "$private_snapshot")"
-test "$snapshot_digest" = "$(python3 - "$private_snapshot" <<'PY'
+  --private-root "$transaction_root"
+test "$relocated_identity" = "$(stat -Lc '%d:%i:%F' "$relocated_source")"
+test "$relocated_digest" = "$(python3 - "$relocated_source" <<'PY'
 import sys
 from pathlib import Path
 from catalog.schema import inventory_project_files
@@ -687,9 +702,9 @@ files = inventory_project_files(Path(sys.argv[1]))
 print(canonical_project_digest((item.path, item.executable, item.content) for item in files))
 PY
 )"
-# Arcane remains stopped for manual recovery. Preserve the old source and private
-# snapshot outside Arcane's writable root; remove neither until a separate deployment
-# approval proves one writer.
+test -z "$(find "$transaction_root" -mindepth 1 -maxdepth 1 -print -quit)"
+# Arcane remains stopped for manual recovery. Preserve the relocated read-only old source
+# in custody until a separate deployment/migration approval proves one writer.
 ```
 
 Routine catalog discovery runs a representative recovery set and reports the

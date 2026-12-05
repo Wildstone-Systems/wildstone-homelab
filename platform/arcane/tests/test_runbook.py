@@ -395,41 +395,57 @@ class ArcaneRunbookContracts(unittest.TestCase):
             r"(?s)Arcane remains stopped.*manual recovery.*old source.*separate deployment",
         )
 
-    def test_publication_writer_fence_captures_and_uses_private_snapshot(self) -> None:
+    def test_publication_writer_fence_relocates_into_separate_source_custody(self) -> None:
         script = re.search(
             r"```bash\n# catalog-publication-writer-fence\n(.*?)```",
             read_runbook(), re.DOTALL,
         ).group(1)
         stopped = 'test -z "$("${arcane_compose[@]}" ps --status running -q arcane)"'
-        private_create = 'install -d -m 0700 "$private_session"'
-        safe_copy = 'python3 platform/arcane/safe_copy.py --source "$source_root" --destination "$private_snapshot" --allowlist "$allowlist"'
-        publish_source = '--source "$private_snapshot"'
-        for command in (private_create, safe_copy, publish_source):
-            self.assertIn(command, script)
-        self.assertLess(script.index(stopped), script.index(private_create))
-        self.assertLess(script.index(private_create), script.index(safe_copy))
-        self.assertLess(script.index(safe_copy), script.index("python3 -m catalog publish"))
-        publish_block = script[script.index("python3 -m catalog publish"):script.index("python3 -m catalog status")]
+        helper = "python3 platform/arcane/source_custody.py relocate"
+        publish = "python3 -m catalog publish"
+        required = (
+            'source_custody_root=/srv/wildstone/private/catalog-source-custody',
+            'transaction_root=/srv/wildstone/private/catalog-publication-transactions',
+            'install -d -m 0700 "$source_custody_root" "$transaction_root"',
+            'test -z "$(find "$transaction_root" -mindepth 1 -maxdepth 1 -print -quit)"',
+            'source_device="$(stat -Lc %d "$source_root")"',
+            'custody_device="$(stat -Lc %d "$source_custody_root")"',
+            'test "$source_device" = "$custody_device"',
+            'source_identity="$(stat -Lc \'%d:%i:%F\' "$source_root")"',
+            helper,
+            'test ! -e "$source_root"',
+            'relocated_identity="$(stat -Lc \'%d:%i:%F\' "$relocated_source")"',
+            'test "$source_identity" = "$relocated_identity"',
+            '--source "$relocated_source"',
+            '--private-root "$transaction_root"',
+        )
+        for value in required:
+            self.assertIn(value, script)
+        self.assertLess(script.index(stopped), script.index(helper))
+        self.assertLess(script.index(helper), script.index(publish))
+        publish_block = script[script.index(publish):script.index("python3 -m catalog status")]
         self.assertNotIn('--source "$source_root"', publish_block)
-        self.assertIn('realpath -e "$private_snapshot"', script)
-        self.assertIn('realpath -e "$arcane_writable_root"', script)
-        self.assertIn('snapshot_identity=', script)
-        self.assertIn('source_digest=', script)
-        self.assertIn('snapshot_digest=', script)
-        self.assertIn('test "$source_digest" = "$snapshot_digest"', script)
-        self.assertIn('test "$snapshot_identity" =', script)
-        self.assertIn('test "$snapshot_digest" =', script)
-        self.assertIn('stat -c %a "$private_session"', script)
+        self.assertNotIn("safe_copy.py", script)
+        self.assertNotRegex(script, r"(?m)^\s*(?:mv|cp)\s")
+        self.assertIn('case "$custody_real/" in "$arcane_real"/*|"$transaction_real"/*)', script)
+        self.assertIn('case "$relocated_real/" in "$arcane_real"/*|"$transaction_real"/*)', script)
+        self.assertIn("renameat2(2) RENAME_NOREPLACE", script)
+        syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+        self.assertEqual(0, syntax.returncode, syntax.stderr)
+        helper_source = (ROOT / "platform" / "arcane" / "source_custody.py").read_text(encoding="utf-8")
+        self.assertIn("RENAME_NOREPLACE", helper_source)
+        self.assertGreaterEqual(helper_source.count("os.fsync("), 3)
 
-    def test_publication_writer_fence_keeps_private_source_for_recovery(self) -> None:
+    def test_publication_writer_fence_keeps_relocated_source_for_recovery(self) -> None:
         script = re.search(
             r"```bash\n# catalog-publication-writer-fence\n(.*?)```",
             read_runbook(), re.DOTALL,
         ).group(1)
         recover = script.index("python3 -m catalog recover")
-        self.assertGreater(script.index('test "$snapshot_identity" =', recover), recover)
-        self.assertGreater(script.index('test "$snapshot_digest" =', recover), recover)
-        self.assertNotRegex(script, r"(?m)^(?:rm|rmdir|unlink)\b.*private_(?:session|snapshot)")
+        self.assertGreater(script.index('test "$relocated_identity" =', recover), recover)
+        self.assertGreater(script.index('test "$relocated_digest" =', recover), recover)
+        self.assertGreater(script.index('test -z "$(find "$transaction_root"', recover), recover)
+        self.assertNotRegex(script, r"(?m)^(?:rm|rmdir|unlink)\b.*(?:custody|relocated)")
 
     def test_publisher_has_no_manager_application_deploy_or_data_authority(self) -> None:
         source = (ROOT / "catalog" / "publication.py").read_text(encoding="utf-8")
