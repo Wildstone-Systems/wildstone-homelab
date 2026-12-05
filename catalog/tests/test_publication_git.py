@@ -1021,6 +1021,115 @@ class PublicationGitTests(unittest.TestCase):
             action.cleanup()
         self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
 
+    def test_reset_journal_unlink_is_the_cleanup_linearization_point(self) -> None:
+        request = self.fixture._request()
+        Publication().publish(Publication().prepare(request))
+        reviewed = self.fixture._git("rev-parse", "HEAD").strip()
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"feature":"linearization"}\n'); settings.chmod(0o640)
+        with self.fixture.allowlist.open("a") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired(); Publication().publish(Publication().prepare(request))
+        for index, boundary in enumerate((
+            "before_journal_cleanup_unlink", "after_journal_cleanup_unlink",
+        )):
+            with self.subTest(boundary=boundary):
+                before = self.fixture._git("rev-parse", "HEAD").strip()
+                safe_parent = self.fixture.root / f"linearization-{index}"
+                safe_parent.mkdir(mode=0o700)
+                private = safe_parent / "evidence"; private.mkdir(mode=0o700)
+                foreign = safe_parent / "foreign"; foreign.write_text("preserve\n")
+                intent = ActionIntent(
+                    CustodyAction.RESET, request.project_name, request.service_id,
+                    request.observing_host, "git:" + reviewed,
+                )
+                baseline_fds = len(os.listdir("/proc/self/fd"))
+                action = Publication().prepare_reset(intent, ResetRequest(
+                    project_name=request.project_name, service_id=request.service_id,
+                    observing_host=request.observing_host, known_hosts=request.known_hosts,
+                    source=GitResetSource(reviewed), catalog_path=request.catalog_path,
+                    catalog_source_root=request.catalog_source_root,
+                    repository_root=request.repository_root,
+                    transaction_root=request.transaction_root,
+                    private_diff_root=private, prohibited_roots=(),
+                ))
+                moved = self.fixture.application_data / f"linearization-{index}"
+                fired = False
+                def move_at_unlink(phase, _plan) -> None:
+                    nonlocal fired
+                    if phase == boundary and not fired:
+                        fired = True
+                        safe_parent.rename(moved)
+                        safe_parent.symlink_to(moved, target_is_directory=True)
+                        if boundary == "after_journal_cleanup_unlink":
+                            raise KeyboardInterrupt()
+                expected = (
+                    PublicationRecoveryRequired
+                    if boundary == "before_journal_cleanup_unlink"
+                    else KeyboardInterrupt
+                )
+                with self.assertRaises(expected):
+                    Publication(_fault_injector=move_at_unlink).publish_action(action)
+                head = self.fixture._git("rev-parse", "HEAD").strip()
+                self.assertTrue(fired)
+                self.assertNotEqual(before, head)
+                self.assertEqual(before, self.fixture._git("rev-parse", "HEAD^").strip())
+                self.assertFalse(action.publication._session.path.exists())
+                self.assertTrue(action.diff_evidence.path.exists())
+                self.assertEqual("preserve\n", (moved / "foreign").read_text())
+                self.assertFalse(any(moved.glob("custody-reset-*")))
+                if boundary == "before_journal_cleanup_unlink":
+                    markers = list(request.transaction_root.glob("publication-*.journal"))
+                    self.assertEqual(1, len(markers))
+                    recovered = Publication().recover(self._recovery_request(request))
+                    self.assertEqual("recovered-postcommit", recovered.outcome)
+                else:
+                    self.assertEqual([], list(request.transaction_root.iterdir()))
+                    recovered = Publication().recover(self._recovery_request(request))
+                    self.assertEqual("no-journal", recovered.outcome)
+                self.assertEqual(head, self.fixture._git("rev-parse", "HEAD").strip())
+                self.assertEqual([], list(request.transaction_root.iterdir()))
+                safe_parent.unlink(); moved.rename(safe_parent)
+                try:
+                    action.cleanup()
+                except PublicationRecoveryRequired:
+                    pass
+                self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+                if index == 0:
+                    Publication().publish(Publication().prepare(request))
+
+        # An ordinary test-hook failure after durable unlink is completed success,
+        # never a fabricated recovery-required state.
+        Publication().publish(Publication().prepare(request))
+        safe_parent = self.fixture.root / "linearization-completed"
+        safe_parent.mkdir(mode=0o700)
+        private = safe_parent / "evidence"; private.mkdir(mode=0o700)
+        intent = ActionIntent(
+            CustodyAction.RESET, request.project_name, request.service_id,
+            request.observing_host, "git:" + reviewed,
+        )
+        action = Publication().prepare_reset(intent, ResetRequest(
+            project_name=request.project_name, service_id=request.service_id,
+            observing_host=request.observing_host, known_hosts=request.known_hosts,
+            source=GitResetSource(reviewed), catalog_path=request.catalog_path,
+            catalog_source_root=request.catalog_source_root,
+            repository_root=request.repository_root,
+            transaction_root=request.transaction_root,
+            private_diff_root=private, prohibited_roots=(),
+        ))
+        def fail_after_completion(phase, _plan) -> None:
+            if phase == "after_journal_cleanup_unlink":
+                raise RuntimeError("test hook after completed transaction")
+        result = Publication(_fault_injector=fail_after_completion).publish_action(action)
+        self.assertEqual(result.commit, self.fixture._git("rev-parse", "HEAD").strip())
+        self.assertEqual([], list(request.transaction_root.iterdir()))
+        self.assertEqual(
+            "no-journal", Publication().recover(self._recovery_request(request)).outcome,
+        )
+        with self.assertRaises(PublicationRecoveryRequired):
+            action.cleanup()
+
     def test_delete_add_rename_publishes_under_hostile_git_rename_configuration(self) -> None:
         alpha = self.fixture.source / "alpha.conf"
         alpha.write_bytes(b"same bytes\n")

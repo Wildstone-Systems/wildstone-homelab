@@ -321,6 +321,9 @@ class ArcaneRunbookContracts(unittest.TestCase):
         self.assertIn("publisher.prepare_reset", commands)
         self.assertIn("publisher.publish_action", commands)
         self.assertRegex(text, r"(?is)separate.{0,100}deployment approval")
+        self.assertRegex(text, r"(?is)final ancestry observation.{0,180}immediately before.{0,100}journal unlink")
+        self.assertRegex(text, r"(?is)parent-directory fsync.{0,80}linearizes completion")
+        self.assertRegex(text, r"(?is)post-linearization movement.{0,100}outside its guarantee")
         reset = re.search(r"```bash\n# catalog-deliberate-reset\n(.*?)```", text, re.DOTALL).group(1)
         self.assertNotRegex(reset, r"(?im)git\s+(?:-C\s+\S+\s+)?(?:checkout|restore|reset|clean|push)\b")
 

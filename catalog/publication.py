@@ -48,9 +48,9 @@ _HOST_ID = re.compile(r"host_[0-9a-f]{32}")
 _OPEN_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
 _OPEN_FILE = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
 PUBLICATION_OPERATION_LIMITS = OperationLimits(
-    git_calls=160,
+    git_calls=176,
     git_output_bytes=16 * 1024 * 1024,
-    subprocesses=160,
+    subprocesses=176,
 )
 PUBLICATION_CLEANUP_EMERGENCY_LIMITS = OperationLimits(
     elapsed_seconds=10.0,
@@ -569,14 +569,17 @@ class PublicationPlan:
         default=None, repr=False, compare=False,
     )
 
-    def cleanup(self) -> None:
+    def cleanup(self, reset_completion_check=None) -> None:
         """Remove only this plan's exact retained private session."""
         try:
             self._source_snapshot.close()
             self._candidate_snapshot.close()
             if self._destination_snapshot is not None:
                 self._destination_snapshot.close()
-            self._session.cleanup(self._reset_guard, self._owned_reset_source)
+            self._session.cleanup(
+                self._reset_guard, self._owned_reset_source,
+                reset_completion_check,
+            )
         finally:
             try:
                 self._projects_namespace.close()
@@ -1405,6 +1408,7 @@ class _OwnedSession:
     cleanup_after_remove_hook: object = None
     fault_injector: object = None
     closed: bool = False
+    completed: bool = False
 
     @property
     def path(self) -> Path:
@@ -1524,6 +1528,7 @@ class _OwnedSession:
     def cleanup(
         self, reset_guard: _ResetAncestryGuard | None = None,
         reset_source: _OwnedResetSource | None = None,
+        reset_completion_check=None,
     ) -> None:
         if self.closed:
             raise PublicationRecoveryRequired(self.name)
@@ -1535,6 +1540,7 @@ class _OwnedSession:
         )
         root_replaced = False
         abnormal: BaseException | None = None
+        completed = False
         guard_budget = self.operation_budget
         def revalidate_reset() -> None:
             if reset_guard is not None and reset_source is not None:
@@ -1563,6 +1569,22 @@ class _OwnedSession:
                 raise PublicationRecoveryRequired(self.name) from exc
             if _namespace_identity(named) != self.session_identity:
                 raise PublicationRecoveryRequired(self.name)
+
+            reset_journal_present = False
+            if reset_guard is not None:
+                try:
+                    journal_info = os.stat(
+                        "journal.json", dir_fd=self.session_fd,
+                        follow_symlinks=False,
+                    )
+                except FileNotFoundError:
+                    pass
+                else:
+                    if not stat.S_ISREG(journal_info.st_mode):
+                        raise PublicationRecoveryRequired(self.name)
+                    reset_journal_present = True
+                    if reset_completion_check is None:
+                        raise PublicationRecoveryRequired(self.name)
 
             if reset_source is not None and reset_guard is not None:
                 reset_source.remove_exact(
@@ -1629,38 +1651,100 @@ class _OwnedSession:
             os.fsync(self.session_fd)
             if self.fault_injector is not None:
                 self.fault_injector("after_journal_cleanup_dir_fsync", None)
-            if reset_guard is not None:
+            if reset_guard is not None and reset_journal_present:
                 if self.fault_injector is not None:
                     self.fault_injector("after_private_cleanup", None)
                 revalidate_reset()
+                marker_name = self.name + ".journal"
+                journal_fd = os.open(
+                    "journal.json", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                    dir_fd=self.session_fd,
+                )
                 try:
                     journal = os.stat(
                         "journal.json", dir_fd=self.session_fd, follow_symlinks=False,
                     )
-                except FileNotFoundError:
-                    with os.scandir(self.session_fd) as entries:
-                        if _bounded_entry_names(
-                            entries, local_limit=1,
-                            operation_budget=cleanup_budget,
-                        ):
-                            raise PublicationRecoveryRequired(self.name)
-                else:
-                    journal_fd = os.open(
-                        "journal.json", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
-                        dir_fd=self.session_fd,
+                    journal_identity = _object_identity(journal)
+                    if _object_identity(os.fstat(journal_fd)) != journal_identity:
+                        raise PublicationRecoveryRequired(self.name)
+                    cleanup_budget.charge_namespace_entry()
+                    _renameat2(
+                        self.session_fd, "journal.json",
+                        self.root.descriptor, marker_name, _RENAME_NOREPLACE,
                     )
-                    try:
-                        if _object_identity(os.fstat(journal_fd)) != _object_identity(journal):
-                            raise PublicationRecoveryRequired(self.name)
-                        cleanup_budget.charge_namespace_entry()
-                        if self.fault_injector is not None:
-                            self.fault_injector("before_journal_cleanup_unlink", None)
-                        os.unlink("journal.json", dir_fd=self.session_fd)
-                        if self.fault_injector is not None:
-                            self.fault_injector("after_journal_cleanup_unlink", None)
-                    finally:
-                        os.close(journal_fd)
+                    moved_journal = os.stat(
+                        marker_name, dir_fd=self.root.descriptor, follow_symlinks=False,
+                    )
+                    journal_identity = _object_identity(os.fstat(journal_fd))
+                    if _object_identity(moved_journal) != journal_identity:
+                        raise PublicationRecoveryRequired(self.name)
+                    cleanup_budget.charge_durable_inspection()
+                    os.fsync(self.session_fd)
+                    cleanup_budget.charge_durable_inspection()
+                    os.fsync(self.root.descriptor)
+                    current = os.stat(
+                        self.name, dir_fd=self.root.descriptor, follow_symlinks=False,
+                    )
+                    if _namespace_identity(current) != _namespace_identity(os.fstat(self.session_fd)):
+                        raise PublicationRecoveryRequired(self.name)
+                    cleanup_budget.charge_namespace_entry()
+                    os.rmdir(self.name, dir_fd=self.root.descriptor)
+                    cleanup_budget.charge_durable_inspection()
+                    if self.fault_injector is not None:
+                        self.fault_injector("before_journal_cleanup_dir_fsync", None)
+                    os.fsync(self.root.descriptor)
+                    if self.fault_injector is not None:
+                        self.fault_injector("after_journal_cleanup_dir_fsync", None)
+                    if self.cleanup_after_remove_hook is not None:
+                        self.cleanup_after_remove_hook()
+                    self.root.revalidate()
                     revalidate_reset()
+                    with os.scandir(self.root.descriptor) as entries:
+                        final_names = _bounded_entry_names(
+                            entries, local_limit=2,
+                            operation_budget=cleanup_budget,
+                        )
+                    if final_names != (marker_name,):
+                        raise PublicationRecoveryRequired(self.name)
+                    if abnormal is not None:
+                        raise PublicationRecoveryRequired(self.name) from abnormal
+                    if self.fault_injector is not None:
+                        self.fault_injector("before_journal_cleanup_unlink", None)
+                    revalidate_reset()
+                    reset_completion_check()
+                    current_journal = os.stat(
+                        marker_name, dir_fd=self.root.descriptor, follow_symlinks=False,
+                    )
+                    if (
+                        _object_identity(current_journal) != journal_identity
+                        or _object_identity(os.fstat(journal_fd)) != journal_identity
+                    ):
+                        raise PublicationRecoveryRequired(self.name)
+                    cleanup_budget.charge_namespace_entry()
+                    os.unlink(marker_name, dir_fd=self.root.descriptor)
+                    cleanup_budget.charge_durable_inspection()
+                    os.fsync(self.root.descriptor)
+                    completed = True
+                    self.completed = True
+                    if self.fault_injector is not None:
+                        try:
+                            self.fault_injector("after_journal_cleanup_unlink", None)
+                        except (KeyboardInterrupt, SystemExit):
+                            raise
+                        except Exception:
+                            # Test-only failures after the durable linearization point
+                            # cannot turn a completed transaction into recovery state.
+                            pass
+                    return
+                finally:
+                    os.close(journal_fd)
+            if reset_guard is not None:
+                try:
+                    os.stat("journal.json", dir_fd=self.session_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise PublicationRecoveryRequired(self.name)
             current = os.stat(self.name, dir_fd=self.root.descriptor, follow_symlinks=False)
             retained = os.fstat(self.session_fd)
             if _namespace_identity(current) != _namespace_identity(retained):
@@ -1688,6 +1772,8 @@ class _OwnedSession:
             if abnormal is not None:
                 raise PublicationRecoveryRequired(self.name) from abnormal
         except PublicationRecoveryRequired as recovery:
+            if completed:
+                raise
             self._quarantine(
                 OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS),
                 reset_guard, reset_source,
@@ -1696,12 +1782,16 @@ class _OwnedSession:
                 raise recovery from abnormal
             raise
         except (OSError, ValueError) as exc:
+            if completed:
+                raise
             self._quarantine(
                 OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS),
                 reset_guard, reset_source,
             )
             raise PublicationRecoveryRequired(self.name) from exc
         except BaseException as exc:
+            if completed:
+                raise
             self._quarantine(
                 OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS),
                 reset_guard, reset_source,
@@ -3630,13 +3720,15 @@ class Publication:
             os.close(descriptor)
 
     @staticmethod
-    def _read_journal(session_fd: int, budget: OperationBudget) -> dict[str, object]:
+    def _read_named_journal(
+        directory_fd: int, name: str, budget: OperationBudget,
+    ) -> dict[str, object]:
         descriptor = os.open(
-            "journal.json", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
-            dir_fd=session_fd,
+            name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=directory_fd,
         )
         try:
-            named = os.stat("journal.json", dir_fd=session_fd, follow_symlinks=False)
+            named = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
             info = os.fstat(descriptor)
             if _object_identity(named) != _object_identity(info):
                 raise ValueError
@@ -3657,7 +3749,7 @@ class Publication:
             if len(raw) != info.st_size:
                 raise ValueError
             current = os.fstat(descriptor)
-            renamed = os.stat("journal.json", dir_fd=session_fd, follow_symlinks=False)
+            renamed = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
             if (
                 _object_identity(current) != _object_identity(info)
                 or _object_identity(renamed) != _object_identity(info)
@@ -3669,6 +3761,12 @@ class Publication:
             return document
         finally:
             os.close(descriptor)
+
+    @classmethod
+    def _read_journal(
+        cls, session_fd: int, budget: OperationBudget,
+    ) -> dict[str, object]:
+        return cls._read_named_journal(session_fd, "journal.json", budget)
 
     def _recover_postcommit(
         self, request: RecoveryRequest, document: Mapping[str, object],
@@ -3789,8 +3887,15 @@ class Publication:
                     operation_budget=budget,
                 )
             journal_names = []
+            completion_names = []
             for name in names:
                 if not name.startswith("publication-"):
+                    continue
+                if re.fullmatch(r"publication-[0-9a-f]{32}\.journal", name):
+                    info = os.stat(name, dir_fd=root.descriptor, follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise PublicationError("publication recovery refused")
+                    completion_names.append(name)
                     continue
                 candidate_fd = os.open(name, _OPEN_DIRECTORY, dir_fd=root.descriptor)
                 try:
@@ -3805,6 +3910,77 @@ class Publication:
                     journal_names.append(name)
                 finally:
                     os.close(candidate_fd)
+            if completion_names:
+                if len(completion_names) != 1 or journal_names:
+                    raise PublicationError("publication recovery refused")
+                marker_name = completion_names[0]
+                marker_identity = _object_identity(os.stat(
+                    marker_name, dir_fd=root.descriptor, follow_symlinks=False,
+                ))
+                document = self._read_named_journal(
+                    root.descriptor, marker_name, budget,
+                )
+                if (
+                    document["project_name"] != request.project_name
+                    or marker_name != "publication-" + document["request_id"] + ".journal"
+                ):
+                    raise PublicationError("publication recovery refused")
+                namespace = _ProjectsNamespace.open(request.repository_root, budget)
+                if (
+                    document["repository_identity"] != {
+                        "device": namespace.repository_identity[0],
+                        "inode": namespace.repository_identity[1],
+                    }
+                    or document["projects_identity"] != {
+                        "device": namespace.projects_identity[0],
+                        "inode": namespace.projects_identity[1],
+                    }
+                ):
+                    raise PublicationRecoveryRequired(marker_name)
+                self._fault("before_host_authority_capture", request)
+                known_hosts_authority = ownership.KnownHostsAuthoritySnapshot.capture(
+                    request.known_hosts_path, budget,
+                )
+                known_assignments = known_hosts_authority.mapping()
+                if (
+                    request.observing_host not in known_assignments
+                    or request.project_name not in known_assignments[request.observing_host]
+                ):
+                    raise PublicationError("publication recovery refused")
+                self._fault("after_host_authority_capture", request)
+                self._fault("before_journal_cleanup_unlink", request)
+                head = _git_text(
+                    namespace.repository_fd,
+                    ("rev-parse", "--verify", "HEAD^{commit}"), budget,
+                )
+                if (
+                    head == document["pre_head"]
+                    or not self._recover_postcommit(
+                        request, document, namespace, known_hosts_authority, budget,
+                    )
+                ):
+                    raise PublicationRecoveryRequired(marker_name)
+                with os.scandir(root.descriptor) as entries:
+                    final_names = _bounded_entry_names(
+                        entries, local_limit=2, operation_budget=budget,
+                    )
+                if final_names != (marker_name,):
+                    raise PublicationRecoveryRequired(marker_name)
+                if _object_identity(os.stat(
+                    marker_name, dir_fd=root.descriptor, follow_symlinks=False,
+                )) != marker_identity:
+                    raise PublicationRecoveryRequired(marker_name)
+                budget.charge_namespace_entry()
+                os.unlink(marker_name, dir_fd=root.descriptor)
+                budget.charge_durable_inspection()
+                os.fsync(root.descriptor)
+                try:
+                    self._fault("after_journal_cleanup_unlink", request)
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except Exception:
+                    pass
+                return RecoveryResult(request.project_name, "recovered-postcommit")
             if not journal_names:
                 return RecoveryResult(request.project_name, "no-journal")
             if len(journal_names) != 1:
@@ -4140,6 +4316,48 @@ class Publication:
                 for path in sorted(set(old_map) | set(new_map))
                 if old_map.get(path) != new_map.get(path)
             )
+            def cleanup_after_result(result: PublicationResult) -> None:
+                if plan._reset_guard is None:
+                    plan.cleanup()
+                    return
+                def verify_completed_reset() -> None:
+                    repository_fd = plan._projects_namespace.repository_fd
+                    head = _git_text(
+                        repository_fd,
+                        ("rev-parse", "--verify", "HEAD^{commit}"), budget,
+                    )
+                    if (
+                        head != result.commit
+                        or _git_text(
+                            repository_fd, ("rev-parse", f"{head}^"), budget,
+                        ) != result.parent_commit
+                    ):
+                        raise PublicationRecoveryRequired(plan._session.name)
+                    committed_tree = _git_text(
+                        repository_fd, ("show", "-s", "--format=%T", head), budget,
+                    )
+                    _exact_head_index(
+                        repository_fd, budget, result.commit, committed_tree,
+                    )
+                    plan._projects_namespace._revalidate_paths()
+                    destination_fd = os.open(
+                        plan.project_name, _OPEN_DIRECTORY,
+                        dir_fd=plan._projects_namespace.projects_fd,
+                    )
+                    try:
+                        observed = inventory_project_files(
+                            plan.destination, root_descriptor=destination_fd,
+                            operation_budget=budget,
+                        )
+                    finally:
+                        os.close(destination_fd)
+                    if tuple(
+                        (item.path, item.executable, item.content) for item in observed
+                    ) != tuple(
+                        (item.path, item.executable, item.content) for item in plan.inventory
+                    ):
+                        raise PublicationRecoveryRequired(plan._session.name)
+                plan.cleanup(verify_completed_reset)
             self._fault("before_namespace_publication", plan)
             if _clean_git_baseline(repository_fd, budget) != (
                 pre_head, pre_tree, current_status,
@@ -4298,7 +4516,7 @@ class Publication:
                 if plan._reset_guard is not None:
                     plan._reset_guard.revalidate(budget)
                     plan._reset_guard.revalidate(budget)
-                plan.cleanup()
+                cleanup_after_result(result)
                 return result
             plan._source_snapshot.revalidate()
             if transaction.classify() not in {
@@ -4330,7 +4548,7 @@ class Publication:
             if plan._reset_guard is not None:
                 plan._reset_guard.revalidate(budget)
                 plan._reset_guard.revalidate(budget)
-            plan.cleanup()
+            cleanup_after_result(result)
             return result
         except PublicationRecoveryRequired:
             raise
@@ -4357,6 +4575,8 @@ class Publication:
                 raise PublicationRecoveryRequired(plan._session.name) from exc
             raise PublicationError("publication refused") from exc
         except BaseException as exc:
+            if plan._session.completed:
+                raise
             if (
                 _journal_exists(plan)
                 or transaction is not None

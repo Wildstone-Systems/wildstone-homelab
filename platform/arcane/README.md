@@ -1065,10 +1065,14 @@ data, running application containers, Compose state, volumes, databases, or
 logs. Application deployment requires separate deployment approval after the new local
 reviewable child commit and ownership read-back. The ancestry checks are bounded,
 point-in-time publication checks repeated through descriptor-relative reset-source
-and private-session cleanup and the final success boundary; journal evidence is
-retained when cleanup cannot be proved safe. They do not claim that any path
-remains immutable after the command returns. Continue to protect these roots with
-host permissions and the separate writer fence.
+and private-session cleanup. The final ancestry observation and exact completed
+namespace/commit read-back occur immediately before the journal unlink whose
+parent-directory fsync linearizes completion. After that point the publisher only
+closes retained descriptors: post-linearization movement by another actor is
+outside its guarantee. Journal evidence is retained when pre-linearization cleanup
+cannot be proved safe. These checks do not claim that any path remains immutable
+after the command returns. Continue to protect these roots with host permissions
+and the separate writer fence.
 
 ```bash
 # catalog-deliberate-reset
