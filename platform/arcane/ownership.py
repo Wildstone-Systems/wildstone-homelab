@@ -24,8 +24,10 @@ if str(_REPOSITORY_ROOT) not in sys.path:
 
 from catalog.schema import (
     BundledCatalog,
+    CatalogProject,
     ProjectMetadata,
     ValidationError,
+    inventory_project_files,
     load_bounded_json,
 )
 from catalog.state import CatalogProvenance, StateInput, StateResult, classify_state
@@ -940,9 +942,9 @@ def _derive_changes(
     )
 
 
-def _read_bounded_file(
+def _read_bounded_file_snapshot(
     path: Path, maximum: int, message: str, operation_budget: object | None = None,
-) -> bytes:
+) -> tuple[bytes, tuple[int, int, int, int, int, int, int]]:
     """Read one regular file once through a no-follow descriptor."""
     path = Path(path).absolute()
     parent_fd = _open_absolute_directory(path.parent, message)
@@ -972,13 +974,105 @@ def _read_bounded_file(
         raw = b"".join(chunks)
         if len(raw) > maximum:
             raise OwnershipError(message)
-        return raw
+        after = os.fstat(descriptor)
+        identity = (
+            info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns,
+        )
+        if identity != (
+            after.st_dev, after.st_ino, after.st_mode, after.st_nlink, after.st_size,
+            after.st_mtime_ns, after.st_ctime_ns,
+        ):
+            raise OwnershipError(message)
+        return raw, identity
     except OSError as error:
         raise OwnershipError(message) from error
     finally:
         if descriptor is not None:
             os.close(descriptor)
         os.close(parent_fd)
+
+
+def _read_bounded_file(
+    path: Path, maximum: int, message: str, operation_budget: object | None = None,
+) -> bytes:
+    return _read_bounded_file_snapshot(path, maximum, message, operation_budget)[0]
+
+
+@dataclass(frozen=True)
+class CatalogAuthoritySnapshot:
+    """Immutable catalog document and descriptor-bound template inventories."""
+
+    document: bytes
+    document_identity: tuple[int, int, int, int, int, int, int]
+    catalog: BundledCatalog
+    sources: tuple[
+        tuple[str, str, str, tuple[tuple[str, bool, bytes], ...]], ...
+    ]
+
+    @classmethod
+    def capture(
+        cls, catalog_path: Path, source_root: Path,
+        operation_budget: object | None = None,
+    ) -> "CatalogAuthoritySnapshot":
+        document, identity = _read_bounded_file_snapshot(
+            catalog_path, MAX_MANIFEST_BYTES, "invalid bundled catalog",
+            operation_budget,
+        )
+        root_fd: int | None = None
+        try:
+            root_fd = _open_absolute_directory(
+                Path(source_root).absolute(), "invalid bundled catalog",
+            )
+            anchored_root = Path(f"/proc/self/fd/{root_fd}")
+            catalog = BundledCatalog.from_json(
+                document, anchored_root, operation_budget=operation_budget,
+                source_root_descriptor=root_fd,
+            )
+            sources = []
+            for entry in catalog.projects:
+                template_fd: int | None = None
+                try:
+                    template_fd = _open_directory_at(
+                        root_fd, PurePosixPath(entry.template_root).parts,
+                        "invalid bundled catalog",
+                    )
+                    inventory = inventory_project_files(
+                        Path(f"/proc/self/fd/{template_fd}"),
+                        root_descriptor=template_fd,
+                        operation_budget=operation_budget,
+                    )
+                    sources.append((
+                        entry.catalog_project_id,
+                        entry.catalog_project_version,
+                        entry.catalog_project_digest,
+                        tuple(
+                            (item.path, item.executable, item.content)
+                            for item in inventory
+                        ),
+                    ))
+                finally:
+                    if template_fd is not None:
+                        os.close(template_fd)
+            return cls(document, identity, catalog, tuple(sources))
+        except ValidationError as error:
+            raise OwnershipError("invalid bundled catalog") from error
+        finally:
+            if root_fd is not None:
+                os.close(root_fd)
+
+    def source_loader(self, _root: Path, entry: CatalogProject):
+        from catalog.render import RenderedFile
+
+        key = (
+            entry.catalog_project_id,
+            entry.catalog_project_version,
+            entry.catalog_project_digest,
+        )
+        matches = [source for *candidate, source in self.sources if tuple(candidate) == key]
+        if len(matches) != 1:
+            raise ValidationError("catalog source inventory is unavailable")
+        return tuple(RenderedFile(path, executable, content) for path, executable, content in matches[0])
 
 
 def _known_hosts(raw: bytes) -> dict[str, tuple[str, ...]]:
@@ -1176,6 +1270,7 @@ def build_report(
     known_hosts_path: Path,
     host_id: str,
     operation_budget: object | None = None,
+    catalog_authority: CatalogAuthoritySnapshot | None = None,
 ) -> tuple[dict, int]:
     """Build a bounded report for the canonical projects namespace."""
     git_window = (
@@ -1220,17 +1315,13 @@ def build_report(
         )
         if not observing_valid:
             raise OwnershipError("observing host is invalid or unenrolled")
-        catalog_raw = _read_bounded_file(
-            catalog_path, MAX_MANIFEST_BYTES, "invalid bundled catalog",
-            operation_budget,
-        )
-        try:
-            catalog = BundledCatalog.from_json(
-                catalog_raw, catalog_path.parent,
-                operation_budget=operation_budget,
+        if catalog_authority is None:
+            catalog_authority = CatalogAuthoritySnapshot.capture(
+                catalog_path, catalog_path.parent, operation_budget,
             )
-        except ValidationError as error:
-            raise OwnershipError("invalid bundled catalog") from error
+        elif type(catalog_authority) is not CatalogAuthoritySnapshot:
+            raise OwnershipError("invalid bundled catalog")
+        catalog = catalog_authority.catalog
         catalog_entries = {
             (item.catalog_project_id, item.catalog_project_version, item.catalog_project_digest): item
             for item in catalog.projects
@@ -1394,7 +1485,8 @@ def build_report(
                         rendered = render_catalog_project(
                             entry,
                             RenderBindings(metadata.service_id, metadata.designated_host),
-                            catalog_path.parent.joinpath(*PurePosixPath(entry.template_root).parts),
+                            Path("/"),
+                            source_loader=catalog_authority.source_loader,
                             operation_budget=operation_budget,
                         )
                     except ValidationError as error:

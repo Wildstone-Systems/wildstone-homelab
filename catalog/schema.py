@@ -13,7 +13,7 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from itertools import islice
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
 
 
@@ -1326,6 +1326,7 @@ class BundledCatalog:
     def from_json(
         cls, raw: str | bytes, source_root: str | Path,
         *, operation_budget: OperationBudget | None = None,
+        source_root_descriptor: int | None = None,
     ) -> "BundledCatalog":
         source = _canonical_absolute_root(source_root, "catalog source_root")
         deadline = (
@@ -1371,18 +1372,46 @@ class BundledCatalog:
                 if left.startswith(right + "/") or right.startswith(left + "/"):
                     raise ValidationError("overlapping template roots")
         template_inventories: list[_ProjectInventory] = []
-        for project in projects:
+        template_descriptors: list[int] = []
+        try:
+            for project in projects:
+                _check_deadline(deadline)
+                template = source.joinpath(*project.template_root.split("/"))
+                template_fd: int | None = None
+                try:
+                    if source_root_descriptor is not None:
+                        template_fd = os.dup(source_root_descriptor)
+                        for component in PurePosixPath(project.template_root).parts:
+                            child = os.open(
+                                component,
+                                os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+                                dir_fd=template_fd,
+                            )
+                            os.close(template_fd)
+                            template_fd = child
+                    template_inventories.append(
+                        _inventory_project(template, budget)
+                        if template_fd is None
+                        else _inventory_project(
+                            template, budget, root_descriptor=template_fd,
+                        )
+                    )
+                    if template_fd is not None:
+                        template_descriptors.append(template_fd)
+                        template_fd = None
+                except ValidationError:
+                    raise
+                except OSError as exc:
+                    raise ValidationError("catalog template root is unavailable") from exc
+                finally:
+                    if template_fd is not None:
+                        os.close(template_fd)
             _check_deadline(deadline)
-            template = source.joinpath(*project.template_root.split("/"))
-            try:
-                template_inventories.append(_inventory_project(template, budget))
-            except ValidationError:
-                raise
-            except OSError as exc:
-                raise ValidationError("catalog template root is unavailable") from exc
-        _check_deadline(deadline)
-        for template_inventory in template_inventories:
-            template_inventory.revalidate(budget)
+            for template_inventory in template_inventories:
+                template_inventory.revalidate(budget)
+        finally:
+            for template_descriptor in reversed(template_descriptors):
+                os.close(template_descriptor)
         return cls(
             _schema_version(document["schema_version"]),
             _string(document["catalog_id"], _ID, "catalog_id"),

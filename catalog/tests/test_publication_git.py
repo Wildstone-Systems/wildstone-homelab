@@ -148,6 +148,88 @@ class PublicationGitTests(unittest.TestCase):
         result = Publication().publish(Publication().prepare(self._managed_request()))
         self.assertEqual(result.state, "managed")
 
+    def test_managed_readback_uses_retained_catalog_after_path_replacement(self) -> None:
+        request = self._managed_request()
+        plan = Publication().prepare(request)
+        held_catalog = request.catalog_path.with_name("catalog.original.json")
+        held_templates = request.catalog_source_root.with_name("catalog-original")
+
+        def replace_authority(phase, _plan) -> None:
+            if phase != "during_ownership_classification":
+                return
+            request.catalog_path.rename(held_catalog)
+            request.catalog_path.write_text('{"replacement":"secret-evidence"}\n')
+            request.catalog_source_root.rename(held_templates)
+            request.catalog_source_root.mkdir()
+
+        result = Publication(_fault_injector=replace_authority).publish(plan)
+
+        self.assertEqual(result.state, "managed")
+        self.assertEqual(list(self.fixture.transactions.iterdir()), [])
+
+    def test_custom_readback_uses_retained_catalog_after_catalog_replacement(self) -> None:
+        request = self.fixture._request()
+        external = self.fixture.root / "external-catalog.json"
+        shutil.copyfile(request.catalog_path, external)
+        external.chmod(0o600)
+        request = replace(request, catalog_path=external)
+        plan = Publication().prepare(request)
+
+        def replace_catalog(phase, _plan) -> None:
+            if phase == "during_ownership_classification":
+                external.unlink()
+                external.write_text('{"replacement":"secret-evidence"}\n')
+                external.chmod(0o600)
+
+        result = Publication(_fault_injector=replace_catalog).publish(plan)
+
+        self.assertEqual(result.state, "custom")
+
+    def test_replaced_repo_classifies_original_authority_before_path_recovery(self) -> None:
+        request = self._managed_request()
+        in_repo = self.fixture.repo / "catalog-authority"
+        shutil.copytree(request.catalog_source_root, in_repo)
+        request = replace(
+            request,
+            catalog_path=in_repo / request.catalog_path.name,
+            catalog_source_root=in_repo,
+        )
+        self.fixture._git("add", "--", "catalog-authority")
+        self.fixture._git("commit", "-q", "-m", "catalog authority")
+        plan = Publication().prepare(request)
+        held_repo = self.fixture.root / "repo-original"
+        observed = []
+        original_build_report = publication_tests.publication_module.ownership.build_report
+
+        def replace_repo(phase, _plan) -> None:
+            if phase != "during_ownership_classification":
+                return
+            self.fixture.repo.rename(held_repo)
+            self.fixture.repo.mkdir()
+            replacement_catalog = self.fixture.repo / "catalog-authority"
+            replacement_catalog.mkdir()
+            (replacement_catalog / request.catalog_path.name).write_text(
+                '{"replacement":"secret-evidence"}\n'
+            )
+
+        def observe(*arguments, **keywords):
+            result = original_build_report(*arguments, **keywords)
+            observed.append(result)
+            return result
+
+        with mock.patch.object(
+            publication_tests.publication_module.ownership,
+            "build_report", side_effect=observe,
+        ), self.assertRaisesRegex(
+            PublicationRecoveryRequired,
+            r"^publication preparation recovery required$",
+        ):
+            Publication(_fault_injector=replace_repo).publish(plan)
+
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(observed[0][1], 0)
+        self.assertEqual(observed[0][0]["projects"][0]["state"], "managed")
+
     def test_existing_managed_customization_reads_back_modified(self) -> None:
         request = self._managed_request()
         self.assertEqual(Publication().publish(Publication().prepare(request)).state, "managed")

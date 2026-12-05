@@ -137,8 +137,9 @@ def main(argv: list[str] | None = None) -> int:
                 "project": plan.project_name,
                 "result": "prepared",
             }
-            plan.cleanup()
+            cleanup_plan = plan
             plan = None
+            cleanup_plan.cleanup()
             _json(evidence)
             return 0
         result = publication.publish(plan)
@@ -151,11 +152,8 @@ def main(argv: list[str] | None = None) -> int:
             "state": result.state,
         })
         return 0
-    except PublicationRecoveryRequired:
-        print(_ERROR, file=sys.stderr)
-        return 2
-    except (KeyboardInterrupt, Exception):
-        if plan is not None:
+    except BaseException as error:
+        if plan is not None and not isinstance(error, PublicationRecoveryRequired):
             try:
                 plan.cleanup()
             except BaseException:

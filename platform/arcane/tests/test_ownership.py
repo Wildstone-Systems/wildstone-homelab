@@ -131,6 +131,46 @@ class OwnershipReportTests(unittest.TestCase):
         self.assertEqual(1, budget.filesystem_files)
         self.assertEqual(0, budget.filesystem_bytes)
 
+    def test_retained_catalog_authority_survives_document_and_root_replacement(self) -> None:
+        budget = OperationBudget.start(OperationLimits(
+            filesystem_entries=10000, filesystem_files=10000,
+            filesystem_bytes=16 * 1024 * 1024, validation_objects=100000,
+            git_calls=200, git_output_bytes=16 * 1024 * 1024,
+            subprocesses=200,
+        ))
+        authority = ownership.CatalogAuthoritySnapshot.capture(
+            self.catalog_path, self.catalog_root, budget,
+        )
+        charged_after_capture = (
+            budget.filesystem_entries, budget.filesystem_files,
+            budget.filesystem_bytes, budget.validation_objects,
+        )
+        held = self.catalog_root.with_name("catalog-held")
+        self.catalog_root.rename(held)
+        self.catalog_root.mkdir()
+        self.catalog_path.write_text('{"replacement":"secret-evidence"}\n')
+
+        report, code = ownership.build_report(
+            self.repo, self.catalog_path, self.known_hosts_path, HOST_ID,
+            operation_budget=budget, catalog_authority=authority,
+        )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["projects"][0]["state"], "managed")
+        self.assertGreaterEqual(
+            (budget.filesystem_entries, budget.filesystem_files,
+             budget.filesystem_bytes, budget.validation_objects),
+            charged_after_capture,
+        )
+
+    def test_catalog_authority_capture_closes_every_descriptor(self) -> None:
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(5):
+            ownership.CatalogAuthoritySnapshot.capture(
+                self.catalog_path, self.catalog_root,
+            )
+        self.assertEqual(before, len(os.listdir("/proc/self/fd")))
+
     def cli(self, host_id: str = HOST_ID):
         return subprocess.run([
             sys.executable, str(MODULE_PATH), "status",

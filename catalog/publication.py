@@ -32,8 +32,6 @@ from catalog.schema import (
     MAX_PROJECT_OBJECTS,
     MAX_PROJECT_TOTAL_BYTES,
     MAX_SIBLING_PROJECTS,
-    MAX_RAW_JSON_BYTES,
-    BundledCatalog,
     CatalogReference,
     OperationBudget,
     OperationLimits,
@@ -186,7 +184,9 @@ class PublicationPlan:
     _projects_namespace: "_ProjectsNamespace" = field(repr=False, compare=False)
     _operation_budget: OperationBudget = field(repr=False, compare=False)
     _known_hosts: tuple[tuple[str, tuple[str, ...]], ...] = field(repr=False, compare=False)
-    _catalog_path: Path = field(repr=False, compare=False)
+    _catalog_authority: "ownership.CatalogAuthoritySnapshot" = field(
+        repr=False, compare=False,
+    )
     _source_snapshot: "_TreeSnapshot" = field(repr=False, compare=False)
     _candidate_snapshot: "_TreeSnapshot" = field(repr=False, compare=False)
     _destination_snapshot: "_TreeSnapshot | None" = field(repr=False, compare=False)
@@ -946,35 +946,15 @@ def _validate_request(
 
 def _load_catalog_authority(
     request: PublicationRequest, operation_budget: OperationBudget,
-) -> tuple[BundledCatalog, Path]:
+) -> "ownership.CatalogAuthoritySnapshot":
     catalog_path = _canonical_path(request.catalog_path, directory=False)
     catalog_root = _canonical_path(request.catalog_source_root, directory=True)
-    descriptor = os.open(catalog_path, _OPEN_FILE)
     try:
-        before = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(before.st_mode)
-            or before.st_nlink != 1
-            or before.st_size > MAX_RAW_JSON_BYTES
-        ):
-            raise PublicationError("publication preparation refused")
-        operation_budget.charge_file_read(before.st_size)
-        raw = b""
-        while len(raw) < before.st_size:
-            chunk = os.read(descriptor, min(65536, before.st_size - len(raw)))
-            if not chunk:
-                raise PublicationError("publication preparation refused")
-            raw += chunk
-        if os.read(descriptor, 1) or _object_identity(os.fstat(descriptor)) != _object_identity(before):
-            raise PublicationError("publication preparation refused")
-        named = os.stat(catalog_path, follow_symlinks=False)
-        if _object_identity(named) != _object_identity(before):
-            raise PublicationError("publication preparation refused")
-    finally:
-        os.close(descriptor)
-    return BundledCatalog.from_json(
-        raw, catalog_root, operation_budget=operation_budget,
-    ), catalog_root
+        return ownership.CatalogAuthoritySnapshot.capture(
+            catalog_path, catalog_root, operation_budget,
+        )
+    except ownership.OwnershipError as exc:
+        raise PublicationError("publication preparation refused") from exc
 
 
 def _bounded_existing_projects(
@@ -1857,10 +1837,11 @@ class Publication:
                     plan._projects_namespace.repository,
                     plan._projects_namespace.repository_fd,
                 ),
-                plan._catalog_path,
+                Path("/retained/catalog.json"),
                 known_hosts,
                 plan.observing_host,
                 operation_budget=budget,
+                catalog_authority=plan._catalog_authority,
             )
         finally:
             cleanup_budget = (
@@ -1875,6 +1856,7 @@ class Publication:
             finally:
                 cleanup_budget.charge_durable_inspection()
                 os.fchmod(plan._session.session_fd, 0o500)
+        plan._projects_namespace._revalidate_paths()
         self._fault("after_ownership_classification", plan)
         try:
             _exact_head_index(repository_fd, budget, head, published_tree)
@@ -2173,7 +2155,8 @@ class Publication:
             source, allowlist, projects_namespace, transaction_root, destination = _validate_request(
                 request, operation_budget,
             )
-            catalog, catalog_root = _load_catalog_authority(request, operation_budget)
+            catalog_authority = _load_catalog_authority(request, operation_budget)
+            catalog = catalog_authority.catalog
             prepared_head, prepared_index_tree, prepared_status = _clean_git_baseline(
                 projects_namespace.repository_fd, operation_budget, preparation=True,
             )
@@ -2219,7 +2202,8 @@ class Publication:
                 rendered_catalog = render_catalog_project(
                     catalog_entry,
                     RenderBindings(request.service_id, request.observing_host),
-                    catalog_root.joinpath(*catalog_entry.template_root.split("/")),
+                    Path("/"),
+                    source_loader=catalog_authority.source_loader,
                     private_root=owned_session.path,
                     private_root_fd=owned_session.session_fd,
                     operation_budget=operation_budget,
@@ -2446,7 +2430,7 @@ class Publication:
                 projects_namespace,
                 operation_budget,
                 tuple(sorted(request.known_hosts.items())),
-                Path(request.catalog_path),
+                catalog_authority,
                 source_snapshot,
                 candidate_snapshot,
                 destination_snapshot,

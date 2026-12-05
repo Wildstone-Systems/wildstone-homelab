@@ -327,6 +327,110 @@ class CatalogCliTests(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), "")
         self.assertEqual(stderr.getvalue(), REFUSAL)
 
+    def test_prepare_system_exit_payload_is_redacted(self) -> None:
+        import catalog.__main__ as cli
+
+        publication = mock.Mock()
+        publication.prepare.side_effect = SystemExit("secret-evidence")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli, "Publication", return_value=publication), \
+             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(self._request_arguments("prepare")[3:])
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), REFUSAL)
+
+    def test_publish_arbitrary_base_exception_is_redacted_and_cleans_plan(self) -> None:
+        import catalog.__main__ as cli
+
+        class FatalEvidence(BaseException):
+            pass
+
+        plan = mock.Mock()
+        publication = mock.Mock()
+        publication.prepare.return_value = plan
+        publication.publish.side_effect = FatalEvidence("secret-evidence")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli, "Publication", return_value=publication), \
+             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(self._request_arguments("publish")[3:])
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), REFUSAL)
+        plan.cleanup.assert_called_once_with()
+
+    def test_cleanup_system_exit_payload_overrides_prepare_success(self) -> None:
+        import catalog.__main__ as cli
+
+        plan = mock.Mock()
+        plan.project_name = "custom-app"
+        plan.desired_configuration_sha256 = "a" * 64
+        plan.cleanup.side_effect = SystemExit("secret-evidence")
+        publication = mock.Mock()
+        publication.prepare.return_value = plan
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli, "Publication", return_value=publication), \
+             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(self._request_arguments("prepare")[3:])
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), REFUSAL)
+        plan.cleanup.assert_called_once_with()
+
+    def test_status_system_exit_payload_is_redacted(self) -> None:
+        import catalog.__main__ as cli
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(
+            cli.publication_module.ownership, "main",
+            side_effect=SystemExit("secret-evidence"),
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(self._status_arguments()[3:])
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), REFUSAL)
+
+    def test_subprocess_system_exit_payload_is_redacted(self) -> None:
+        arguments = self._request_arguments("prepare")[3:]
+        script = (
+            "import catalog.__main__ as c,sys;"
+            "from unittest import mock;"
+            "p=mock.Mock();p.prepare.side_effect=SystemExit('secret-evidence');"
+            "m=mock.patch.object(c,'Publication',return_value=p);m.start();"
+            "raise SystemExit(c.main(sys.argv[1:]))"
+        )
+        result = self._run([sys.executable, "-c", script, *arguments])
+        self.assert_refused(result)
+        self.assertNotIn("secret-evidence", result.stdout + result.stderr)
+
+    def test_subprocess_publish_base_exception_payload_is_redacted(self) -> None:
+        arguments = self._request_arguments("publish")[3:]
+        script = (
+            "import catalog.__main__ as c,sys;"
+            "from unittest import mock;"
+            "X=type('FatalEvidence',(BaseException,),{});"
+            "plan=mock.Mock();p=mock.Mock();p.prepare.return_value=plan;"
+            "p.publish.side_effect=X('secret-evidence');"
+            "m=mock.patch.object(c,'Publication',return_value=p);m.start();"
+            "raise SystemExit(c.main(sys.argv[1:]))"
+        )
+        result = self._run([sys.executable, "-c", script, *arguments])
+        self.assert_refused(result)
+        self.assertNotIn("secret-evidence", result.stdout + result.stderr)
+
+    def test_subprocess_status_system_exit_payload_is_redacted(self) -> None:
+        arguments = self._status_arguments()[3:]
+        script = (
+            "import catalog.__main__ as c,sys;"
+            "from unittest import mock;"
+            "m=mock.patch.object(c.publication_module.ownership,'main',"
+            "side_effect=SystemExit('secret-evidence'));m.start();"
+            "raise SystemExit(c.main(sys.argv[1:]))"
+        )
+        result = self._run([sys.executable, "-c", script, *arguments])
+        self.assert_refused(result)
+        self.assertNotIn("secret-evidence", result.stdout + result.stderr)
+
     def test_publish_failure_cleans_prepared_plan_without_duplicate_or_success_record(self) -> None:
         import catalog.__main__ as cli
 
