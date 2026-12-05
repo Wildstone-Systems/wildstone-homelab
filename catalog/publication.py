@@ -9,12 +9,12 @@ import hashlib
 import json
 import os
 import re
-import resource
+import selectors
 import secrets
+import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import unicodedata
 from dataclasses import dataclass, field
@@ -62,6 +62,10 @@ PUBLICATION_CLEANUP_EMERGENCY_LIMITS = OperationLimits(
     subprocess_seconds=1.0,
 )
 _MAX_GIT_OUTPUT = 4 * 1024 * 1024
+_STATUS_ARGUMENTS = (
+    "status", "--porcelain=v1", "-z", "--no-renames",
+    "--untracked-files=all", "--ignored=matching",
+)
 _RENAME_NOREPLACE = 1
 _RENAME_EXCHANGE = 2
 _CONCRETE_PATH_TYPE = type(Path())
@@ -1134,6 +1138,146 @@ def _make_read_only(
     return tuple(result), sealed
 
 
+def _process_group_exists(process_group: int) -> bool:
+    try:
+        os.killpg(process_group, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def _retire_process_group(
+    process: subprocess.Popen[bytes], process_group: int | None,
+) -> None:
+    """Retire only a group proven to have been created for this child."""
+    if process_group is None:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+    try:
+        os.killpg(process_group, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    leader_reaped = False
+    try:
+        process.wait(timeout=0.05)
+        leader_reaped = True
+    except subprocess.TimeoutExpired:
+        pass
+    deadline = time.monotonic() + 0.1
+    while _process_group_exists(process_group) and time.monotonic() < deadline:
+        time.sleep(0.005)
+    if _process_group_exists(process_group):
+        try:
+            os.killpg(process_group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    if not leader_reaped:
+        try:
+            process.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def _run_git_process(
+    command: tuple[str, ...] | list[str], pass_fds: tuple[int, ...],
+    environment: dict[str, str], budget: OperationBudget, *,
+    read_chunk: Callable[[int, int], bytes] = os.read,
+) -> bytes:
+    """Stream one Git-compatible child under one deadline and output ceiling."""
+    started = False
+    process: subprocess.Popen[bytes] | None = None
+    process_group: int | None = None
+    selector = selectors.DefaultSelector()
+    failure: BaseException | None = None
+    try:
+        timeout = budget.start_subprocess(10.0)
+        started = True
+        deadline = budget.clock() + timeout
+        try:
+            process = subprocess.Popen(
+                command, cwd="/", env=environment, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                pass_fds=pass_fds, close_fds=True, start_new_session=True,
+                bufsize=0,
+            )
+            process_group = os.getpgid(process.pid)
+            if process_group != process.pid:
+                process_group = None
+                raise PublicationError("publication refused")
+        except OSError as exc:
+            raise PublicationError("publication refused") from exc
+        assert process.stdout is not None and process.stderr is not None
+        streams = ((process.stdout, "stdout"), (process.stderr, "stderr"))
+        for stream, name in streams:
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ, name)
+        stdout = bytearray()
+        total = 0
+        while selector.get_map():
+            remaining = deadline - budget.clock()
+            if remaining <= 0:
+                raise PublicationError("publication refused")
+            events = selector.select(min(0.05, remaining))
+            for key, _ in events:
+                try:
+                    chunk = read_chunk(key.fileobj.fileno(), 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                total += len(chunk)
+                budget.charge_subprocess_output(len(chunk))
+                if total > _MAX_GIT_OUTPUT:
+                    raise PublicationError("publication refused")
+                if key.data == "stdout":
+                    stdout.extend(chunk)
+        child_status = None
+        while child_status is None:
+            if deadline - budget.clock() <= 0:
+                raise PublicationError("publication refused")
+            child_status = os.waitid(
+                os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT,
+            )
+            if child_status is None:
+                time.sleep(0.001)
+        budget.charge_git(total)
+        if child_status.si_code != os.CLD_EXITED or child_status.si_status != 0:
+            raise PublicationError("publication refused")
+        return bytes(stdout)
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        selector.close()
+        if process is not None:
+            _retire_process_group(process, process_group)
+            if process.stdout is not None:
+                process.stdout.close()
+            if process.stderr is not None:
+                process.stderr.close()
+        if started:
+            try:
+                budget.finish_subprocess()
+            except BaseException:
+                if failure is None:
+                    raise
+
+
 def _git_command(
     repository_fd: int,
     arguments: tuple[str, ...],
@@ -1146,6 +1290,8 @@ def _git_command(
         "/usr/bin/git", "-C", retained, "--no-optional-locks", "--literal-pathspecs",
         "-c", "core.quotepath=false", "-c", "core.autocrlf=false",
         "-c", "core.filemode=true", "-c", "core.fsmonitor=false",
+        "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+        "-c", "gc.autoDetach=false",
         "-c", "core.attributesFile=/dev/null",
         "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
         "-c", "tag.gpgSign=false", "-c", "credential.helper=",
@@ -1173,38 +1319,7 @@ def _git_command(
             "GIT_COMMITTER_NAME": "Wildstone Catalog",
             "GIT_COMMITTER_EMAIL": "catalog@wildstone.invalid",
         })
-    started = False
-    try:
-        timeout = budget.start_subprocess(10.0)
-        started = True
-        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-            def limit_output() -> None:
-                resource.setrlimit(
-                    resource.RLIMIT_FSIZE,
-                    (_MAX_GIT_OUTPUT + 1, _MAX_GIT_OUTPUT + 1),
-                )
-
-            try:
-                result = subprocess.run(
-                    command, cwd="/", env=environment, stdin=subprocess.DEVNULL,
-                    stdout=stdout, stderr=stderr, check=False, timeout=timeout,
-                    pass_fds=(repository_fd,), close_fds=True, preexec_fn=limit_output,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise PublicationError("publication refused") from exc
-            stdout_size = stdout.tell()
-            stderr_size = stderr.tell()
-            if stdout_size > _MAX_GIT_OUTPUT or stderr_size > _MAX_GIT_OUTPUT:
-                raise PublicationError("publication refused")
-            budget.charge_subprocess_output(stdout_size + stderr_size)
-            budget.charge_git(stdout_size + stderr_size)
-            if result.returncode:
-                raise PublicationError("publication refused")
-            stdout.seek(0)
-            return stdout.read()
-    finally:
-        if started:
-            budget.finish_subprocess()
+    return _run_git_process(command, (repository_fd,), environment, budget)
 
 
 def _git_text(
@@ -1615,7 +1730,7 @@ def _clean_git_baseline(
         tree = _git_text(repository_fd, ("write-tree",), budget)
         status = _git_command(
             repository_fd,
-            ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"),
+            _STATUS_ARGUMENTS,
             budget,
         )
         conflicts = _git_command(repository_fd, ("ls-files", "-u", "-z"), budget)
@@ -1626,7 +1741,7 @@ def _clean_git_baseline(
             _git_text(repository_fd, ("write-tree",), budget),
             _git_command(
                 repository_fd,
-                ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"),
+                _STATUS_ARGUMENTS,
                 budget,
             ),
             _git_command(repository_fd, ("ls-files", "-u", "-z"), budget),
@@ -1738,7 +1853,7 @@ class Publication:
         prefix = f"projects/{plan.project_name}/"
         changed_raw = _git_command(
             repository_fd,
-            ("diff-tree", "--no-commit-id", "--name-only", "-r", "-z", pre_head, head),
+            ("diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", pre_head, head),
             budget,
         )
         try:
@@ -1789,7 +1904,7 @@ class Publication:
             raise PublicationRecoveryRequired(plan._session.name)
         if _git_command(
             repository_fd,
-            ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"),
+            _STATUS_ARGUMENTS,
             budget,
         ):
             raise PublicationRecoveryRequired(plan._session.name)
@@ -1862,7 +1977,7 @@ class Publication:
             _exact_head_index(repository_fd, budget, head, published_tree)
             if _git_command(
                 repository_fd,
-                ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"),
+                _STATUS_ARGUMENTS,
                 budget,
             ):
                 raise PublicationError("publication refused")
@@ -2000,7 +2115,7 @@ class Publication:
                 raise PublicationRecoveryRequired(plan._session.name)
             staged_status_raw = _git_command(
                 repository_fd,
-                ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"),
+                _STATUS_ARGUMENTS,
                 budget,
             )
             statuses = _status_paths(staged_status_raw)
@@ -2050,7 +2165,7 @@ class Publication:
                 ) != cached_raw
                 or _git_command(
                     repository_fd,
-                    ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"),
+                    _STATUS_ARGUMENTS,
                     budget,
                 ) != staged_status_raw
                 or _git_command(repository_fd, ("ls-files", "-u", "-z"), budget)
@@ -2421,10 +2536,10 @@ class Publication:
                 None if request.catalog_ref is None else request.catalog_ref.digest,
                 desired,
                 (
-                    "modified" if request.project_name in projects_namespace.children
-                    and request.catalog_ref is not None
-                    else "custom" if request.catalog_ref is None
-                    else "managed"
+                    "custom" if request.catalog_ref is None
+                    else "managed" if rendered_catalog is not None
+                    and desired == rendered_catalog.desired_configuration_sha256
+                    else "modified"
                 ),
                 owned_session,
                 projects_namespace,

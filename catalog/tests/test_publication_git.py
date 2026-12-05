@@ -6,8 +6,12 @@ import unittest
 from unittest import mock
 import json
 import shutil
+import signal
 import subprocess
+import sys
+import time
 from dataclasses import replace
+from pathlib import Path
 
 from catalog.publication import (
     Publication, PublicationError, PublicationRecoveryRequired,
@@ -114,6 +118,29 @@ class PublicationGitTests(unittest.TestCase):
         metadata_path.chmod(0o640)
         plan = Publication().prepare(self.fixture._request())
         return plan, destination, old_files
+
+    def _refresh_source_desired(self, *, include_catalog_fixture: bool = False) -> None:
+        metadata_path = self.fixture.source / "project.metadata.json"
+        metadata = json.loads(metadata_path.read_text())
+        included = {
+            line for line in self.fixture.allowlist.read_text().splitlines()
+            if line and line != "project.metadata.json"
+        }
+        metadata["desired_configuration_sha256"] = canonical_project_digest(
+            (
+                path.relative_to(self.fixture.source).as_posix(), False, path.read_bytes()
+            )
+            for path in sorted(self.fixture.source.rglob("*"))
+            if path.is_file() and (
+                path.relative_to(self.fixture.source).as_posix() in included
+                or include_catalog_fixture
+                and path.relative_to(self.fixture.source).as_posix() == "compose.fixture.env"
+            )
+        )
+        metadata_path.write_text(
+            json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n"
+        )
+        metadata_path.chmod(0o640)
 
     def test_custom_publish_commits_only_canonical_project_and_reads_back(self) -> None:
         before = self.fixture._git("rev-parse", "HEAD").strip()
@@ -261,6 +288,188 @@ class PublicationGitTests(unittest.TestCase):
             Publication().publish(plan)
         self.assertEqual(self.fixture._git("rev-list", "--count", "HEAD").strip(), "2")
         plan.cleanup()
+
+    def test_catalog_state_is_derived_from_candidate_bytes_across_transitions(self) -> None:
+        request = self._managed_request()
+        metadata_path = self.fixture.source / "project.metadata.json"
+        exact_metadata = metadata_path.read_bytes()
+
+        self.assertEqual(
+            "managed", Publication().publish(Publication().prepare(request)).state,
+        )
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"feature":"reviewed"}\n')
+        settings.chmod(0o640)
+        with self.fixture.allowlist.open("a") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired(include_catalog_fixture=True)
+        self.assertEqual(
+            "modified", Publication().publish(Publication().prepare(request)).state,
+        )
+
+        settings.unlink()
+        self.fixture.allowlist.write_text(
+            self.fixture.allowlist.read_text().replace("settings.json\n", "")
+        )
+        self.fixture.allowlist.chmod(0o600)
+        metadata_path.write_bytes(exact_metadata)
+        metadata_path.chmod(0o640)
+        self.assertEqual(
+            "managed", Publication().publish(Publication().prepare(request)).state,
+        )
+
+        metadata = json.loads(metadata_path.read_text())
+        metadata["catalog"] = None
+        metadata_path.write_text(
+            json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n"
+        )
+        metadata_path.chmod(0o640)
+        self._refresh_source_desired()
+        custom_request = replace(request, catalog_ref=None)
+        self.assertEqual(
+            "custom", Publication().publish(Publication().prepare(custom_request)).state,
+        )
+        custom_head = self.fixture._git("rev-parse", "HEAD").strip()
+        no_op = Publication().prepare(custom_request)
+        with self.assertRaisesRegex(PublicationError, r"^publication refused$"):
+            Publication().publish(no_op)
+        self.assertEqual(custom_head, self.fixture._git("rev-parse", "HEAD").strip())
+        no_op.cleanup()
+
+        metadata_path.write_bytes(exact_metadata)
+        metadata_path.chmod(0o640)
+        self.assertEqual(
+            "managed", Publication().publish(Publication().prepare(request)).state,
+        )
+
+    def test_delete_add_rename_publishes_under_hostile_git_rename_configuration(self) -> None:
+        alpha = self.fixture.source / "alpha.conf"
+        alpha.write_bytes(b"same bytes\n")
+        alpha.chmod(0o640)
+        with self.fixture.allowlist.open("a") as stream:
+            stream.write("alpha.conf\n")
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired()
+        destination = self.fixture.repo / "projects" / "custom-app"
+        shutil.copytree(self.fixture.source, destination)
+        self.fixture._git("add", "--", "projects/custom-app")
+        self.fixture._git("commit", "-q", "-m", "existing alpha")
+        before = self.fixture._git("rev-parse", "HEAD").strip()
+
+        alpha.rename(self.fixture.source / "beta.conf")
+        self.fixture.allowlist.write_text(
+            self.fixture.allowlist.read_text().replace("alpha.conf\n", "beta.conf\n")
+        )
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired()
+        self.fixture._git("config", "status.renames", "copies")
+        self.fixture._git("config", "diff.renames", "copies")
+
+        result = Publication().publish(Publication().prepare(self.fixture._request()))
+
+        self.assertEqual(before, result.parent_commit)
+        self.assertEqual("custom", result.state)
+        changed = self.fixture._git(
+            "diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", "-z",
+            before, result.commit,
+        ).split("\0")
+        self.assertIn("D", changed)
+        self.assertIn("projects/custom-app/alpha.conf", changed)
+        self.assertIn("A", changed)
+        self.assertIn("projects/custom-app/beta.conf", changed)
+        self.assertEqual("", self.fixture._git(
+            "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching",
+        ))
+        self.assertEqual(
+            self.fixture._git("write-tree").strip(),
+            self.fixture._git("show", "-s", "--format=%T", "HEAD").strip(),
+        )
+
+    def test_git_runner_retires_owned_group_on_every_exit_without_harming_sentinel(self) -> None:
+        helper = self.fixture.root / "fake-git-helper.py"
+        helper.write_text(
+            """#!/usr/bin/env python3
+import os, signal, subprocess, sys, time
+if sys.argv[1] == 'child':
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    open(sys.argv[2], 'w').write(str(os.getpid()))
+    time.sleep(30)
+    raise SystemExit(0)
+mode, pidfile = sys.argv[1:3]
+subprocess.Popen([sys.executable, __file__, 'child', pidfile],
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                 stderr=subprocess.DEVNULL, close_fds=True)
+while not os.path.exists(pidfile):
+    time.sleep(0.001)
+if mode == 'overflow':
+    os.write(1, b'x' * (4 * 1024 * 1024 + 1))
+elif mode == 'error':
+    raise SystemExit(7)
+else:
+    os.write(1, b'x')
+    if mode in {'timeout', 'baseexception'}:
+        time.sleep(30)
+"""
+        )
+        helper.chmod(0o700)
+        sentinel = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True,
+        )
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+
+        class Fatal(BaseException):
+            pass
+
+        try:
+            for mode in ("success", "timeout", "overflow", "error", "baseexception"):
+                with self.subTest(mode=mode):
+                    pidfile = self.fixture.root / f"{mode}.pid"
+                    limits = replace(
+                        publication_tests.publication_module.PUBLICATION_OPERATION_LIMITS,
+                        elapsed_seconds=2.0, subprocess_seconds=1.0,
+                        subprocesses=1, subprocess_output_bytes=8 * 1024 * 1024,
+                        git_calls=1, git_output_bytes=8 * 1024 * 1024,
+                    )
+                    budget = publication_tests.publication_module.OperationBudget.start(limits)
+
+                    def read_chunk(fd: int, size: int) -> bytes:
+                        chunk = os.read(fd, size)
+                        if mode == "baseexception" and chunk:
+                            raise Fatal()
+                        return chunk
+
+                    if mode == "success":
+                        self.assertEqual(
+                            b"x", publication_tests.publication_module._run_git_process(
+                                (sys.executable, str(helper), mode, str(pidfile)), (), {}, budget,
+                                read_chunk=read_chunk,
+                            ),
+                        )
+                    elif mode == "baseexception":
+                        with self.assertRaises(Fatal):
+                            publication_tests.publication_module._run_git_process(
+                                (sys.executable, str(helper), mode, str(pidfile)), (), {}, budget,
+                                read_chunk=read_chunk,
+                            )
+                    else:
+                        with self.assertRaisesRegex(PublicationError, r"^publication refused$"):
+                            publication_tests.publication_module._run_git_process(
+                                (sys.executable, str(helper), mode, str(pidfile)), (), {}, budget,
+                                read_chunk=read_chunk,
+                            )
+                    child_pid = int(pidfile.read_text())
+                    for _ in range(100):
+                        if not Path(f"/proc/{child_pid}").exists():
+                            break
+                        time.sleep(0.01)
+                    self.assertFalse(Path(f"/proc/{child_pid}").exists())
+                    self.assertIsNone(sentinel.poll())
+                    self.assertLessEqual(len(os.listdir("/proc/self/fd")), baseline_fds + 1)
+        finally:
+            os.killpg(sentinel.pid, signal.SIGKILL)
+            sentinel.wait()
 
     def test_lost_commit_response_is_classified_by_read_back(self) -> None:
         calls = []
