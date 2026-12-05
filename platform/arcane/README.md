@@ -596,6 +596,48 @@ bounded mappings, sequences, and strings; quoted keys and flow style cannot hide
 top-level `include` or service `extends`/`env_file`. Parser absence or version
 drift fails closed, and CI installs and asserts the exact parser version.
 
+Publication of an Arcane-authored project uses the host publisher only after the
+Manager writer is stopped and observed stopped. The Manager stays stopped through
+the publisher's commit read-back, ownership classification, and any recovery.
+This procedure does not stop or start the application and does not deploy it.
+
+```bash
+# catalog-publication-writer-fence
+set -Eeuo pipefail
+arcane_compose=(docker compose --env-file /srv/wildstone/config/platform/arcane/compose.env -f platform/arcane/compose.yaml)
+timeout 120 "${arcane_compose[@]}" stop arcane
+test -z "$("${arcane_compose[@]}" ps --status running -q arcane)"
+
+# Capture the final reviewed source only after the Manager writer is fenced.
+python3 -m catalog publish \
+  --repo /srv/wildstone/config \
+  --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
+  --known-hosts /srv/wildstone/config/known-hosts.json \
+  --host "$host_id" --project "$project" \
+  --private-root /srv/wildstone/private/catalog-publication \
+  --source "$source_root" --allowlist "$allowlist" \
+  --service-id "$service_id" \
+  --catalog-source-root /srv/wildstone/config/catalog/bundled
+python3 -m catalog status \
+  --repo /srv/wildstone/config \
+  --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
+  --known-hosts /srv/wildstone/config/known-hosts.json --host "$host_id"
+
+# On interruption run recovery under the same root lock before any other writer.
+python3 -m catalog recover \
+  --repo /srv/wildstone/config \
+  --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
+  --known-hosts /srv/wildstone/config/known-hosts.json \
+  --host "$host_id" --project "$project" \
+  --private-root /srv/wildstone/private/catalog-publication
+# Arcane remains stopped for manual recovery. Preserve the old source
+# outside Arcane's writable root; remove neither copy until a separate deployment
+# approval proves one writer.
+```
+
+The older full adoption qualification below remains historical executable
+coverage until the Task 10 documentation migration replaces it.
+
 ```bash
 # arcane-local-adoption-script
 set -Eeuo pipefail

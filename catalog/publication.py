@@ -69,6 +69,18 @@ _STATUS_ARGUMENTS = (
 _RENAME_NOREPLACE = 1
 _RENAME_EXCHANGE = 2
 _CONCRETE_PATH_TYPE = type(Path())
+JOURNAL_PHASES = (
+    "prepared", "candidate-verified", "publication-started", "files-published",
+    "index-verified", "commit-attempted", "commit-verified",
+    "classification-verified",
+)
+_JOURNAL_KEYS = {
+    "schema_version", "request_id", "project_name", "service_id", "pre_head",
+    "pre_index_tree", "expected_candidate_digest", "expected_paths",
+    "expected_state", "phase", "repository_identity", "projects_identity",
+    "session_identity",
+}
+_MAX_JOURNAL_BYTES = 128 * 1024
 
 
 class PublicationError(RuntimeError):
@@ -89,6 +101,78 @@ class PublicationResult:
     commit: str
     parent_commit: str
     state: str
+
+
+@dataclass(frozen=True)
+class RecoveryResult:
+    project_name: str
+    outcome: str
+
+
+@dataclass(frozen=True)
+class RecoveryRequest:
+    repository_root: Path
+    catalog_path: Path
+    catalog_source_root: Path
+    known_hosts: Mapping[str, object]
+    observing_host: str
+    project_name: str
+    transaction_root: Path
+
+
+def _sanitize_recovery_request(request: object) -> RecoveryRequest:
+    if type(request) is not RecoveryRequest:
+        raise PublicationError("publication recovery refused")
+    if (
+        type(request.repository_root) is not _CONCRETE_PATH_TYPE
+        or type(request.catalog_path) is not _CONCRETE_PATH_TYPE
+        or type(request.catalog_source_root) is not _CONCRETE_PATH_TYPE
+        or type(request.transaction_root) is not _CONCRETE_PATH_TYPE
+        or type(request.project_name) is not str
+        or _PROJECT.fullmatch(request.project_name) is None
+        or type(request.observing_host) is not str
+        or _HOST_ID.fullmatch(request.observing_host) is None
+        or type(request.known_hosts) is not dict
+        or len(request.known_hosts) > MAX_KNOWN_HOSTS
+    ):
+        raise PublicationError("publication recovery refused")
+    copied: dict[str, tuple[str, ...]] = {}
+    assignments = 0
+    for host, projects in request.known_hosts.items():
+        if (
+            type(host) is not str or _HOST_ID.fullmatch(host) is None
+            or type(projects) not in (list, tuple)
+            or len(projects) > MAX_COLLECTION_ITEMS
+        ):
+            raise PublicationError("publication recovery refused")
+        values = []
+        for project in projects:
+            if type(project) is not str or _PROJECT.fullmatch(project) is None:
+                raise PublicationError("publication recovery refused")
+            values.append(project)
+        assignments += len(values)
+        if assignments > MAX_HOST_ASSIGNMENTS:
+            raise PublicationError("publication recovery refused")
+        copied[host] = tuple(values)
+    if (
+        request.observing_host not in copied
+        or request.project_name not in copied[request.observing_host]
+        or request.project_name == "managed"
+    ):
+        raise PublicationError("publication recovery refused")
+    try:
+        repository = _canonical_path(request.repository_root, directory=True)
+        catalog = _canonical_path(request.catalog_path, directory=False)
+        catalog_source = _canonical_path(request.catalog_source_root, directory=True)
+        transaction = _canonical_path(request.transaction_root, directory=True)
+    except PublicationError as exc:
+        raise PublicationError("publication recovery refused") from exc
+    if _overlap(repository, transaction):
+        raise PublicationError("publication recovery refused")
+    return RecoveryRequest(
+        repository, catalog, catalog_source, copied,
+        request.observing_host, request.project_name, transaction,
+    )
 
 
 @dataclass(frozen=True)
@@ -170,6 +254,194 @@ class PlanFile:
     executable: bool
     content: bytes
     mode: int
+
+
+def _journal_document(plan: "PublicationPlan", phase: str) -> dict[str, object]:
+    if phase not in JOURNAL_PHASES:
+        raise PublicationError("publication refused")
+    return {
+        "schema_version": 1,
+        "request_id": plan._session.name.removeprefix("publication-"),
+        "project_name": plan.project_name,
+        "service_id": plan.service_id,
+        "pre_head": plan._prepared_head,
+        "pre_index_tree": plan._prepared_index_tree,
+        "expected_candidate_digest": canonical_project_digest(
+            (item.path, item.executable, item.content) for item in plan.inventory
+        ),
+        "expected_paths": [
+            {
+                "path": item.path,
+                "hash": hashlib.sha256(item.content).hexdigest(),
+                "mode": "100755" if item.executable else "100644",
+            }
+            for item in plan.inventory
+        ],
+        "expected_state": plan.expected_state,
+        "phase": phase,
+        "repository_identity": {
+            "device": plan._projects_namespace.repository_identity[0],
+            "inode": plan._projects_namespace.repository_identity[1],
+        },
+        "projects_identity": {
+            "device": plan._projects_namespace.projects_identity[0],
+            "inode": plan._projects_namespace.projects_identity[1],
+        },
+        "session_identity": {
+            "device": plan._session.session_identity[0],
+            "inode": plan._session.session_identity[1],
+        },
+    }
+
+
+def _encode_journal(document: Mapping[str, object]) -> bytes:
+    return (
+        json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        + "\n"
+    ).encode("utf-8")
+
+
+def _write_journal(plan: "PublicationPlan", phase: str, *, create: bool) -> None:
+    document = _journal_document(plan, phase)
+    raw = _encode_journal(document)
+    budget = plan._operation_budget
+    budget.ensure_filesystem_bytes(len(raw))
+    directory_fd = plan._session.session_fd
+    budget.charge_durable_inspection()
+    os.fchmod(directory_fd, 0o700)
+    temporary = ".journal-" + secrets.token_hex(8)
+    descriptor = -1
+    try:
+        budget.charge_namespace_entry()
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory_fd,
+        )
+        os.fchmod(descriptor, 0o600)
+        created = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(created.st_mode) or created.st_nlink != 1
+            or stat.S_IMODE(created.st_mode) != 0o600
+            or created.st_uid != os.geteuid()
+        ):
+            raise PublicationRecoveryRequired(plan._session.name)
+        written = os.write(descriptor, raw)
+        if written != len(raw):
+            raise OSError("short journal write")
+        budget.charge_filesystem_bytes(written)
+        budget.charge_durable_inspection()
+        os.fsync(descriptor)
+        os.close(descriptor)
+        descriptor = -1
+        if create:
+            try:
+                os.stat("journal.json", dir_fd=directory_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise PublicationRecoveryRequired(plan._session.name)
+        budget.charge_namespace_entry()
+        os.replace(temporary, "journal.json", src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        budget.charge_durable_inspection()
+        os.fsync(directory_fd)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        try:
+            os.unlink(temporary, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+        restore = (
+            OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS)
+            if budget.exhausted() else budget
+        )
+        restore.charge_durable_inspection()
+        os.fchmod(directory_fd, 0o500)
+
+
+def _validate_journal_value(value: object, depth: int = 0) -> None:
+    if depth > 4:
+        raise ValueError
+    if type(value) is dict:
+        if len(value) > MAX_PROJECT_FILES + 16:
+            raise ValueError
+        for key, item in value.items():
+            if type(key) is not str:
+                raise ValueError
+            _validate_journal_value(item, depth + 1)
+    elif type(value) is list:
+        if len(value) > MAX_PROJECT_FILES:
+            raise ValueError
+        for item in value:
+            _validate_journal_value(item, depth + 1)
+    elif type(value) not in (str, int):
+        raise ValueError
+
+
+def _decode_journal(raw: bytes) -> dict[str, object]:
+    if not raw or len(raw) > _MAX_JOURNAL_BYTES or not raw.endswith(b"\n"):
+        raise ValueError
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError
+            result[key] = value
+        return result
+    document = json.loads(raw.decode("utf-8"), object_pairs_hook=pairs)
+    _validate_journal_value(document)
+    if type(document) is not dict or set(document) != _JOURNAL_KEYS:
+        raise ValueError
+    if type(document["schema_version"]) is not int or document["schema_version"] != 1:
+        raise ValueError
+    scalar_patterns = (
+        ("request_id", re.compile(r"[0-9a-f]{32}")),
+        ("project_name", _PROJECT), ("service_id", _SERVICE_ID),
+        ("pre_head", re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")),
+        ("pre_index_tree", re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")),
+        ("expected_candidate_digest", re.compile(r"[0-9a-f]{64}")),
+    )
+    for key, pattern in scalar_patterns:
+        value = document[key]
+        if type(value) is not str or pattern.fullmatch(value) is None:
+            raise ValueError
+    if document["phase"] not in JOURNAL_PHASES or document["expected_state"] not in {"managed", "modified", "custom"}:
+        raise ValueError
+    for identity_name in ("repository_identity", "projects_identity", "session_identity"):
+        identity = document[identity_name]
+        if (
+            type(identity) is not dict or set(identity) != {"device", "inode"}
+            or type(identity["device"]) is not int or identity["device"] < 0
+            or type(identity["inode"]) is not int or identity["inode"] <= 0
+        ):
+            raise ValueError
+    paths = document["expected_paths"]
+    if type(paths) is not list or not paths:
+        raise ValueError
+    seen = set()
+    for record in paths:
+        if type(record) is not dict or set(record) != {"path", "hash", "mode"}:
+            raise ValueError
+        path, digest, mode = record["path"], record["hash"], record["mode"]
+        if (
+            type(path) is not str or not path or path.startswith("/") or ".." in path.split("/")
+            or path.casefold() in seen or type(digest) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or mode not in {"100644", "100755"}
+        ):
+            raise ValueError
+        seen.add(path.casefold())
+    return document
+
+
+def _journal_exists(plan: "PublicationPlan") -> bool:
+    try:
+        info = os.stat("journal.json", dir_fd=plan._session.session_fd, follow_symlinks=False)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
 
 @dataclass(frozen=True)
@@ -1809,6 +2081,15 @@ class Publication:
         if self._fault_injector is not None:
             self._fault_injector(phase, plan)
 
+    def _transition(self, plan: PublicationPlan, phase: str, *, create: bool = False) -> None:
+        if create:
+            _write_journal(plan, phase, create=True)
+            self._fault("before_phase_" + phase, plan)
+        else:
+            self._fault("before_phase_" + phase, plan)
+            _write_journal(plan, phase, create=False)
+        self._fault("after_phase_" + phase, plan)
+
     def _read_back(
         self, plan: PublicationPlan, pre_head: str, pre_tree: str,
         expected_changed: tuple[str, ...],
@@ -1986,6 +2267,484 @@ class Publication:
             raise PublicationRecoveryRequired(plan._session.name)
         return PublicationResult(plan.project_name, head, pre_head, state)
 
+    @staticmethod
+    def _recovery_tree_matches(
+        parent_fd: int, name: str, document: Mapping[str, object], budget: OperationBudget,
+    ) -> bool:
+        descriptor = -1
+        try:
+            descriptor = os.open(name, _OPEN_DIRECTORY, dir_fd=parent_fd)
+            inventory = inventory_project_files(
+                Path("/retained/project"), root_descriptor=descriptor,
+                operation_budget=budget,
+            )
+            observed = [
+                {
+                    "path": item.path,
+                    "hash": hashlib.sha256(item.content).hexdigest(),
+                    "mode": "100755" if item.executable else "100644",
+                }
+                for item in inventory
+            ]
+            digest = canonical_project_digest(
+                (item.path, item.executable, item.content) for item in inventory
+            )
+            return (
+                observed == document["expected_paths"]
+                and digest == document["expected_candidate_digest"]
+            )
+        except (OSError, ValidationError, ValueError, TypeError):
+            return False
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+
+    @staticmethod
+    def _recovery_tree_matches_commit(
+        repository_fd: int, parent_fd: int, name: str, commit: str,
+        project_name: str, budget: OperationBudget,
+    ) -> bool:
+        prefix = f"projects/{project_name}/"
+        raw = _git_command(
+            repository_fd,
+            ("ls-tree", "-rz", "--full-tree", commit, "--", prefix[:-1]),
+            budget,
+        )
+        expected = []
+        try:
+            for record in raw.split(b"\0"):
+                if not record:
+                    continue
+                metadata, encoded_path = record.split(b"\t", 1)
+                mode, kind, object_id = metadata.split(b" ", 2)
+                if kind != b"blob":
+                    return False
+                content = _git_command(
+                    repository_fd, ("cat-file", "blob", object_id.decode("ascii")), budget,
+                )
+                expected.append({
+                    "path": encoded_path.decode("utf-8").removeprefix(prefix),
+                    "hash": hashlib.sha256(content).hexdigest(),
+                    "mode": mode.decode("ascii"),
+                })
+            descriptor = os.open(name, _OPEN_DIRECTORY, dir_fd=parent_fd)
+        except (OSError, ValueError, UnicodeError):
+            return False
+        try:
+            inventory = inventory_project_files(
+                Path("/retained/pre-project"), root_descriptor=descriptor,
+                operation_budget=budget,
+            )
+            observed = [
+                {
+                    "path": item.path,
+                    "hash": hashlib.sha256(item.content).hexdigest(),
+                    "mode": "100755" if item.executable else "100644",
+                }
+                for item in inventory
+            ]
+            return observed == expected
+        except (OSError, ValidationError, ValueError, TypeError):
+            return False
+        finally:
+            os.close(descriptor)
+
+    @staticmethod
+    def _read_journal(session_fd: int, budget: OperationBudget) -> dict[str, object]:
+        descriptor = os.open(
+            "journal.json", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=session_fd,
+        )
+        try:
+            named = os.stat("journal.json", dir_fd=session_fd, follow_symlinks=False)
+            info = os.fstat(descriptor)
+            if _object_identity(named) != _object_identity(info):
+                raise ValueError
+            if (
+                not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.geteuid()
+                or info.st_size <= 0 or info.st_size > _MAX_JOURNAL_BYTES
+            ):
+                raise ValueError
+            budget.ensure_filesystem_bytes(info.st_size)
+            raw = b""
+            while len(raw) <= info.st_size:
+                chunk = os.read(descriptor, min(65536, info.st_size + 1 - len(raw)))
+                if not chunk:
+                    break
+                raw += chunk
+            budget.charge_filesystem_bytes(len(raw))
+            if len(raw) != info.st_size:
+                raise ValueError
+            current = os.fstat(descriptor)
+            renamed = os.stat("journal.json", dir_fd=session_fd, follow_symlinks=False)
+            if (
+                _object_identity(current) != _object_identity(info)
+                or _object_identity(renamed) != _object_identity(info)
+            ):
+                raise ValueError
+            budget.charge_durable_inspection()
+            document = _decode_journal(raw)
+            budget.charge_validation_object()
+            return document
+        finally:
+            os.close(descriptor)
+
+    def _recover_postcommit(
+        self, request: RecoveryRequest, document: Mapping[str, object],
+        namespace: _ProjectsNamespace, session_fd: int, budget: OperationBudget,
+    ) -> bool:
+        repository_fd = namespace.repository_fd
+        pre_head = document["pre_head"]
+        head = _git_text(repository_fd, ("rev-parse", "--verify", "HEAD^{commit}"), budget)
+        if head == pre_head:
+            return False
+        if (
+            _git_text(repository_fd, ("rev-parse", f"{head}^"), budget) != pre_head
+            or _git_text(repository_fd, ("rev-list", "--count", f"{pre_head}..{head}"), budget) != "1"
+        ):
+            raise PublicationRecoveryRequired(str(document["request_id"]))
+        prefix = f"projects/{request.project_name}"
+        commit_identity = _git_command(
+            repository_fd,
+            ("show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce%x00%s", head),
+            budget,
+        ).rstrip(b"\n")
+        expected_identity = (
+            b"Wildstone Catalog\0catalog@wildstone.invalid\0"
+            b"Wildstone Catalog\0catalog@wildstone.invalid\0"
+            + f"catalog: publish {request.project_name}".encode("ascii")
+        )
+        changed_raw = _git_command(
+            repository_fd,
+            ("diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", pre_head, head),
+            budget,
+        )
+        try:
+            changed = tuple(
+                item.decode("utf-8") for item in changed_raw.split(b"\0") if item
+            )
+        except UnicodeDecodeError as exc:
+            raise PublicationRecoveryRequired(str(document["request_id"])) from exc
+        if (
+            commit_identity != expected_identity or not changed
+            or any(not item.startswith(prefix + "/") for item in changed)
+        ):
+            raise PublicationRecoveryRequired(str(document["request_id"]))
+        tree = _git_text(repository_fd, ("show", "-s", "--format=%T", head), budget)
+        if (
+            _git_text(repository_fd, ("write-tree",), budget) != tree
+            or _git_command(repository_fd, _STATUS_ARGUMENTS, budget)
+            or not self._recovery_tree_matches(
+                namespace.projects_fd, request.project_name, document, budget,
+            )
+        ):
+            raise PublicationRecoveryRequired(str(document["request_id"]))
+        raw_tree = _git_command(
+            repository_fd, ("ls-tree", "-rz", "--full-tree", head, "--", prefix), budget,
+        )
+        observed = []
+        for record in raw_tree.split(b"\0"):
+            if not record:
+                continue
+            metadata, encoded_path = record.split(b"\t", 1)
+            mode, kind, object_id = metadata.split(b" ", 2)
+            if kind != b"blob":
+                raise PublicationRecoveryRequired(str(document["request_id"]))
+            path = encoded_path.decode("utf-8")
+            content = _git_command(
+                repository_fd, ("cat-file", "blob", object_id.decode("ascii")), budget,
+            )
+            observed.append({
+                "path": path.removeprefix(prefix + "/"),
+                "hash": hashlib.sha256(content).hexdigest(),
+                "mode": mode.decode("ascii"),
+            })
+        if observed != document["expected_paths"]:
+            raise PublicationRecoveryRequired(str(document["request_id"]))
+
+        hosts_name = ".recovery-known-hosts.json"
+        hosts_raw = _encode_journal({
+            "hosts": {key: list(value) for key, value in sorted(request.known_hosts.items())},
+            "schema_version": 1,
+        })
+        descriptor = os.open(
+            hosts_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600, dir_fd=session_fd,
+        )
+        try:
+            if os.write(descriptor, hosts_raw) != len(hosts_raw):
+                raise OSError
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        try:
+            authority = ownership.CatalogAuthoritySnapshot.capture(
+                request.catalog_path, request.catalog_source_root, budget,
+            )
+            report, exit_code = ownership.build_report(
+                ownership.GitRepository(request.repository_root, repository_fd),
+                request.catalog_path,
+                request.transaction_root / ("publication-" + str(document["request_id"])) / hosts_name,
+                request.observing_host,
+                operation_budget=budget,
+                catalog_authority=authority,
+            )
+        finally:
+            os.unlink(hosts_name, dir_fd=session_fd)
+        records = [
+            item for item in report.get("projects", ())
+            if item.get("relative_path") == prefix
+        ]
+        expected_exit = 1 if document["expected_state"] == "modified" else 0
+        if (
+            exit_code != expected_exit or len(records) != 1
+            or records[0].get("state") != document["expected_state"]
+        ):
+            raise PublicationRecoveryRequired(str(document["request_id"]))
+        return True
+
+    def recover(self, request: RecoveryRequest) -> RecoveryResult:
+        """Converge one retained journal under the publication root lock."""
+        request = _sanitize_recovery_request(request)
+        budget = OperationBudget.start(self._operation_limits, clock=self._clock)
+        root = None
+        namespace = None
+        session_fd = -1
+        session = None
+        try:
+            root = _TransactionRoot.open(request.transaction_root)
+            with os.scandir(root.descriptor) as entries:
+                names = _bounded_entry_names(
+                    entries, local_limit=MAX_SIBLING_PROJECTS + 1,
+                    operation_budget=budget,
+                )
+            journal_names = []
+            for name in names:
+                if not name.startswith("publication-"):
+                    continue
+                candidate_fd = os.open(name, _OPEN_DIRECTORY, dir_fd=root.descriptor)
+                try:
+                    try:
+                        info = os.stat(
+                            "journal.json", dir_fd=candidate_fd, follow_symlinks=False,
+                        )
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISREG(info.st_mode):
+                        raise PublicationError("publication recovery refused")
+                    journal_names.append(name)
+                finally:
+                    os.close(candidate_fd)
+            if not journal_names:
+                return RecoveryResult(request.project_name, "no-journal")
+            if len(journal_names) != 1:
+                raise PublicationError("publication recovery refused")
+            name = journal_names[0]
+            session_fd = os.open(name, _OPEN_DIRECTORY, dir_fd=root.descriptor)
+            info = os.fstat(session_fd)
+            if (
+                not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) not in {0o700, 0o500, 0o400}
+            ):
+                raise PublicationError("publication recovery refused")
+            document = self._read_journal(session_fd, budget)
+            if (
+                document["project_name"] != request.project_name
+                or name != "publication-" + document["request_id"]
+                or document["session_identity"] != {
+                    "device": info.st_dev, "inode": info.st_ino,
+                }
+            ):
+                raise PublicationError("publication recovery refused")
+            namespace = _ProjectsNamespace.open(request.repository_root, budget)
+            if (
+                document["repository_identity"] != {
+                    "device": namespace.repository_identity[0],
+                    "inode": namespace.repository_identity[1],
+                }
+                or document["projects_identity"] != {
+                    "device": namespace.projects_identity[0],
+                    "inode": namespace.projects_identity[1],
+                }
+            ):
+                raise PublicationRecoveryRequired(name)
+            head = _git_text(
+                namespace.repository_fd, ("rev-parse", "--verify", "HEAD^{commit}"), budget,
+            )
+            if head != document["pre_head"]:
+                os.fchmod(session_fd, 0o700)
+                if not self._recover_postcommit(
+                    request, document, namespace, session_fd, budget,
+                ):
+                    raise PublicationRecoveryRequired(name)
+                session = _OwnedSession(
+                    root, name, session_fd, _namespace_identity(info), budget,
+                )
+                root = None
+                session_fd = -1
+                session.cleanup()
+                return RecoveryResult(request.project_name, "recovered-postcommit")
+
+            index_tree = _git_text(namespace.repository_fd, ("write-tree",), budget)
+            statuses = _status_paths(
+                _git_command(namespace.repository_fd, _STATUS_ARGUMENTS, budget)
+            )
+            prefix = f"projects/{request.project_name}"
+            if any(not path.startswith(prefix + "/") for _code, path in statuses):
+                raise PublicationRecoveryRequired(name)
+            if index_tree != document["pre_index_tree"] and not statuses:
+                raise PublicationRecoveryRequired(name)
+            os.fchmod(session_fd, 0o700)
+            private_projects_fd = os.open("projects", _OPEN_DIRECTORY, dir_fd=session_fd)
+            try:
+                public_exact = self._recovery_tree_matches(
+                    namespace.projects_fd, request.project_name, document, budget,
+                )
+                private_exact = self._recovery_tree_matches(
+                    private_projects_fd, request.project_name, document, budget,
+                )
+                quarantine_exact = self._recovery_tree_matches(
+                    private_projects_fd, "quarantine-project", document, budget,
+                )
+                previous_exists = False
+                try:
+                    previous_info = os.stat(
+                        "previous-project", dir_fd=private_projects_fd,
+                        follow_symlinks=False,
+                    )
+                    previous_exists = stat.S_ISDIR(previous_info.st_mode)
+                except FileNotFoundError:
+                    pass
+                pre_has_project = bool(_git_command(
+                    namespace.repository_fd,
+                    ("ls-tree", "-r", "--name-only", document["pre_head"], "--", prefix),
+                    budget,
+                ))
+                public_pre = pre_has_project and self._recovery_tree_matches_commit(
+                    namespace.repository_fd, namespace.projects_fd,
+                    request.project_name, str(document["pre_head"]),
+                    request.project_name, budget,
+                )
+                os.fchmod(private_projects_fd, 0o700)
+                if public_exact:
+                    public_fd = os.open(
+                        request.project_name, _OPEN_DIRECTORY, dir_fd=namespace.projects_fd,
+                    )
+                    try:
+                        os.fchmod(public_fd, 0o700)
+                    finally:
+                        os.close(public_fd)
+                    if quarantine_exact:
+                        raise PublicationRecoveryRequired(name)
+                    os.rename(
+                        request.project_name, "quarantine-project",
+                        src_dir_fd=namespace.projects_fd,
+                        dst_dir_fd=private_projects_fd,
+                    )
+                    if self._fault_injector is not None:
+                        self._fault_injector("recovery_after_candidate_quarantine", None)
+                    quarantine_exact = True
+                elif not (private_exact or quarantine_exact or public_pre):
+                    raise PublicationRecoveryRequired(name)
+
+                if pre_has_project:
+                    if public_pre:
+                        if previous_exists:
+                            raise PublicationRecoveryRequired(name)
+                    elif previous_exists:
+                        previous_fd = os.open(
+                            "previous-project", _OPEN_DIRECTORY, dir_fd=private_projects_fd,
+                        )
+                        try:
+                            os.fchmod(previous_fd, 0o700)
+                        finally:
+                            os.close(previous_fd)
+                        os.rename(
+                            "previous-project", request.project_name,
+                            src_dir_fd=private_projects_fd,
+                            dst_dir_fd=namespace.projects_fd,
+                        )
+                        if self._fault_injector is not None:
+                            self._fault_injector("recovery_after_previous_restore", None)
+                    else:
+                        raise PublicationRecoveryRequired(name)
+                else:
+                    try:
+                        os.stat(
+                            request.project_name, dir_fd=namespace.projects_fd,
+                            follow_symlinks=False,
+                        )
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise PublicationRecoveryRequired(name)
+
+                if private_exact:
+                    if quarantine_exact:
+                        raise PublicationRecoveryRequired(name)
+                    private_fd = os.open(
+                        request.project_name, _OPEN_DIRECTORY, dir_fd=private_projects_fd,
+                    )
+                    try:
+                        os.fchmod(private_fd, 0o700)
+                    finally:
+                        os.close(private_fd)
+                    os.rename(
+                        request.project_name, "quarantine-project",
+                        src_dir_fd=private_projects_fd, dst_dir_fd=private_projects_fd,
+                    )
+                os.fsync(private_projects_fd)
+                os.fsync(namespace.projects_fd)
+            finally:
+                os.close(private_projects_fd)
+            _git_command(
+                namespace.repository_fd, ("read-tree", document["pre_index_tree"]), budget,
+            )
+            if self._fault_injector is not None:
+                self._fault_injector("recovery_after_index_restore", None)
+            if (
+                _git_text(namespace.repository_fd, ("write-tree",), budget)
+                != document["pre_index_tree"]
+                or _git_command(namespace.repository_fd, _STATUS_ARGUMENTS, budget)
+            ):
+                raise PublicationRecoveryRequired(name)
+            os.fchmod(session_fd, 0o700)
+            os.unlink("journal.json", dir_fd=session_fd)
+            os.fsync(session_fd)
+            # Retain partial candidate definitions as private read-only evidence.
+            owned = _OwnedSession(root, name, session_fd, _namespace_identity(info), budget)
+            owned._quarantine(OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS))
+            session_fd = -1
+            root = None
+            owned._close()
+            return RecoveryResult(request.project_name, "recovered-precommit")
+        except PublicationRecoveryRequired:
+            if session_fd >= 0:
+                try:
+                    retained = os.fstat(session_fd)
+                    evidence = _OwnedSession(
+                        root, name, session_fd, _namespace_identity(retained), budget,
+                    )
+                    evidence._quarantine(
+                        OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS)
+                    )
+                except BaseException:
+                    try:
+                        os.fchmod(session_fd, 0o400)
+                    except OSError:
+                        pass
+            return RecoveryResult(request.project_name, "manual-recovery-required")
+        except (OSError, ValueError, TypeError, UnicodeError, ValidationError) as exc:
+            raise PublicationError("publication recovery refused") from exc
+        finally:
+            if namespace is not None:
+                namespace.close()
+            if session_fd >= 0:
+                os.close(session_fd)
+            if root is not None:
+                root.close()
+
     def publish(self, plan: PublicationPlan) -> PublicationResult:
         """Publish a prepared plan in one exact local commit and classify it."""
         if type(plan) is not PublicationPlan:
@@ -2077,6 +2836,9 @@ class Publication:
                 pre_head, pre_tree, current_status,
             ):
                 raise PublicationError("publication refused")
+            self._transition(plan, "prepared", create=True)
+            self._transition(plan, "candidate-verified")
+            self._transition(plan, "publication-started")
             transaction = _PublicationNamespaceTransaction(plan)
             _publish_inventory(
                 transaction,
@@ -2085,6 +2847,7 @@ class Publication:
                 before_rollback_hook=self._before_publish_rollback_hook,
                 after_rollback_hook=self._after_publish_rollback_hook,
             )
+            self._transition(plan, "files-published")
             self._fault("after_namespace_publication", plan)
             _exact_head_index(repository_fd, budget, pre_head, pre_tree)
             pathspec = f"projects/{plan.project_name}"
@@ -2126,6 +2889,7 @@ class Publication:
                 _PublicationNamespaceState.COMMITTED_DESTINATION,
             }:
                 raise PublicationRecoveryRequired(plan._session.name)
+            self._transition(plan, "index-verified")
             if self._before_commit_hook is not None:
                 self._before_commit_hook()
             destination_fd = os.open(
@@ -2162,6 +2926,7 @@ class Publication:
                 or _git_command(repository_fd, ("ls-files", "-u", "-z"), budget)
             ):
                 raise PublicationRecoveryRequired(plan._session.name)
+            self._transition(plan, "commit-attempted")
             try:
                 _git_command(
                     repository_fd,
@@ -2175,6 +2940,8 @@ class Publication:
                 # lost. Resolve only from exact HEAD/tree/blob read-back and
                 # never retry the commit syscall.
                 result = self._read_back(plan, pre_head, pre_tree, expected_changed)
+                self._transition(plan, "commit-verified")
+                self._transition(plan, "classification-verified")
                 plan.cleanup()
                 return result
             plan._source_snapshot.revalidate()
@@ -2194,14 +2961,17 @@ class Publication:
                 self._fault("after_commit_before_readback", plan)
             except BaseException:
                 pass
+            self._transition(plan, "commit-verified")
             result = self._read_back(plan, pre_head, pre_tree, expected_changed)
+            self._transition(plan, "classification-verified")
             plan.cleanup()
             return result
         except PublicationRecoveryRequired:
             raise
         except PublicationError as exc:
             if (
-                transaction is not None
+                _journal_exists(plan)
+                or transaction is not None
                 and (
                     budget.exhausted()
                     or transaction.classify() is not _PublicationNamespaceState.PRE_MOVE
@@ -2211,7 +2981,8 @@ class Publication:
             raise
         except (ValidationError, OSError, ValueError, TypeError) as exc:
             if (
-                transaction is not None
+                _journal_exists(plan)
+                or transaction is not None
                 and (
                     budget.exhausted()
                     or transaction.classify() is not _PublicationNamespaceState.PRE_MOVE
@@ -2221,7 +2992,8 @@ class Publication:
             raise PublicationError("publication refused") from exc
         except BaseException as exc:
             if (
-                transaction is not None
+                _journal_exists(plan)
+                or transaction is not None
                 and (
                     budget.exhausted()
                     or transaction.classify() is not _PublicationNamespaceState.PRE_MOVE

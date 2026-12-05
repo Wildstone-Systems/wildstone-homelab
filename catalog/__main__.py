@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import os
-import stat
 import sys
 from pathlib import Path
 
-from catalog.publication import Publication, PublicationRecoveryRequired, PublicationRequest
+from catalog.publication import (
+    Publication, PublicationRecoveryRequired, PublicationRequest, RecoveryRequest,
+)
 from catalog.schema import CatalogReference
 
 # ``platform`` is also a repository directory, so load the approved reporter
@@ -84,26 +84,18 @@ def _request(values: dict[str, str]) -> PublicationRequest:
 
 
 def _recover(values: dict[str, str]) -> int:
-    root = Path(values["--private-root"])
-    try:
-        metadata = root.stat(follow_symlinks=False)
-        if (
-            not stat.S_ISDIR(metadata.st_mode)
-            or stat.S_IMODE(metadata.st_mode) != 0o700
-            or metadata.st_uid != os.geteuid()
-        ):
-            raise ValueError
-        # Task 6 never interprets or mutates a prior artifact. Task 7 owns the
-        # journal state machine; this bounded inspection only reports that fact.
-        with os.scandir(root) as entries:
-            for index, _entry in enumerate(entries):
-                if index >= 256:
-                    raise ValueError
-    except (OSError, ValueError):
-        print(_ERROR, file=sys.stderr)
-        return 2
-    _json({"project": values["--project"], "result": "recovery-unsupported-pending-task7"})
-    return 2
+    catalog = Path(values["--catalog"])
+    result = Publication().recover(RecoveryRequest(
+        repository_root=Path(values["--repo"]),
+        catalog_path=catalog,
+        catalog_source_root=catalog.parent,
+        known_hosts=_known_hosts(Path(values["--known-hosts"])),
+        observing_host=values["--host"],
+        project_name=values["--project"],
+        transaction_root=Path(values["--private-root"]),
+    ))
+    _json({"project": result.project_name, "result": result.outcome})
+    return 2 if result.outcome == "manual-recovery-required" else 0
 
 
 def main(argv: list[str] | None = None) -> int:

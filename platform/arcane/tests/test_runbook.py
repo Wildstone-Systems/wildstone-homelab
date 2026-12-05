@@ -369,6 +369,40 @@ class ArcaneRunbookContracts(unittest.TestCase):
             self.assertEqual("custom-project", record["ownership"])
             self.assertEqual("custom", record["state"])
 
+    def test_unified_publication_writer_fence_spans_commit_readback(self) -> None:
+        text = read_runbook()
+        match = re.search(
+            r"```bash\n# catalog-publication-writer-fence\n(.*?)```", text, re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        script = match.group(1)
+        stop = 'timeout 120 "${arcane_compose[@]}" stop arcane'
+        stopped = 'test -z "$("${arcane_compose[@]}" ps --status running -q arcane)"'
+        publish = "python3 -m catalog publish"
+        recover = "python3 -m catalog recover"
+        status = "python3 -m catalog status"
+        for command in (stop, stopped, publish, recover, status):
+            self.assertIn(command, script)
+        self.assertLess(script.index(stop), script.index(stopped))
+        self.assertLess(script.index(stopped), script.index(publish))
+        self.assertLess(script.index(publish), script.index(status))
+        self.assertNotRegex(script, r"docker compose .*\b(?:up|down|start|restart)\b")
+        self.assertNotRegex(script, r"docker compose -p .*\b(?:stop|up|down)\b")
+        self.assertNotIn("/srv/wildstone/apps/", script)
+        self.assertNotIn("rm -r", script)
+        self.assertRegex(
+            script,
+            r"(?s)Arcane remains stopped.*manual recovery.*old source.*separate deployment",
+        )
+
+    def test_publisher_has_no_manager_application_deploy_or_data_authority(self) -> None:
+        source = (ROOT / "catalog" / "publication.py").read_text(encoding="utf-8")
+        for forbidden in (
+            "docker compose up", "docker compose down", "docker compose stop",
+            "docker compose start", "/srv/wildstone/apps/", "deploy", "reconcile",
+        ):
+            self.assertNotIn(forbidden, source)
+
     def test_adoption_metadata_validation_refuses_other_project_binding_before_commit(self) -> None:
         text = read_runbook()
         script = re.search(r"```bash\n# arcane-local-adoption-script\n(.*?)```", text, re.DOTALL).group(1)

@@ -268,7 +268,7 @@ class CatalogCliTests(unittest.TestCase):
             self.assertNotIn(secret, result.stdout + result.stderr)
             self.assertNotIn(str(self.fixture.transactions), result.stdout + result.stderr)
 
-    def test_recover_is_nonmutating_single_record_task7_result(self) -> None:
+    def test_recover_without_journal_is_fixed_and_nonmutating(self) -> None:
         sentinel = self.fixture.transactions / "sentinel"
         sentinel.write_text("preserve\n")
         arguments = [
@@ -278,13 +278,42 @@ class CatalogCliTests(unittest.TestCase):
             "--project", "custom-app", "--private-root", str(self.fixture.transactions),
         ]
         result = self._run(arguments)
-        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stderr, "")
         self.assertEqual(
             result.stdout,
-            '{"project":"custom-app","result":"recovery-unsupported-pending-task7"}\n',
+            '{"project":"custom-app","result":"no-journal"}\n',
         )
         self.assertEqual(sentinel.read_text(), "preserve\n")
+
+    def test_recover_cli_converges_precommit_journal(self) -> None:
+        from catalog.publication import Publication, PublicationRecoveryRequired
+        request = self.fixture._request()
+        plan = Publication().prepare(request)
+
+        def stop(phase, _plan) -> None:
+            if phase == "after_phase_files-published":
+                raise KeyboardInterrupt()
+
+        with self.assertRaises(PublicationRecoveryRequired):
+            Publication(_fault_injector=stop).publish(plan)
+        arguments = [
+            sys.executable, "-m", "catalog", "recover",
+            "--repo", str(request.repository_root),
+            "--catalog", str(request.catalog_path),
+            "--known-hosts", str(self.known_hosts),
+            "--host", HOST_ID,
+            "--project", request.project_name,
+            "--private-root", str(request.transaction_root),
+        ]
+        result = self._run(arguments)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(
+            '{"project":"custom-app","result":"recovered-precommit"}\n',
+            result.stdout,
+        )
+        self.assertEqual("", result.stderr)
+        self.assertFalse((self.fixture.repo / "projects" / "custom-app").exists())
 
     def test_status_delegates_exact_arguments_to_authoritative_classifier(self) -> None:
         import catalog.__main__ as cli
