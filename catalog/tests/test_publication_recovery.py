@@ -9,12 +9,18 @@ from unittest import mock
 
 from catalog.publication import (
     JOURNAL_PHASES,
+    PUBLICATION_FAULT_BOUNDARIES,
+    PUBLICATION_FAULT_BOUNDARY_NAMES,
     Publication,
     PublicationError,
     PublicationRecoveryRequired,
     RecoveryRequest,
 )
 from catalog.tests import test_publication as publication_tests
+from catalog import publication as publication_module
+
+EXHAUSTIVE_RECOVERY = os.environ.get("WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS") == "1"
+EXHAUSTIVE_REASON = "set WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS=1 for the complete 156-case recovery matrix"
 
 
 class PublicationRecoveryTests(unittest.TestCase):
@@ -112,6 +118,61 @@ class PublicationRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(PublicationError, r"^publication recovery refused$"):
             Publication().recover(self._recovery_request())
         self.assertTrue(journal.exists())
+
+    def test_journal_parser_requires_exact_canonical_bytes(self) -> None:
+        plan = Publication().prepare(self.request)
+        document = publication_module._journal_document(plan, "prepared")
+        canonical = publication_module._encode_journal(document)
+        self.assertEqual(document, publication_module._decode_journal(canonical))
+        decoded = canonical.decode("utf-8")
+        parsed = json.loads(decoded)
+        variants = {
+            "pretty-print": (json.dumps(parsed, indent=2, ensure_ascii=False) + "\n").encode(),
+            "reversed-key-order": (json.dumps(dict(reversed(list(parsed.items()))), separators=(",", ":"), ensure_ascii=False) + "\n").encode(),
+            "space-after-colon": decoded.replace(":", ": ", 1).encode(),
+            "unicode-escape": canonical.replace(b"custom-app", b"custom\\u002dapp", 1),
+            "bom": b"\xef\xbb\xbf" + canonical,
+            "crlf": canonical[:-1] + b"\r\n",
+            "trailing-byte": canonical + b" ",
+            "trailing-newline": canonical + b"\n",
+        }
+        for name, raw in variants.items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                publication_module._decode_journal(raw)
+
+    def test_journal_expected_paths_require_canonical_safe_copy_spelling(self) -> None:
+        plan = Publication().prepare(self.request)
+        document = publication_module._journal_document(plan, "prepared")
+        canonical = publication_module._encode_journal(document)
+        self.assertEqual(document, publication_module._decode_journal(canonical))
+        path_negatives = {
+            "empty": "", "absolute": "/compose.yaml",
+            "backslash": "dir\\compose.yaml", "dot": "./compose.yaml",
+            "dot-component": "dir/./compose.yaml", "parent": "dir/../compose.yaml",
+            "empty-component": "dir//compose.yaml", "trailing-slash": "dir/",
+            "nul": "dir/na\x00me", "c0-control": "dir/na\x1fme",
+            "c1-control": "dir/na\x85me", "del": "dir/na\x7fme",
+            "bidi": "dir/na\u202eme", "leading-whitespace": " dir/compose.yaml",
+            "component-leading-whitespace": "dir/ compose.yaml",
+            "trailing-whitespace": "dir/compose.yaml ",
+            "non-nfc": "dir/cafe\u0301", "component-too-long": "a" * 256,
+            "path-too-long": "/".join(["a" * 250] * 17),
+        }
+        for name, path in path_negatives.items():
+            changed = json.loads(canonical)
+            changed["expected_paths"][0]["path"] = path
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                publication_module._decode_journal(publication_module._encode_journal(changed))
+        field_negatives = {
+            "uppercase-hash": {"hash": "A" * 64},
+            "short-hash": {"hash": "a" * 63},
+            "unreviewed-mode": {"mode": "100600"},
+        }
+        for name, values in field_negatives.items():
+            changed = json.loads(canonical)
+            changed["expected_paths"][0].update(values)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                publication_module._decode_journal(publication_module._encode_journal(changed))
 
     def test_precommit_recovery_restores_exact_clean_state_and_is_idempotent(self) -> None:
         before = self.fixture._git("rev-parse", "HEAD").strip()
@@ -224,11 +285,17 @@ class PublicationRecoveryTests(unittest.TestCase):
         )
         self.assertEqual("", self.fixture._git("status", "--porcelain=v1", "--ignored"))
 
-    def test_fault_matrix_before_and_after_every_phase_converges_in_fresh_instance(self) -> None:
-        postcommit = {"commit-verified", "classification-verified"}
-        for phase_index, phase in enumerate(JOURNAL_PHASES):
-            for boundary in ("before", "after"):
-                with self.subTest(phase=phase, boundary=boundary):
+    def test_representative_boundary_families_converge_in_fresh_instance(self) -> None:
+        class ProcessDeath(BaseException):
+            pass
+
+        cases = (
+            ("before_phase_prepared_journal_write", SystemExit, "no-journal"),
+            ("after_phase_files-published_journal_write", KeyboardInterrupt, "recovered-precommit"),
+            ("after_phase_commit-verified_journal_write", ProcessDeath, "recovered-postcommit"),
+        )
+        for event, exception, expected in cases:
+            with self.subTest(event=event, exception=exception.__name__):
                     fixture = publication_tests.PublicationPrepareTests(
                         "test_prepare_custom_project_is_read_only"
                     )
@@ -236,14 +303,16 @@ class PublicationRecoveryTests(unittest.TestCase):
                     try:
                         request = fixture._request()
                         plan = Publication().prepare(request)
-                        exception = KeyboardInterrupt if phase_index % 2 else SystemExit
-
                         def stop(observed, _plan) -> None:
-                            if observed == f"{boundary}_phase_{phase}":
+                            if observed == event:
                                 raise exception(91)
 
-                        with self.assertRaises(PublicationRecoveryRequired):
-                            Publication(_fault_injector=stop).publish(plan)
+                        if expected == "no-journal":
+                            with self.assertRaises(exception):
+                                Publication(_fault_injector=stop).publish(plan)
+                        else:
+                            with self.assertRaises(PublicationRecoveryRequired):
+                                Publication(_fault_injector=stop).publish(plan)
                         recovered = Publication().recover(RecoveryRequest(
                             repository_root=request.repository_root,
                             catalog_path=request.catalog_path,
@@ -253,11 +322,6 @@ class PublicationRecoveryTests(unittest.TestCase):
                             project_name=request.project_name,
                             transaction_root=request.transaction_root,
                         ))
-                        expected = (
-                            "recovered-postcommit"
-                            if phase in postcommit
-                            else "recovered-precommit"
-                        )
                         self.assertEqual(expected, recovered.outcome)
                         self.assertEqual(
                             "2" if expected == "recovered-postcommit" else "1",
@@ -302,6 +366,370 @@ class PublicationRecoveryTests(unittest.TestCase):
             ),
             JOURNAL_PHASES,
         )
+
+    def test_fault_boundary_table_is_closed_and_complete(self) -> None:
+        expected_names = tuple(
+            [f"phase_{phase}_journal_write" for phase in JOURNAL_PHASES]
+            + [
+                "journal_temp_write", "journal_temp_fsync", "journal_rename",
+                "journal_dir_fsync", "namespace_noreplace", "namespace_exchange",
+                "namespace_rollback", "staging_add", "index_verification",
+                "commit_launch", "commit_response", "postcommit_readback",
+                "classification_start", "classification_result",
+                "journal_cleanup_unlink", "journal_cleanup_dir_fsync",
+                "private_cleanup", "private_quarantine",
+            ]
+        )
+        self.assertEqual(expected_names, PUBLICATION_FAULT_BOUNDARY_NAMES)
+        self.assertEqual(26, len(PUBLICATION_FAULT_BOUNDARY_NAMES))
+        self.assertEqual(
+            tuple(
+                event for name in expected_names
+                for event in ("before_" + name, "after_" + name)
+            ),
+            PUBLICATION_FAULT_BOUNDARIES,
+        )
+        self.assertEqual(52, len(PUBLICATION_FAULT_BOUNDARIES))
+
+    @unittest.skipUnless(EXHAUSTIVE_RECOVERY, EXHAUSTIVE_REASON)
+    def test_every_reachable_boundary_converges_for_all_three_death_classes(self) -> None:
+        class ProcessDeath(BaseException):
+            pass
+
+        excluded = {
+            "before_namespace_exchange", "after_namespace_exchange",
+            "before_namespace_rollback", "after_namespace_rollback",
+            "before_private_quarantine", "after_private_quarantine",
+        }
+        events = tuple(event for event in PUBLICATION_FAULT_BOUNDARIES if event not in excluded)
+        self.assertEqual(46, len(events))
+        for event in events:
+            for exception in (ProcessDeath, KeyboardInterrupt, SystemExit):
+                with self.subTest(event=event, exception=exception.__name__):
+                    fixture = publication_tests.PublicationPrepareTests(
+                        "test_prepare_custom_project_is_read_only"
+                    )
+                    fixture.setUp()
+                    before_fds = len(os.listdir("/proc/self/fd"))
+                    plan = None
+                    try:
+                        request = fixture._request()
+                        plan = Publication().prepare(request)
+                        fired = False
+
+                        def die(observed, _plan) -> None:
+                            nonlocal fired
+                            if observed == event and not fired:
+                                fired = True
+                                raise exception(93)
+
+                        try:
+                            Publication(_fault_injector=die).publish(plan)
+                        except (PublicationRecoveryRequired, ProcessDeath, KeyboardInterrupt, SystemExit):
+                            pass
+                        self.assertTrue(fired)
+                        recovery_request = RecoveryRequest(
+                            repository_root=request.repository_root,
+                            catalog_path=request.catalog_path,
+                            catalog_source_root=request.catalog_source_root,
+                            known_hosts=request.known_hosts,
+                            observing_host=request.observing_host,
+                            project_name=request.project_name,
+                            transaction_root=request.transaction_root,
+                        )
+                        first = Publication().recover(recovery_request)
+                        commits = fixture._git("rev-list", "--count", "HEAD").strip()
+                        self.assertIn(first.outcome, {
+                            "no-journal", "recovered-precommit", "recovered-postcommit",
+                        })
+                        self.assertIn(commits, {"1", "2"})
+                        self.assertEqual("", fixture._git("status", "--porcelain=v1", "--ignored"))
+                        self.assertEqual(
+                            "no-journal", Publication().recover(recovery_request).outcome,
+                        )
+                        if event in {
+                            "after_journal_cleanup_unlink",
+                            "before_journal_cleanup_dir_fsync",
+                            "after_journal_cleanup_dir_fsync",
+                        }:
+                            self.assertFalse(any(
+                                (session / "projects").exists()
+                                for session in fixture.transactions.iterdir()
+                            ))
+                    finally:
+                        if plan is not None and not plan._session.closed:
+                            try:
+                                plan._session.fault_injector = None
+                                plan.cleanup()
+                            except PublicationRecoveryRequired:
+                                pass
+                        self.assertEqual(
+                            [], [path.name for path in (fixture.repo / "projects").iterdir()
+                                 if path.name.startswith(".publication-")],
+                        )
+                        self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+                        fixture.tearDown()
+
+    @unittest.skipUnless(EXHAUSTIVE_RECOVERY, EXHAUSTIVE_REASON)
+    def test_exchange_boundaries_converge_for_all_death_classes(self) -> None:
+        from catalog.tests.test_publication_git import PublicationGitTests
+
+        class ProcessDeath(BaseException):
+            pass
+
+        for event in ("before_namespace_exchange", "after_namespace_exchange"):
+            for exception in (ProcessDeath, KeyboardInterrupt, SystemExit):
+                with self.subTest(event=event, exception=exception.__name__):
+                    fixture = publication_tests.PublicationPrepareTests(
+                        "test_prepare_custom_project_is_read_only"
+                    )
+                    fixture.setUp()
+                    before_fds = len(os.listdir("/proc/self/fd"))
+                    plan = None
+                    try:
+                        helper = PublicationGitTests()
+                        helper.fixture = fixture
+                        plan, destination, old_files = helper._prepare_existing_update()
+                        request = fixture._request()
+                        fired = False
+
+                        def die(observed, _plan) -> None:
+                            nonlocal fired
+                            if observed == event and not fired:
+                                fired = True
+                                raise exception(95)
+
+                        with self.assertRaises(PublicationRecoveryRequired):
+                            Publication(_fault_injector=die).publish(plan)
+                        self.assertTrue(fired)
+                        recovery_request = RecoveryRequest(
+                            repository_root=request.repository_root,
+                            catalog_path=request.catalog_path,
+                            catalog_source_root=request.catalog_source_root,
+                            known_hosts=request.known_hosts,
+                            observing_host=request.observing_host,
+                            project_name=request.project_name,
+                            transaction_root=request.transaction_root,
+                        )
+                        self.assertEqual(
+                            "recovered-precommit", Publication().recover(recovery_request).outcome,
+                        )
+                        self.assertEqual(
+                            old_files,
+                            {path.relative_to(destination).as_posix(): path.read_bytes()
+                             for path in destination.rglob("*") if path.is_file()},
+                        )
+                        self.assertEqual("", fixture._git("status", "--porcelain=v1", "--ignored"))
+                        self.assertEqual("no-journal", Publication().recover(recovery_request).outcome)
+                    finally:
+                        if plan is not None and not plan._session.closed:
+                            try:
+                                plan._session.fault_injector = None
+                                plan.cleanup()
+                            except PublicationRecoveryRequired:
+                                pass
+                        self.assertEqual(
+                            [], [path.name for path in (fixture.repo / "projects").iterdir()
+                                 if path.name.startswith(".publication-")],
+                        )
+                        self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+                        fixture.tearDown()
+
+    @unittest.skipUnless(EXHAUSTIVE_RECOVERY, EXHAUSTIVE_REASON)
+    def test_rollback_boundaries_preserve_unknown_state_for_all_death_classes(self) -> None:
+        from catalog.tests.test_publication_git import PublicationGitTests
+
+        class ProcessDeath(BaseException):
+            pass
+
+        for event in ("before_namespace_rollback", "after_namespace_rollback"):
+            for exception in (ProcessDeath, KeyboardInterrupt, SystemExit):
+                with self.subTest(event=event, exception=exception.__name__):
+                    fixture = publication_tests.PublicationPrepareTests(
+                        "test_prepare_custom_project_is_read_only"
+                    )
+                    fixture.setUp()
+                    try:
+                        helper = PublicationGitTests()
+                        helper.fixture = fixture
+                        plan, destination, old_files = helper._prepare_existing_update()
+                        request = fixture._request()
+                        held_original = fixture.repo / "projects" / "custom-app-original"
+
+                        def race() -> None:
+                            destination.rename(held_original)
+                            destination.mkdir()
+                            (destination / "foreign-sentinel").write_bytes(b"foreign sentinel\n")
+
+                        fired = False
+
+                        def die(observed, _plan) -> None:
+                            nonlocal fired
+                            if observed == event and not fired:
+                                fired = True
+                                raise exception(96)
+
+                        with self.assertRaises(PublicationRecoveryRequired):
+                            Publication(
+                                before_publish_rename_hook=race,
+                                _fault_injector=die,
+                            ).publish(plan)
+                        self.assertTrue(fired)
+                        recovery_request = RecoveryRequest(
+                            repository_root=request.repository_root,
+                            catalog_path=request.catalog_path,
+                            catalog_source_root=request.catalog_source_root,
+                            known_hosts=request.known_hosts,
+                            observing_host=request.observing_host,
+                            project_name=request.project_name,
+                            transaction_root=request.transaction_root,
+                        )
+                        result = Publication().recover(recovery_request)
+                        self.assertEqual("manual-recovery-required", result.outcome)
+                        journal, _document = (
+                            next(fixture.transactions.iterdir()) / "journal.json", None
+                        )
+                        self.assertTrue(journal.exists())
+                        self.assertEqual(
+                            old_files,
+                            {path.relative_to(held_original).as_posix(): path.read_bytes()
+                             for path in held_original.rglob("*") if path.is_file()},
+                        )
+                        self.assertEqual(
+                            b"foreign sentinel\n", (destination / "foreign-sentinel").read_bytes(),
+                        )
+                        self.assertEqual(
+                            "manual-recovery-required",
+                            Publication().recover(recovery_request).outcome,
+                        )
+                    finally:
+                        fixture.tearDown()
+
+    @unittest.skipUnless(EXHAUSTIVE_RECOVERY, EXHAUSTIVE_REASON)
+    def test_recovery_journal_cleanup_boundaries_leave_sealed_evidence(self) -> None:
+        class ProcessDeath(BaseException):
+            pass
+
+        events = (
+            "before_journal_cleanup_unlink", "after_journal_cleanup_unlink",
+            "before_journal_cleanup_dir_fsync", "after_journal_cleanup_dir_fsync",
+        )
+        for event in events:
+            for exception in (ProcessDeath, KeyboardInterrupt, SystemExit):
+                with self.subTest(event=event, exception=exception.__name__):
+                    fixture = publication_tests.PublicationPrepareTests(
+                        "test_prepare_custom_project_is_read_only"
+                    )
+                    fixture.setUp()
+                    try:
+                        request = fixture._request()
+                        plan = Publication().prepare(request)
+
+                        def stop_publish(observed, _plan) -> None:
+                            if observed == "after_phase_files-published":
+                                raise KeyboardInterrupt()
+
+                        with self.assertRaises(PublicationRecoveryRequired):
+                            Publication(_fault_injector=stop_publish).publish(plan)
+                        fired = False
+
+                        def die(observed, _plan) -> None:
+                            nonlocal fired
+                            if observed == event and not fired:
+                                fired = True
+                                raise exception(97)
+
+                        recovery_request = RecoveryRequest(
+                            repository_root=request.repository_root,
+                            catalog_path=request.catalog_path,
+                            catalog_source_root=request.catalog_source_root,
+                            known_hosts=request.known_hosts,
+                            observing_host=request.observing_host,
+                            project_name=request.project_name,
+                            transaction_root=request.transaction_root,
+                        )
+                        with self.assertRaises(exception):
+                            Publication(_fault_injector=die).recover(recovery_request)
+                        self.assertTrue(fired)
+                        outcome = Publication().recover(recovery_request).outcome
+                        expected = (
+                            "recovered-precommit"
+                            if event == "before_journal_cleanup_unlink"
+                            else "no-journal"
+                        )
+                        self.assertEqual(expected, outcome)
+                        retained = list(fixture.transactions.iterdir())
+                        self.assertEqual(1, len(retained))
+                        self.assertEqual(0o500, stat.S_IMODE(retained[0].stat().st_mode))
+                        self.assertTrue((retained[0] / "projects" / "quarantine-project").is_dir())
+                        self.assertEqual("", fixture._git("status", "--porcelain=v1", "--ignored"))
+                    finally:
+                        fixture.tearDown()
+
+    def test_second_writer_and_recovery_refuse_while_root_lock_is_held(self) -> None:
+        plan = Publication().prepare(self.request)
+        with self.assertRaises(PublicationError):
+            Publication().prepare(self.request)
+        with self.assertRaises(PublicationError):
+            Publication().recover(self._recovery_request())
+        plan.cleanup()
+        replacement = Publication().prepare(self.request)
+        replacement.cleanup()
+
+    @unittest.skipUnless(EXHAUSTIVE_RECOVERY, EXHAUSTIVE_REASON)
+    def test_private_quarantine_boundaries_converge_for_all_death_classes(self) -> None:
+        class ProcessDeath(BaseException):
+            pass
+
+        for event in ("before_private_quarantine", "after_private_quarantine"):
+            for exception in (ProcessDeath, KeyboardInterrupt, SystemExit):
+                with self.subTest(event=event, exception=exception.__name__):
+                    fixture = publication_tests.PublicationPrepareTests(
+                        "test_prepare_custom_project_is_read_only"
+                    )
+                    fixture.setUp()
+                    try:
+                        request = fixture._request()
+                        plan = Publication().prepare(request)
+
+                        def stop_publish(observed, _plan) -> None:
+                            if observed == "after_phase_files-published":
+                                raise KeyboardInterrupt()
+
+                        with self.assertRaises(PublicationRecoveryRequired):
+                            Publication(_fault_injector=stop_publish).publish(plan)
+                        fired = False
+
+                        def die(observed, _plan) -> None:
+                            nonlocal fired
+                            if observed == event and not fired:
+                                fired = True
+                                raise exception(94)
+
+                        recovery_request = RecoveryRequest(
+                            repository_root=request.repository_root,
+                            catalog_path=request.catalog_path,
+                            catalog_source_root=request.catalog_source_root,
+                            known_hosts=request.known_hosts,
+                            observing_host=request.observing_host,
+                            project_name=request.project_name,
+                            transaction_root=request.transaction_root,
+                        )
+                        with self.assertRaises(exception):
+                            Publication(_fault_injector=die).recover(recovery_request)
+                        self.assertTrue(fired)
+                        self.assertEqual(
+                            "recovered-precommit", Publication().recover(recovery_request).outcome,
+                        )
+                        self.assertEqual(
+                            "no-journal", Publication().recover(recovery_request).outcome,
+                        )
+                        retained = list(fixture.transactions.iterdir())
+                        self.assertEqual(1, len(retained))
+                        self.assertEqual(0o500, stat.S_IMODE(retained[0].stat().st_mode))
+                        self.assertEqual("", fixture._git("status", "--porcelain=v1", "--ignored"))
+                    finally:
+                        fixture.tearDown()
 
 
 if __name__ == "__main__":

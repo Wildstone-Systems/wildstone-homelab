@@ -604,24 +604,71 @@ This procedure does not stop or start the application and does not deploy it.
 ```bash
 # catalog-publication-writer-fence
 set -Eeuo pipefail
+umask 077
+arcane_writable_root=/srv/wildstone/platform/arcane
+private_root=/srv/wildstone/private/catalog-publication
 arcane_compose=(docker compose --env-file /srv/wildstone/config/platform/arcane/compose.env -f platform/arcane/compose.yaml)
 timeout 120 "${arcane_compose[@]}" stop arcane
 test -z "$("${arcane_compose[@]}" ps --status running -q arcane)"
 
 # Capture the final reviewed source only after the Manager writer is fenced.
+private_session="$private_root/source-$project-$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+private_snapshot="$private_session/project"
+install -d -m 0700 "$private_session"
+test "$(stat -c %a "$private_session")" = 700
+arcane_real="$(realpath -e "$arcane_writable_root")"
+private_real="$(realpath -e "$private_session")"
+case "$private_real/" in "$arcane_real"/*) exit 73 ;; esac
+source_digest="$(python3 - "$source_root" <<'PY'
+import sys
+from pathlib import Path
+from catalog.schema import inventory_project_files
+from catalog.render import canonical_project_digest
+files = inventory_project_files(Path(sys.argv[1]))
+print(canonical_project_digest((item.path, item.executable, item.content) for item in files))
+PY
+)"
+python3 platform/arcane/safe_copy.py --source "$source_root" --destination "$private_snapshot" --allowlist "$allowlist"
+snapshot_real="$(realpath -e "$private_snapshot")"
+case "$snapshot_real/" in "$arcane_real"/*) exit 73 ;; esac
+# Retain exact snapshot object and canonical digest through publication/recovery.
+snapshot_identity="$(stat -Lc '%d:%i' "$private_snapshot")"
+snapshot_digest="$(python3 - "$private_snapshot" <<'PY'
+import sys
+from pathlib import Path
+from catalog.schema import inventory_project_files
+from catalog.render import canonical_project_digest
+root = Path(sys.argv[1])
+files = inventory_project_files(root)
+print(canonical_project_digest((item.path, item.executable, item.content) for item in files))
+PY
+)"
+test -n "$snapshot_digest"
+test "$source_digest" = "$snapshot_digest"
+
 python3 -m catalog publish \
   --repo /srv/wildstone/config \
   --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
   --known-hosts /srv/wildstone/config/known-hosts.json \
   --host "$host_id" --project "$project" \
-  --private-root /srv/wildstone/private/catalog-publication \
-  --source "$source_root" --allowlist "$allowlist" \
+  --private-root "$private_root" \
+  --source "$private_snapshot" --allowlist "$allowlist" \
   --service-id "$service_id" \
   --catalog-source-root /srv/wildstone/config/catalog/bundled
 python3 -m catalog status \
   --repo /srv/wildstone/config \
   --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
   --known-hosts /srv/wildstone/config/known-hosts.json --host "$host_id"
+test "$snapshot_identity" = "$(stat -Lc '%d:%i' "$private_snapshot")"
+test "$snapshot_digest" = "$(python3 - "$private_snapshot" <<'PY'
+import sys
+from pathlib import Path
+from catalog.schema import inventory_project_files
+from catalog.render import canonical_project_digest
+files = inventory_project_files(Path(sys.argv[1]))
+print(canonical_project_digest((item.path, item.executable, item.content) for item in files))
+PY
+)"
 
 # On interruption run recovery under the same root lock before any other writer.
 python3 -m catalog recover \
@@ -629,10 +676,30 @@ python3 -m catalog recover \
   --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
   --known-hosts /srv/wildstone/config/known-hosts.json \
   --host "$host_id" --project "$project" \
-  --private-root /srv/wildstone/private/catalog-publication
-# Arcane remains stopped for manual recovery. Preserve the old source
-# outside Arcane's writable root; remove neither copy until a separate deployment
+  --private-root "$private_root"
+test "$snapshot_identity" = "$(stat -Lc '%d:%i' "$private_snapshot")"
+test "$snapshot_digest" = "$(python3 - "$private_snapshot" <<'PY'
+import sys
+from pathlib import Path
+from catalog.schema import inventory_project_files
+from catalog.render import canonical_project_digest
+files = inventory_project_files(Path(sys.argv[1]))
+print(canonical_project_digest((item.path, item.executable, item.content) for item in files))
+PY
+)"
+# Arcane remains stopped for manual recovery. Preserve the old source and private
+# snapshot outside Arcane's writable root; remove neither until a separate deployment
 # approval proves one writer.
+```
+
+Routine catalog discovery runs a representative recovery set and reports the
+exhaustive cases as skipped with the qualification flag in the reason. Release
+qualification runs the complete deterministic 156-case boundary matrix plus 12
+recovery re-entry cases explicitly:
+
+```bash
+python3 -m unittest discover -s catalog/tests -p 'test_*.py' -v
+WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS=1 python3 -m unittest catalog.tests.test_publication_recovery -v
 ```
 
 The older full adoption qualification below remains historical executable

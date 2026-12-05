@@ -74,6 +74,19 @@ JOURNAL_PHASES = (
     "index-verified", "commit-attempted", "commit-verified",
     "classification-verified",
 )
+PUBLICATION_FAULT_BOUNDARY_NAMES = (
+    *(f"phase_{phase}_journal_write" for phase in JOURNAL_PHASES),
+    "journal_temp_write", "journal_temp_fsync", "journal_rename",
+    "journal_dir_fsync", "namespace_noreplace", "namespace_exchange",
+    "namespace_rollback", "staging_add", "index_verification",
+    "commit_launch", "commit_response", "postcommit_readback",
+    "classification_start", "classification_result", "journal_cleanup_unlink",
+    "journal_cleanup_dir_fsync", "private_cleanup", "private_quarantine",
+)
+PUBLICATION_FAULT_BOUNDARIES = tuple(
+    event for boundary in PUBLICATION_FAULT_BOUNDARY_NAMES
+    for event in ("before_" + boundary, "after_" + boundary)
+)
 _JOURNAL_KEYS = {
     "schema_version", "request_id", "project_name", "service_id", "pre_head",
     "pre_index_tree", "expected_candidate_digest", "expected_paths",
@@ -81,6 +94,8 @@ _JOURNAL_KEYS = {
     "session_identity",
 }
 _MAX_JOURNAL_BYTES = 128 * 1024
+_MAX_PROJECT_COMPONENT_BYTES = 255
+_MAX_PROJECT_PATH_BYTES = 4096
 
 
 class PublicationError(RuntimeError):
@@ -301,7 +316,9 @@ def _encode_journal(document: Mapping[str, object]) -> bytes:
     ).encode("utf-8")
 
 
-def _write_journal(plan: "PublicationPlan", phase: str, *, create: bool) -> None:
+def _write_journal(
+    plan: "PublicationPlan", phase: str, *, create: bool, fault=None,
+) -> None:
     document = _journal_document(plan, phase)
     raw = _encode_journal(document)
     budget = plan._operation_budget
@@ -327,12 +344,20 @@ def _write_journal(plan: "PublicationPlan", phase: str, *, create: bool) -> None
             or created.st_uid != os.geteuid()
         ):
             raise PublicationRecoveryRequired(plan._session.name)
+        if fault is not None:
+            fault("before_journal_temp_write", plan)
         written = os.write(descriptor, raw)
         if written != len(raw):
             raise OSError("short journal write")
         budget.charge_filesystem_bytes(written)
+        if fault is not None:
+            fault("after_journal_temp_write", plan)
         budget.charge_durable_inspection()
+        if fault is not None:
+            fault("before_journal_temp_fsync", plan)
         os.fsync(descriptor)
+        if fault is not None:
+            fault("after_journal_temp_fsync", plan)
         os.close(descriptor)
         descriptor = -1
         if create:
@@ -343,9 +368,17 @@ def _write_journal(plan: "PublicationPlan", phase: str, *, create: bool) -> None
             else:
                 raise PublicationRecoveryRequired(plan._session.name)
         budget.charge_namespace_entry()
+        if fault is not None:
+            fault("before_journal_rename", plan)
         os.replace(temporary, "journal.json", src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        if fault is not None:
+            fault("after_journal_rename", plan)
         budget.charge_durable_inspection()
+        if fault is not None:
+            fault("before_journal_dir_fsync", plan)
         os.fsync(directory_fd)
+        if fault is not None:
+            fault("after_journal_dir_fsync", plan)
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -425,14 +458,26 @@ def _decode_journal(raw: bytes) -> dict[str, object]:
         if type(record) is not dict or set(record) != {"path", "hash", "mode"}:
             raise ValueError
         path, digest, mode = record["path"], record["hash"], record["mode"]
+        if type(path) is not str:
+            raise ValueError
+        components = path.split("/")
         if (
-            type(path) is not str or not path or path.startswith("/") or ".." in path.split("/")
+            not path or path.startswith("/") or path.endswith("/") or "\\" in path
+            or any(component in {"", ".", ".."} for component in components)
+            or len(components) > MAX_PROJECT_DEPTH
+            or unicodedata.normalize("NFC", path) != path
+            or len(path.encode("utf-8")) > _MAX_PROJECT_PATH_BYTES
+            or any(len(component.encode("utf-8")) > _MAX_PROJECT_COMPONENT_BYTES for component in components)
+            or any(component != component.strip() for component in components)
+            or any(unicodedata.category(character).startswith("C") for character in path)
             or path.casefold() in seen or type(digest) is not str
             or re.fullmatch(r"[0-9a-f]{64}", digest) is None
-            or mode not in {"100644", "100755"}
+            or type(mode) is not str or mode not in {"100644", "100755"}
         ):
             raise ValueError
         seen.add(path.casefold())
+    if raw != _encode_journal(document):
+        raise ValueError
     return document
 
 
@@ -918,6 +963,7 @@ class _OwnedSession:
     cleanup_hook: object = None
     cleanup_removal_hook: object = None
     cleanup_after_remove_hook: object = None
+    fault_injector: object = None
     closed: bool = False
 
     @property
@@ -965,6 +1011,8 @@ class _OwnedSession:
         raise PublicationError("publication preparation refused")
 
     def _quarantine(self, operation_budget: OperationBudget) -> None:
+        if self.fault_injector is not None:
+            self.fault_injector("before_private_quarantine", None)
         count = 0
         def make_read_only(directory_fd: int) -> None:
             nonlocal count
@@ -990,7 +1038,7 @@ class _OwnedSession:
                         child = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory_fd)
                         try:
                             operation_budget.charge_durable_inspection()
-                            os.fchmod(child, 0o400)
+                            os.fchmod(child, 0o600 if name == "journal.json" else 0o400)
                         finally:
                             os.close(child)
                 except OSError:
@@ -1008,6 +1056,8 @@ class _OwnedSession:
                 os.fchmod(self.session_fd, 0o400)
             except OSError:
                 pass
+        if self.fault_injector is not None:
+            self.fault_injector("after_private_quarantine", None)
 
     def _close(self) -> None:
         if not self.closed:
@@ -1025,6 +1075,8 @@ class _OwnedSession:
         root_replaced = False
         abnormal: BaseException | None = None
         try:
+            if self.fault_injector is not None:
+                self.fault_injector("before_private_cleanup", None)
             if self.cleanup_hook is not None:
                 try:
                     self.cleanup_hook(self.path)
@@ -1044,7 +1096,7 @@ class _OwnedSession:
                 raise PublicationRecoveryRequired(self.name)
 
             count = 0
-            def remove_children(directory_fd: int) -> None:
+            def remove_children(directory_fd: int, *, journal_root: bool = False) -> None:
                 nonlocal count, abnormal
                 cleanup_budget.charge_durable_inspection()
                 os.fchmod(directory_fd, 0o700)
@@ -1054,6 +1106,8 @@ class _OwnedSession:
                         local_limit=MAX_PROJECT_OBJECTS + 8 - count,
                         operation_budget=cleanup_budget,
                     )
+                if journal_root and "journal.json" in names:
+                    names = tuple(name for name in names if name != "journal.json") + ("journal.json",)
                 for name in names:
                     if self.cleanup_removal_hook is not None:
                         try:
@@ -1081,15 +1135,27 @@ class _OwnedSession:
                         if _object_identity(current) != _object_identity(before):
                             raise PublicationRecoveryRequired(self.name)
                         cleanup_budget.charge_namespace_entry()
+                        if journal_root and name == "journal.json" and self.fault_injector is not None:
+                            self.fault_injector("before_journal_cleanup_unlink", None)
                         os.unlink(name, dir_fd=directory_fd)
+                        if journal_root and name == "journal.json" and self.fault_injector is not None:
+                            self.fault_injector("after_journal_cleanup_unlink", None)
 
-            remove_children(self.session_fd)
+            remove_children(self.session_fd, journal_root=True)
+            cleanup_budget.charge_durable_inspection()
+            if self.fault_injector is not None:
+                self.fault_injector("before_journal_cleanup_dir_fsync", None)
+            os.fsync(self.session_fd)
+            if self.fault_injector is not None:
+                self.fault_injector("after_journal_cleanup_dir_fsync", None)
             current = os.stat(self.name, dir_fd=self.root.descriptor, follow_symlinks=False)
             retained = os.fstat(self.session_fd)
             if _namespace_identity(current) != _namespace_identity(retained):
                 raise PublicationRecoveryRequired(self.name)
             cleanup_budget.charge_namespace_entry()
             os.rmdir(self.name, dir_fd=self.root.descriptor)
+            cleanup_budget.charge_durable_inspection()
+            os.fsync(self.root.descriptor)
             if self.cleanup_after_remove_hook is not None:
                 try:
                     self.cleanup_after_remove_hook()
@@ -1102,6 +1168,8 @@ class _OwnedSession:
                 root_replaced = True
             if root_replaced:
                 raise PublicationRecoveryRequired(self.name)
+            if self.fault_injector is not None:
+                self.fault_injector("after_private_cleanup", None)
             if abnormal is not None:
                 raise PublicationRecoveryRequired(self.name) from abnormal
         except PublicationRecoveryRequired as recovery:
@@ -1857,6 +1925,8 @@ def _publish_inventory(
                 transaction.projects_fd, plan.project_name,
                 _RENAME_NOREPLACE,
             )
+            if after_rename_hook is not None:
+                after_rename_hook()
         except BaseException as exc:
             state = transaction.classify()
             if state is _PublicationNamespaceState.EXACT_NEW_MOVE:
@@ -1868,13 +1938,6 @@ def _publish_inventory(
             raise PublicationRecoveryRequired(plan._session.name)
         plan._operation_budget.charge_durable_inspection()
         os.fsync(transaction.projects_fd)
-        if after_rename_hook is not None:
-            try:
-                after_rename_hook()
-            except BaseException as exc:
-                if transaction.classify() is not _PublicationNamespaceState.EXACT_NEW_MOVE:
-                    raise PublicationRecoveryRequired(plan._session.name) from exc
-                raise PublicationRecoveryRequired(plan._session.name) from exc
         return
 
     # The retained old destination is revalidated immediately before the race
@@ -1891,16 +1954,13 @@ def _publish_inventory(
             transaction.projects_fd, plan.project_name,
             _RENAME_EXCHANGE,
         )
+        if after_rename_hook is not None:
+            after_rename_hook()
     except BaseException as exc:
         abnormal = exc
 
     state = transaction.classify()
     if state is _PublicationNamespaceState.EXACT_EXCHANGE:
-        if abnormal is None and after_rename_hook is not None:
-            try:
-                after_rename_hook()
-            except BaseException as exc:
-                abnormal = exc
         transaction.retain_previous()
         plan._operation_budget.charge_durable_inspection()
         os.fsync(transaction.projects_fd)
@@ -2082,12 +2142,10 @@ class Publication:
             self._fault_injector(phase, plan)
 
     def _transition(self, plan: PublicationPlan, phase: str, *, create: bool = False) -> None:
-        if create:
-            _write_journal(plan, phase, create=True)
-            self._fault("before_phase_" + phase, plan)
-        else:
-            self._fault("before_phase_" + phase, plan)
-            _write_journal(plan, phase, create=False)
+        self._fault("before_phase_" + phase, plan)
+        self._fault("before_phase_" + phase + "_journal_write", plan)
+        _write_journal(plan, phase, create=create, fault=self._fault)
+        self._fault("after_phase_" + phase + "_journal_write", plan)
         self._fault("after_phase_" + phase, plan)
 
     def _read_back(
@@ -2218,6 +2276,7 @@ class Publication:
             os.fchmod(plan._session.session_fd, 0o500)
         try:
             _exact_head_index(repository_fd, budget, head, published_tree)
+            self._fault("before_classification_start", plan)
             self._fault("during_ownership_classification", plan)
             report, exit_code = ownership.build_report(
                 ownership.GitRepository(
@@ -2244,6 +2303,8 @@ class Publication:
                 cleanup_budget.charge_durable_inspection()
                 os.fchmod(plan._session.session_fd, 0o500)
         plan._projects_namespace._revalidate_paths()
+        self._fault("after_classification_start", plan)
+        self._fault("before_classification_result", plan)
         self._fault("after_ownership_classification", plan)
         try:
             _exact_head_index(repository_fd, budget, head, published_tree)
@@ -2265,6 +2326,7 @@ class Publication:
         state = records[0].get("state")
         if state != plan.expected_state:
             raise PublicationRecoveryRequired(plan._session.name)
+        self._fault("after_classification_result", plan)
         return PublicationResult(plan.project_name, head, pre_head, state)
 
     @staticmethod
@@ -2580,6 +2642,7 @@ class Publication:
                     raise PublicationRecoveryRequired(name)
                 session = _OwnedSession(
                     root, name, session_fd, _namespace_identity(info), budget,
+                    fault_injector=self._fault_injector,
                 )
                 root = None
                 session_fd = -1
@@ -2709,12 +2772,30 @@ class Publication:
                 or _git_command(namespace.repository_fd, _STATUS_ARGUMENTS, budget)
             ):
                 raise PublicationRecoveryRequired(name)
-            os.fchmod(session_fd, 0o700)
-            os.unlink("journal.json", dir_fd=session_fd)
-            os.fsync(session_fd)
-            # Retain partial candidate definitions as private read-only evidence.
-            owned = _OwnedSession(root, name, session_fd, _namespace_identity(info), budget)
+            # Seal retained candidate evidence before removing the recovery authority.
+            owned = _OwnedSession(
+                root, name, session_fd, _namespace_identity(info), budget,
+                fault_injector=self._fault_injector,
+            )
             owned._quarantine(OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS))
+            os.fchmod(session_fd, 0o700)
+            try:
+                if self._fault_injector is not None:
+                    self._fault_injector("before_journal_cleanup_unlink", None)
+                os.unlink("journal.json", dir_fd=session_fd)
+                if self._fault_injector is not None:
+                    self._fault_injector("after_journal_cleanup_unlink", None)
+                    self._fault_injector("before_journal_cleanup_dir_fsync", None)
+                os.fsync(session_fd)
+                if self._fault_injector is not None:
+                    self._fault_injector("after_journal_cleanup_dir_fsync", None)
+            finally:
+                restore_budget = (
+                    OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS)
+                    if budget.exhausted() else budget
+                )
+                restore_budget.charge_durable_inspection()
+                os.fchmod(session_fd, 0o500)
             session_fd = -1
             root = None
             owned._close()
@@ -2750,6 +2831,7 @@ class Publication:
         if type(plan) is not PublicationPlan:
             raise PublicationError("publication refused")
         budget = plan._operation_budget
+        plan._session.fault_injector = self._fault_injector
         namespace = plan._projects_namespace
         repository_fd = namespace.repository_fd
         candidate_fd = -1
@@ -2840,19 +2922,42 @@ class Publication:
             self._transition(plan, "candidate-verified")
             self._transition(plan, "publication-started")
             transaction = _PublicationNamespaceTransaction(plan)
+            namespace_boundary = (
+                "namespace_noreplace" if plan._destination_snapshot is None
+                else "namespace_exchange"
+            )
+            def before_namespace_syscall():
+                self._fault("before_" + namespace_boundary, plan)
+                if self._before_publish_rename_hook is not None:
+                    self._before_publish_rename_hook()
+            def after_namespace_syscall():
+                self._fault("after_" + namespace_boundary, plan)
+                if self._after_publish_rename_hook is not None:
+                    self._after_publish_rename_hook()
+            def before_namespace_rollback():
+                self._fault("before_namespace_rollback", plan)
+                if self._before_publish_rollback_hook is not None:
+                    self._before_publish_rollback_hook()
+            def after_namespace_rollback():
+                self._fault("after_namespace_rollback", plan)
+                if self._after_publish_rollback_hook is not None:
+                    self._after_publish_rollback_hook()
             _publish_inventory(
                 transaction,
-                before_rename_hook=self._before_publish_rename_hook,
-                after_rename_hook=self._after_publish_rename_hook,
-                before_rollback_hook=self._before_publish_rollback_hook,
-                after_rollback_hook=self._after_publish_rollback_hook,
+                before_rename_hook=before_namespace_syscall,
+                after_rename_hook=after_namespace_syscall,
+                before_rollback_hook=before_namespace_rollback,
+                after_rollback_hook=after_namespace_rollback,
             )
             self._transition(plan, "files-published")
             self._fault("after_namespace_publication", plan)
             _exact_head_index(repository_fd, budget, pre_head, pre_tree)
             pathspec = f"projects/{plan.project_name}"
+            self._fault("before_staging_add", plan)
             _git_command(repository_fd, ("add", "--", pathspec), budget)
+            self._fault("after_staging_add", plan)
             self._fault("after_exact_path_staging", plan)
+            self._fault("before_index_verification", plan)
             cached_raw = _git_command(
                 repository_fd,
                 ("diff", "--cached", "--name-only", "--no-renames", "-z"), budget,
@@ -2889,6 +2994,7 @@ class Publication:
                 _PublicationNamespaceState.COMMITTED_DESTINATION,
             }:
                 raise PublicationRecoveryRequired(plan._session.name)
+            self._fault("after_index_verification", plan)
             self._transition(plan, "index-verified")
             if self._before_commit_hook is not None:
                 self._before_commit_hook()
@@ -2910,7 +3016,7 @@ class Publication:
                 (item.path, item.executable, item.content) for item in plan.inventory
             ):
                 raise PublicationRecoveryRequired(plan._session.name)
-            self._fault("before_commit_launch", plan)
+            self._fault("before_commit_preflight", plan)
             if (
                 _git_text(repository_fd, ("rev-parse", "HEAD^{commit}"), budget) != pre_head
                 or _git_text(repository_fd, ("write-tree",), budget) != staged_tree
@@ -2928,18 +3034,24 @@ class Publication:
                 raise PublicationRecoveryRequired(plan._session.name)
             self._transition(plan, "commit-attempted")
             try:
+                self._fault("before_commit_launch", plan)
                 _git_command(
                     repository_fd,
                     ("commit", "--only", "--no-verify", "--no-gpg-sign", "-m",
                      f"catalog: publish {plan.project_name}", "--", pathspec),
                     budget, commit_environment=True,
                 )
+                self._fault("after_commit_launch", plan)
+                self._fault("before_commit_response", plan)
                 self._fault("commit_response", plan)
+                self._fault("after_commit_response", plan)
             except BaseException:
                 # Git may have durably created the commit before its response was
                 # lost. Resolve only from exact HEAD/tree/blob read-back and
                 # never retry the commit syscall.
+                self._fault("before_postcommit_readback", plan)
                 result = self._read_back(plan, pre_head, pre_tree, expected_changed)
+                self._fault("after_postcommit_readback", plan)
                 self._transition(plan, "commit-verified")
                 self._transition(plan, "classification-verified")
                 plan.cleanup()
@@ -2962,7 +3074,9 @@ class Publication:
             except BaseException:
                 pass
             self._transition(plan, "commit-verified")
+            self._fault("before_postcommit_readback", plan)
             result = self._read_back(plan, pre_head, pre_tree, expected_changed)
+            self._fault("after_postcommit_readback", plan)
             self._transition(plan, "classification-verified")
             plan.cleanup()
             return result

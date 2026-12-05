@@ -395,6 +395,42 @@ class ArcaneRunbookContracts(unittest.TestCase):
             r"(?s)Arcane remains stopped.*manual recovery.*old source.*separate deployment",
         )
 
+    def test_publication_writer_fence_captures_and_uses_private_snapshot(self) -> None:
+        script = re.search(
+            r"```bash\n# catalog-publication-writer-fence\n(.*?)```",
+            read_runbook(), re.DOTALL,
+        ).group(1)
+        stopped = 'test -z "$("${arcane_compose[@]}" ps --status running -q arcane)"'
+        private_create = 'install -d -m 0700 "$private_session"'
+        safe_copy = 'python3 platform/arcane/safe_copy.py --source "$source_root" --destination "$private_snapshot" --allowlist "$allowlist"'
+        publish_source = '--source "$private_snapshot"'
+        for command in (private_create, safe_copy, publish_source):
+            self.assertIn(command, script)
+        self.assertLess(script.index(stopped), script.index(private_create))
+        self.assertLess(script.index(private_create), script.index(safe_copy))
+        self.assertLess(script.index(safe_copy), script.index("python3 -m catalog publish"))
+        publish_block = script[script.index("python3 -m catalog publish"):script.index("python3 -m catalog status")]
+        self.assertNotIn('--source "$source_root"', publish_block)
+        self.assertIn('realpath -e "$private_snapshot"', script)
+        self.assertIn('realpath -e "$arcane_writable_root"', script)
+        self.assertIn('snapshot_identity=', script)
+        self.assertIn('source_digest=', script)
+        self.assertIn('snapshot_digest=', script)
+        self.assertIn('test "$source_digest" = "$snapshot_digest"', script)
+        self.assertIn('test "$snapshot_identity" =', script)
+        self.assertIn('test "$snapshot_digest" =', script)
+        self.assertIn('stat -c %a "$private_session"', script)
+
+    def test_publication_writer_fence_keeps_private_source_for_recovery(self) -> None:
+        script = re.search(
+            r"```bash\n# catalog-publication-writer-fence\n(.*?)```",
+            read_runbook(), re.DOTALL,
+        ).group(1)
+        recover = script.index("python3 -m catalog recover")
+        self.assertGreater(script.index('test "$snapshot_identity" =', recover), recover)
+        self.assertGreater(script.index('test "$snapshot_digest" =', recover), recover)
+        self.assertNotRegex(script, r"(?m)^(?:rm|rmdir|unlink)\b.*private_(?:session|snapshot)")
+
     def test_publisher_has_no_manager_application_deploy_or_data_authority(self) -> None:
         source = (ROOT / "catalog" / "publication.py").read_text(encoding="utf-8")
         for forbidden in (
