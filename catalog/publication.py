@@ -565,6 +565,9 @@ class PublicationPlan:
     _reset_guard: "_ResetAncestryGuard | None" = field(
         default=None, repr=False, compare=False,
     )
+    _owned_reset_source: "_OwnedResetSource | None" = field(
+        default=None, repr=False, compare=False,
+    )
 
     def cleanup(self) -> None:
         """Remove only this plan's exact retained private session."""
@@ -573,13 +576,17 @@ class PublicationPlan:
             self._candidate_snapshot.close()
             if self._destination_snapshot is not None:
                 self._destination_snapshot.close()
-            self._session.cleanup()
+            self._session.cleanup(self._reset_guard, self._owned_reset_source)
         finally:
             try:
                 self._projects_namespace.close()
             finally:
-                if self._reset_guard is not None:
-                    self._reset_guard.close()
+                try:
+                    if self._owned_reset_source is not None:
+                        self._owned_reset_source.close()
+                finally:
+                    if self._reset_guard is not None:
+                        self._reset_guard.close()
 
 
 @dataclass(frozen=True)
@@ -592,11 +599,7 @@ class CustodyPlan:
     _reset_source_root: Path | None = field(default=None, repr=False, compare=False)
 
     def cleanup(self) -> None:
-        try:
-            self.publication.cleanup()
-        finally:
-            if self._reset_source_root is not None:
-                _remove_owned_reset_source(self._reset_source_root)
+        self.publication.cleanup()
 
 
 def _object_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int, int]:
@@ -738,10 +741,29 @@ class _ResetAncestryGuard:
             raise
 
     def revalidate(self, budget: OperationBudget | None = None) -> None:
+        self.revalidate_cleanup(budget, ())
+
+    def revalidate_cleanup(
+        self, budget: OperationBudget | None,
+        removed_paths: tuple[Path, ...],
+    ) -> None:
         if self.closed:
             raise _action_refused()
         for snapshot in (*self.protected, *self.forbidden):
-            snapshot.revalidate(budget)
+            removed = any(
+                snapshot.path == path or snapshot.path.is_relative_to(path)
+                for path in removed_paths
+            )
+            if removed:
+                retained = []
+                for descriptor in snapshot.descriptors:
+                    if budget is not None:
+                        budget.charge_durable_inspection()
+                    retained.append(_ancestry_identity(os.fstat(descriptor)))
+                if snapshot.closed or tuple(retained) != snapshot.records:
+                    raise _action_refused()
+            else:
+                snapshot.revalidate(budget)
         current_forbidden: list[_PathChainSnapshot] = []
         try:
             for path in self.forbidden_paths:
@@ -755,7 +777,13 @@ class _ResetAncestryGuard:
                     continue
             # The private evidence and reset source roots are the first two
             # protected paths. Files below them intentionally share ancestry.
-            protected_roots = self.protected[:2]
+            protected_roots = tuple(
+                snapshot for snapshot in self.protected[:2]
+                if not any(
+                    snapshot.path == path or snapshot.path.is_relative_to(path)
+                    for path in removed_paths
+                )
+            )
             for protected in protected_roots:
                 for forbidden in current_forbidden:
                     if (
@@ -773,6 +801,181 @@ class _ResetAncestryGuard:
         self.closed = True
         for snapshot in (*self.protected, *self.forbidden):
             snapshot.close()
+
+
+@dataclass
+class _OwnedResetSource:
+    path: Path
+    parent_fd: int
+    parent_identity: tuple[int, int, int]
+    root_fd: int
+    root_identity: tuple[int, int, int]
+    records: dict[str, tuple[bool, tuple[int, ...]]]
+    removed_paths: list[Path] = field(default_factory=list)
+    closed: bool = False
+
+    @classmethod
+    def capture(
+        cls, path: Path, budget: OperationBudget,
+    ) -> "_OwnedResetSource":
+        parent_fd = -1
+        root_fd = -1
+        try:
+            parent_fd = os.open(path.parent, _OPEN_DIRECTORY)
+            parent_identity = _namespace_identity(os.fstat(parent_fd))
+            named = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            root_identity = _namespace_identity(named)
+            root_fd = os.open(path.name, _OPEN_DIRECTORY, dir_fd=parent_fd)
+            if _namespace_identity(os.fstat(root_fd)) != root_identity:
+                raise _action_refused()
+            records: dict[str, tuple[bool, tuple[int, ...]]] = {}
+            count = 0
+
+            def walk(directory_fd: int, prefix: tuple[str, ...], depth: int) -> None:
+                nonlocal count
+                if depth > MAX_PROJECT_DEPTH + 2:
+                    raise _action_refused()
+                with os.scandir(directory_fd) as entries:
+                    names = _bounded_entry_names(
+                        entries,
+                        local_limit=MAX_PROJECT_OBJECTS + 8 - count,
+                        operation_budget=budget,
+                    )
+                for name in names:
+                    count += 1
+                    info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    relative = "/".join((*prefix, name))
+                    if stat.S_ISDIR(info.st_mode):
+                        records[relative] = (True, _namespace_identity(info))
+                        child_fd = os.open(name, _OPEN_DIRECTORY, dir_fd=directory_fd)
+                        try:
+                            if _namespace_identity(os.fstat(child_fd)) != _namespace_identity(info):
+                                raise _action_refused()
+                            walk(child_fd, (*prefix, name), depth + 1)
+                        finally:
+                            os.close(child_fd)
+                    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        records[relative] = (False, _object_identity(info))
+                    else:
+                        raise _action_refused()
+            walk(root_fd, (), 0)
+            return cls(
+                path, parent_fd, parent_identity, root_fd, root_identity, records,
+            )
+        except BaseException:
+            if root_fd >= 0:
+                os.close(root_fd)
+            if parent_fd >= 0:
+                os.close(parent_fd)
+            raise
+
+    def _revalidate_root(self) -> None:
+        if self.closed:
+            raise _action_refused()
+        if _namespace_identity(os.fstat(self.parent_fd)) != self.parent_identity:
+            raise _action_refused()
+        if _namespace_identity(os.fstat(self.root_fd)) != self.root_identity:
+            raise _action_refused()
+        named = os.stat(self.path.name, dir_fd=self.parent_fd, follow_symlinks=False)
+        if _namespace_identity(named) != self.root_identity:
+            raise _action_refused()
+
+    def remove_exact(
+        self, guard: _ResetAncestryGuard, budget: OperationBudget,
+        guard_budget: OperationBudget, fault_injector,
+    ) -> None:
+        self._revalidate_root()
+        guard.revalidate_cleanup(guard_budget, tuple(self.removed_paths))
+        remaining = set(self.records)
+
+        def children(prefix: str) -> tuple[str, ...]:
+            base = prefix + "/" if prefix else ""
+            return tuple(sorted(
+                path[len(base):] for path in remaining
+                if path.startswith(base) and "/" not in path[len(base):]
+            ))
+
+        def remove(directory_fd: int, prefix: str) -> None:
+            directory_identity = _object_identity(os.fstat(directory_fd))
+            with os.scandir(directory_fd) as entries:
+                observed = _bounded_entry_names(
+                    entries,
+                    local_limit=MAX_PROJECT_OBJECTS + 8,
+                    operation_budget=budget,
+                )
+            if _object_identity(os.fstat(directory_fd)) != directory_identity:
+                raise _action_refused()
+            expected = children(prefix)
+            if observed != expected:
+                raise _action_refused()
+            for name in expected:
+                if _object_identity(os.fstat(directory_fd)) != directory_identity:
+                    raise _action_refused()
+                relative = f"{prefix}/{name}" if prefix else name
+                is_directory, identity = self.records[relative]
+                before = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                if fault_injector is not None:
+                    fault_injector("before_reset_source_removal_entry", None)
+                guard.revalidate_cleanup(guard_budget, tuple(self.removed_paths))
+                if is_directory:
+                    child_fd = os.open(name, _OPEN_DIRECTORY, dir_fd=directory_fd)
+                    try:
+                        if _namespace_identity(before) != identity:
+                            raise _action_refused()
+                        if _namespace_identity(os.fstat(child_fd)) != identity:
+                            raise _action_refused()
+                        remove(child_fd, relative)
+                        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                        if _namespace_identity(current) != _namespace_identity(os.fstat(child_fd)):
+                            raise _action_refused()
+                    finally:
+                        os.close(child_fd)
+                    budget.charge_namespace_entry()
+                    os.rmdir(name, dir_fd=directory_fd)
+                else:
+                    if _object_identity(before) != identity:
+                        raise _action_refused()
+                    descriptor = os.open(
+                        name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                        dir_fd=directory_fd,
+                    )
+                    try:
+                        if _object_identity(os.fstat(descriptor)) != identity:
+                            raise _action_refused()
+                        current = os.stat(
+                            name, dir_fd=directory_fd, follow_symlinks=False,
+                        )
+                        if _object_identity(current) != _object_identity(os.fstat(descriptor)):
+                            raise _action_refused()
+                        budget.charge_namespace_entry()
+                        os.unlink(name, dir_fd=directory_fd)
+                    finally:
+                        os.close(descriptor)
+                remaining.remove(relative)
+                directory_identity = _object_identity(os.fstat(directory_fd))
+                removed = self.path / relative
+                self.removed_paths.append(removed)
+                if fault_injector is not None:
+                    fault_injector("after_reset_source_removal_entry", None)
+                guard.revalidate_cleanup(guard_budget, tuple(self.removed_paths))
+
+        remove(self.root_fd, "")
+        if remaining:
+            raise _action_refused()
+        self._revalidate_root()
+        budget.charge_namespace_entry()
+        os.rmdir(self.path.name, dir_fd=self.parent_fd)
+        self.removed_paths.append(self.path)
+        if fault_injector is not None:
+            fault_injector("after_reset_source_removal", None)
+        guard.revalidate_cleanup(guard_budget, tuple(self.removed_paths))
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        os.close(self.root_fd)
+        os.close(self.parent_fd)
 
 
 def _bounded_entry_names(
@@ -1247,10 +1450,22 @@ class _OwnedSession:
                 raise
         raise PublicationError("publication preparation refused")
 
-    def _quarantine(self, operation_budget: OperationBudget) -> None:
+    def _quarantine(
+        self, operation_budget: OperationBudget,
+        reset_guard: _ResetAncestryGuard | None = None,
+        reset_source: _OwnedResetSource | None = None,
+    ) -> None:
         if self.fault_injector is not None:
             self.fault_injector("before_private_quarantine", None)
         count = 0
+        def revalidate_reset() -> None:
+            if reset_guard is not None and reset_source is not None:
+                try:
+                    reset_guard.revalidate_cleanup(
+                        self.operation_budget, tuple(reset_source.removed_paths),
+                    )
+                except (PublicationError, ValidationError, OSError, ValueError, TypeError):
+                    pass
         def make_read_only(directory_fd: int) -> None:
             nonlocal count
             with os.scandir(directory_fd) as entries:
@@ -1269,6 +1484,7 @@ class _OwnedSession:
                             make_read_only(child)
                             operation_budget.charge_durable_inspection()
                             os.fchmod(child, 0o500)
+                            revalidate_reset()
                         finally:
                             os.close(child)
                     elif stat.S_ISREG(info.st_mode):
@@ -1276,6 +1492,7 @@ class _OwnedSession:
                         try:
                             operation_budget.charge_durable_inspection()
                             os.fchmod(child, 0o600 if name == "journal.json" else 0o400)
+                            revalidate_reset()
                         finally:
                             os.close(child)
                 except OSError:
@@ -1288,9 +1505,11 @@ class _OwnedSession:
                 incomplete = True
             operation_budget.charge_durable_inspection()
             os.fchmod(self.session_fd, 0o400 if incomplete else 0o500)
+            revalidate_reset()
         except (OSError, ValidationError):
             try:
                 os.fchmod(self.session_fd, 0o400)
+                revalidate_reset()
             except OSError:
                 pass
         if self.fault_injector is not None:
@@ -1302,8 +1521,13 @@ class _OwnedSession:
             self.root.close()
             self.closed = True
 
-    def cleanup(self) -> None:
+    def cleanup(
+        self, reset_guard: _ResetAncestryGuard | None = None,
+        reset_source: _OwnedResetSource | None = None,
+    ) -> None:
         if self.closed:
+            raise PublicationRecoveryRequired(self.name)
+        if (reset_guard is None) != (reset_source is None):
             raise PublicationRecoveryRequired(self.name)
         cleanup_budget = (
             OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS)
@@ -1311,14 +1535,22 @@ class _OwnedSession:
         )
         root_replaced = False
         abnormal: BaseException | None = None
+        guard_budget = self.operation_budget
+        def revalidate_reset() -> None:
+            if reset_guard is not None and reset_source is not None:
+                reset_guard.revalidate_cleanup(
+                    guard_budget, tuple(reset_source.removed_paths),
+                )
         try:
             if self.fault_injector is not None:
                 self.fault_injector("before_private_cleanup", None)
+            revalidate_reset()
             if self.cleanup_hook is not None:
                 try:
                     self.cleanup_hook(self.path)
                 except BaseException as exc:
                     abnormal = exc
+            revalidate_reset()
             if self.root._identity(os.fstat(self.root.descriptor)) != self.root.identity:
                 raise PublicationRecoveryRequired(self.name)
             try:
@@ -1332,6 +1564,12 @@ class _OwnedSession:
             if _namespace_identity(named) != self.session_identity:
                 raise PublicationRecoveryRequired(self.name)
 
+            if reset_source is not None and reset_guard is not None:
+                reset_source.remove_exact(
+                    reset_guard, cleanup_budget, guard_budget, self.fault_injector,
+                )
+                revalidate_reset()
+
             count = 0
             def remove_children(directory_fd: int, *, journal_root: bool = False) -> None:
                 nonlocal count, abnormal
@@ -1344,7 +1582,11 @@ class _OwnedSession:
                         operation_budget=cleanup_budget,
                     )
                 if journal_root and "journal.json" in names:
-                    names = tuple(name for name in names if name != "journal.json") + ("journal.json",)
+                    without_journal = tuple(name for name in names if name != "journal.json")
+                    names = (
+                        without_journal if reset_guard is not None
+                        else without_journal + ("journal.json",)
+                    )
                 for name in names:
                     if self.cleanup_removal_hook is not None:
                         try:
@@ -1352,6 +1594,7 @@ class _OwnedSession:
                         except BaseException as exc:
                             if abnormal is None:
                                 abnormal = exc
+                    revalidate_reset()
                     count += 1
                     before = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
                     if stat.S_ISDIR(before.st_mode):
@@ -1377,6 +1620,7 @@ class _OwnedSession:
                         os.unlink(name, dir_fd=directory_fd)
                         if journal_root and name == "journal.json" and self.fault_injector is not None:
                             self.fault_injector("after_journal_cleanup_unlink", None)
+                    revalidate_reset()
 
             remove_children(self.session_fd, journal_root=True)
             cleanup_budget.charge_durable_inspection()
@@ -1385,12 +1629,45 @@ class _OwnedSession:
             os.fsync(self.session_fd)
             if self.fault_injector is not None:
                 self.fault_injector("after_journal_cleanup_dir_fsync", None)
+            if reset_guard is not None:
+                if self.fault_injector is not None:
+                    self.fault_injector("after_private_cleanup", None)
+                revalidate_reset()
+                try:
+                    journal = os.stat(
+                        "journal.json", dir_fd=self.session_fd, follow_symlinks=False,
+                    )
+                except FileNotFoundError:
+                    with os.scandir(self.session_fd) as entries:
+                        if _bounded_entry_names(
+                            entries, local_limit=1,
+                            operation_budget=cleanup_budget,
+                        ):
+                            raise PublicationRecoveryRequired(self.name)
+                else:
+                    journal_fd = os.open(
+                        "journal.json", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                        dir_fd=self.session_fd,
+                    )
+                    try:
+                        if _object_identity(os.fstat(journal_fd)) != _object_identity(journal):
+                            raise PublicationRecoveryRequired(self.name)
+                        cleanup_budget.charge_namespace_entry()
+                        if self.fault_injector is not None:
+                            self.fault_injector("before_journal_cleanup_unlink", None)
+                        os.unlink("journal.json", dir_fd=self.session_fd)
+                        if self.fault_injector is not None:
+                            self.fault_injector("after_journal_cleanup_unlink", None)
+                    finally:
+                        os.close(journal_fd)
+                    revalidate_reset()
             current = os.stat(self.name, dir_fd=self.root.descriptor, follow_symlinks=False)
             retained = os.fstat(self.session_fd)
             if _namespace_identity(current) != _namespace_identity(retained):
                 raise PublicationRecoveryRequired(self.name)
             cleanup_budget.charge_namespace_entry()
             os.rmdir(self.name, dir_fd=self.root.descriptor)
+            revalidate_reset()
             cleanup_budget.charge_durable_inspection()
             os.fsync(self.root.descriptor)
             if self.cleanup_after_remove_hook is not None:
@@ -1405,20 +1682,30 @@ class _OwnedSession:
                 root_replaced = True
             if root_replaced:
                 raise PublicationRecoveryRequired(self.name)
-            if self.fault_injector is not None:
+            if reset_guard is None and self.fault_injector is not None:
                 self.fault_injector("after_private_cleanup", None)
+            revalidate_reset()
             if abnormal is not None:
                 raise PublicationRecoveryRequired(self.name) from abnormal
         except PublicationRecoveryRequired as recovery:
-            self._quarantine(OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS))
+            self._quarantine(
+                OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS),
+                reset_guard, reset_source,
+            )
             if abnormal is not None:
                 raise recovery from abnormal
             raise
         except (OSError, ValueError) as exc:
-            self._quarantine(OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS))
+            self._quarantine(
+                OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS),
+                reset_guard, reset_source,
+            )
             raise PublicationRecoveryRequired(self.name) from exc
         except BaseException as exc:
-            self._quarantine(OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS))
+            self._quarantine(
+                OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS),
+                reset_guard, reset_source,
+            )
             raise PublicationRecoveryRequired(self.name) from exc
         finally:
             self._close()
@@ -2435,23 +2722,6 @@ def _write_reset_file(root: Path, relative: str, content: bytes, executable: boo
         os.close(descriptor)
 
 
-def _remove_owned_reset_source(root: Path) -> None:
-    if not root.exists():
-        return
-    for path in sorted(root.rglob("*"), key=lambda item: len(item.parts), reverse=True):
-        info = path.stat(follow_symlinks=False)
-        if stat.S_ISDIR(info.st_mode):
-            path.chmod(0o700)
-            path.rmdir()
-        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-            path.chmod(0o600)
-            path.unlink()
-        else:
-            raise _action_refused()
-    root.chmod(0o700)
-    root.rmdir()
-
-
 def _prohibited_definition(relative: str, content: bytes) -> bool:
     lowered_path = relative.casefold()
     components = re.split(r"[./_-]", lowered_path)
@@ -2828,8 +3098,6 @@ class Publication:
         if action.publication._action_intent != action.intent:
             raise _action_refused()
         result = self.publish(action.publication, _capability=_ACTION_PUBLISH_CAPABILITY)
-        if action._reset_source_root is not None:
-            _remove_owned_reset_source(action._reset_source_root)
         return result
 
     def prepare_reset(self, intent: ActionIntent, request: ResetRequest) -> CustodyPlan:
@@ -2840,6 +3108,7 @@ class Publication:
         reset_root: Path | None = None
         publication_plan: PublicationPlan | None = None
         reset_guard: _ResetAncestryGuard | None = None
+        owned_reset_source: _OwnedResetSource | None = None
         try:
             repository = _canonical_path(request.repository_root, directory=True)
             transaction = _canonical_path(request.transaction_root, directory=True)
@@ -3023,6 +3292,7 @@ class Publication:
                 tuple(dict.fromkeys((*mandatory, *prohibited, *derived))),
                 budget,
             )
+            owned_reset_source = _OwnedResetSource.capture(reset_root, budget)
             namespace.close(); namespace = None
             publication_plan = self.prepare(PublicationRequest(
                 source_directory=source_root,
@@ -3041,6 +3311,8 @@ class Publication:
             ), _operation_budget=budget)
             object.__setattr__(publication_plan, "_reset_guard", reset_guard)
             reset_guard = None
+            object.__setattr__(publication_plan, "_owned_reset_source", owned_reset_source)
+            owned_reset_source = None
             if publication_plan._prepared_head != old_commit:
                 publication_plan.cleanup()
                 publication_plan = None
@@ -3051,8 +3323,8 @@ class Publication:
                 publication_plan.cleanup()
             if reset_guard is not None:
                 reset_guard.close()
-            if reset_root is not None:
-                _remove_owned_reset_source(reset_root)
+            if owned_reset_source is not None:
+                owned_reset_source.close()
             if str(exc) in {"custody action refused", "publication preparation recovery required"}:
                 raise
             raise _action_refused(exc)
@@ -3061,22 +3333,24 @@ class Publication:
                 publication_plan.cleanup()
             if reset_guard is not None:
                 reset_guard.close()
-            if reset_root is not None:
-                _remove_owned_reset_source(reset_root)
+            if owned_reset_source is not None:
+                owned_reset_source.close()
             raise _action_refused(exc)
         except BaseException:
             if publication_plan is not None:
                 publication_plan.cleanup()
             if reset_guard is not None:
                 reset_guard.close()
-            if reset_root is not None:
-                _remove_owned_reset_source(reset_root)
+            if owned_reset_source is not None:
+                owned_reset_source.close()
             raise
         finally:
             if namespace is not None:
                 namespace.close()
             if reset_guard is not None:
                 reset_guard.close()
+            if owned_reset_source is not None:
+                owned_reset_source.close()
 
     def _transition(self, plan: PublicationPlan, phase: str, *, create: bool = False) -> None:
         self._fault("before_phase_" + phase, plan)

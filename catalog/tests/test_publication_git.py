@@ -664,7 +664,9 @@ class PublicationGitTests(unittest.TestCase):
         self.assertEqual(before, self.fixture._git("rev-parse", "HEAD").strip())
         self.assertEqual("unchanged\n", (self.fixture.application_data / "sentinel").read_text())
         self.assertTrue((moved / "evidence").is_dir())
-        action.cleanup()
+        with self.assertRaises(PublicationRecoveryRequired):
+            action.cleanup()
+        self.assertTrue(action._reset_source_root.exists())
         self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
 
     def test_reset_ancestry_guard_rejects_parent_root_and_final_open_replacement(self) -> None:
@@ -772,6 +774,7 @@ class PublicationGitTests(unittest.TestCase):
         recovered = Publication().recover(self._recovery_request(request))
         self.assertEqual("recovered-precommit", recovered.outcome)
         self.assertEqual(before, self.fixture._git("rev-parse", "HEAD").strip())
+        safe_parent.unlink(); moved.rename(safe_parent)
         action.cleanup()
         self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
 
@@ -888,6 +891,7 @@ class PublicationGitTests(unittest.TestCase):
                     recovered.outcome,
                 )
                 self.assertEqual(head, self.fixture._git("rev-parse", "HEAD").strip())
+                safe_parent.unlink(); moved.rename(safe_parent)
                 try:
                     action.cleanup()
                 except PublicationRecoveryRequired:
@@ -898,6 +902,124 @@ class PublicationGitTests(unittest.TestCase):
                 )
                 if postcommit and index != len(cases) - 1:
                     Publication().publish(Publication().prepare(request))
+
+    def test_reset_private_cleanup_revalidates_ancestry_at_every_boundary(self) -> None:
+        request = self.fixture._request()
+        Publication().publish(Publication().prepare(request))
+        reviewed = self.fixture._git("rev-parse", "HEAD").strip()
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"feature":"cleanup"}\n'); settings.chmod(0o640)
+        with self.fixture.allowlist.open("a") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired(); Publication().publish(Publication().prepare(request))
+        boundaries = (
+            "before_private_cleanup",
+            "after_reset_source_removal_entry",
+            "after_reset_source_removal",
+            "after_private_cleanup",
+        )
+        for index, boundary in enumerate(boundaries):
+            with self.subTest(boundary=boundary):
+                before = self.fixture._git("rev-parse", "HEAD").strip()
+                safe_parent = self.fixture.root / f"cleanup-parent-{index}"
+                safe_parent.mkdir(mode=0o700)
+                private = safe_parent / "evidence"; private.mkdir(mode=0o700)
+                foreign = safe_parent / "foreign"; foreign.write_text("preserve\n")
+                intent = ActionIntent(
+                    CustodyAction.RESET, request.project_name, request.service_id,
+                    request.observing_host, "git:" + reviewed,
+                )
+                baseline_fds = len(os.listdir("/proc/self/fd"))
+                action = Publication().prepare_reset(intent, ResetRequest(
+                    project_name=request.project_name, service_id=request.service_id,
+                    observing_host=request.observing_host, known_hosts=request.known_hosts,
+                    source=GitResetSource(reviewed), catalog_path=request.catalog_path,
+                    catalog_source_root=request.catalog_source_root,
+                    repository_root=request.repository_root,
+                    transaction_root=request.transaction_root,
+                    private_diff_root=private, prohibited_roots=(),
+                ))
+                reset_root = action._reset_source_root
+                moved = self.fixture.application_data / f"cleanup-parent-{index}"
+                changed = False
+                def move_at_cleanup(phase, _plan) -> None:
+                    nonlocal changed
+                    if phase == boundary and not changed:
+                        changed = True
+                        safe_parent.rename(moved)
+                        safe_parent.symlink_to(moved, target_is_directory=True)
+                with self.assertRaises(PublicationRecoveryRequired):
+                    Publication(_fault_injector=move_at_cleanup).publish_action(action)
+                head = self.fixture._git("rev-parse", "HEAD").strip()
+                self.assertNotEqual(before, head)
+                self.assertEqual(before, self.fixture._git("rev-parse", "HEAD^").strip())
+                self.assertTrue((action.publication._session.path / "journal.json").exists())
+                self.assertTrue(action.diff_evidence.path.exists())
+                self.assertEqual("preserve\n", (moved / "foreign").read_text())
+                if boundary == "before_private_cleanup":
+                    self.assertTrue(reset_root.exists())
+                recovered = Publication().recover(self._recovery_request(request))
+                self.assertEqual("recovered-postcommit", recovered.outcome)
+                self.assertEqual(head, self.fixture._git("rev-parse", "HEAD").strip())
+                self.assertEqual(before, self.fixture._git("rev-parse", "HEAD^").strip())
+                safe_parent.unlink(); moved.rename(safe_parent)
+                try:
+                    action.cleanup()
+                except PublicationRecoveryRequired:
+                    pass
+                self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+                if index != len(boundaries) - 1:
+                    Publication().publish(Publication().prepare(request))
+
+    def test_reset_private_cleanup_preserves_inserted_source_object(self) -> None:
+        request = self.fixture._request()
+        Publication().publish(Publication().prepare(request))
+        reviewed = self.fixture._git("rev-parse", "HEAD").strip()
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"feature":"foreign"}\n'); settings.chmod(0o640)
+        with self.fixture.allowlist.open("a") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired(); Publication().publish(Publication().prepare(request))
+        before = self.fixture._git("rev-parse", "HEAD").strip()
+        safe_parent = self.fixture.root / "cleanup-foreign-parent"
+        safe_parent.mkdir(mode=0o700)
+        private = safe_parent / "evidence"; private.mkdir(mode=0o700)
+        intent = ActionIntent(
+            CustodyAction.RESET, request.project_name, request.service_id,
+            request.observing_host, "git:" + reviewed,
+        )
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+        action = Publication().prepare_reset(intent, ResetRequest(
+            project_name=request.project_name, service_id=request.service_id,
+            observing_host=request.observing_host, known_hosts=request.known_hosts,
+            source=GitResetSource(reviewed), catalog_path=request.catalog_path,
+            catalog_source_root=request.catalog_source_root,
+            repository_root=request.repository_root,
+            transaction_root=request.transaction_root,
+            private_diff_root=private, prohibited_roots=(),
+        ))
+        foreign = action._reset_source_root / "foreign"
+        inserted = False
+        def insert_foreign(phase, _plan) -> None:
+            nonlocal inserted
+            if phase == "before_private_cleanup" and not inserted:
+                inserted = True
+                foreign.write_text("preserve\n")
+        with self.assertRaises(PublicationRecoveryRequired):
+            Publication(_fault_injector=insert_foreign).publish_action(action)
+        head = self.fixture._git("rev-parse", "HEAD").strip()
+        self.assertNotEqual(before, head)
+        self.assertEqual(before, self.fixture._git("rev-parse", "HEAD^").strip())
+        self.assertEqual("preserve\n", foreign.read_text())
+        self.assertTrue((action.publication._session.path / "journal.json").exists())
+        self.assertTrue(action.diff_evidence.path.exists())
+        recovered = Publication().recover(self._recovery_request(request))
+        self.assertEqual("recovered-postcommit", recovered.outcome)
+        with self.assertRaises(PublicationRecoveryRequired):
+            action.cleanup()
+        self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
 
     def test_delete_add_rename_publishes_under_hostile_git_rename_configuration(self) -> None:
         alpha = self.fixture.source / "alpha.conf"
