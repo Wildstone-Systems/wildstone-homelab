@@ -89,7 +89,7 @@ def _recover(values: dict[str, str]) -> int:
         repository_root=Path(values["--repo"]),
         catalog_path=catalog,
         catalog_source_root=catalog.parent,
-        known_hosts=_known_hosts(Path(values["--known-hosts"])),
+        known_hosts_path=Path(values["--known-hosts"]),
         observing_host=values["--host"],
         project_name=values["--project"],
         transaction_root=Path(values["--private-root"]),

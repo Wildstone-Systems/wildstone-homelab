@@ -171,6 +171,65 @@ class OwnershipReportTests(unittest.TestCase):
             )
         self.assertEqual(before, len(os.listdir("/proc/self/fd")))
 
+    def test_retained_known_hosts_authority_never_reopens_replaced_path(self) -> None:
+        known_authority = ownership.KnownHostsAuthoritySnapshot.capture(
+            self.known_hosts_path,
+        )
+        catalog_authority = ownership.CatalogAuthoritySnapshot.capture(
+            self.catalog_path, self.catalog_root,
+        )
+        original = self.known_hosts_path.read_bytes()
+        held = self.known_hosts_path.with_name("known-hosts-held.json")
+        self.known_hosts_path.rename(held)
+        self.known_hosts_path.write_text(
+            '{"replacement":"SECRET_AUTHORITY_TOKEN"}\n', encoding="utf-8",
+        )
+        with mock.patch.object(
+            ownership, "_read_bounded_file_snapshot",
+            side_effect=AssertionError("retained authority must not reopen a path"),
+        ):
+            report, code = ownership.build_report(
+                self.repo, self.catalog_path, self.known_hosts_path, HOST_ID,
+                catalog_authority=catalog_authority,
+                known_hosts_authority=known_authority,
+            )
+        self.assertEqual(0, code)
+        self.assertEqual("managed", report["projects"][0]["state"])
+        self.assertEqual(original, known_authority.document)
+        self.assertEqual(
+            ((HOST_ID, ("render-project",)), (OTHER_HOST, ())),
+            known_authority.assignments,
+        )
+
+    def test_known_hosts_authority_capture_is_immutable_and_closes_descriptors(self) -> None:
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(5):
+            authority = ownership.KnownHostsAuthoritySnapshot.capture(
+                self.known_hosts_path,
+            )
+            self.assertIs(type(authority.assignments), tuple)
+            self.assertTrue(authority.document_identity)
+        self.assertEqual(before, len(os.listdir("/proc/self/fd")))
+
+    def test_known_hosts_authority_capture_revalidates_supplied_path_identity(self) -> None:
+        original_parser = ownership._known_hosts
+        raw = self.known_hosts_path.read_bytes()
+        held = self.known_hosts_path.with_name("known-hosts-capture-held.json")
+
+        def replace_after_parse(document: bytes):
+            parsed = original_parser(document)
+            self.known_hosts_path.rename(held)
+            self.known_hosts_path.write_bytes(raw)
+            return parsed
+
+        with mock.patch.object(
+            ownership, "_known_hosts", side_effect=replace_after_parse,
+        ):
+            with self.assertRaisesRegex(ownership.OwnershipError, "invalid known-host registry"):
+                ownership.KnownHostsAuthoritySnapshot.capture(self.known_hosts_path)
+        self.assertEqual(raw, held.read_bytes())
+        self.assertEqual(raw, self.known_hosts_path.read_bytes())
+
     def cli(self, host_id: str = HOST_ID):
         return subprocess.run([
             sys.executable, str(MODULE_PATH), "status",

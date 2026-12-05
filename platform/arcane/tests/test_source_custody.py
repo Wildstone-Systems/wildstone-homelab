@@ -426,6 +426,47 @@ class SourceCustodyTests(unittest.TestCase):
         self.assertTrue(relocated.is_dir())
         self.assertEqual(b"Z" * len(original), (relocated / "compose.yaml").read_bytes())
 
+    def test_cli_parse_refusals_are_fixed_and_redacted(self) -> None:
+        marker = "SECRET_PATH_TOKEN_7f93"
+        cases = (
+            [],
+            ["relocate"],
+            ["relocate", "--unknown-" + marker, marker],
+            ["relocate", "--source", "--custody-root"],
+            ["relocate", "--source", marker, "--source", marker + "-2"],
+            ["relocate", "--", marker],
+            ["relocate", marker],
+            ["relocate", "--source", "bad\udcff" + marker],
+        )
+        for arguments in cases:
+            with self.subTest(arguments=repr(arguments)):
+                result = subprocess.run(
+                    ["python3", str(HELPER), *arguments], cwd=ROOT,
+                    capture_output=True,
+                )
+                self.assertEqual(2, result.returncode)
+                self.assertEqual(b'{"result":"relocation-refused"}\n', result.stdout)
+                self.assertEqual(b"", result.stderr)
+                self.assertNotIn(marker.encode(), result.stdout + result.stderr)
+
+    def test_all_invisible_format_and_private_unicode_components_are_refused(self) -> None:
+        forbidden = (
+            "\u200b", "\u200d", "\u2060", "\u2066", "\ufe0f", "\U000e0100",
+            "\ue000", "\ufdd0", "\ud800",
+        )
+        for character in forbidden:
+            with self.subTest(codepoint=hex(ord(character))):
+                with self.assertRaises(self.module.CustodyError):
+                    self.module._canonical_component("bad" + character + "name")
+                value = str(self.live_parent) + "/bad" + character + "name"
+                with self.assertRaises(self.module.CustodyError):
+                    self.module.relocate(self._args(source=value))
+                with self.assertRaises(self.module.CustodyError):
+                    self.module.relocate(self._args(custody_root=value))
+                with self.assertRaises(self.module.CustodyError):
+                    self.module.relocate(self._args(session_id="1" * 31 + character))
+                self.assertTrue(self.live_source.is_dir())
+
     def test_noncanonical_absolute_paths_are_refused_without_move(self) -> None:
         values = (
             str(self.live_source) + "/",

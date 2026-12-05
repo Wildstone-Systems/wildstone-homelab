@@ -80,7 +80,8 @@ PUBLICATION_FAULT_BOUNDARY_NAMES = (
     "journal_dir_fsync", "namespace_noreplace", "namespace_exchange",
     "namespace_rollback", "staging_add", "index_verification",
     "commit_launch", "commit_response", "postcommit_readback",
-    "classification_start", "classification_result", "journal_cleanup_unlink",
+    "host_authority_capture", "classification_start", "classification_result",
+    "journal_cleanup_unlink",
     "journal_cleanup_dir_fsync", "private_cleanup", "private_quarantine",
 )
 PUBLICATION_FAULT_BOUNDARIES = tuple(
@@ -129,7 +130,7 @@ class RecoveryRequest:
     repository_root: Path
     catalog_path: Path
     catalog_source_root: Path
-    known_hosts: Mapping[str, object]
+    known_hosts_path: Path
     observing_host: str
     project_name: str
     transaction_root: Path
@@ -142,50 +143,28 @@ def _sanitize_recovery_request(request: object) -> RecoveryRequest:
         type(request.repository_root) is not _CONCRETE_PATH_TYPE
         or type(request.catalog_path) is not _CONCRETE_PATH_TYPE
         or type(request.catalog_source_root) is not _CONCRETE_PATH_TYPE
+        or type(request.known_hosts_path) is not _CONCRETE_PATH_TYPE
         or type(request.transaction_root) is not _CONCRETE_PATH_TYPE
         or type(request.project_name) is not str
         or _PROJECT.fullmatch(request.project_name) is None
         or type(request.observing_host) is not str
         or _HOST_ID.fullmatch(request.observing_host) is None
-        or type(request.known_hosts) is not dict
-        or len(request.known_hosts) > MAX_KNOWN_HOSTS
     ):
         raise PublicationError("publication recovery refused")
-    copied: dict[str, tuple[str, ...]] = {}
-    assignments = 0
-    for host, projects in request.known_hosts.items():
-        if (
-            type(host) is not str or _HOST_ID.fullmatch(host) is None
-            or type(projects) not in (list, tuple)
-            or len(projects) > MAX_COLLECTION_ITEMS
-        ):
-            raise PublicationError("publication recovery refused")
-        values = []
-        for project in projects:
-            if type(project) is not str or _PROJECT.fullmatch(project) is None:
-                raise PublicationError("publication recovery refused")
-            values.append(project)
-        assignments += len(values)
-        if assignments > MAX_HOST_ASSIGNMENTS:
-            raise PublicationError("publication recovery refused")
-        copied[host] = tuple(values)
-    if (
-        request.observing_host not in copied
-        or request.project_name not in copied[request.observing_host]
-        or request.project_name == "managed"
-    ):
+    if request.project_name == "managed":
         raise PublicationError("publication recovery refused")
     try:
         repository = _canonical_path(request.repository_root, directory=True)
         catalog = _canonical_path(request.catalog_path, directory=False)
         catalog_source = _canonical_path(request.catalog_source_root, directory=True)
+        known_hosts = _canonical_path(request.known_hosts_path, directory=False)
         transaction = _canonical_path(request.transaction_root, directory=True)
     except PublicationError as exc:
         raise PublicationError("publication recovery refused") from exc
     if _overlap(repository, transaction):
         raise PublicationError("publication recovery refused")
     return RecoveryRequest(
-        repository, catalog, catalog_source, copied,
+        repository, catalog, catalog_source, known_hosts,
         request.observing_host, request.project_name, transaction,
     )
 
@@ -2137,9 +2116,9 @@ class Publication:
         self._operation_limits = operation_limits
         self._clock = clock
 
-    def _fault(self, phase: str, plan: PublicationPlan) -> None:
+    def _fault(self, phase: str, context: object) -> None:
         if self._fault_injector is not None:
-            self._fault_injector(phase, plan)
+            self._fault_injector(phase, context)
 
     def _transition(self, plan: PublicationPlan, phase: str, *, create: bool = False) -> None:
         self._fault("before_phase_" + phase, plan)
@@ -2454,7 +2433,9 @@ class Publication:
 
     def _recover_postcommit(
         self, request: RecoveryRequest, document: Mapping[str, object],
-        namespace: _ProjectsNamespace, session_fd: int, budget: OperationBudget,
+        namespace: _ProjectsNamespace,
+        known_hosts_authority: ownership.KnownHostsAuthoritySnapshot,
+        budget: OperationBudget,
     ) -> bool:
         repository_fd = namespace.repository_fd
         pre_head = document["pre_head"]
@@ -2525,35 +2506,21 @@ class Publication:
         if observed != document["expected_paths"]:
             raise PublicationRecoveryRequired(str(document["request_id"]))
 
-        hosts_name = ".recovery-known-hosts.json"
-        hosts_raw = _encode_journal({
-            "hosts": {key: list(value) for key, value in sorted(request.known_hosts.items())},
-            "schema_version": 1,
-        })
-        descriptor = os.open(
-            hosts_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600, dir_fd=session_fd,
+        catalog_authority = ownership.CatalogAuthoritySnapshot.capture(
+            request.catalog_path, request.catalog_source_root, budget,
         )
-        try:
-            if os.write(descriptor, hosts_raw) != len(hosts_raw):
-                raise OSError
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-        try:
-            authority = ownership.CatalogAuthoritySnapshot.capture(
-                request.catalog_path, request.catalog_source_root, budget,
-            )
-            report, exit_code = ownership.build_report(
-                ownership.GitRepository(request.repository_root, repository_fd),
-                request.catalog_path,
-                request.transaction_root / ("publication-" + str(document["request_id"])) / hosts_name,
-                request.observing_host,
-                operation_budget=budget,
-                catalog_authority=authority,
-            )
-        finally:
-            os.unlink(hosts_name, dir_fd=session_fd)
+        self._fault("before_classification_start", request)
+        report, exit_code = ownership.build_report(
+            ownership.GitRepository(request.repository_root, repository_fd),
+            request.catalog_path,
+            None,
+            request.observing_host,
+            operation_budget=budget,
+            catalog_authority=catalog_authority,
+            known_hosts_authority=known_hosts_authority,
+        )
+        self._fault("after_classification_start", request)
+        self._fault("before_classification_result", request)
         records = [
             item for item in report.get("projects", ())
             if item.get("relative_path") == prefix
@@ -2564,6 +2531,7 @@ class Publication:
             or records[0].get("state") != document["expected_state"]
         ):
             raise PublicationRecoveryRequired(str(document["request_id"]))
+        self._fault("after_classification_result", request)
         return True
 
     def recover(self, request: RecoveryRequest) -> RecoveryResult:
@@ -2631,13 +2599,24 @@ class Publication:
                 }
             ):
                 raise PublicationRecoveryRequired(name)
+            self._fault("before_host_authority_capture", request)
+            known_hosts_authority = ownership.KnownHostsAuthoritySnapshot.capture(
+                request.known_hosts_path, budget,
+            )
+            known_assignments = known_hosts_authority.mapping()
+            if (
+                request.observing_host not in known_assignments
+                or request.project_name not in known_assignments[request.observing_host]
+            ):
+                raise PublicationError("publication recovery refused")
+            self._fault("after_host_authority_capture", request)
             head = _git_text(
                 namespace.repository_fd, ("rev-parse", "--verify", "HEAD^{commit}"), budget,
             )
             if head != document["pre_head"]:
                 os.fchmod(session_fd, 0o700)
                 if not self._recover_postcommit(
-                    request, document, namespace, session_fd, budget,
+                    request, document, namespace, known_hosts_authority, budget,
                 ):
                     raise PublicationRecoveryRequired(name)
                 session = _OwnedSession(

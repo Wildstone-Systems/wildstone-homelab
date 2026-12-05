@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import ctypes
 import errno
 import hashlib
@@ -29,10 +28,6 @@ _READ_BYTES = 64 * 1024
 _SESSION_RE = re.compile(r"[0-9a-f]{32}\Z")
 _NOFOLLOW_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 _NOFOLLOW_FILE = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
-_FORBIDDEN_BIDI = frozenset(chr(value) for value in (
-    0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
-    0x2066, 0x2067, 0x2068, 0x2069,
-))
 _TEST_FAULT_INJECTOR: Callable[[str, str | None], None] | None = None
 
 
@@ -109,19 +104,33 @@ def _fault(event: str, name: str | None = None) -> None:
 
 
 def _canonical_component(component: str) -> None:
-    encoded = component.encode("utf-8", "strict")
+    try:
+        encoded = component.encode("utf-8", "strict")
+    except UnicodeError as exc:
+        raise CustodyError from exc
+    forbidden = False
+    for character in component:
+        codepoint = ord(character)
+        category = unicodedata.category(character)
+        if (category.startswith(("C", "Z")) or
+                0xFE00 <= codepoint <= 0xFE0F or
+                0xE0100 <= codepoint <= 0xE01EF):
+            forbidden = True
+            break
     if (not component or component in (".", "..") or len(encoded) > MAX_COMPONENT_BYTES or
             unicodedata.normalize("NFC", component) != component or
-            component != component.strip() or
-            any(ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F or
-                char in _FORBIDDEN_BIDI for char in component)):
+            component != component.strip() or forbidden):
         raise CustodyError
 
 
 def _canonical_absolute(value: str) -> tuple[str, ...]:
     if type(value) is not str or not value.startswith("/") or value == "/":
         raise CustodyError
-    if len(value.encode("utf-8", "strict")) > MAX_PATH_BYTES:
+    try:
+        encoded = value.encode("utf-8", "strict")
+    except UnicodeError as exc:
+        raise CustodyError from exc
+    if len(encoded) > MAX_PATH_BYTES:
         raise CustodyError
     if value.endswith("/") or "//" in value or "\\" in value or os.path.normpath(value) != value:
         raise CustodyError
@@ -499,7 +508,16 @@ def _revalidate_chains(*chains: _DirectoryChain) -> None:
         chain.revalidate()
 
 
-def relocate(args: argparse.Namespace) -> dict[str, str]:
+@dataclass(frozen=True)
+class _Arguments:
+    source: str
+    arcane_root: str
+    custody_root: str
+    transaction_root: str
+    session_id: str
+
+
+def relocate(args: object) -> dict[str, str]:
     source_components = _canonical_absolute(args.source)
     arcane_components = _canonical_absolute(args.arcane_root)
     custody_components = _canonical_absolute(args.custody_root)
@@ -661,18 +679,39 @@ def relocate(args: argparse.Namespace) -> dict[str, str]:
             chain.close()
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(add_help=False)
-    sub = parser.add_subparsers(dest="command", required=True)
-    relocate_parser = sub.add_parser("relocate", add_help=False)
-    for name in ("source", "arcane-root", "custody-root", "transaction-root", "session-id"):
-        relocate_parser.add_argument("--" + name, required=True)
-    return parser
+_CLI_OPTIONS = {
+    "--source": "source",
+    "--arcane-root": "arcane_root",
+    "--custody-root": "custody_root",
+    "--transaction-root": "transaction_root",
+    "--session-id": "session_id",
+}
+
+
+def _parse_arguments(argv: list[str]) -> _Arguments:
+    if len(argv) != 11 or argv[0] != "relocate":
+        raise CustodyError
+    values: dict[str, str] = {}
+    index = 1
+    while index < len(argv):
+        option = argv[index]
+        if option not in _CLI_OPTIONS or option in values or index + 1 >= len(argv):
+            raise CustodyError
+        value = argv[index + 1]
+        if type(value) is not str or value.startswith("--") or value == "-":
+            raise CustodyError
+        values[option] = value
+        index += 2
+    if set(values) != set(_CLI_OPTIONS):
+        raise CustodyError
+    return _Arguments(**{
+        field: values[option] for option, field in _CLI_OPTIONS.items()
+    })
 
 
 def main() -> int:
     try:
-        args = _parser().parse_args()
+        args = _parse_arguments(sys.argv[1:])
         result = relocate(args)
     except BaseException:
         sys.stdout.write('{"result":"relocation-refused"}\n')

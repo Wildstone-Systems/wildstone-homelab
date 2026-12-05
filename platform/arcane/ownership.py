@@ -1113,6 +1113,107 @@ def _known_hosts(raw: bytes) -> dict[str, tuple[str, ...]]:
         raise OwnershipError("invalid known-host registry") from error
 
 
+@dataclass(frozen=True)
+class KnownHostsAuthoritySnapshot:
+    """Immutable descriptor-captured known-host registry authority."""
+
+    document: bytes
+    document_identity: tuple[int, int, int, int, int, int, int]
+    assignments: tuple[tuple[str, tuple[str, ...]], ...]
+
+    @classmethod
+    def capture(
+        cls, known_hosts_path: Path, operation_budget: object | None = None,
+    ) -> "KnownHostsAuthoritySnapshot":
+        path = Path(known_hosts_path).absolute()
+        parent_fd = _open_absolute_directory(
+            path.parent, "invalid known-host registry",
+        )
+        descriptor: int | None = None
+        try:
+            observed = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            descriptor = os.open(
+                path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
+                dir_fd=parent_fd,
+            )
+            before = os.fstat(descriptor)
+            identity = (
+                before.st_dev, before.st_ino, before.st_mode, before.st_nlink,
+                before.st_size, before.st_mtime_ns, before.st_ctime_ns,
+            )
+            observed_identity = (
+                observed.st_dev, observed.st_ino, observed.st_mode, observed.st_nlink,
+                observed.st_size, observed.st_mtime_ns, observed.st_ctime_ns,
+            )
+            if (identity != observed_identity or not stat.S_ISREG(before.st_mode)
+                    or before.st_size > MAX_MANIFEST_BYTES):
+                raise OwnershipError("invalid known-host registry")
+            if operation_budget is not None:
+                operation_budget.charge_file_operation()
+                operation_budget.ensure_filesystem_bytes(before.st_size)
+            chunks: list[bytes] = []
+            remaining = MAX_MANIFEST_BYTES + 1
+            while remaining:
+                if operation_budget is not None:
+                    operation_budget.check()
+                chunk = os.read(descriptor, min(65_536, remaining))
+                if not chunk:
+                    break
+                if operation_budget is not None:
+                    operation_budget.charge_filesystem_bytes(len(chunk))
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            document = b"".join(chunks)
+            after = os.fstat(descriptor)
+            path_after = os.stat(
+                path.name, dir_fd=parent_fd, follow_symlinks=False,
+            )
+            path_identity = (
+                path_after.st_dev, path_after.st_ino, path_after.st_mode,
+                path_after.st_nlink, path_after.st_size, path_after.st_mtime_ns,
+                path_after.st_ctime_ns,
+            )
+            after_identity = (
+                after.st_dev, after.st_ino, after.st_mode, after.st_nlink,
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns,
+            )
+            if (len(document) > MAX_MANIFEST_BYTES or identity != after_identity
+                    or identity != path_identity):
+                raise OwnershipError("invalid known-host registry")
+            known = _known_hosts(document)
+            verify_parent_fd = _open_absolute_directory(
+                path.parent, "invalid known-host registry",
+            )
+            try:
+                path_now = os.stat(
+                    path.name, dir_fd=verify_parent_fd, follow_symlinks=False,
+                )
+                current_identity = (
+                    path_now.st_dev, path_now.st_ino, path_now.st_mode,
+                    path_now.st_nlink, path_now.st_size, path_now.st_mtime_ns,
+                    path_now.st_ctime_ns,
+                )
+                if current_identity != identity:
+                    raise OwnershipError("invalid known-host registry")
+                if operation_budget is not None:
+                    operation_budget.charge_durable_inspection()
+            finally:
+                os.close(verify_parent_fd)
+            return cls(
+                document, identity,
+                tuple((host, known[host]) for host in sorted(known)),
+            )
+        except OSError as error:
+            raise OwnershipError("invalid known-host registry") from error
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            os.close(parent_fd)
+
+    def mapping(self) -> dict[str, tuple[str, ...]]:
+        return dict(self.assignments)
+
+
 def _resolve_head(repo: Path | GitRepository, budget: GitBudget) -> str:
     try:
         head_oid = _git(
@@ -1267,10 +1368,11 @@ def _catalog_output(metadata: ProjectMetadata) -> dict | None:
 def build_report(
     repo: Path | GitRepository,
     catalog_path: Path,
-    known_hosts_path: Path,
+    known_hosts_path: Path | None,
     host_id: str,
     operation_budget: object | None = None,
     catalog_authority: CatalogAuthoritySnapshot | None = None,
+    known_hosts_authority: KnownHostsAuthoritySnapshot | None = None,
 ) -> tuple[dict, int]:
     """Build a bounded report for the canonical projects namespace."""
     git_window = (
@@ -1286,7 +1388,10 @@ def build_report(
     supplied_repository = repo if isinstance(repo, GitRepository) else None
     repo = supplied_repository.path.absolute() if supplied_repository else Path(repo).absolute()
     catalog_path = Path(catalog_path).absolute()
-    known_hosts_path = Path(known_hosts_path).absolute()
+    if known_hosts_authority is None:
+        known_hosts_path = Path(known_hosts_path).absolute()
+    elif type(known_hosts_authority) is not KnownHostsAuthoritySnapshot:
+        raise OwnershipError("invalid known-host registry")
     repo_fd: int | None = None
     projects_fd: int | None = None
     head_snapshot: tempfile.TemporaryDirectory | None = None
@@ -1300,12 +1405,11 @@ def build_report(
         _validate_repository(git_repo, git_budget)
         head_oid = _resolve_head(git_repo, git_budget)
 
-        known = _known_hosts(
-            _read_bounded_file(
-                known_hosts_path, MAX_MANIFEST_BYTES, "invalid known-host registry",
-                operation_budget,
+        if known_hosts_authority is None:
+            known_hosts_authority = KnownHostsAuthoritySnapshot.capture(
+                known_hosts_path, operation_budget,
             )
-        )
+        known = known_hosts_authority.mapping()
         if operation_budget is not None:
             operation_budget.charge_durable_inspection()
         observing_valid = (

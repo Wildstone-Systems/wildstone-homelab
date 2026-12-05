@@ -20,7 +20,7 @@ from catalog.tests import test_publication as publication_tests
 from catalog import publication as publication_module
 
 EXHAUSTIVE_RECOVERY = os.environ.get("WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS") == "1"
-EXHAUSTIVE_REASON = "set WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS=1 for the complete 156-case recovery matrix"
+EXHAUSTIVE_REASON = "set WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS=1 for the complete 162-case recovery matrix"
 
 
 class PublicationRecoveryTests(unittest.TestCase):
@@ -30,6 +30,13 @@ class PublicationRecoveryTests(unittest.TestCase):
         )
         self.fixture.setUp()
         self.request = self.fixture._request()
+        self.known_hosts_path = self.fixture.root / "recovery-known-hosts-input.json"
+        self.known_hosts_path.write_text(json.dumps({
+            "schema_version": 1,
+            "hosts": {
+                self.request.observing_host: [self.request.project_name],
+            },
+        }, sort_keys=True), encoding="utf-8")
 
     def tearDown(self) -> None:
         self.fixture.tearDown()
@@ -39,7 +46,7 @@ class PublicationRecoveryTests(unittest.TestCase):
             repository_root=self.request.repository_root,
             catalog_path=self.request.catalog_path,
             catalog_source_root=self.request.catalog_source_root,
-            known_hosts=self.request.known_hosts,
+            known_hosts_path=self.known_hosts_path,
             observing_host=self.request.observing_host,
             project_name=self.request.project_name,
             transaction_root=self.request.transaction_root,
@@ -217,6 +224,93 @@ class PublicationRecoveryTests(unittest.TestCase):
         self.assertTrue((self.fixture.repo / "projects" / "custom-app").is_dir())
         self.assertEqual([], list(self.fixture.transactions.iterdir()))
 
+    def test_postcommit_host_authority_and_classification_death_retries_fresh(self) -> None:
+        class ProcessDeath(BaseException):
+            pass
+
+        events = (
+            "before_host_authority_capture", "after_host_authority_capture",
+            "before_classification_start", "after_classification_start",
+            "before_classification_result", "after_classification_result",
+        )
+        for event in events:
+            with self.subTest(event=event):
+                fixture = publication_tests.PublicationPrepareTests(
+                    "test_prepare_custom_project_is_read_only"
+                )
+                fixture.setUp()
+                try:
+                    request = fixture._request()
+                    known_hosts_path = fixture.root / "known-hosts-authority.json"
+                    known_hosts_path.write_text(json.dumps({
+                        "schema_version": 1,
+                        "hosts": {request.observing_host: [request.project_name]},
+                    }, sort_keys=True), encoding="utf-8")
+                    plan = Publication().prepare(request)
+
+                    def stop_publish(phase, _plan) -> None:
+                        if phase == "before_phase_commit-verified":
+                            raise KeyboardInterrupt()
+
+                    with self.assertRaises(PublicationRecoveryRequired):
+                        Publication(_fault_injector=stop_publish).publish(plan)
+                    recovery = RecoveryRequest(
+                        repository_root=request.repository_root,
+                        catalog_path=request.catalog_path,
+                        catalog_source_root=request.catalog_source_root,
+                        known_hosts_path=known_hosts_path,
+                        observing_host=request.observing_host,
+                        project_name=request.project_name,
+                        transaction_root=request.transaction_root,
+                    )
+                    fired = False
+
+                    def die(observed, _unused) -> None:
+                        nonlocal fired
+                        if observed == event and not fired:
+                            fired = True
+                            raise ProcessDeath(event)
+
+                    with self.assertRaises(ProcessDeath):
+                        Publication(_fault_injector=die).recover(recovery)
+                    self.assertTrue(fired)
+                    sessions = list(fixture.transactions.iterdir())
+                    self.assertEqual(1, len(sessions))
+                    self.assertTrue((sessions[0] / "journal.json").is_file())
+                    self.assertEqual([], list(fixture.transactions.rglob(".recovery-*")))
+                    result = Publication().recover(recovery)
+                    self.assertEqual("recovered-postcommit", result.outcome)
+                    self.assertEqual("2", fixture._git("rev-list", "--count", "HEAD").strip())
+                    self.assertEqual([], list(fixture.transactions.iterdir()))
+                finally:
+                    fixture.tearDown()
+
+    def test_postcommit_classification_uses_retained_known_host_authority(self) -> None:
+        plan = Publication().prepare(self.request)
+
+        def stop_publish(phase, _plan) -> None:
+            if phase == "before_phase_commit-verified":
+                raise KeyboardInterrupt()
+
+        with self.assertRaises(PublicationRecoveryRequired):
+            Publication(_fault_injector=stop_publish).publish(plan)
+        held = self.known_hosts_path.with_name("known-hosts-held.json")
+
+        def replace_after_capture(phase, _unused) -> None:
+            if phase == "before_classification_start" and not held.exists():
+                self.known_hosts_path.rename(held)
+                self.known_hosts_path.write_text(
+                    '{"replacement":"SECRET_AUTHORITY_TOKEN"}\n', encoding="utf-8",
+                )
+
+        result = Publication(_fault_injector=replace_after_capture).recover(
+            self._recovery_request()
+        )
+        self.assertEqual("recovered-postcommit", result.outcome)
+        self.assertEqual("2", self.fixture._git("rev-list", "--count", "HEAD").strip())
+        self.assertIn("SECRET_AUTHORITY_TOKEN", self.known_hosts_path.read_text())
+        self.assertEqual([], list(self.fixture.transactions.rglob(".recovery-*")))
+
     def test_unexpected_head_requires_manual_recovery_and_preserves_everything(self) -> None:
         plan = Publication().prepare(self.request)
 
@@ -317,7 +411,7 @@ class PublicationRecoveryTests(unittest.TestCase):
                             repository_root=request.repository_root,
                             catalog_path=request.catalog_path,
                             catalog_source_root=request.catalog_source_root,
-                            known_hosts=request.known_hosts,
+                            known_hosts_path=self.known_hosts_path,
                             observing_host=request.observing_host,
                             project_name=request.project_name,
                             transaction_root=request.transaction_root,
@@ -375,13 +469,13 @@ class PublicationRecoveryTests(unittest.TestCase):
                 "journal_dir_fsync", "namespace_noreplace", "namespace_exchange",
                 "namespace_rollback", "staging_add", "index_verification",
                 "commit_launch", "commit_response", "postcommit_readback",
-                "classification_start", "classification_result",
+                "host_authority_capture", "classification_start", "classification_result",
                 "journal_cleanup_unlink", "journal_cleanup_dir_fsync",
                 "private_cleanup", "private_quarantine",
             ]
         )
         self.assertEqual(expected_names, PUBLICATION_FAULT_BOUNDARY_NAMES)
-        self.assertEqual(26, len(PUBLICATION_FAULT_BOUNDARY_NAMES))
+        self.assertEqual(27, len(PUBLICATION_FAULT_BOUNDARY_NAMES))
         self.assertEqual(
             tuple(
                 event for name in expected_names
@@ -389,7 +483,7 @@ class PublicationRecoveryTests(unittest.TestCase):
             ),
             PUBLICATION_FAULT_BOUNDARIES,
         )
-        self.assertEqual(52, len(PUBLICATION_FAULT_BOUNDARIES))
+        self.assertEqual(54, len(PUBLICATION_FAULT_BOUNDARIES))
 
     @unittest.skipUnless(EXHAUSTIVE_RECOVERY, EXHAUSTIVE_REASON)
     def test_every_reachable_boundary_converges_for_all_three_death_classes(self) -> None:
@@ -400,6 +494,7 @@ class PublicationRecoveryTests(unittest.TestCase):
             "before_namespace_exchange", "after_namespace_exchange",
             "before_namespace_rollback", "after_namespace_rollback",
             "before_private_quarantine", "after_private_quarantine",
+            "before_host_authority_capture", "after_host_authority_capture",
         }
         events = tuple(event for event in PUBLICATION_FAULT_BOUNDARIES if event not in excluded)
         self.assertEqual(46, len(events))
@@ -432,7 +527,7 @@ class PublicationRecoveryTests(unittest.TestCase):
                             repository_root=request.repository_root,
                             catalog_path=request.catalog_path,
                             catalog_source_root=request.catalog_source_root,
-                            known_hosts=request.known_hosts,
+                            known_hosts_path=self.known_hosts_path,
                             observing_host=request.observing_host,
                             project_name=request.project_name,
                             transaction_root=request.transaction_root,
@@ -506,7 +601,7 @@ class PublicationRecoveryTests(unittest.TestCase):
                             repository_root=request.repository_root,
                             catalog_path=request.catalog_path,
                             catalog_source_root=request.catalog_source_root,
-                            known_hosts=request.known_hosts,
+                            known_hosts_path=self.known_hosts_path,
                             observing_host=request.observing_host,
                             project_name=request.project_name,
                             transaction_root=request.transaction_root,
@@ -579,7 +674,7 @@ class PublicationRecoveryTests(unittest.TestCase):
                             repository_root=request.repository_root,
                             catalog_path=request.catalog_path,
                             catalog_source_root=request.catalog_source_root,
-                            known_hosts=request.known_hosts,
+                            known_hosts_path=self.known_hosts_path,
                             observing_host=request.observing_host,
                             project_name=request.project_name,
                             transaction_root=request.transaction_root,
@@ -643,7 +738,7 @@ class PublicationRecoveryTests(unittest.TestCase):
                             repository_root=request.repository_root,
                             catalog_path=request.catalog_path,
                             catalog_source_root=request.catalog_source_root,
-                            known_hosts=request.known_hosts,
+                            known_hosts_path=self.known_hosts_path,
                             observing_host=request.observing_host,
                             project_name=request.project_name,
                             transaction_root=request.transaction_root,
@@ -710,7 +805,7 @@ class PublicationRecoveryTests(unittest.TestCase):
                             repository_root=request.repository_root,
                             catalog_path=request.catalog_path,
                             catalog_source_root=request.catalog_source_root,
-                            known_hosts=request.known_hosts,
+                            known_hosts_path=self.known_hosts_path,
                             observing_host=request.observing_host,
                             project_name=request.project_name,
                             transaction_root=request.transaction_root,

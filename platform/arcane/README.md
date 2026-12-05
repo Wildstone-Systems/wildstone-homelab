@@ -711,7 +711,7 @@ test -z "$(find "$transaction_root" -mindepth 1 -maxdepth 1 -print -quit)"
 
 Routine catalog discovery runs a representative recovery set and reports the
 exhaustive cases as skipped with the qualification flag in the reason. Release
-qualification runs the complete deterministic 156-case boundary matrix plus 12
+qualification runs the complete deterministic 162-case boundary matrix plus 12
 recovery re-entry cases explicitly:
 
 ```bash
