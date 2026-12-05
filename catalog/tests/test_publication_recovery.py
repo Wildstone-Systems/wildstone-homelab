@@ -20,7 +20,10 @@ from catalog.tests import test_publication as publication_tests
 from catalog import publication as publication_module
 
 EXHAUSTIVE_RECOVERY = os.environ.get("WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS") == "1"
-EXHAUSTIVE_REASON = "set WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS=1 for the complete 162-case recovery matrix"
+EXHAUSTIVE_REASON = "set WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS=1 for the complete 186-case site-aware matrix"
+
+PUBLICATION_SITE = "publication"
+RECOVERY_SITE = "recovery"
 
 
 class ProcessDeath(BaseException):
@@ -45,6 +48,11 @@ HOST_AUTHORITY_PRIMARY_EVENTS = (
     "before_host_authority_capture", "after_host_authority_capture",
 )
 HOST_AUTHORITY_OBSERVED_CLASSES = FAILURE_CLASSES
+RECOVERY_CLASSIFICATION_EVENTS = (
+    "before_classification_start", "after_classification_start",
+    "before_classification_result", "after_classification_result",
+)
+RECOVERY_CLASSIFICATION_OBSERVED_CLASSES = FAILURE_CLASSES
 RECOVERY_REENTRY_EVENTS = (
     "before_journal_cleanup_unlink", "after_journal_cleanup_unlink",
     "before_journal_cleanup_dir_fsync", "after_journal_cleanup_dir_fsync",
@@ -274,6 +282,14 @@ class PublicationRecoveryTests(unittest.TestCase):
 
             with self.assertRaises(PublicationRecoveryRequired):
                 Publication(_fault_injector=stop_publish).publish(plan)
+            # Model process death: release inherited descriptors without mutating evidence.
+            plan._source_snapshot.close()
+            plan._candidate_snapshot.close()
+            if plan._destination_snapshot is not None:
+                plan._destination_snapshot.close()
+            plan._session._close()
+            plan._projects_namespace.close()
+            before_fds = len(os.listdir("/proc/self/fd"))
             recovery = RecoveryRequest(
                 repository_root=request.repository_root,
                 catalog_path=request.catalog_path,
@@ -294,6 +310,7 @@ class PublicationRecoveryTests(unittest.TestCase):
             with self.assertRaises(exception):
                 Publication(_fault_injector=die).recover(recovery)
             self.assertTrue(fired)
+            self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
             sessions = list(fixture.transactions.iterdir())
             self.assertEqual(1, len(sessions))
             self.assertTrue((sessions[0] / "journal.json").is_file())
@@ -306,7 +323,9 @@ class PublicationRecoveryTests(unittest.TestCase):
             self.assertTrue((fixture.repo / "projects" / request.project_name).is_dir())
             self.assertEqual([], list(fixture.transactions.iterdir()))
             self.assertEqual("no-journal", Publication().recover(recovery).outcome)
+            self.assertEqual("no-journal", Publication().recover(recovery).outcome)
             self.assertEqual("2", fixture._git("rev-list", "--count", "HEAD").strip())
+            self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
         finally:
             fixture.tearDown()
 
@@ -314,8 +333,7 @@ class PublicationRecoveryTests(unittest.TestCase):
     def test_representative_postcommit_authority_and_classification_death_retries_fresh(self) -> None:
         events = (
             *HOST_AUTHORITY_PRIMARY_EVENTS,
-            "before_classification_start", "after_classification_start",
-            "before_classification_result", "after_classification_result",
+            *RECOVERY_CLASSIFICATION_EVENTS,
         )
         for event in events:
             with self.subTest(event=event):
@@ -325,6 +343,13 @@ class PublicationRecoveryTests(unittest.TestCase):
     def test_host_authority_boundaries_converge_for_all_death_classes(self) -> None:
         for event in HOST_AUTHORITY_PRIMARY_EVENTS:
             for exception in HOST_AUTHORITY_OBSERVED_CLASSES:
+                with self.subTest(event=event, exception=exception.__name__):
+                    self._assert_postcommit_recovery_boundary_converges(event, exception)
+
+    @unittest.skipUnless(EXHAUSTIVE_RECOVERY, EXHAUSTIVE_REASON)
+    def test_recovery_classification_boundaries_converge_for_all_death_classes(self) -> None:
+        for event in RECOVERY_CLASSIFICATION_EVENTS:
+            for exception in FAILURE_CLASSES:
                 with self.subTest(event=event, exception=exception.__name__):
                     self._assert_postcommit_recovery_boundary_converges(event, exception)
 
@@ -526,14 +551,14 @@ class PublicationRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(54, len(PUBLICATION_FAULT_BOUNDARIES))
 
-    def test_primary_fault_matrix_case_ids_are_exact(self) -> None:
-        required = {
-            (event, exception.__name__)
+    def test_site_aware_fault_matrix_case_ids_are_exact(self) -> None:
+        required_publication = {
+            (PUBLICATION_SITE, event, exception.__name__)
             for event in PUBLICATION_FAULT_BOUNDARIES
             for exception in FAILURE_CLASSES
         }
-        observed = [
-            (event, exception.__name__)
+        observed_publication = [
+            (PUBLICATION_SITE, event, exception.__name__)
             for events, exceptions in (
                 (MAIN_PRIMARY_EVENTS, FAILURE_CLASSES),
                 (EXCHANGE_PRIMARY_EVENTS, FAILURE_CLASSES),
@@ -544,15 +569,34 @@ class PublicationRecoveryTests(unittest.TestCase):
             for event in events
             for exception in exceptions
         ]
-        self.assertEqual(162, len(required))
-        self.assertEqual(len(observed), len(set(observed)), "duplicate primary case ID")
-        self.assertEqual(required, set(observed))
-        reentry = {
-            (event, exception.__name__)
+        required_classification = {
+            (RECOVERY_SITE, event, exception.__name__)
+            for event in RECOVERY_CLASSIFICATION_EVENTS
+            for exception in FAILURE_CLASSES
+        }
+        observed_classification = [
+            (RECOVERY_SITE, event, exception.__name__)
+            for event in RECOVERY_CLASSIFICATION_EVENTS
+            for exception in RECOVERY_CLASSIFICATION_OBSERVED_CLASSES
+        ]
+        required_reentry = {
+            (RECOVERY_SITE, event, exception.__name__)
             for event in RECOVERY_REENTRY_EVENTS
             for exception in FAILURE_CLASSES
         }
-        self.assertEqual(12, len(reentry))
+        observed_reentry = [
+            (RECOVERY_SITE, event, exception.__name__)
+            for event in RECOVERY_REENTRY_EVENTS
+            for exception in FAILURE_CLASSES
+        ]
+        required = required_publication | required_classification | required_reentry
+        observed = observed_publication + observed_classification + observed_reentry
+        self.assertEqual(162, len(required_publication))
+        self.assertEqual(12, len(required_classification))
+        self.assertEqual(12, len(required_reentry))
+        self.assertEqual(186, len(required))
+        self.assertEqual(len(observed), len(set(observed)), "duplicate site-aware case ID")
+        self.assertEqual(required, set(observed))
 
     @unittest.skipUnless(EXHAUSTIVE_RECOVERY, EXHAUSTIVE_REASON)
     def test_every_reachable_boundary_converges_for_all_three_death_classes(self) -> None:
