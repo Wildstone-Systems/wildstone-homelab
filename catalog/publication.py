@@ -562,6 +562,9 @@ class PublicationPlan:
     _prepared_index_tree: str = field(repr=False, compare=False)
     _prepared_status: bytes = field(repr=False, compare=False)
     _action_intent: ActionIntent = field(repr=False, compare=False)
+    _reset_guard: "_ResetAncestryGuard | None" = field(
+        default=None, repr=False, compare=False,
+    )
 
     def cleanup(self) -> None:
         """Remove only this plan's exact retained private session."""
@@ -572,7 +575,11 @@ class PublicationPlan:
                 self._destination_snapshot.close()
             self._session.cleanup()
         finally:
-            self._projects_namespace.close()
+            try:
+                self._projects_namespace.close()
+            finally:
+                if self._reset_guard is not None:
+                    self._reset_guard.close()
 
 
 @dataclass(frozen=True)
@@ -601,6 +608,157 @@ def _object_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int
 
 def _namespace_identity(info: os.stat_result) -> tuple[int, int, int]:
     return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
+
+
+def _ancestry_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (
+        info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode),
+        stat.S_IMODE(info.st_mode), info.st_uid,
+    )
+
+
+@dataclass
+class _PathChainSnapshot:
+    path: Path
+    descriptors: tuple[int, ...]
+    records: tuple[tuple[int, int, int, int, int], ...]
+    closed: bool = False
+
+    @classmethod
+    def capture(cls, path: Path) -> "_PathChainSnapshot":
+        if type(path) is not _CONCRETE_PATH_TYPE or not path.is_absolute():
+            raise _action_refused()
+        descriptors: list[int] = []
+        try:
+            current = os.open("/", _OPEN_DIRECTORY)
+            descriptors.append(current)
+            parts = path.parts[1:]
+            for index, component in enumerate(parts):
+                flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+                if index < len(parts) - 1:
+                    flags |= os.O_DIRECTORY
+                current = os.open(component, flags, dir_fd=current)
+                descriptors.append(current)
+                info = os.fstat(current)
+                if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+                    raise _action_refused()
+                if stat.S_ISLNK(info.st_mode):
+                    raise _action_refused()
+            records = tuple(_ancestry_identity(os.fstat(fd)) for fd in descriptors)
+            canonical = Path("/").joinpath(*parts)
+            if path != canonical or path.resolve(strict=True) != path:
+                raise _action_refused()
+            return cls(path, tuple(descriptors), records)
+        except BaseException:
+            for descriptor in reversed(descriptors):
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+            raise
+
+    @property
+    def root_identity(self) -> tuple[int, int, int]:
+        record = self.records[-1]
+        return record[0], record[1], record[2]
+
+    def revalidate(self) -> None:
+        try:
+            if self.closed or tuple(
+                _ancestry_identity(os.fstat(fd)) for fd in self.descriptors
+            ) != self.records:
+                raise _action_refused()
+            fresh = self.capture(self.path)
+            try:
+                if fresh.records != self.records:
+                    raise _action_refused()
+            finally:
+                fresh.close()
+        except PublicationError:
+            raise
+        except (OSError, ValueError, TypeError) as exc:
+            raise _action_refused(exc)
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        for descriptor in reversed(self.descriptors):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+
+@dataclass
+class _ResetAncestryGuard:
+    protected: tuple[_PathChainSnapshot, ...]
+    forbidden_paths: tuple[Path, ...]
+    forbidden: tuple[_PathChainSnapshot, ...]
+    closed: bool = False
+
+    @classmethod
+    def capture(
+        cls, protected_paths: tuple[Path, ...], forbidden_paths: tuple[Path, ...],
+    ) -> "_ResetAncestryGuard":
+        snapshots: list[_PathChainSnapshot] = []
+        try:
+            protected_list: list[_PathChainSnapshot] = []
+            for path in protected_paths:
+                snapshot = _PathChainSnapshot.capture(path)
+                protected_list.append(snapshot); snapshots.append(snapshot)
+            protected = tuple(protected_list)
+            forbidden: list[_PathChainSnapshot] = []
+            for path in dict.fromkeys(forbidden_paths):
+                if not path.exists():
+                    continue
+                try:
+                    snapshot = _PathChainSnapshot.capture(path)
+                except FileNotFoundError:
+                    continue
+                forbidden.append(snapshot); snapshots.append(snapshot)
+            guard = cls(protected, tuple(dict.fromkeys(forbidden_paths)), tuple(forbidden))
+            guard.revalidate()
+            return guard
+        except BaseException:
+            for snapshot in snapshots:
+                snapshot.close()
+            raise
+
+    def revalidate(self) -> None:
+        if self.closed:
+            raise _action_refused()
+        for snapshot in (*self.protected, *self.forbidden):
+            snapshot.revalidate()
+        current_forbidden: list[_PathChainSnapshot] = []
+        try:
+            for path in self.forbidden_paths:
+                if not path.exists():
+                    continue
+                try:
+                    current_forbidden.append(_PathChainSnapshot.capture(path))
+                except FileNotFoundError:
+                    continue
+            # The private evidence and reset source roots are the first two
+            # protected paths. Files below them intentionally share ancestry.
+            protected_roots = self.protected[:2]
+            for protected in protected_roots:
+                for forbidden in current_forbidden:
+                    if (
+                        _overlap(protected.path, forbidden.path)
+                        or protected.root_identity == forbidden.root_identity
+                    ):
+                        raise _action_refused()
+        finally:
+            for snapshot in current_forbidden:
+                snapshot.close()
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        for snapshot in (*self.protected, *self.forbidden):
+            snapshot.close()
 
 
 def _bounded_entry_names(
@@ -2634,6 +2792,9 @@ class Publication:
             )
             if action.intent.source != expected_source:
                 raise _action_refused()
+            if action.publication._reset_guard is None:
+                raise _action_refused()
+            action.publication._reset_guard.revalidate()
         elif action.diff_evidence is not None or action._reset_source_root is not None:
             raise _action_refused()
         if action.publication._action_intent != action.intent:
@@ -2650,6 +2811,7 @@ class Publication:
         namespace: _ProjectsNamespace | None = None
         reset_root: Path | None = None
         publication_plan: PublicationPlan | None = None
+        reset_guard: _ResetAncestryGuard | None = None
         try:
             repository = _canonical_path(request.repository_root, directory=True)
             transaction = _canonical_path(request.transaction_root, directory=True)
@@ -2825,6 +2987,13 @@ class Publication:
             )
             evidence = _write_private_diff(private_root, diff_raw)
             _verify_private_diff(evidence)
+            reset_guard = _ResetAncestryGuard.capture(
+                (
+                    private_root, reset_root, evidence.path, source_root, allowlist,
+                    *(source_root / item.path for item in source_inventory),
+                ),
+                tuple(dict.fromkeys((*mandatory, *prohibited, *derived))),
+            )
             namespace.close(); namespace = None
             publication_plan = self.prepare(PublicationRequest(
                 source_directory=source_root,
@@ -2841,6 +3010,8 @@ class Publication:
                 action_intent=intent,
                 _reset_capability=_RESET_CAPABILITY,
             ))
+            object.__setattr__(publication_plan, "_reset_guard", reset_guard)
+            reset_guard = None
             if publication_plan._prepared_head != old_commit:
                 publication_plan.cleanup()
                 publication_plan = None
@@ -2849,6 +3020,8 @@ class Publication:
         except PublicationError as exc:
             if publication_plan is not None:
                 publication_plan.cleanup()
+            if reset_guard is not None:
+                reset_guard.close()
             if reset_root is not None:
                 _remove_owned_reset_source(reset_root)
             if str(exc) in {"custody action refused", "publication preparation recovery required"}:
@@ -2857,12 +3030,24 @@ class Publication:
         except (OSError, ValueError, TypeError, UnicodeError, ValidationError) as exc:
             if publication_plan is not None:
                 publication_plan.cleanup()
+            if reset_guard is not None:
+                reset_guard.close()
             if reset_root is not None:
                 _remove_owned_reset_source(reset_root)
             raise _action_refused(exc)
+        except BaseException:
+            if publication_plan is not None:
+                publication_plan.cleanup()
+            if reset_guard is not None:
+                reset_guard.close()
+            if reset_root is not None:
+                _remove_owned_reset_source(reset_root)
+            raise
         finally:
             if namespace is not None:
                 namespace.close()
+            if reset_guard is not None:
+                reset_guard.close()
 
     def _transition(self, plan: PublicationPlan, phase: str, *, create: bool = False) -> None:
         self._fault("before_phase_" + phase, plan)
@@ -3605,6 +3790,8 @@ class Publication:
             )
             plan._source_snapshot.revalidate()
             plan._candidate_snapshot.revalidate()
+            if plan._reset_guard is not None:
+                plan._reset_guard.revalidate()
             namespace.revalidate()
             attribute_records = _git_command(
                 repository_fd,

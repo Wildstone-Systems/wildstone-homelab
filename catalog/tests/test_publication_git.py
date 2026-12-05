@@ -613,6 +613,112 @@ class PublicationGitTests(unittest.TestCase):
                 ))
             self.assertEqual([], list(app_data.glob("custody-diff-*.json")))
 
+    def test_reset_refuses_same_inodes_reparented_under_application_data(self) -> None:
+        publisher = Publication()
+        request = self.fixture._request()
+        publisher.publish(publisher.prepare(request))
+        reviewed = self.fixture._git("rev-parse", "HEAD").strip()
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"feature":"later"}\n'); settings.chmod(0o640)
+        with self.fixture.allowlist.open("a") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired()
+        publisher.publish(publisher.prepare(request))
+        before = self.fixture._git("rev-parse", "HEAD").strip()
+        safe_parent = self.fixture.root / "safe-parent"; safe_parent.mkdir(mode=0o700)
+        private = safe_parent / "evidence"; private.mkdir(mode=0o700)
+        intent = ActionIntent(
+            CustodyAction.RESET, request.project_name, request.service_id,
+            request.observing_host, "git:" + reviewed,
+        )
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+        action = publisher.prepare_reset(intent, ResetRequest(
+            project_name=request.project_name, service_id=request.service_id,
+            observing_host=request.observing_host, known_hosts=request.known_hosts,
+            source=GitResetSource(reviewed), catalog_path=request.catalog_path,
+            catalog_source_root=request.catalog_source_root,
+            repository_root=request.repository_root, transaction_root=request.transaction_root,
+            private_diff_root=private, prohibited_roots=(),
+        ))
+        moved = self.fixture.application_data / "moved-safe-parent"
+        safe_parent.rename(moved)
+        safe_parent.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(PublicationError, r"^custody action refused$"):
+            publisher.publish_action(action)
+        self.assertEqual(before, self.fixture._git("rev-parse", "HEAD").strip())
+        self.assertEqual("unchanged\n", (self.fixture.application_data / "sentinel").read_text())
+        self.assertTrue((moved / "evidence").is_dir())
+        action.cleanup()
+        self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_reset_ancestry_guard_rejects_parent_root_and_final_open_replacement(self) -> None:
+        publisher = Publication()
+        request = self.fixture._request()
+        publisher.publish(publisher.prepare(request))
+        reviewed = self.fixture._git("rev-parse", "HEAD").strip()
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"feature":"later"}\n'); settings.chmod(0o640)
+        with self.fixture.allowlist.open("a") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired(); publisher.publish(publisher.prepare(request))
+        safe_parent = self.fixture.root / "guard-parent"; safe_parent.mkdir(mode=0o700)
+        private = safe_parent / "evidence"; private.mkdir(mode=0o700)
+        forbidden = self.fixture.root / "forbidden"; forbidden.mkdir(mode=0o700)
+        marker = forbidden / "foreign"; marker.write_text("preserve\n")
+        intent = ActionIntent(
+            CustodyAction.RESET, request.project_name, request.service_id,
+            request.observing_host, "git:" + reviewed,
+        )
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+        action = publisher.prepare_reset(intent, ResetRequest(
+            project_name=request.project_name, service_id=request.service_id,
+            observing_host=request.observing_host, known_hosts=request.known_hosts,
+            source=GitResetSource(reviewed), catalog_path=request.catalog_path,
+            catalog_source_root=request.catalog_source_root,
+            repository_root=request.repository_root, transaction_root=request.transaction_root,
+            private_diff_root=private, prohibited_roots=(forbidden,),
+        ))
+        guard = action.publication._reset_guard
+
+        renamed_parent = self.fixture.root / "guard-parent-renamed"
+        safe_parent.rename(renamed_parent)
+        with self.assertRaisesRegex(PublicationError, r"^custody action refused$"):
+            guard.revalidate()
+        renamed_parent.rename(safe_parent)
+
+        held_forbidden = self.fixture.root / "forbidden-held"
+        forbidden.rename(held_forbidden); forbidden.mkdir(mode=0o700)
+        with self.assertRaisesRegex(PublicationError, r"^custody action refused$"):
+            guard.revalidate()
+        forbidden.rmdir(); held_forbidden.rename(forbidden)
+
+        reset_root = action._reset_source_root
+        held_reset = reset_root.with_name(reset_root.name + "-held")
+        reset_root.rename(held_reset)
+        with self.assertRaisesRegex(PublicationError, r"^custody action refused$"):
+            guard.revalidate()
+        held_reset.rename(reset_root)
+
+        held_private = safe_parent / "evidence-held"
+        real_open = os.open
+        replaced = False
+        def replace_at_final_open(path, flags, *args, **kwargs):
+            nonlocal replaced
+            if path == "evidence" and not replaced:
+                replaced = True
+                private.rename(held_private); private.mkdir(mode=0o700)
+            return real_open(path, flags, *args, **kwargs)
+        with mock.patch("catalog.publication.os.open", side_effect=replace_at_final_open):
+            with self.assertRaisesRegex(PublicationError, r"^custody action refused$"):
+                guard.revalidate()
+        private.rmdir(); held_private.rename(private)
+
+        self.assertEqual("preserve\n", marker.read_text())
+        action.cleanup()
+        self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+
     def test_delete_add_rename_publishes_under_hostile_git_rename_configuration(self) -> None:
         alpha = self.fixture.source / "alpha.conf"
         alpha.write_bytes(b"same bytes\n")
