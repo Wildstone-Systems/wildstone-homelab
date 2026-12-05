@@ -435,6 +435,11 @@ class ArcaneRunbookContracts(unittest.TestCase):
         helper_source = (ROOT / "platform" / "arcane" / "source_custody.py").read_text(encoding="utf-8")
         self.assertIn("RENAME_NOREPLACE", helper_source)
         self.assertGreaterEqual(helper_source.count("os.fsync("), 3)
+        self.assertIn('root_fd = os.open("/", _NOFOLLOW_DIR)', helper_source)
+        self.assertIn("SourceCustodyBudget", helper_source)
+        self.assertIn("before_final_revalidation", helper_source)
+        self.assertNotIn("os.listdir", helper_source)
+        self.assertNotIn("list(os.scandir", helper_source)
 
     def test_publication_writer_fence_keeps_relocated_source_for_recovery(self) -> None:
         script = re.search(

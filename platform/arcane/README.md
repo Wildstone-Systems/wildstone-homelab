@@ -627,9 +627,11 @@ test "$custody_real" != "$transaction_real"
 case "$custody_real/" in "$arcane_real"/*|"$transaction_real"/*) exit 73 ;; esac
 case "$transaction_real/" in "$arcane_real"/*|"$custody_real"/*) exit 73 ;; esac
 
-# Relocate the exact source on one filesystem. The helper opens retained directory
-# descriptors without following links, rejects case collisions, invokes renameat2(2) RENAME_NOREPLACE,
-# revalidates dev+ino+type+mode around the rename, and fsyncs both parents.
+# Relocate the exact source on one filesystem. The helper walks from a retained `/`
+# descriptor one canonical component at a time without following links, rejects descriptor
+# aliases and case collisions, and bounds every namespace/content pass under one deadline.
+# It invokes renameat2(2) RENAME_NOREPLACE, retains and reverse-revalidates every source
+# descriptor and content digest, revalidates dev+ino+type+mode, and fsyncs both parents.
 source_device="$(stat -Lc %d "$source_root")"
 custody_device="$(stat -Lc %d "$source_custody_root")"
 test "$source_device" = "$custody_device"
