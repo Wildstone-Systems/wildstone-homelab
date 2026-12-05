@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import os
 import unittest
 from unittest import mock
@@ -15,7 +16,7 @@ from pathlib import Path
 
 from catalog.publication import (
     ActionIntent, CatalogResetSource, CustodyAction, GitResetSource, Publication,
-    PublicationError, PublicationRecoveryRequired, ResetRequest,
+    PrivateDiffEvidence, PublicationError, PublicationRecoveryRequired, ResetRequest,
 )
 from catalog.render import RenderBindings, canonical_project_digest, render_catalog_project
 from catalog.schema import CatalogReference
@@ -32,6 +33,22 @@ class PublicationGitTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.fixture.tearDown()
+
+    def _adoption_evidence(self, request, old_source: str, new_source: str):
+        path = self.fixture.root / ("adoption-" + old_source.split(":")[0] + ".json")
+        raw = (json.dumps({
+            "schema_version": 1, "format": "wildstone-adoption-diff-v1",
+            "project": request.project_name, "service_id": request.service_id,
+            "host": request.observing_host, "old_source": old_source,
+            "new_source": new_source, "changes": ["reviewed provenance transition"],
+        }, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        path.write_bytes(raw); path.chmod(0o600)
+        info = path.stat(follow_symlinks=False)
+        identity = (
+            info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns,
+        )
+        return PrivateDiffEvidence(path, hashlib.sha256(raw).hexdigest(), identity)
 
     def _managed_request(self):
         entry = catalog_entry()
@@ -332,9 +349,19 @@ class PublicationGitTests(unittest.TestCase):
         metadata_path.chmod(0o640)
         self._refresh_source_desired()
         custom_request = replace(request, catalog_ref=None)
-        self.assertEqual(
-            "custom", Publication().publish(Publication().prepare(custom_request)).state,
+        catalog_source = "catalog:" + ":".join((
+            request.catalog_ref.id, request.catalog_ref.version, request.catalog_ref.digest,
+        ))
+        with self.assertRaisesRegex(PublicationError, r"^custody action refused$"):
+            Publication().prepare(custom_request)
+        custom_action = ActionIntent(
+            CustodyAction.ADOPT, custom_request.project_name, custom_request.service_id,
+            custom_request.observing_host, "custom",
+            self._adoption_evidence(custom_request, catalog_source, "custom"),
         )
+        self.assertEqual("custom", Publication().publish_action(
+            Publication().prepare_action(custom_action, custom_request)
+        ).state)
         custom_head = self.fixture._git("rev-parse", "HEAD").strip()
         no_op = Publication().prepare(custom_request)
         with self.assertRaisesRegex(PublicationError, r"^publication refused$"):
@@ -344,17 +371,41 @@ class PublicationGitTests(unittest.TestCase):
 
         metadata_path.write_bytes(exact_metadata)
         metadata_path.chmod(0o640)
-        self.assertEqual(
-            "managed", Publication().publish(Publication().prepare(request)).state,
+        with self.assertRaisesRegex(PublicationError, r"^custody action refused$"):
+            Publication().prepare(request)
+        managed_action = ActionIntent(
+            CustodyAction.ADOPT, request.project_name, request.service_id,
+            request.observing_host, catalog_source,
+            self._adoption_evidence(request, "custom", catalog_source),
         )
+        self.assertEqual("managed", Publication().publish_action(
+            Publication().prepare_action(managed_action, request)
+        ).state)
 
     def test_explicit_action_intent_is_required_and_never_persisted(self) -> None:
         request = self._managed_request()
+        metadata_path = self.fixture.source / "project.metadata.json"
+        exact_metadata = metadata_path.read_bytes()
+        metadata = json.loads(exact_metadata)
+        metadata["catalog"] = None
+        metadata_path.write_text(
+            json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n"
+        )
+        metadata_path.chmod(0o640)
+        self._refresh_source_desired()
+        custom = replace(request, catalog_ref=None)
+        Publication().publish(Publication().prepare(custom))
+        metadata_path.write_bytes(exact_metadata); metadata_path.chmod(0o640)
+        with self.assertRaisesRegex(PublicationError, r"^custody action refused$"):
+            Publication().prepare(request)
         intent = ActionIntent(
             CustodyAction.ADOPT, request.project_name, request.service_id,
             request.observing_host,
             "catalog:" + ":".join((request.catalog_ref.id, request.catalog_ref.version,
                                      request.catalog_ref.digest)),
+            self._adoption_evidence(request, "custom", "catalog:" + ":".join((
+                request.catalog_ref.id, request.catalog_ref.version, request.catalog_ref.digest,
+            ))),
         )
         action = Publication().prepare_action(intent, request)
         metadata = json.loads(next(
@@ -379,9 +430,14 @@ class PublicationGitTests(unittest.TestCase):
         metadata_path.chmod(0o640)
         self._refresh_source_desired()
         custom = replace(request, catalog_ref=None)
+        with self.assertRaisesRegex(PublicationError, r"^custody action refused$"):
+            publisher.prepare(custom)
         intent = ActionIntent(
             CustodyAction.ADOPT, custom.project_name, custom.service_id,
             custom.observing_host, "custom",
+            self._adoption_evidence(custom, "catalog:" + ":".join((
+                request.catalog_ref.id, request.catalog_ref.version, request.catalog_ref.digest,
+            )), "custom"),
         )
         action = publisher.prepare_action(intent, custom)
         self.assertIsNone(json.loads(next(
@@ -404,6 +460,16 @@ class PublicationGitTests(unittest.TestCase):
         publisher.publish(publisher.prepare(request))
         before = self.fixture._git("rev-parse", "HEAD").strip()
         private = self.fixture.root / "private-diffs"; private.mkdir(mode=0o700)
+        with self.assertRaises(TypeError):
+            ResetRequest(
+                project_name="custom-app", service_id=publication_tests.SERVICE_ID,
+                observing_host=publication_tests.HOST_ID,
+                known_hosts={publication_tests.HOST_ID: ("custom-app",)},
+                source=GitResetSource(reviewed), catalog_path=request.catalog_path,
+                catalog_source_root=request.catalog_source_root,
+                repository_root=self.fixture.repo, transaction_root=self.fixture.transactions,
+                private_diff_root=private,
+            )
         reset = ResetRequest(
             project_name="custom-app", service_id=publication_tests.SERVICE_ID,
             observing_host=publication_tests.HOST_ID,
@@ -500,6 +566,7 @@ class PublicationGitTests(unittest.TestCase):
             catalog_source_root=request.catalog_source_root,
             repository_root=request.repository_root, transaction_root=request.transaction_root,
             private_diff_root=private,
+            prohibited_roots=(self.fixture.application_data,),
         ))
         self.assertEqual(reference.digest, json.loads(
             action.diff_evidence.path.read_text()
@@ -507,6 +574,44 @@ class PublicationGitTests(unittest.TestCase):
         result = publisher.publish_action(action)
         self.assertEqual(before, result.parent_commit)
         self.assertEqual("managed", result.state)
+
+    def test_reset_derives_actual_application_data_when_caller_omits_or_lies(self) -> None:
+        publisher = Publication()
+        request = self.fixture._request()
+        publisher.publish(publisher.prepare(request))
+        reviewed = self.fixture._git("rev-parse", "HEAD").strip()
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"feature":"later"}\n'); settings.chmod(0o640)
+        with self.fixture.allowlist.open("a") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired()
+        publisher.publish(publisher.prepare(request))
+        intent = ActionIntent(
+            CustodyAction.RESET, request.project_name, request.service_id,
+            request.observing_host, "git:" + reviewed,
+        )
+        app_data = self.fixture.application_data
+        app_data.chmod(0o700)
+        unrelated = self.fixture.root / "unrelated"; unrelated.mkdir(mode=0o700)
+        alias = self.fixture.root / "app-data-alias"; alias.symlink_to(app_data, target_is_directory=True)
+        common = dict(
+            project_name=request.project_name, service_id=request.service_id,
+            observing_host=request.observing_host, known_hosts=request.known_hosts,
+            source=GitResetSource(reviewed), catalog_path=request.catalog_path,
+            catalog_source_root=request.catalog_source_root,
+            repository_root=request.repository_root, transaction_root=request.transaction_root,
+        )
+        for private_root, extras in (
+            (app_data, ()), (app_data, (unrelated,)), (alias, (unrelated,)),
+        ):
+            with self.subTest(private_root=private_root, extras=extras), self.assertRaisesRegex(
+                PublicationError, r"^custody action refused$",
+            ):
+                publisher.prepare_reset(intent, ResetRequest(
+                    private_diff_root=private_root, prohibited_roots=extras, **common,
+                ))
+            self.assertEqual([], list(app_data.glob("custody-diff-*.json")))
 
     def test_delete_add_rename_publishes_under_hostile_git_rename_configuration(self) -> None:
         alpha = self.fixture.source / "alpha.conf"

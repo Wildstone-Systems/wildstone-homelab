@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -151,6 +152,25 @@ class CatalogCliTests(unittest.TestCase):
         self.assertEqual(modified_status.returncode, 1, modified_status.stderr)
         self.assertEqual(json.loads(modified_status.stdout)["projects"][0]["state"], "modified")
 
+        metadata = json.loads(metadata_path.read_text())
+        metadata["catalog"] = None
+        metadata_path.write_text(json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n")
+        metadata_path.chmod(0o640)
+        helper._refresh_source_desired()
+        custom = replace(request, catalog_ref=None)
+        self.assert_refused(self._run(self._request_arguments("publish", custom)))
+        catalog_source = "catalog:" + ":".join((
+            request.catalog_ref.id, request.catalog_ref.version, request.catalog_ref.digest,
+        ))
+        evidence = helper._adoption_evidence(custom, catalog_source, "custom")
+        adopted_arguments = self._request_arguments("publish", custom) + [
+            "--action", "adopt", "--adopt-source", "custom",
+            "--diff-evidence", str(evidence.path), "--diff-sha256", evidence.sha256,
+        ]
+        adopted = self._run(adopted_arguments)
+        self.assertEqual(adopted.returncode, 0, adopted.stderr)
+        self.assertEqual(json.loads(adopted.stdout)["state"], "custom")
+
     def test_status_pending_dirty_and_host_mismatch_use_canonical_exit_codes(self) -> None:
         import shutil
 
@@ -224,6 +244,9 @@ class CatalogCliTests(unittest.TestCase):
         reordered = valid[:4] + valid[6:8] + valid[4:6] + valid[8:]
         result = self._run(reordered)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+        self.assert_refused(self._run(valid + ["--action", "reset"]))
+        self.assert_refused(self._run(valid + ["--action", "adopt"]))
 
     def test_commands_reject_foreign_and_mutation_arguments(self) -> None:
         command_lines = {

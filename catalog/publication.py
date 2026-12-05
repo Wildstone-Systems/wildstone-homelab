@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Callable, Mapping
@@ -119,6 +119,10 @@ class CustodyAction(Enum):
     RESET = "reset"
 
 
+_RESET_CAPABILITY = object()
+_ACTION_PUBLISH_CAPABILITY = object()
+
+
 @dataclass(frozen=True)
 class ActionIntent:
     action: CustodyAction
@@ -126,6 +130,7 @@ class ActionIntent:
     service_id: str
     observing_host: str
     source: str
+    diff_evidence: PrivateDiffEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -150,7 +155,7 @@ class ResetRequest:
     repository_root: Path
     transaction_root: Path
     private_diff_root: Path
-    prohibited_roots: tuple[Path, ...] = ()
+    prohibited_roots: tuple[Path, ...]
 
 
 @dataclass(frozen=True)
@@ -158,6 +163,8 @@ class PrivateDiffEvidence:
     path: Path
     sha256: str
     identity: tuple[int, int, int, int, int, int, int]
+    root_identity: tuple[int, int, int] | None = None
+    root_entries: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -231,6 +238,8 @@ class PublicationRequest:
     allowlist: Path
     repository_root: Path
     transaction_root: Path
+    action_intent: ActionIntent | None = None
+    _reset_capability: object | None = field(default=None, repr=False, compare=False)
 
 
 def _sanitize_request(request: object) -> PublicationRequest:
@@ -276,7 +285,13 @@ def _sanitize_request(request: object) -> PublicationRequest:
         if assignment_count > MAX_HOST_ASSIGNMENTS:
             raise PublicationError("publication preparation refused")
         copied_hosts[host] = tuple(copied)
-    return PublicationRequest(
+    intent = request.action_intent
+    if intent is None:
+        intent = ActionIntent(
+            CustodyAction.PUBLISH, request.project_name, request.service_id,
+            request.observing_host, "working-tree",
+        )
+    sanitized = PublicationRequest(
         source_directory=request.source_directory,
         project_name=request.project_name,
         service_id=request.service_id,
@@ -288,7 +303,11 @@ def _sanitize_request(request: object) -> PublicationRequest:
         allowlist=request.allowlist,
         repository_root=request.repository_root,
         transaction_root=request.transaction_root,
+        action_intent=intent,
+        _reset_capability=request._reset_capability,
     )
+    _validate_action_intent(intent, sanitized)
+    return sanitized
 
 
 @dataclass(frozen=True)
@@ -542,6 +561,7 @@ class PublicationPlan:
     _prepared_head: str = field(repr=False, compare=False)
     _prepared_index_tree: str = field(repr=False, compare=False)
     _prepared_status: bytes = field(repr=False, compare=False)
+    _action_intent: ActionIntent = field(repr=False, compare=False)
 
     def cleanup(self) -> None:
         """Remove only this plan's exact retained private session."""
@@ -2159,7 +2179,7 @@ def _validate_action_intent(intent: object, request: PublicationRequest) -> None
     ):
         raise _action_refused()
     if intent.action is CustodyAction.PUBLISH:
-        valid_source = intent.source == "working-tree"
+        valid_source = intent.source == "working-tree" and intent.diff_evidence is None
     elif intent.action is CustodyAction.ADOPT:
         if request.catalog_ref is None:
             valid_source = intent.source == "custom"
@@ -2168,6 +2188,9 @@ def _validate_action_intent(intent: object, request: PublicationRequest) -> None
                 f"catalog:{request.catalog_ref.id}:{request.catalog_ref.version}:"
                 f"{request.catalog_ref.digest}"
             )
+        valid_source = valid_source and type(intent.diff_evidence) is PrivateDiffEvidence
+    elif intent.action is CustodyAction.RESET:
+        valid_source = request._reset_capability is _RESET_CAPABILITY
     else:
         valid_source = False
     if not valid_source:
@@ -2278,6 +2301,72 @@ def _inventory_map(inventory) -> dict[str, tuple[bool, bytes]]:
     return {item.path: (item.executable, item.content) for item in inventory}
 
 
+def _derived_application_roots(inventory, project: str) -> tuple[Path, ...]:
+    """Derive every declared/effective application-data source or refuse."""
+    try:
+        metadata_items = [item for item in inventory if item.path == "project.metadata.json"]
+        compose_items = [item for item in inventory if item.path == "compose.rendered.json"]
+        if len(metadata_items) != 1 or len(compose_items) != 1:
+            raise _action_refused()
+        metadata = json.loads(metadata_items[0].content)
+        compose = json.loads(compose_items[0].content)
+        storage = metadata["persistent_storage"]
+        artifacts = metadata["backup"]["artifacts"]
+        if type(storage) is not list or type(artifacts) is not list:
+            raise _action_refused()
+        roots: set[Path] = set()
+        ids: set[str] = set()
+        for item in storage:
+            if (
+                type(item) is not dict
+                or set(item) != {"id", "kind", "source", "target"}
+                or item["kind"] != "bind" or type(item["source"]) is not str
+                or not Path(item["source"]).is_absolute()
+            ):
+                raise _action_refused()
+            source_path = Path(item["source"])
+            source = (
+                _canonical_path(source_path, directory=True)
+                if source_path.exists() else source_path.resolve(strict=False)
+            )
+            roots.add(source); ids.add(item["id"])
+        if set(artifacts) != ids:
+            raise _action_refused()
+        services = compose.get("services")
+        if type(services) is not dict:
+            raise _action_refused()
+        observed: set[Path] = set()
+        for service in services.values():
+            if type(service) is not dict:
+                raise _action_refused()
+            volumes = service.get("volumes", [])
+            if type(volumes) is not list:
+                raise _action_refused()
+            for volume in volumes:
+                if type(volume) is not dict or volume.get("type") not in {"bind", "volume"}:
+                    raise _action_refused()
+                source = volume.get("source")
+                if type(source) is not str or not source:
+                    raise _action_refused()
+                if volume["type"] == "bind":
+                    if not Path(source).is_absolute():
+                        raise _action_refused()
+                    source_path = Path(source)
+                    observed.add(
+                        _canonical_path(source_path, directory=True)
+                        if source_path.exists() else source_path.resolve(strict=False)
+                    )
+                else:
+                    # The daemon's volume root is mandatory below; this exact
+                    # effective spelling additionally protects project-scoped names.
+                    observed.add(Path("/var/lib/docker/volumes") / source / "_data")
+        if not roots.issubset(observed):
+            raise _action_refused()
+        return tuple(sorted(roots | observed, key=str))
+    except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise _action_refused(exc)
+
+
 def _private_diff_document(
     old_commit: str, new_source: dict[str, str], old_inventory, new_inventory,
 ) -> bytes:
@@ -2314,6 +2403,9 @@ def _write_private_diff(root: Path, raw: bytes) -> PrivateDiffEvidence:
     root_fd = os.open(root, _OPEN_DIRECTORY)
     descriptor = -1
     try:
+        before = tuple(sorted(os.listdir(root_fd)))
+        if len({value.casefold() for value in before}) != len(before):
+            raise _action_refused()
         descriptor = os.open(
             temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
             0o600, dir_fd=root_fd,
@@ -2339,9 +2431,14 @@ def _write_private_diff(root: Path, raw: bytes) -> PrivateDiffEvidence:
         if (
             observed != raw or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
             or stat.S_IMODE(info.st_mode) != 0o600
+            or tuple(sorted(os.listdir(root_fd))) != tuple(sorted((*before, name)))
+            or any(value.casefold() == name.casefold() for value in before)
         ):
             raise _action_refused()
-        return PrivateDiffEvidence(path, hashlib.sha256(raw).hexdigest(), _object_identity(info))
+        return PrivateDiffEvidence(
+            path, hashlib.sha256(raw).hexdigest(), _object_identity(info),
+            _namespace_identity(os.fstat(root_fd)), tuple(sorted((*before, name))),
+        )
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -2376,9 +2473,75 @@ def _verify_private_diff(evidence: PrivateDiffEvidence) -> dict[str, object]:
             or document["schema_version"] != 1
             or document["format"] != "wildstone-private-diff-v1"
             or type(document["changes"]) is not list or not document["changes"]
+            or evidence.root_identity != _namespace_identity(
+                evidence.path.parent.stat(follow_symlinks=False)
+            )
+            or tuple(sorted(os.listdir(evidence.path.parent))) != evidence.root_entries
         ):
             raise _action_refused()
         return document
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise _action_refused(exc)
+
+
+def _provenance_source(reference: CatalogReference | None) -> str:
+    return "custom" if reference is None else (
+        f"catalog:{reference.id}:{reference.version}:{reference.digest}"
+    )
+
+
+def _inventory_provenance(inventory) -> CatalogReference | None:
+    items = [item for item in inventory if item.path == "project.metadata.json"]
+    if len(items) != 1:
+        raise _action_refused()
+    document = load_bounded_json(items[0].content)
+    raw = document.get("catalog") if isinstance(document, dict) else object()
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"id", "version", "digest"}:
+        raise _action_refused()
+    return CatalogReference(raw["id"], raw["version"], raw["digest"])
+
+
+def _verify_adoption_evidence(
+    evidence: PrivateDiffEvidence, *, project: str, service: str, host: str,
+    old_source: str, new_source: str,
+) -> None:
+    try:
+        info = evidence.path.stat(follow_symlinks=False)
+        descriptor = os.open(evidence.path, _OPEN_FILE)
+        try:
+            current = os.fstat(descriptor)
+            raw = b""
+            while len(raw) < current.st_size:
+                chunk = os.read(descriptor, current.st_size - len(raw))
+                if not chunk:
+                    break
+                raw += chunk
+        finally:
+            os.close(descriptor)
+        document = json.loads(raw)
+        if (
+            _object_identity(info) != evidence.identity
+            or _object_identity(current) != evidence.identity
+            or hashlib.sha256(raw).hexdigest() != evidence.sha256
+            or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or set(document) != {
+                "schema_version", "format", "project", "service_id", "host",
+                "old_source", "new_source", "changes",
+            }
+            or document.get("schema_version") != 1
+            or document.get("format") != "wildstone-adoption-diff-v1"
+            or document.get("project") != project
+            or document.get("service_id") != service
+            or document.get("host") != host
+            or document.get("old_source") != old_source
+            or document.get("new_source") != new_source
+            or type(document.get("changes")) is not list or not document["changes"]
+            or any(type(value) is not str or not value for value in document["changes"])
+        ):
+            raise _action_refused()
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         raise _action_refused(exc)
 
@@ -2433,7 +2596,7 @@ class Publication:
     ) -> CustodyPlan:
         """Prepare an explicit publish/adopt intent without persisting it."""
         try:
-            sanitized = _sanitize_request(request)
+            sanitized = _sanitize_request(replace(request, action_intent=intent))
             _validate_action_intent(intent, sanitized)
             return CustodyPlan(intent, self.prepare(sanitized))
         except PublicationError as exc:
@@ -2473,7 +2636,9 @@ class Publication:
                 raise _action_refused()
         elif action.diff_evidence is not None or action._reset_source_root is not None:
             raise _action_refused()
-        result = self.publish(action.publication)
+        if action.publication._action_intent != action.intent:
+            raise _action_refused()
+        result = self.publish(action.publication, _capability=_ACTION_PUBLISH_CAPABILITY)
         if action._reset_source_root is not None:
             _remove_owned_reset_source(action._reset_source_root)
         return result
@@ -2494,12 +2659,18 @@ class Publication:
             prohibited = tuple(
                 _canonical_path(path, directory=True) for path in request.prohibited_roots
             )
+            mandatory = (
+                repository, transaction, catalog_root,
+                Path("/run/wildstone"), Path("/run/secrets"),
+                Path("/srv/wildstone/config/platform/arcane"),
+                Path("/srv/wildstone/platform/arcane"),
+                Path("/srv/wildstone/private/catalog-source-custody"),
+                Path("/srv/wildstone/data"), Path("/var/lib/docker/volumes"),
+            )
             if (
                 stat.S_IMODE(private_root.stat().st_mode) != 0o700
                 or private_root.stat().st_uid != os.geteuid()
-                or any(_overlap(private_root, root) for root in (
-                    repository, transaction, catalog_root, *prohibited,
-                ))
+                or any(_overlap(private_root, root) for root in (*mandatory, *prohibited))
             ):
                 raise _action_refused()
             namespace = _ProjectsNamespace.open(repository, budget)
@@ -2517,7 +2688,7 @@ class Publication:
             finally:
                 os.close(old_fd)
 
-            reset_root = private_root / ("custody-reset-" + secrets.token_hex(16))
+            reset_root = private_root.parent / ("custody-reset-" + secrets.token_hex(16))
             reset_root.mkdir(mode=0o700)
             source_root = reset_root / "source"
             source_root.mkdir(mode=0o700)
@@ -2615,6 +2786,13 @@ class Publication:
             if type(request.source) is CatalogResetSource and catalog_ref != request.source.reference:
                 raise _action_refused()
 
+            derived = (
+                *_derived_application_roots(old_inventory, request.project_name),
+                *_derived_application_roots(source_inventory, request.project_name),
+            )
+            if any(_overlap(private_root, root) for root in (*mandatory, *prohibited, *derived)):
+                raise _action_refused()
+
             for item in source_inventory:
                 if _prohibited_definition(item.path, item.content):
                     raise _action_refused()
@@ -2660,6 +2838,8 @@ class Publication:
                 allowlist=allowlist,
                 repository_root=repository,
                 transaction_root=transaction,
+                action_intent=intent,
+                _reset_capability=_RESET_CAPABILITY,
             ))
             if publication_plan._prepared_head != old_commit:
                 publication_plan.cleanup()
@@ -3369,10 +3549,17 @@ class Publication:
             if root is not None:
                 root.close()
 
-    def publish(self, plan: PublicationPlan) -> PublicationResult:
+    def publish(
+        self, plan: PublicationPlan, *, _capability: object | None = None,
+    ) -> PublicationResult:
         """Publish a prepared plan in one exact local commit and classify it."""
         if type(plan) is not PublicationPlan:
             raise PublicationError("publication refused")
+        if (
+            plan._action_intent.action is not CustodyAction.PUBLISH
+            and _capability is not _ACTION_PUBLISH_CAPABILITY
+        ):
+            raise _action_refused()
         budget = plan._operation_budget
         plan._session.fault_injector = self._fault_injector
         namespace = plan._projects_namespace
@@ -3716,6 +3903,35 @@ class Publication:
                 projects_namespace, request.project_name, request.service_id,
                 request.known_hosts, operation_budget,
             )
+            if request.project_name in projects_namespace.children:
+                existing_fd = projects_namespace.open_child(request.project_name)
+                try:
+                    existing_inventory = inventory_project_files(
+                        destination, root_descriptor=existing_fd,
+                        operation_budget=operation_budget,
+                    )
+                finally:
+                    os.close(existing_fd)
+                old_reference = _inventory_provenance(existing_inventory)
+                if old_reference != request.catalog_ref:
+                    intent = request.action_intent
+                    if intent.action is CustodyAction.RESET:
+                        if request._reset_capability is not _RESET_CAPABILITY:
+                            raise _action_refused()
+                    elif intent.action is not CustodyAction.ADOPT:
+                        raise _action_refused()
+                    else:
+                        _verify_adoption_evidence(
+                            intent.diff_evidence,
+                            project=request.project_name, service=request.service_id,
+                            host=request.observing_host,
+                            old_source=_provenance_source(old_reference),
+                            new_source=_provenance_source(request.catalog_ref),
+                        )
+                elif request.action_intent.action is CustodyAction.ADOPT:
+                    raise _action_refused()
+            elif request.action_intent.action is CustodyAction.ADOPT:
+                raise _action_refused()
             if self._before_session_hook is not None:
                 self._before_session_hook()
             transaction_root.revalidate()
@@ -3972,6 +4188,7 @@ class Publication:
                 prepared_head,
                 prepared_index_tree,
                 prepared_status,
+                request.action_intent,
             )
             owned_session = None
             projects_namespace = None

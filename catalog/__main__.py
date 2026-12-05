@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 
 from catalog.publication import (
-    Publication, PublicationRecoveryRequired, PublicationRequest, RecoveryRequest,
+    ActionIntent, CustodyAction, PrivateDiffEvidence, Publication,
+    PublicationRecoveryRequired, PublicationRequest, RecoveryRequest,
 )
 from catalog.schema import CatalogReference
 
@@ -21,8 +22,9 @@ _ERROR = "catalog command refused"
 _COMMON = {"--repo", "--catalog", "--known-hosts", "--host"}
 _PREPARE = _COMMON | {
     "--project", "--private-root", "--source", "--allowlist",
-    "--service-id", "--catalog-source-root",
+    "--service-id", "--catalog-source-root", "--action",
 }
+_ADOPT = {"--adopt-source", "--diff-evidence", "--diff-sha256"}
 _RECOVER = _COMMON | {"--project", "--private-root"}
 _CATALOG_TUPLE = {"--catalog-id", "--catalog-version", "--catalog-digest"}
 
@@ -68,6 +70,19 @@ def _request(values: dict[str, str]) -> PublicationRequest:
     reference = None if not present_catalog else CatalogReference(
         values["--catalog-id"], values["--catalog-version"], values["--catalog-digest"],
     )
+    action = CustodyAction(values["--action"])
+    source = "working-tree" if action is CustodyAction.PUBLISH else values["--adopt-source"]
+    evidence = None
+    if action is CustodyAction.ADOPT:
+        path = Path(values["--diff-evidence"])
+        info = path.stat(follow_symlinks=False)
+        evidence = PrivateDiffEvidence(
+            path, values["--diff-sha256"], publication_module._object_identity(info),
+        )
+    intent = ActionIntent(
+        action, values["--project"], values["--service-id"], values["--host"],
+        source, evidence,
+    )
     return PublicationRequest(
         source_directory=Path(values["--source"]),
         project_name=values["--project"],
@@ -80,6 +95,7 @@ def _request(values: dict[str, str]) -> PublicationRequest:
         allowlist=Path(values["--allowlist"]),
         repository_root=Path(values["--repo"]),
         transaction_root=Path(values["--private-root"]),
+        action_intent=intent,
     )
 
 
@@ -116,17 +132,30 @@ def main(argv: list[str] | None = None) -> int:
             ])
         if command == "recover":
             return _recover(_parse(remaining, _RECOVER))
+        if "--action" not in remaining[::2]:
+            remaining.extend(("--action", "publish"))
         option_names = set(remaining[::2])
+        action_value = remaining[remaining.index("--action") + 1]
+        if action_value not in {"publish", "adopt"}:
+            raise ValueError
+        adopt_options = _ADOPT if action_value == "adopt" else set()
         values = _parse(
             remaining,
-            _PREPARE | _CATALOG_TUPLE if option_names & _CATALOG_TUPLE else _PREPARE,
+            _PREPARE | adopt_options
+            | (_CATALOG_TUPLE if option_names & _CATALOG_TUPLE else set()),
         )
         publication = Publication()
-        plan = publication.prepare(_request(values))
+        request = _request(values)
+        if request.action_intent.action is CustodyAction.ADOPT:
+            plan = publication.prepare_action(request.action_intent, request)
+            publication_plan = plan.publication
+        else:
+            plan = publication.prepare(request)
+            publication_plan = plan
         if command == "prepare":
             evidence = {
-                "desired_configuration_sha256": plan.desired_configuration_sha256,
-                "project": plan.project_name,
+                "desired_configuration_sha256": publication_plan.desired_configuration_sha256,
+                "project": publication_plan.project_name,
                 "result": "prepared",
             }
             cleanup_plan = plan
@@ -134,7 +163,11 @@ def main(argv: list[str] | None = None) -> int:
             cleanup_plan.cleanup()
             _json(evidence)
             return 0
-        result = publication.publish(plan)
+        result = (
+            publication.publish_action(plan)
+            if request.action_intent.action is CustodyAction.ADOPT
+            else publication.publish(plan)
+        )
         plan = None
         _json({
             "commit": result.commit,
