@@ -16,7 +16,8 @@ from pathlib import Path
 
 from catalog.publication import (
     ActionIntent, CatalogResetSource, CustodyAction, GitResetSource, Publication,
-    PrivateDiffEvidence, PublicationError, PublicationRecoveryRequired, ResetRequest,
+    PrivateDiffEvidence, PublicationError, PublicationRecoveryRequired, RecoveryRequest,
+    ResetRequest,
 )
 from catalog.render import RenderBindings, canonical_project_digest, render_catalog_project
 from catalog.schema import CatalogReference
@@ -49,6 +50,20 @@ class PublicationGitTests(unittest.TestCase):
             info.st_mtime_ns, info.st_ctime_ns,
         )
         return PrivateDiffEvidence(path, hashlib.sha256(raw).hexdigest(), identity)
+
+    def _recovery_request(self, request) -> RecoveryRequest:
+        known_hosts = self.fixture.root / "known-hosts.recovery.json"
+        known_hosts.write_text(json.dumps({
+            "schema_version": 1,
+            "hosts": {key: list(value) for key, value in request.known_hosts.items()},
+        }, sort_keys=True) + "\n")
+        known_hosts.chmod(0o600)
+        return RecoveryRequest(
+            repository_root=request.repository_root, catalog_path=request.catalog_path,
+            catalog_source_root=request.catalog_source_root, known_hosts_path=known_hosts,
+            observing_host=request.observing_host, project_name=request.project_name,
+            transaction_root=request.transaction_root,
+        )
 
     def _managed_request(self):
         entry = catalog_entry()
@@ -718,6 +733,171 @@ class PublicationGitTests(unittest.TestCase):
         self.assertEqual("preserve\n", marker.read_text())
         action.cleanup()
         self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_reset_revalidates_ancestry_immediately_after_before_commit_hook(self) -> None:
+        request = self.fixture._request()
+        Publication().publish(Publication().prepare(request))
+        reviewed = self.fixture._git("rev-parse", "HEAD").strip()
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"feature":"later"}\n'); settings.chmod(0o640)
+        with self.fixture.allowlist.open("a") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired(); Publication().publish(Publication().prepare(request))
+        before = self.fixture._git("rev-parse", "HEAD").strip()
+        safe_parent = self.fixture.root / "late-parent"; safe_parent.mkdir(mode=0o700)
+        private = safe_parent / "evidence"; private.mkdir(mode=0o700)
+        intent = ActionIntent(
+            CustodyAction.RESET, request.project_name, request.service_id,
+            request.observing_host, "git:" + reviewed,
+        )
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+        action = Publication().prepare_reset(intent, ResetRequest(
+            project_name=request.project_name, service_id=request.service_id,
+            observing_host=request.observing_host, known_hosts=request.known_hosts,
+            source=GitResetSource(reviewed), catalog_path=request.catalog_path,
+            catalog_source_root=request.catalog_source_root,
+            repository_root=request.repository_root, transaction_root=request.transaction_root,
+            private_diff_root=private, prohibited_roots=(),
+        ))
+        moved = self.fixture.application_data / "late-parent"
+        def move_ancestry() -> None:
+            safe_parent.rename(moved)
+            safe_parent.symlink_to(moved, target_is_directory=True)
+        with self.assertRaises(PublicationRecoveryRequired):
+            Publication(before_commit_hook=move_ancestry).publish_action(action)
+        self.assertEqual(before, self.fixture._git("rev-parse", "HEAD").strip())
+        self.assertTrue((action.publication._session.path / "journal.json").exists())
+        self.assertTrue(action.diff_evidence.path.exists())
+        recovered = Publication().recover(self._recovery_request(request))
+        self.assertEqual("recovered-precommit", recovered.outcome)
+        self.assertEqual(before, self.fixture._git("rev-parse", "HEAD").strip())
+        action.cleanup()
+        self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_reset_revalidates_ancestry_after_commit_response(self) -> None:
+        request = self.fixture._request()
+        Publication().publish(Publication().prepare(request))
+        reviewed = self.fixture._git("rev-parse", "HEAD").strip()
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"feature":"later"}\n'); settings.chmod(0o640)
+        with self.fixture.allowlist.open("a") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired(); Publication().publish(Publication().prepare(request))
+        before = self.fixture._git("rev-parse", "HEAD").strip()
+        safe_parent = self.fixture.root / "postcommit-parent"; safe_parent.mkdir(mode=0o700)
+        private = safe_parent / "evidence"; private.mkdir(mode=0o700)
+        intent = ActionIntent(
+            CustodyAction.RESET, request.project_name, request.service_id,
+            request.observing_host, "git:" + reviewed,
+        )
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+        action = Publication().prepare_reset(intent, ResetRequest(
+            project_name=request.project_name, service_id=request.service_id,
+            observing_host=request.observing_host, known_hosts=request.known_hosts,
+            source=GitResetSource(reviewed), catalog_path=request.catalog_path,
+            catalog_source_root=request.catalog_source_root,
+            repository_root=request.repository_root, transaction_root=request.transaction_root,
+            private_diff_root=private, prohibited_roots=(),
+        ))
+        moved = self.fixture.application_data / "postcommit-parent"
+        changed = False
+        def move_after_response(phase, _plan) -> None:
+            nonlocal changed
+            if phase == "after_commit_response" and not changed:
+                changed = True
+                safe_parent.rename(moved)
+                safe_parent.symlink_to(moved, target_is_directory=True)
+        with self.assertRaises(PublicationRecoveryRequired):
+            Publication(_fault_injector=move_after_response).publish_action(action)
+        head = self.fixture._git("rev-parse", "HEAD").strip()
+        self.assertNotEqual(before, head)
+        self.assertEqual(before, self.fixture._git("rev-parse", "HEAD^").strip())
+        self.assertTrue((action.publication._session.path / "journal.json").exists())
+        self.assertTrue(action.diff_evidence.path.exists())
+        recovered = Publication().recover(self._recovery_request(request))
+        self.assertEqual("recovered-postcommit", recovered.outcome)
+        self.assertEqual(head, self.fixture._git("rev-parse", "HEAD").strip())
+        with self.assertRaises(PublicationRecoveryRequired):
+            action.cleanup()
+        self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_reset_revalidates_ancestry_at_every_late_fault_boundary(self) -> None:
+        request = self.fixture._request()
+        Publication().publish(Publication().prepare(request))
+        reviewed = self.fixture._git("rev-parse", "HEAD").strip()
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"feature":"later"}\n'); settings.chmod(0o640)
+        with self.fixture.allowlist.open("a") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired(); Publication().publish(Publication().prepare(request))
+        cases = (
+            ("after_namespace_publication", False, False),
+            ("after_index_verification", False, False),
+            ("before_commit_launch", False, False),
+            ("after_commit_response", True, False),
+            ("commit_response", True, True),
+            ("after_postcommit_readback", True, False),
+            ("before_classification_start", True, False),
+            ("after_ownership_classification", True, False),
+            ("after_phase_classification-verified", True, False),
+        )
+        for index, (boundary, postcommit, lose_response) in enumerate(cases):
+            with self.subTest(boundary=boundary):
+                before = self.fixture._git("rev-parse", "HEAD").strip()
+                safe_parent = self.fixture.root / f"late-{index}"
+                safe_parent.mkdir(mode=0o700)
+                private = safe_parent / "evidence"; private.mkdir(mode=0o700)
+                intent = ActionIntent(
+                    CustodyAction.RESET, request.project_name, request.service_id,
+                    request.observing_host, "git:" + reviewed,
+                )
+                baseline_fds = len(os.listdir("/proc/self/fd"))
+                action = Publication().prepare_reset(intent, ResetRequest(
+                    project_name=request.project_name, service_id=request.service_id,
+                    observing_host=request.observing_host, known_hosts=request.known_hosts,
+                    source=GitResetSource(reviewed), catalog_path=request.catalog_path,
+                    catalog_source_root=request.catalog_source_root,
+                    repository_root=request.repository_root,
+                    transaction_root=request.transaction_root,
+                    private_diff_root=private, prohibited_roots=(),
+                ))
+                moved = self.fixture.application_data / f"late-{index}"
+                changed = False
+                def move_at_boundary(phase, _plan) -> None:
+                    nonlocal changed
+                    if phase == boundary and not changed:
+                        changed = True
+                        safe_parent.rename(moved)
+                        safe_parent.symlink_to(moved, target_is_directory=True)
+                        if lose_response:
+                            raise KeyboardInterrupt()
+                with self.assertRaises(PublicationRecoveryRequired):
+                    Publication(_fault_injector=move_at_boundary).publish_action(action)
+                head = self.fixture._git("rev-parse", "HEAD").strip()
+                self.assertEqual(postcommit, head != before)
+                if postcommit:
+                    self.assertEqual(before, self.fixture._git("rev-parse", "HEAD^").strip())
+                self.assertTrue((action.publication._session.path / "journal.json").exists())
+                self.assertTrue(action.diff_evidence.path.exists())
+                recovered = Publication().recover(self._recovery_request(request))
+                self.assertEqual(
+                    "recovered-postcommit" if postcommit else "recovered-precommit",
+                    recovered.outcome,
+                )
+                self.assertEqual(head, self.fixture._git("rev-parse", "HEAD").strip())
+                try:
+                    action.cleanup()
+                except PublicationRecoveryRequired:
+                    pass
+                self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+                self.assertEqual(
+                    "unchanged\n", (self.fixture.application_data / "sentinel").read_text(),
+                )
+                if postcommit and index != len(cases) - 1:
+                    Publication().publish(Publication().prepare(request))
 
     def test_delete_add_rename_publishes_under_hostile_git_rename_configuration(self) -> None:
         alpha = self.fixture.source / "alpha.conf"

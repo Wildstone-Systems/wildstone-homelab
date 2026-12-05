@@ -1063,7 +1063,10 @@ before publication. It then uses the same lock, journal, validation, commit, and
 read-back path as every publication. It never alters persistent application
 data, running application containers, Compose state, volumes, databases, or
 logs. Application deployment requires separate deployment approval after the new local
-reviewable child commit and ownership read-back.
+reviewable child commit and ownership read-back. The ancestry checks are bounded,
+point-in-time publication checks repeated through the final success boundary; they
+do not claim that any path remains immutable after the command returns. Continue
+to protect these roots with host permissions and the separate writer fence.
 
 ```bash
 # catalog-deliberate-reset

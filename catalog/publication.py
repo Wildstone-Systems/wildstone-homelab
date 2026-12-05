@@ -625,15 +625,21 @@ class _PathChainSnapshot:
     closed: bool = False
 
     @classmethod
-    def capture(cls, path: Path) -> "_PathChainSnapshot":
+    def capture(
+        cls, path: Path, budget: OperationBudget | None = None,
+    ) -> "_PathChainSnapshot":
         if type(path) is not _CONCRETE_PATH_TYPE or not path.is_absolute():
             raise _action_refused()
         descriptors: list[int] = []
         try:
+            if budget is not None:
+                budget.charge_filesystem_entry()
             current = os.open("/", _OPEN_DIRECTORY)
             descriptors.append(current)
             parts = path.parts[1:]
             for index, component in enumerate(parts):
+                if budget is not None:
+                    budget.charge_filesystem_entry()
                 flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
                 if index < len(parts) - 1:
                     flags |= os.O_DIRECTORY
@@ -662,13 +668,16 @@ class _PathChainSnapshot:
         record = self.records[-1]
         return record[0], record[1], record[2]
 
-    def revalidate(self) -> None:
+    def revalidate(self, budget: OperationBudget | None = None) -> None:
         try:
-            if self.closed or tuple(
-                _ancestry_identity(os.fstat(fd)) for fd in self.descriptors
-            ) != self.records:
+            retained = []
+            for descriptor in self.descriptors:
+                if budget is not None:
+                    budget.charge_durable_inspection()
+                retained.append(_ancestry_identity(os.fstat(descriptor)))
+            if self.closed or tuple(retained) != self.records:
                 raise _action_refused()
-            fresh = self.capture(self.path)
+            fresh = self.capture(self.path, budget)
             try:
                 if fresh.records != self.records:
                     raise _action_refused()
@@ -700,43 +709,48 @@ class _ResetAncestryGuard:
     @classmethod
     def capture(
         cls, protected_paths: tuple[Path, ...], forbidden_paths: tuple[Path, ...],
+        budget: OperationBudget | None = None,
     ) -> "_ResetAncestryGuard":
         snapshots: list[_PathChainSnapshot] = []
         try:
             protected_list: list[_PathChainSnapshot] = []
             for path in protected_paths:
-                snapshot = _PathChainSnapshot.capture(path)
+                snapshot = _PathChainSnapshot.capture(path, budget)
                 protected_list.append(snapshot); snapshots.append(snapshot)
             protected = tuple(protected_list)
             forbidden: list[_PathChainSnapshot] = []
             for path in dict.fromkeys(forbidden_paths):
+                if budget is not None:
+                    budget.check()
                 if not path.exists():
                     continue
                 try:
-                    snapshot = _PathChainSnapshot.capture(path)
+                    snapshot = _PathChainSnapshot.capture(path, budget)
                 except FileNotFoundError:
                     continue
                 forbidden.append(snapshot); snapshots.append(snapshot)
             guard = cls(protected, tuple(dict.fromkeys(forbidden_paths)), tuple(forbidden))
-            guard.revalidate()
+            guard.revalidate(budget)
             return guard
         except BaseException:
             for snapshot in snapshots:
                 snapshot.close()
             raise
 
-    def revalidate(self) -> None:
+    def revalidate(self, budget: OperationBudget | None = None) -> None:
         if self.closed:
             raise _action_refused()
         for snapshot in (*self.protected, *self.forbidden):
-            snapshot.revalidate()
+            snapshot.revalidate(budget)
         current_forbidden: list[_PathChainSnapshot] = []
         try:
             for path in self.forbidden_paths:
+                if budget is not None:
+                    budget.check()
                 if not path.exists():
                     continue
                 try:
-                    current_forbidden.append(_PathChainSnapshot.capture(path))
+                    current_forbidden.append(_PathChainSnapshot.capture(path, budget))
                 except FileNotFoundError:
                     continue
             # The private evidence and reset source roots are the first two
@@ -2704,6 +2718,18 @@ def _verify_adoption_evidence(
         raise _action_refused(exc)
 
 
+def _defer_reset_guard_failure(
+    plan: PublicationPlan, failure: BaseException | None = None,
+) -> BaseException | None:
+    if plan._reset_guard is None:
+        return failure
+    try:
+        plan._reset_guard.revalidate(plan._operation_budget)
+    except (PublicationError, ValidationError, OSError, ValueError, TypeError) as exc:
+        return failure or exc
+    return failure
+
+
 class Publication:
     """Prepare and publish one exact canonical project."""
 
@@ -2794,7 +2820,9 @@ class Publication:
                 raise _action_refused()
             if action.publication._reset_guard is None:
                 raise _action_refused()
-            action.publication._reset_guard.revalidate()
+            action.publication._reset_guard.revalidate(
+                action.publication._operation_budget,
+            )
         elif action.diff_evidence is not None or action._reset_source_root is not None:
             raise _action_refused()
         if action.publication._action_intent != action.intent:
@@ -2993,6 +3021,7 @@ class Publication:
                     *(source_root / item.path for item in source_inventory),
                 ),
                 tuple(dict.fromkeys((*mandatory, *prohibited, *derived))),
+                budget,
             )
             namespace.close(); namespace = None
             publication_plan = self.prepare(PublicationRequest(
@@ -3009,7 +3038,7 @@ class Publication:
                 transaction_root=transaction,
                 action_intent=intent,
                 _reset_capability=_RESET_CAPABILITY,
-            ))
+            ), _operation_budget=budget)
             object.__setattr__(publication_plan, "_reset_guard", reset_guard)
             reset_guard = None
             if publication_plan._prepared_head != old_commit:
@@ -3059,6 +3088,7 @@ class Publication:
     def _read_back(
         self, plan: PublicationPlan, pre_head: str, pre_tree: str,
         expected_changed: tuple[str, ...],
+        ancestry_failure: BaseException | None = None,
     ) -> PublicationResult:
         budget = plan._operation_budget
         repository_fd = plan._projects_namespace.repository_fd
@@ -3146,6 +3176,7 @@ class Publication:
             budget,
         ):
             raise PublicationRecoveryRequired(plan._session.name)
+        ancestry_failure = _defer_reset_guard_failure(plan, ancestry_failure)
 
         known_hosts = plan._session.path / "known-hosts.readback.json"
         raw_hosts = (
@@ -3185,6 +3216,7 @@ class Publication:
         try:
             _exact_head_index(repository_fd, budget, head, published_tree)
             self._fault("before_classification_start", plan)
+            ancestry_failure = _defer_reset_guard_failure(plan, ancestry_failure)
             self._fault("during_ownership_classification", plan)
             report, exit_code = ownership.build_report(
                 ownership.GitRepository(
@@ -3214,6 +3246,7 @@ class Publication:
         self._fault("after_classification_start", plan)
         self._fault("before_classification_result", plan)
         self._fault("after_ownership_classification", plan)
+        ancestry_failure = _defer_reset_guard_failure(plan, ancestry_failure)
         try:
             _exact_head_index(repository_fd, budget, head, published_tree)
             if _git_command(
@@ -3235,6 +3268,9 @@ class Publication:
         if state != plan.expected_state:
             raise PublicationRecoveryRequired(plan._session.name)
         self._fault("after_classification_result", plan)
+        ancestry_failure = _defer_reset_guard_failure(plan, ancestry_failure)
+        if ancestry_failure is not None:
+            raise PublicationRecoveryRequired(plan._session.name) from ancestry_failure
         return PublicationResult(plan.project_name, head, pre_head, state)
 
     @staticmethod
@@ -3791,7 +3827,7 @@ class Publication:
             plan._source_snapshot.revalidate()
             plan._candidate_snapshot.revalidate()
             if plan._reset_guard is not None:
-                plan._reset_guard.revalidate()
+                plan._reset_guard.revalidate(budget)
             namespace.revalidate()
             attribute_records = _git_command(
                 repository_fd,
@@ -3868,6 +3904,8 @@ class Publication:
             )
             self._transition(plan, "files-published")
             self._fault("after_namespace_publication", plan)
+            if plan._reset_guard is not None:
+                plan._reset_guard.revalidate(budget)
             _exact_head_index(repository_fd, budget, pre_head, pre_tree)
             pathspec = f"projects/{plan.project_name}"
             self._fault("before_staging_add", plan)
@@ -3912,9 +3950,13 @@ class Publication:
             }:
                 raise PublicationRecoveryRequired(plan._session.name)
             self._fault("after_index_verification", plan)
+            if plan._reset_guard is not None:
+                plan._reset_guard.revalidate(budget)
             self._transition(plan, "index-verified")
             if self._before_commit_hook is not None:
                 self._before_commit_hook()
+            if plan._reset_guard is not None:
+                plan._reset_guard.revalidate(budget)
             destination_fd = os.open(
                 plan.project_name, _OPEN_DIRECTORY,
                 dir_fd=namespace.projects_fd,
@@ -3952,6 +3994,8 @@ class Publication:
             self._transition(plan, "commit-attempted")
             try:
                 self._fault("before_commit_launch", plan)
+                if plan._reset_guard is not None:
+                    plan._reset_guard.revalidate(budget)
                 _git_command(
                     repository_fd,
                     ("commit", "--only", "--no-verify", "--no-gpg-sign", "-m",
@@ -3962,15 +4006,24 @@ class Publication:
                 self._fault("before_commit_response", plan)
                 self._fault("commit_response", plan)
                 self._fault("after_commit_response", plan)
+                ancestry_failure = _defer_reset_guard_failure(plan)
             except BaseException:
                 # Git may have durably created the commit before its response was
                 # lost. Resolve only from exact HEAD/tree/blob read-back and
                 # never retry the commit syscall.
                 self._fault("before_postcommit_readback", plan)
-                result = self._read_back(plan, pre_head, pre_tree, expected_changed)
+                ancestry_failure = _defer_reset_guard_failure(plan)
+                result = self._read_back(
+                    plan, pre_head, pre_tree, expected_changed, ancestry_failure,
+                )
                 self._fault("after_postcommit_readback", plan)
+                if plan._reset_guard is not None:
+                    plan._reset_guard.revalidate(budget)
                 self._transition(plan, "commit-verified")
                 self._transition(plan, "classification-verified")
+                if plan._reset_guard is not None:
+                    plan._reset_guard.revalidate(budget)
+                    plan._reset_guard.revalidate(budget)
                 plan.cleanup()
                 return result
             plan._source_snapshot.revalidate()
@@ -3992,9 +4045,17 @@ class Publication:
                 pass
             self._transition(plan, "commit-verified")
             self._fault("before_postcommit_readback", plan)
-            result = self._read_back(plan, pre_head, pre_tree, expected_changed)
+            ancestry_failure = _defer_reset_guard_failure(plan, ancestry_failure)
+            result = self._read_back(
+                plan, pre_head, pre_tree, expected_changed, ancestry_failure,
+            )
             self._fault("after_postcommit_readback", plan)
+            if plan._reset_guard is not None:
+                plan._reset_guard.revalidate(budget)
             self._transition(plan, "classification-verified")
+            if plan._reset_guard is not None:
+                plan._reset_guard.revalidate(budget)
+                plan._reset_guard.revalidate(budget)
             plan.cleanup()
             return result
         except PublicationRecoveryRequired:
@@ -4040,7 +4101,10 @@ class Publication:
             if lock_acquired and not plan._session.root.closed:
                 fcntl.flock(plan._session.root.descriptor, fcntl.LOCK_UN)
 
-    def prepare(self, request: PublicationRequest) -> PublicationPlan:
+    def prepare(
+        self, request: PublicationRequest, *,
+        _operation_budget: OperationBudget | None = None,
+    ) -> PublicationPlan:
         try:
             request = _sanitize_request(request)
         except (KeyboardInterrupt, SystemExit):
@@ -4049,9 +4113,18 @@ class Publication:
             raise
         except Exception as exc:
             raise PublicationError("publication preparation refused") from exc
-        operation_budget = OperationBudget.start(
-            self._operation_limits, clock=self._clock,
-        )
+        if _operation_budget is None:
+            operation_budget = OperationBudget.start(
+                self._operation_limits, clock=self._clock,
+            )
+        elif (
+            type(_operation_budget) is not OperationBudget
+            or request._reset_capability is not _RESET_CAPABILITY
+        ):
+            raise PublicationError("publication preparation refused")
+        else:
+            operation_budget = _operation_budget
+            operation_budget.check()
         source_snapshot: _TreeSnapshot | None = None
         candidate_snapshot: _TreeSnapshot | None = None
         destination_snapshot: _TreeSnapshot | None = None
