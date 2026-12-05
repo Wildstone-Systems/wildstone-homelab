@@ -467,8 +467,84 @@ class PublicationGitTests(unittest.TestCase):
         self.assertEqual(
             "recovered-precommit", Publication().recover(self._recovery_request(request)).outcome,
         )
-        action.cleanup()
+        with self.assertRaises(PublicationRecoveryRequired):
+            action.cleanup()
         self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+
+    def _assert_adoption_cleanup_mutation(self, boundary: str) -> None:
+        request = self._managed_request()
+        metadata_path = self.fixture.source / "project.metadata.json"
+        exact_metadata = metadata_path.read_bytes()
+        metadata = json.loads(exact_metadata); metadata["catalog"] = None
+        metadata_path.write_text(
+            json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n"
+        ); metadata_path.chmod(0o640)
+        self._refresh_source_desired()
+        custom = replace(request, catalog_ref=None)
+        Publication().publish(Publication().prepare(custom))
+        metadata_path.write_bytes(exact_metadata); metadata_path.chmod(0o640)
+        catalog_source = "catalog:" + ":".join((
+            request.catalog_ref.id, request.catalog_ref.version, request.catalog_ref.digest,
+        ))
+        evidence = self._adoption_evidence(request, "custom", catalog_source)
+        intent = ActionIntent(
+            CustodyAction.ADOPT, request.project_name, request.service_id,
+            request.observing_host, catalog_source, evidence,
+        )
+        original = evidence.path.read_bytes()
+        changed = False
+        def mutate() -> None:
+            nonlocal changed
+            if changed:
+                return
+            changed = True
+            with evidence.path.open("r+b", buffering=0) as stream:
+                stream.write(b"X"); os.fsync(stream.fileno())
+                stream.seek(0); stream.write(original); stream.truncate(); os.fsync(stream.fileno())
+        def mutate_at_boundary(phase, _plan) -> None:
+            if phase == boundary:
+                mutate()
+        publisher = Publication(
+            _fault_injector=mutate_at_boundary,
+            cleanup_removal_hook=mutate if boundary == "private_removal" else None,
+        )
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+        action = publisher.prepare_action(intent, request)
+        before = self.fixture._git("rev-parse", "HEAD").strip()
+        before_count = int(self.fixture._git("rev-list", "--count", "HEAD").strip())
+        with self.assertRaises(PublicationRecoveryRequired):
+            publisher.publish_action(action)
+        self.assertTrue(changed)
+        head = self.fixture._git("rev-parse", "HEAD").strip()
+        self.assertNotEqual(before, head)
+        self.assertEqual(before, self.fixture._git("rev-parse", "HEAD^").strip())
+        self.assertEqual(before_count + 1, int(
+            self.fixture._git("rev-list", "--count", "HEAD").strip()
+        ))
+        self.assertTrue(evidence.path.exists())
+        self.assertTrue(any(request.transaction_root.iterdir()))
+        self.assertEqual(
+            "recovered-postcommit", Publication().recover(self._recovery_request(request)).outcome,
+        )
+        self.assertEqual(head, self.fixture._git("rev-parse", "HEAD").strip())
+        self.assertEqual(before_count + 1, int(
+            self.fixture._git("rev-list", "--count", "HEAD").strip()
+        ))
+        with self.assertRaises(PublicationRecoveryRequired):
+            action.cleanup()
+        self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_adoption_evidence_cleanup_mutation_requires_recovery(self) -> None:
+        self._assert_adoption_cleanup_mutation("before_private_cleanup")
+
+    def test_adoption_evidence_private_removal_mutation_requires_recovery(self) -> None:
+        self._assert_adoption_cleanup_mutation("private_removal")
+
+    def test_adoption_evidence_after_private_cleanup_mutation_requires_recovery(self) -> None:
+        self._assert_adoption_cleanup_mutation("after_private_cleanup")
+
+    def test_adoption_evidence_before_journal_unlink_mutation_requires_recovery(self) -> None:
+        self._assert_adoption_cleanup_mutation("before_journal_cleanup_unlink")
 
     def test_explicit_custom_adoption_removes_provenance(self) -> None:
         request = self._managed_request()
@@ -905,6 +981,29 @@ class PublicationGitTests(unittest.TestCase):
                 self.assertEqual([], list(request.transaction_root.iterdir()))
                 self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
 
+    def test_adoption_diff_schema_version_requires_exact_integer(self) -> None:
+        request = self.fixture._request()
+        base = {
+            "schema_version": 1, "format": "wildstone-adoption-diff-v1",
+            "project": request.project_name, "service_id": request.service_id,
+            "host": request.observing_host, "old_source": "custom",
+            "new_source": "catalog:test:1:" + "1" * 64,
+            "changes": ["reviewed provenance transition"],
+        }
+        for value in (True, 1.0, None, "1"):
+            raw = (
+                json.dumps({**base, "schema_version": value}, sort_keys=True,
+                           separators=(",", ":")) + "\n"
+            ).encode()
+            with self.subTest(value=value), self.assertRaisesRegex(
+                PublicationError, "^custody action refused$",
+            ):
+                publication_module._validate_adoption_document(
+                    raw, project=request.project_name, service=request.service_id,
+                    host=request.observing_host, old_source="custom",
+                    new_source="catalog:test:1:" + "1" * 64,
+                )
+
     def test_private_diff_parser_requires_closed_canonical_schema(self) -> None:
         root = self.fixture.root / "malformed-private-diffs"; root.mkdir(mode=0o700)
         valid = {
@@ -923,6 +1022,10 @@ class PublicationGitTests(unittest.TestCase):
         second = dict(valid["changes"][0]); second["path"] = "A.yaml"
         case_duplicate = dict(valid["changes"][0]); case_duplicate["path"] = "COMPOSE.YAML"
         malformed = (
+            {**valid, "schema_version": True},
+            {**valid, "schema_version": 1.0},
+            {**valid, "schema_version": None},
+            {**valid, "schema_version": "1"},
             {**valid, "changes": [1]},
             {**valid, "extra": 1},
             duplicate_path,

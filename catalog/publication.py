@@ -20,7 +20,7 @@ import unicodedata
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path, PurePosixPath
-from typing import Callable, Mapping
+from typing import Callable, Mapping, Protocol
 
 from catalog.render import RenderBindings, canonical_project_digest, render_catalog_project
 from catalog.schema import (
@@ -574,13 +574,18 @@ class PublicationPlan:
 
     def cleanup(self, reset_completion_check=None) -> None:
         """Remove only this plan's exact retained private session."""
+        evidence_guard = (
+            self._reset_guard
+            if self._reset_guard is not None
+            else self._adoption_evidence
+        )
         try:
             self._source_snapshot.close()
             self._candidate_snapshot.close()
             if self._destination_snapshot is not None:
                 self._destination_snapshot.close()
             self._session.cleanup(
-                self._reset_guard, self._owned_reset_source,
+                evidence_guard, self._owned_reset_source,
                 reset_completion_check,
             )
         finally:
@@ -1466,6 +1471,12 @@ class _ProjectsNamespace:
             self.closed = True
 
 
+class _EvidenceGuard(Protocol):
+    def revalidate_cleanup(
+        self, budget: OperationBudget, removed_paths: tuple[Path, ...],
+    ) -> None: ...
+
+
 @dataclass
 class _OwnedSession:
     root: _TransactionRoot
@@ -1526,20 +1537,22 @@ class _OwnedSession:
 
     def _quarantine(
         self, operation_budget: OperationBudget,
-        reset_guard: _ResetAncestryGuard | None = None,
+        evidence_guard: _EvidenceGuard | None = None,
         reset_source: _OwnedResetSource | None = None,
     ) -> None:
-        if self.fault_injector is not None:
-            self.fault_injector("before_private_quarantine", None)
-        count = 0
-        def revalidate_reset() -> None:
-            if reset_guard is not None and reset_source is not None:
+        def revalidate_evidence() -> None:
+            if evidence_guard is not None:
                 try:
-                    reset_guard.revalidate_cleanup(
-                        self.operation_budget, tuple(reset_source.removed_paths),
+                    evidence_guard.revalidate_cleanup(
+                        self.operation_budget,
+                        () if reset_source is None else tuple(reset_source.removed_paths),
                     )
                 except (PublicationError, ValidationError, OSError, ValueError, TypeError):
                     pass
+        if self.fault_injector is not None:
+            self.fault_injector("before_private_quarantine", None)
+        revalidate_evidence()
+        count = 0
         def make_read_only(directory_fd: int) -> None:
             nonlocal count
             with os.scandir(directory_fd) as entries:
@@ -1558,7 +1571,7 @@ class _OwnedSession:
                             make_read_only(child)
                             operation_budget.charge_durable_inspection()
                             os.fchmod(child, 0o500)
-                            revalidate_reset()
+                            revalidate_evidence()
                         finally:
                             os.close(child)
                     elif stat.S_ISREG(info.st_mode):
@@ -1566,7 +1579,7 @@ class _OwnedSession:
                         try:
                             operation_budget.charge_durable_inspection()
                             os.fchmod(child, 0o600 if name == "journal.json" else 0o400)
-                            revalidate_reset()
+                            revalidate_evidence()
                         finally:
                             os.close(child)
                 except OSError:
@@ -1579,15 +1592,16 @@ class _OwnedSession:
                 incomplete = True
             operation_budget.charge_durable_inspection()
             os.fchmod(self.session_fd, 0o400 if incomplete else 0o500)
-            revalidate_reset()
+            revalidate_evidence()
         except (OSError, ValidationError):
             try:
                 os.fchmod(self.session_fd, 0o400)
-                revalidate_reset()
+                revalidate_evidence()
             except OSError:
                 pass
         if self.fault_injector is not None:
             self.fault_injector("after_private_quarantine", None)
+        revalidate_evidence()
 
     def _close(self) -> None:
         if not self.closed:
@@ -1596,13 +1610,13 @@ class _OwnedSession:
             self.closed = True
 
     def cleanup(
-        self, reset_guard: _ResetAncestryGuard | None = None,
+        self, evidence_guard: _EvidenceGuard | None = None,
         reset_source: _OwnedResetSource | None = None,
         reset_completion_check=None,
     ) -> None:
         if self.closed:
             raise PublicationRecoveryRequired(self.name)
-        if (reset_guard is None) != (reset_source is None):
+        if reset_source is not None and type(evidence_guard) is not _ResetAncestryGuard:
             raise PublicationRecoveryRequired(self.name)
         cleanup_budget = (
             OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS)
@@ -1612,21 +1626,22 @@ class _OwnedSession:
         abnormal: BaseException | None = None
         completed = False
         guard_budget = self.operation_budget
-        def revalidate_reset() -> None:
-            if reset_guard is not None and reset_source is not None:
-                reset_guard.revalidate_cleanup(
-                    guard_budget, tuple(reset_source.removed_paths),
+        def revalidate_evidence() -> None:
+            if evidence_guard is not None:
+                evidence_guard.revalidate_cleanup(
+                    guard_budget,
+                    () if reset_source is None else tuple(reset_source.removed_paths),
                 )
         try:
             if self.fault_injector is not None:
                 self.fault_injector("before_private_cleanup", None)
-            revalidate_reset()
+            revalidate_evidence()
             if self.cleanup_hook is not None:
                 try:
                     self.cleanup_hook(self.path)
                 except BaseException as exc:
                     abnormal = exc
-            revalidate_reset()
+            revalidate_evidence()
             if self.root._identity(os.fstat(self.root.descriptor)) != self.root.identity:
                 raise PublicationRecoveryRequired(self.name)
             try:
@@ -1640,8 +1655,8 @@ class _OwnedSession:
             if _namespace_identity(named) != self.session_identity:
                 raise PublicationRecoveryRequired(self.name)
 
-            reset_journal_present = False
-            if reset_guard is not None:
+            evidence_journal_present = False
+            if evidence_guard is not None:
                 try:
                     journal_info = os.stat(
                         "journal.json", dir_fd=self.session_fd,
@@ -1652,15 +1667,15 @@ class _OwnedSession:
                 else:
                     if not stat.S_ISREG(journal_info.st_mode):
                         raise PublicationRecoveryRequired(self.name)
-                    reset_journal_present = True
+                    evidence_journal_present = True
                     if reset_completion_check is None:
                         raise PublicationRecoveryRequired(self.name)
 
-            if reset_source is not None and reset_guard is not None:
+            if reset_source is not None:
                 reset_source.remove_exact(
-                    reset_guard, cleanup_budget, guard_budget, self.fault_injector,
+                    evidence_guard, cleanup_budget, guard_budget, self.fault_injector,
                 )
-                revalidate_reset()
+                revalidate_evidence()
 
             count = 0
             def remove_children(directory_fd: int, *, journal_root: bool = False) -> None:
@@ -1676,7 +1691,7 @@ class _OwnedSession:
                 if journal_root and "journal.json" in names:
                     without_journal = tuple(name for name in names if name != "journal.json")
                     names = (
-                        without_journal if reset_guard is not None
+                        without_journal if evidence_guard is not None
                         else without_journal + ("journal.json",)
                     )
                 for name in names:
@@ -1686,7 +1701,7 @@ class _OwnedSession:
                         except BaseException as exc:
                             if abnormal is None:
                                 abnormal = exc
-                    revalidate_reset()
+                    revalidate_evidence()
                     count += 1
                     before = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
                     if stat.S_ISDIR(before.st_mode):
@@ -1712,19 +1727,21 @@ class _OwnedSession:
                         os.unlink(name, dir_fd=directory_fd)
                         if journal_root and name == "journal.json" and self.fault_injector is not None:
                             self.fault_injector("after_journal_cleanup_unlink", None)
-                    revalidate_reset()
+                    revalidate_evidence()
 
             remove_children(self.session_fd, journal_root=True)
             cleanup_budget.charge_durable_inspection()
             if self.fault_injector is not None:
                 self.fault_injector("before_journal_cleanup_dir_fsync", None)
+            revalidate_evidence()
             os.fsync(self.session_fd)
             if self.fault_injector is not None:
                 self.fault_injector("after_journal_cleanup_dir_fsync", None)
-            if reset_guard is not None and reset_journal_present:
+            revalidate_evidence()
+            if evidence_guard is not None and evidence_journal_present:
                 if self.fault_injector is not None:
                     self.fault_injector("after_private_cleanup", None)
-                revalidate_reset()
+                revalidate_evidence()
                 marker_name = self.name + ".journal"
                 journal_fd = os.open(
                     "journal.json", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
@@ -1762,13 +1779,16 @@ class _OwnedSession:
                     cleanup_budget.charge_durable_inspection()
                     if self.fault_injector is not None:
                         self.fault_injector("before_journal_cleanup_dir_fsync", None)
+                    revalidate_evidence()
                     os.fsync(self.root.descriptor)
                     if self.fault_injector is not None:
                         self.fault_injector("after_journal_cleanup_dir_fsync", None)
+                    revalidate_evidence()
                     if self.cleanup_after_remove_hook is not None:
                         self.cleanup_after_remove_hook()
+                    revalidate_evidence()
                     self.root.revalidate()
-                    revalidate_reset()
+                    revalidate_evidence()
                     with os.scandir(self.root.descriptor) as entries:
                         final_names = _bounded_entry_names(
                             entries, local_limit=2,
@@ -1780,7 +1800,7 @@ class _OwnedSession:
                         raise PublicationRecoveryRequired(self.name) from abnormal
                     if self.fault_injector is not None:
                         self.fault_injector("before_journal_cleanup_unlink", None)
-                    revalidate_reset()
+                    revalidate_evidence()
                     reset_completion_check()
                     current_journal = os.stat(
                         marker_name, dir_fd=self.root.descriptor, follow_symlinks=False,
@@ -1808,7 +1828,7 @@ class _OwnedSession:
                     return
                 finally:
                     os.close(journal_fd)
-            if reset_guard is not None:
+            if evidence_guard is not None:
                 try:
                     os.stat("journal.json", dir_fd=self.session_fd, follow_symlinks=False)
                 except FileNotFoundError:
@@ -1821,7 +1841,7 @@ class _OwnedSession:
                 raise PublicationRecoveryRequired(self.name)
             cleanup_budget.charge_namespace_entry()
             os.rmdir(self.name, dir_fd=self.root.descriptor)
-            revalidate_reset()
+            revalidate_evidence()
             cleanup_budget.charge_durable_inspection()
             os.fsync(self.root.descriptor)
             if self.cleanup_after_remove_hook is not None:
@@ -1830,15 +1850,16 @@ class _OwnedSession:
                 except BaseException as exc:
                     if abnormal is None:
                         abnormal = exc
+            revalidate_evidence()
             try:
                 self.root.revalidate()
             except PublicationError:
                 root_replaced = True
             if root_replaced:
                 raise PublicationRecoveryRequired(self.name)
-            if reset_guard is None and self.fault_injector is not None:
+            if evidence_guard is None and self.fault_injector is not None:
                 self.fault_injector("after_private_cleanup", None)
-            revalidate_reset()
+            revalidate_evidence()
             if abnormal is not None:
                 raise PublicationRecoveryRequired(self.name) from abnormal
         except PublicationRecoveryRequired as recovery:
@@ -1846,7 +1867,7 @@ class _OwnedSession:
                 raise
             self._quarantine(
                 OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS),
-                reset_guard, reset_source,
+                evidence_guard, reset_source,
             )
             if abnormal is not None:
                 raise recovery from abnormal
@@ -1856,7 +1877,7 @@ class _OwnedSession:
                 raise
             self._quarantine(
                 OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS),
-                reset_guard, reset_source,
+                evidence_guard, reset_source,
             )
             raise PublicationRecoveryRequired(self.name) from exc
         except BaseException as exc:
@@ -1864,7 +1885,7 @@ class _OwnedSession:
                 raise
             self._quarantine(
                 OperationBudget.start(PUBLICATION_CLEANUP_EMERGENCY_LIMITS),
-                reset_guard, reset_source,
+                evidence_guard, reset_source,
             )
             raise PublicationRecoveryRequired(self.name) from exc
         finally:
@@ -3162,7 +3183,8 @@ def _validate_private_diff_document(raw: bytes) -> dict[str, object]:
             raise ValueError
         old_source = document["old_source"]
         if (
-            document["schema_version"] != 1
+            type(document["schema_version"]) is not int
+            or document["schema_version"] != 1
             or document["format"] != "wildstone-private-diff-v1"
             or type(old_source) is not dict or set(old_source) != {"commit"}
             or type(old_source["commit"]) is not str
@@ -3319,6 +3341,7 @@ def _validate_adoption_document(
                 "schema_version", "format", "project", "service_id", "host",
                 "old_source", "new_source", "changes",
             }
+            or type(document.get("schema_version")) is not int
             or document.get("schema_version") != 1
             or document.get("format") != "wildstone-adoption-diff-v1"
             or document.get("project") != project
@@ -3429,6 +3452,13 @@ class _RetainedAdoptionEvidence:
             or hashlib.sha256(raw).hexdigest() != self.digest
         ):
             raise _action_refused()
+
+    def revalidate_cleanup(
+        self, budget: OperationBudget, removed_paths: tuple[Path, ...],
+    ) -> None:
+        if removed_paths:
+            raise _action_refused()
+        self.revalidate(budget)
 
     def close(self) -> None:
         if self.closed:
@@ -4686,10 +4716,10 @@ class Publication:
                 if old_map.get(path) != new_map.get(path)
             )
             def cleanup_after_result(result: PublicationResult) -> None:
-                if plan._reset_guard is None:
+                if plan._reset_guard is None and plan._adoption_evidence is None:
                     plan.cleanup()
                     return
-                def verify_completed_reset() -> None:
+                def verify_completed_custody() -> None:
                     repository_fd = plan._projects_namespace.repository_fd
                     head = _git_text(
                         repository_fd,
@@ -4726,7 +4756,7 @@ class Publication:
                         (item.path, item.executable, item.content) for item in plan.inventory
                     ):
                         raise PublicationRecoveryRequired(plan._session.name)
-                plan.cleanup(verify_completed_reset)
+                plan.cleanup(verify_completed_custody)
             self._fault("before_namespace_publication", plan)
             if _clean_git_baseline(repository_fd, budget) != (
                 pre_head, pre_tree, current_status,
