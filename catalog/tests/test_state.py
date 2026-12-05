@@ -1,5 +1,6 @@
 import unittest
 
+from catalog.publication import CustodyAction
 from catalog.state import CatalogProvenance, StateInput, StateResult, classify_state
 
 
@@ -193,6 +194,17 @@ class StateCheckpointTests(unittest.TestCase):
             evidence.head_present = False
         with self.assertRaises((AttributeError, TypeError)):
             PROVENANCE.project_id = "changed"
+
+    def test_custody_actions_are_closed_ephemeral_intent_not_states(self):
+        self.assertEqual(
+            {member.value for member in CustodyAction},
+            {"publish", "adopt", "reset"},
+        )
+        self.assertTrue(
+            {member.value for member in CustodyAction}.isdisjoint(
+                member.value for member in StateResult
+            )
+        )
 
 
 if __name__ == "__main__":

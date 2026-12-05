@@ -19,7 +19,7 @@ import time
 import unicodedata
 from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable, Mapping
 
 from catalog.render import RenderBindings, canonical_project_digest, render_catalog_project
@@ -109,6 +109,55 @@ class PublicationRecoveryRequired(PublicationError):
     def __init__(self, recovery_handle: str) -> None:
         super().__init__("publication preparation recovery required")
         self.recovery_handle = recovery_handle
+
+
+class CustodyAction(Enum):
+    """Closed operator intents; these values are never ownership states."""
+
+    PUBLISH = "publish"
+    ADOPT = "adopt"
+    RESET = "reset"
+
+
+@dataclass(frozen=True)
+class ActionIntent:
+    action: CustodyAction
+    project_name: str
+    service_id: str
+    observing_host: str
+    source: str
+
+
+@dataclass(frozen=True)
+class GitResetSource:
+    commit: str
+
+
+@dataclass(frozen=True)
+class CatalogResetSource:
+    reference: CatalogReference
+
+
+@dataclass(frozen=True)
+class ResetRequest:
+    project_name: str
+    service_id: str
+    observing_host: str
+    known_hosts: Mapping[str, object]
+    source: GitResetSource | CatalogResetSource
+    catalog_path: Path
+    catalog_source_root: Path
+    repository_root: Path
+    transaction_root: Path
+    private_diff_root: Path
+    prohibited_roots: tuple[Path, ...] = ()
+
+
+@dataclass(frozen=True)
+class PrivateDiffEvidence:
+    path: Path
+    sha256: str
+    identity: tuple[int, int, int, int, int, int, int]
 
 
 @dataclass(frozen=True)
@@ -504,6 +553,23 @@ class PublicationPlan:
             self._session.cleanup()
         finally:
             self._projects_namespace.close()
+
+
+@dataclass(frozen=True)
+class CustodyPlan:
+    """Ephemeral action wrapper around the existing publication transaction."""
+
+    intent: ActionIntent
+    publication: PublicationPlan
+    diff_evidence: PrivateDiffEvidence | None = None
+    _reset_source_root: Path | None = field(default=None, repr=False, compare=False)
+
+    def cleanup(self) -> None:
+        try:
+            self.publication.cleanup()
+        finally:
+            if self._reset_source_root is not None:
+                _remove_owned_reset_source(self._reset_source_root)
 
 
 def _object_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int, int]:
@@ -2075,6 +2141,248 @@ def _exact_head_index(
         raise PublicationError("publication refused")
 
 
+def _action_refused(exc: BaseException | None = None) -> PublicationError:
+    error = PublicationError("custody action refused")
+    if exc is not None:
+        error.__cause__ = exc
+    return error
+
+
+def _validate_action_intent(intent: object, request: PublicationRequest) -> None:
+    if (
+        type(intent) is not ActionIntent
+        or type(intent.action) is not CustodyAction
+        or type(intent.source) is not str
+        or (intent.project_name, intent.service_id, intent.observing_host) != (
+            request.project_name, request.service_id, request.observing_host,
+        )
+    ):
+        raise _action_refused()
+    if intent.action is CustodyAction.PUBLISH:
+        valid_source = intent.source == "working-tree"
+    elif intent.action is CustodyAction.ADOPT:
+        if request.catalog_ref is None:
+            valid_source = intent.source == "custom"
+        else:
+            valid_source = intent.source == (
+                f"catalog:{request.catalog_ref.id}:{request.catalog_ref.version}:"
+                f"{request.catalog_ref.digest}"
+            )
+    else:
+        valid_source = False
+    if not valid_source:
+        raise _action_refused()
+
+
+def _validate_reset_request(intent: object, request: object) -> ResetRequest:
+    if (
+        type(request) is not ResetRequest
+        or type(intent) is not ActionIntent
+        or intent.action is not CustodyAction.RESET
+        or type(intent.source) is not str
+        or (intent.project_name, intent.service_id, intent.observing_host) != (
+            request.project_name, request.service_id, request.observing_host,
+        )
+        or _PROJECT.fullmatch(request.project_name) is None
+        or request.project_name == "managed"
+        or _SERVICE_ID.fullmatch(request.service_id) is None
+        or _HOST_ID.fullmatch(request.observing_host) is None
+        or type(request.known_hosts) is not dict
+        or request.observing_host not in request.known_hosts
+        or request.project_name not in request.known_hosts[request.observing_host]
+        or type(request.prohibited_roots) is not tuple
+        or any(type(path) is not _CONCRETE_PATH_TYPE for path in request.prohibited_roots)
+    ):
+        raise _action_refused()
+    if type(request.source) is GitResetSource:
+        if type(request.source.commit) is not str or intent.source != "git:" + request.source.commit:
+            raise _action_refused()
+    elif type(request.source) is CatalogResetSource:
+        reference = request.source.reference
+        if type(reference) is not CatalogReference or intent.source != (
+            f"catalog:{reference.id}:{reference.version}:{reference.digest}"
+        ):
+            raise _action_refused()
+    else:
+        raise _action_refused()
+    return request
+
+
+def _write_reset_file(root: Path, relative: str, content: bytes, executable: bool) -> None:
+    parts = relative.split("/")
+    if (
+        not parts or any(not part or part in {".", ".."} for part in parts)
+        or PurePosixPath(relative).as_posix() != relative
+    ):
+        raise _action_refused()
+    parent = root
+    for component in parts[:-1]:
+        parent = parent / component
+        try:
+            parent.mkdir(mode=0o700)
+        except FileExistsError:
+            info = parent.stat(follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode):
+                raise _action_refused()
+    parent_fd = os.open(parent, _OPEN_DIRECTORY)
+    try:
+        descriptor = os.open(
+            parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o700 if executable else 0o600, dir_fd=parent_fd,
+        )
+    finally:
+        os.close(parent_fd)
+    try:
+        if os.write(descriptor, content) != len(content):
+            raise _action_refused()
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _remove_owned_reset_source(root: Path) -> None:
+    if not root.exists():
+        return
+    for path in sorted(root.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+        info = path.stat(follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            path.chmod(0o700)
+            path.rmdir()
+        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            path.chmod(0o600)
+            path.unlink()
+        else:
+            raise _action_refused()
+    root.chmod(0o700)
+    root.rmdir()
+
+
+def _prohibited_definition(relative: str, content: bytes) -> bool:
+    lowered_path = relative.casefold()
+    components = re.split(r"[./_-]", lowered_path)
+    if (
+        relative == ".env" or lowered_path.endswith("/.env")
+        or any(value in {
+            "password", "token", "secret", "credential", "privatekey", "private-key",
+        } for value in components)
+    ):
+        return True
+    lowered = content.lower()
+    return any(marker in lowered for marker in (
+        b"-----begin private key-----", b"-----begin rsa private key-----",
+        b"password=", b"token=", b"secret=",
+    ))
+
+
+def _inventory_map(inventory) -> dict[str, tuple[bool, bytes]]:
+    return {item.path: (item.executable, item.content) for item in inventory}
+
+
+def _private_diff_document(
+    old_commit: str, new_source: dict[str, str], old_inventory, new_inventory,
+) -> bytes:
+    old_map = _inventory_map(old_inventory)
+    new_map = _inventory_map(new_inventory)
+    changes = []
+    for path in sorted(set(old_map) | set(new_map)):
+        old = old_map.get(path)
+        new = new_map.get(path)
+        if old == new:
+            continue
+        changes.append({
+            "new_mode": None if new is None else ("100755" if new[0] else "100644"),
+            "new_sha256": None if new is None else hashlib.sha256(new[1]).hexdigest(),
+            "old_mode": None if old is None else ("100755" if old[0] else "100644"),
+            "old_sha256": None if old is None else hashlib.sha256(old[1]).hexdigest(),
+            "path": path,
+        })
+    if not changes:
+        raise _action_refused()
+    document = {
+        "changes": changes,
+        "format": "wildstone-private-diff-v1",
+        "new_source": new_source,
+        "old_source": {"commit": old_commit},
+        "schema_version": 1,
+    }
+    return (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def _write_private_diff(root: Path, raw: bytes) -> PrivateDiffEvidence:
+    name = "custody-diff-" + secrets.token_hex(16) + ".json"
+    temporary = "." + name + ".tmp"
+    root_fd = os.open(root, _OPEN_DIRECTORY)
+    descriptor = -1
+    try:
+        descriptor = os.open(
+            temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600, dir_fd=root_fd,
+        )
+        if os.write(descriptor, raw) != len(raw):
+            raise _action_refused()
+        os.fsync(descriptor)
+        os.close(descriptor); descriptor = -1
+        os.rename(temporary, name, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+        os.fsync(root_fd)
+        path = root / name
+        read_fd = os.open(name, _OPEN_FILE, dir_fd=root_fd)
+        try:
+            info = os.fstat(read_fd)
+            observed = b""
+            while len(observed) < info.st_size:
+                chunk = os.read(read_fd, info.st_size - len(observed))
+                if not chunk:
+                    break
+                observed += chunk
+        finally:
+            os.close(read_fd)
+        if (
+            observed != raw or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != 0o600
+        ):
+            raise _action_refused()
+        return PrivateDiffEvidence(path, hashlib.sha256(raw).hexdigest(), _object_identity(info))
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        try:
+            os.unlink(temporary, dir_fd=root_fd)
+        except FileNotFoundError:
+            pass
+        os.close(root_fd)
+
+
+def _verify_private_diff(evidence: PrivateDiffEvidence) -> dict[str, object]:
+    try:
+        info = evidence.path.stat(follow_symlinks=False)
+        descriptor = os.open(evidence.path, _OPEN_FILE)
+        try:
+            current = os.fstat(descriptor)
+            raw = b""
+            while len(raw) < current.st_size:
+                chunk = os.read(descriptor, current.st_size - len(raw))
+                if not chunk:
+                    break
+                raw += chunk
+        finally:
+            os.close(descriptor)
+        document = json.loads(raw)
+        if (
+            _object_identity(info) != evidence.identity
+            or _object_identity(current) != evidence.identity
+            or hashlib.sha256(raw).hexdigest() != evidence.sha256
+            or stat.S_IMODE(current.st_mode) != 0o600 or current.st_nlink != 1
+            or set(document) != {"schema_version", "format", "old_source", "new_source", "changes"}
+            or document["schema_version"] != 1
+            or document["format"] != "wildstone-private-diff-v1"
+            or type(document["changes"]) is not list or not document["changes"]
+        ):
+            raise _action_refused()
+        return document
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise _action_refused(exc)
+
+
 class Publication:
     """Prepare and publish one exact canonical project."""
 
@@ -2119,6 +2427,262 @@ class Publication:
     def _fault(self, phase: str, context: object) -> None:
         if self._fault_injector is not None:
             self._fault_injector(phase, context)
+
+    def prepare_action(
+        self, intent: ActionIntent, request: PublicationRequest,
+    ) -> CustodyPlan:
+        """Prepare an explicit publish/adopt intent without persisting it."""
+        try:
+            sanitized = _sanitize_request(request)
+            _validate_action_intent(intent, sanitized)
+            return CustodyPlan(intent, self.prepare(sanitized))
+        except PublicationError as exc:
+            if str(exc) == "custody action refused":
+                raise
+            raise
+
+    def publish_action(self, action: CustodyPlan) -> PublicationResult:
+        """Verify ephemeral evidence, then use the existing publisher unchanged."""
+        if type(action) is not CustodyPlan or type(action.intent) is not ActionIntent:
+            raise _action_refused()
+        if (
+            type(action.intent.action) is not CustodyAction
+            or (action.intent.project_name, action.intent.service_id,
+                action.intent.observing_host) != (
+                    action.publication.project_name, action.publication.service_id,
+                    action.publication.observing_host,
+                )
+        ):
+            raise _action_refused()
+        if action.intent.action is CustodyAction.RESET:
+            if action.diff_evidence is None or action._reset_source_root is None:
+                raise _action_refused()
+            evidence = _verify_private_diff(action.diff_evidence)
+            source = evidence["new_source"]
+            if not isinstance(source, dict):
+                raise _action_refused()
+            expected_source = (
+                "git:" + str(source.get("commit"))
+                if source.get("kind") == "git"
+                else "catalog:" + ":".join((
+                    str(source.get("catalog_id")), str(source.get("catalog_version")),
+                    str(source.get("catalog_digest")),
+                )) if source.get("kind") == "catalog" else ""
+            )
+            if action.intent.source != expected_source:
+                raise _action_refused()
+        elif action.diff_evidence is not None or action._reset_source_root is not None:
+            raise _action_refused()
+        result = self.publish(action.publication)
+        if action._reset_source_root is not None:
+            _remove_owned_reset_source(action._reset_source_root)
+        return result
+
+    def prepare_reset(self, intent: ActionIntent, request: ResetRequest) -> CustodyPlan:
+        """Prepare an exact historical/catalog candidate and private diff evidence."""
+        request = _validate_reset_request(intent, request)
+        budget = OperationBudget.start(self._operation_limits, clock=self._clock)
+        namespace: _ProjectsNamespace | None = None
+        reset_root: Path | None = None
+        publication_plan: PublicationPlan | None = None
+        try:
+            repository = _canonical_path(request.repository_root, directory=True)
+            transaction = _canonical_path(request.transaction_root, directory=True)
+            catalog_path = _canonical_path(request.catalog_path, directory=False)
+            catalog_root = _canonical_path(request.catalog_source_root, directory=True)
+            private_root = _canonical_path(request.private_diff_root, directory=True)
+            prohibited = tuple(
+                _canonical_path(path, directory=True) for path in request.prohibited_roots
+            )
+            if (
+                stat.S_IMODE(private_root.stat().st_mode) != 0o700
+                or private_root.stat().st_uid != os.geteuid()
+                or any(_overlap(private_root, root) for root in (
+                    repository, transaction, catalog_root, *prohibited,
+                ))
+            ):
+                raise _action_refused()
+            namespace = _ProjectsNamespace.open(repository, budget)
+            old_commit, _old_tree, _status = _clean_git_baseline(
+                namespace.repository_fd, budget, preparation=True,
+            )
+            if request.project_name not in namespace.children:
+                raise _action_refused()
+            old_fd = namespace.open_child(request.project_name)
+            try:
+                old_inventory = inventory_project_files(
+                    repository / "projects" / request.project_name,
+                    root_descriptor=old_fd, operation_budget=budget,
+                )
+            finally:
+                os.close(old_fd)
+
+            reset_root = private_root / ("custody-reset-" + secrets.token_hex(16))
+            reset_root.mkdir(mode=0o700)
+            source_root = reset_root / "source"
+            source_root.mkdir(mode=0o700)
+            allowlist = reset_root / "allowlist"
+            catalog_ref: CatalogReference | None
+            source_inventory: tuple[PlanFile, ...]
+            new_identity: dict[str, str]
+
+            if type(request.source) is GitResetSource:
+                commit = request.source.commit
+                object_format = _git_text(
+                    namespace.repository_fd, ("rev-parse", "--show-object-format"), budget,
+                )
+                oid_length = {"sha1": 40, "sha256": 64}.get(object_format)
+                if oid_length is None or re.fullmatch(
+                    rf"[0-9a-f]{{{oid_length}}}", commit,
+                ) is None:
+                    raise _action_refused()
+                if _git_text(
+                    namespace.repository_fd, ("cat-file", "-t", commit), budget,
+                ) != "commit":
+                    raise _action_refused()
+                # Reset sources must be retained history of the current authority,
+                # not merely dangling or supplied revision expressions.
+                _git_command(
+                    namespace.repository_fd,
+                    ("merge-base", "--is-ancestor", commit, old_commit), budget,
+                )
+                prefix = f"projects/{request.project_name}/"
+                raw_tree = _git_command(
+                    namespace.repository_fd,
+                    ("ls-tree", "-rz", "--full-tree", commit, "--", prefix[:-1]), budget,
+                )
+                extracted: list[PlanFile] = []
+                for record in raw_tree.split(b"\0"):
+                    if not record:
+                        continue
+                    metadata, encoded_path = record.split(b"\t", 1)
+                    mode, kind, object_id = metadata.split(b" ", 2)
+                    path = encoded_path.decode("utf-8")
+                    if kind != b"blob" or mode not in {b"100644", b"100755"} or not path.startswith(prefix):
+                        raise _action_refused()
+                    relative = path[len(prefix):]
+                    content = _git_command(
+                        namespace.repository_fd,
+                        ("cat-file", "blob", object_id.decode("ascii")), budget,
+                    )
+                    if _prohibited_definition(relative, content):
+                        raise _action_refused()
+                    extracted.append(PlanFile(relative, mode == b"100755", content, 0o600))
+                if not extracted:
+                    raise _action_refused()
+                source_inventory = tuple(sorted(extracted, key=lambda item: item.path))
+                new_identity = {"commit": commit, "kind": "git"}
+            else:
+                authority = ownership.CatalogAuthoritySnapshot.capture(
+                    catalog_path, catalog_root, budget,
+                )
+                reference = request.source.reference
+                matches = [entry for entry in authority.catalog.projects if (
+                    entry.catalog_project_id, entry.catalog_project_version,
+                    entry.catalog_project_digest,
+                ) == (reference.id, reference.version, reference.digest)]
+                if len(matches) != 1:
+                    raise _action_refused()
+                rendered = render_catalog_project(
+                    matches[0], RenderBindings(request.service_id, request.observing_host),
+                    Path("/"), source_loader=authority.source_loader,
+                    private_root=reset_root, operation_budget=budget,
+                )
+                source_inventory = tuple(
+                    PlanFile(item.path, item.executable, item.content, 0o600)
+                    for item in rendered.inventory
+                )
+                new_identity = {
+                    "catalog_digest": reference.digest, "catalog_id": reference.id,
+                    "catalog_version": reference.version, "kind": "catalog",
+                }
+
+            metadata_items = [
+                item for item in source_inventory if item.path == "project.metadata.json"
+            ]
+            if len(metadata_items) != 1:
+                raise _action_refused()
+            metadata = load_bounded_json(metadata_items[0].content)
+            raw_catalog = metadata.get("catalog") if isinstance(metadata, dict) else object()
+            if raw_catalog is None:
+                catalog_ref = None
+            elif isinstance(raw_catalog, dict) and set(raw_catalog) == {"id", "version", "digest"}:
+                catalog_ref = CatalogReference(
+                    raw_catalog["id"], raw_catalog["version"], raw_catalog["digest"],
+                )
+            else:
+                raise _action_refused()
+            if type(request.source) is CatalogResetSource and catalog_ref != request.source.reference:
+                raise _action_refused()
+
+            for item in source_inventory:
+                if _prohibited_definition(item.path, item.content):
+                    raise _action_refused()
+                _write_reset_file(source_root, item.path, item.content, item.executable)
+            source_fd = os.open(source_root, _OPEN_DIRECTORY)
+            try:
+                validated_source = inventory_project_files(
+                    source_root, root_descriptor=source_fd, operation_budget=budget,
+                )
+            finally:
+                os.close(source_fd)
+            if tuple(
+                (item.path, item.executable, item.content) for item in validated_source
+            ) != tuple(
+                (item.path, item.executable, item.content) for item in source_inventory
+            ):
+                raise _action_refused()
+            allowlist.write_text(
+                "".join(
+                    item.path + "\n" for item in source_inventory
+                    if not (catalog_ref is not None and item.path == "compose.fixture.env")
+                ),
+                encoding="utf-8",
+            )
+            allowlist.chmod(0o600)
+            with allowlist.open("rb") as stream:
+                os.fsync(stream.fileno())
+            diff_raw = _private_diff_document(
+                old_commit, new_identity, old_inventory, source_inventory,
+            )
+            evidence = _write_private_diff(private_root, diff_raw)
+            _verify_private_diff(evidence)
+            namespace.close(); namespace = None
+            publication_plan = self.prepare(PublicationRequest(
+                source_directory=source_root,
+                project_name=request.project_name,
+                service_id=request.service_id,
+                known_hosts=request.known_hosts,
+                observing_host=request.observing_host,
+                catalog_ref=catalog_ref,
+                catalog_path=catalog_path,
+                catalog_source_root=catalog_root,
+                allowlist=allowlist,
+                repository_root=repository,
+                transaction_root=transaction,
+            ))
+            if publication_plan._prepared_head != old_commit:
+                publication_plan.cleanup()
+                publication_plan = None
+                raise _action_refused()
+            return CustodyPlan(intent, publication_plan, evidence, reset_root)
+        except PublicationError as exc:
+            if publication_plan is not None:
+                publication_plan.cleanup()
+            if reset_root is not None:
+                _remove_owned_reset_source(reset_root)
+            if str(exc) in {"custody action refused", "publication preparation recovery required"}:
+                raise
+            raise _action_refused(exc)
+        except (OSError, ValueError, TypeError, UnicodeError, ValidationError) as exc:
+            if publication_plan is not None:
+                publication_plan.cleanup()
+            if reset_root is not None:
+                _remove_owned_reset_source(reset_root)
+            raise _action_refused(exc)
+        finally:
+            if namespace is not None:
+                namespace.close()
 
     def _transition(self, plan: PublicationPlan, phase: str, *, create: bool = False) -> None:
         self._fault("before_phase_" + phase, plan)

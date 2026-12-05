@@ -498,7 +498,7 @@ python3 platform/arcane/ownership.py status --repo /srv/wildstone/config --catal
 
 ### Keep modified
 
-Leave the bytes untouched, retain the path-only `modified` report, and do not
+Leave the bytes byte-for-byte untouched, retain the path-only `modified` report, and do not
 refresh deployment from the baseline. Keeping a modification is not adoption.
 
 ```bash
@@ -1055,24 +1055,58 @@ definition byte is retained and exactly one ownership root remains.
 
 ### Deliberate reset to a reviewed commit
 
-First capture a private review patch outside Git and runtime plaintext. Resolve
-an exact commit, verify both paths exist there, then path-limit restore. This
-never alters persistent application data. Review and create a new local rollback
-commit; never silently reconcile.
+This explicit action accepts only a full exact object-format commit OID. The
+publisher reads the historical canonical tree without checkout, writes a fixed
+hash-and-mode private diff under a dedicated mode-0700 root outside Git,
+transaction, Arcane, runtime, and application-data roots, and pauses for review
+before publication. It then uses the same lock, journal, validation, commit, and
+read-back path as every publication. It never alters persistent application
+data, running application containers, Compose state, volumes, databases, or
+logs. Application deployment requires separate deployment approval after the new local
+reviewable child commit and ownership read-back.
 
 ```bash
+# catalog-deliberate-reset
 set -Eeuo pipefail
 umask 077
-git -C /srv/wildstone/config diff --binary -- projects/<project> > /media/offline/arcane-project-review.patch
-read -r raw_reviewed_commit
-reviewed_commit="$(git -C /srv/wildstone/config rev-parse --verify --end-of-options "${raw_reviewed_commit}^{commit}")"
-git -C /srv/wildstone/config cat-file -e -- "$reviewed_commit:projects/<project>/compose.yaml"
-git -C /srv/wildstone/config cat-file -e -- "$reviewed_commit:projects/<project>/project.metadata.json"
-git -C /srv/wildstone/config restore --source="$reviewed_commit" --staged --worktree -- projects/<project>
-python3 platform/arcane/ownership.py status --repo /srv/wildstone/config --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json --host-id "$WILDSTONE_HOST_ID"
-docker compose -f /srv/wildstone/config/projects/<project>/compose.yaml config
-git -C /srv/wildstone/config diff --cached -- projects/<project>
-git -C /srv/wildstone/config commit -m "ops(arcane): restore project from $reviewed_commit"
+install -d -o root -g root -m 0700 /srv/wildstone/private/catalog-diffs
+install -d -o root -g root -m 0700 /srv/wildstone/private/catalog-publication-transactions
+printf 'Exact project slug: ' >&2; read -r project
+printf 'Full reviewed commit OID: ' >&2; read -r reviewed_commit
+python3 - "$project" "$reviewed_commit" "$WILDSTONE_HOST_ID" <<'PY'
+import json, sys
+from pathlib import Path
+from catalog.publication import (
+    ActionIntent, CustodyAction, GitResetSource, Publication, ResetRequest,
+)
+repo = Path("/srv/wildstone/config")
+project, reviewed_commit, host = sys.argv[1:]
+metadata = json.loads((repo / "projects" / project / "project.metadata.json").read_bytes())
+known_hosts_path = repo / "platform/arcane/known-hosts.json"
+known_hosts = json.loads(known_hosts_path.read_bytes())["hosts"]
+intent = ActionIntent(CustodyAction.RESET, project, metadata["service_id"], host,
+                      "git:" + reviewed_commit)
+request = ResetRequest(
+    project_name=project, service_id=metadata["service_id"], observing_host=host,
+    known_hosts=known_hosts, source=GitResetSource(reviewed_commit),
+    catalog_path=repo / "catalog/bundled/catalog-v1.json",
+    catalog_source_root=repo, repository_root=repo,
+    transaction_root=Path("/srv/wildstone/private/catalog-publication-transactions"),
+    private_diff_root=Path("/srv/wildstone/private/catalog-diffs"),
+    prohibited_roots=(Path("/srv/wildstone/platform/arcane"),
+                      Path("/run/wildstone"), Path("/srv/wildstone/apps")),
+)
+publisher = Publication()
+plan = publisher.prepare_reset(intent, request)
+print(json.dumps({"diff_path": str(plan.diff_evidence.path),
+                  "diff_sha256": plan.diff_evidence.sha256}, sort_keys=True))
+if input("Type RESET after private review: ") != "RESET":
+    plan.cleanup()
+    raise SystemExit("reset cancelled")
+result = publisher.publish_action(plan)
+print(json.dumps({"commit": result.commit, "project": result.project_name,
+                  "state": result.state}, sort_keys=True))
+PY
 ```
 
 ## Encrypted backup and staged restore

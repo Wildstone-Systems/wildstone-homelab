@@ -304,12 +304,25 @@ class ArcaneRunbookContracts(unittest.TestCase):
         self.assertGreaterEqual(commands.count(status), 4)
         self.assertIn("git -C /srv/wildstone/config status --short -- projects/", commands)
         self.assertIn("git -C /srv/wildstone/config diff --no-ext-diff -- projects/", commands)
-        self.assertIn("git -C /srv/wildstone/config diff --binary --", commands)
-        self.assertIn("git -C /srv/wildstone/config restore --source=\"$reviewed_commit\" --staged --worktree --", commands)
+        self.assertIn("# catalog-deliberate-reset", commands)
         self.assertRegex(text, r"(?is)Keep modified.{0,240}(?:leave|preserve).{0,80}bytes")
         self.assertRegex(text, r"(?is)Adopt.{0,500}desired_configuration_sha256.{0,300}(?:one|same).{0,100}commit")
         self.assertRegex(text, r"(?is)Arcane-local adoption.{0,600}(?:exclude|reject|never).{0,160}(?:secrets|state)")
         self.assertNotRegex(commands, r"(?im)git\s+(?:-C\s+\S+\s+)?reset\s+--hard|git\s+(?:-C\s+\S+\s+)?clean\b|git\s+(?:-C\s+\S+\s+)?push\b")
+
+
+    def test_keep_diff_publish_and_reset_remain_deliberate(self) -> None:
+        text = read_runbook()
+        commands = shell_blocks(text)
+        self.assertRegex(text, r"(?is)Keep modified.{0,240}byte-for-byte")
+        self.assertIn("/srv/wildstone/private/catalog-diffs", commands)
+        self.assertIn("ActionIntent(CustodyAction.RESET", commands)
+        self.assertIn("GitResetSource(reviewed_commit)", commands)
+        self.assertIn("publisher.prepare_reset", commands)
+        self.assertIn("publisher.publish_action", commands)
+        self.assertRegex(text, r"(?is)separate.{0,100}deployment approval")
+        reset = re.search(r"```bash\n# catalog-deliberate-reset\n(.*?)```", text, re.DOTALL).group(1)
+        self.assertNotRegex(reset, r"(?im)git\s+(?:-C\s+\S+\s+)?(?:checkout|restore|reset|clean|push)\b")
 
     def test_managed_and_local_adoption_are_executable_and_validated(self) -> None:
         text = read_runbook()
@@ -990,9 +1003,8 @@ exit 0
         self.assertRegex(text, r"(?is)current-password rotation.{0,500}/api/auth/password")
         self.assertRegex(text, r"(?is)projection/recreate.{0,160}does \*\*not\*\* rotate the current database password")
         self.assertRegex(text, r"(?is)encryption-key non-rotation.{0,800}backup.{0,300}(?:old key|old.*key).{0,300}escalat")
-        self.assertIn("read -r raw_reviewed_commit", commands)
-        self.assertIn("rev-parse --verify --end-of-options \"${raw_reviewed_commit}^{commit}\"", commands)
-        self.assertIn("git -C /srv/wildstone/config cat-file -e --", commands)
+        self.assertIn("read -r reviewed_commit", commands)
+        self.assertIn("GitResetSource(reviewed_commit)", commands)
         self.assertRegex(text, r"(?is)rollback.{0,500}/srv/wildstone/platform/arcane/data.{0,120}(?:preserve|unchanged|never)")
 
     def test_no_destructive_or_live_deployment_commands(self) -> None:
