@@ -19,8 +19,9 @@ from catalog.publication import (
     PrivateDiffEvidence, PublicationError, PublicationRecoveryRequired, RecoveryRequest,
     ResetRequest,
 )
+from catalog import publication as publication_module
 from catalog.render import RenderBindings, canonical_project_digest, render_catalog_project
-from catalog.schema import CatalogReference
+from catalog.schema import CatalogReference, OperationBudget, OperationLimits
 from catalog.tests.test_render import catalog_entry
 from catalog.tests import test_publication as publication_tests
 
@@ -432,6 +433,43 @@ class PublicationGitTests(unittest.TestCase):
         self.assertEqual(request.catalog_ref.id, metadata["catalog"]["id"])
         self.assertEqual("managed", Publication().publish_action(action).state)
 
+    def test_adoption_evidence_is_revalidated_before_commit(self) -> None:
+        request = self._managed_request()
+        metadata_path = self.fixture.source / "project.metadata.json"
+        exact_metadata = metadata_path.read_bytes()
+        metadata = json.loads(exact_metadata); metadata["catalog"] = None
+        metadata_path.write_text(
+            json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n"
+        ); metadata_path.chmod(0o640)
+        self._refresh_source_desired()
+        custom = replace(request, catalog_ref=None)
+        Publication().publish(Publication().prepare(custom))
+        metadata_path.write_bytes(exact_metadata); metadata_path.chmod(0o640)
+        catalog_source = "catalog:" + ":".join((
+            request.catalog_ref.id, request.catalog_ref.version, request.catalog_ref.digest,
+        ))
+        evidence = self._adoption_evidence(request, "custom", catalog_source)
+        intent = ActionIntent(
+            CustodyAction.ADOPT, request.project_name, request.service_id,
+            request.observing_host, catalog_source, evidence,
+        )
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+        action = Publication().prepare_action(intent, request)
+        before = self.fixture._git("rev-parse", "HEAD").strip()
+        original = evidence.path.read_bytes()
+        def mutate_restore() -> None:
+            with evidence.path.open("r+b", buffering=0) as stream:
+                stream.write(b"X"); os.fsync(stream.fileno())
+                stream.seek(0); stream.write(original); stream.truncate(); os.fsync(stream.fileno())
+        with self.assertRaises(PublicationRecoveryRequired):
+            Publication(before_commit_hook=mutate_restore).publish_action(action)
+        self.assertEqual(before, self.fixture._git("rev-parse", "HEAD").strip())
+        self.assertEqual(
+            "recovered-precommit", Publication().recover(self._recovery_request(request)).outcome,
+        )
+        action.cleanup()
+        self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+
     def test_explicit_custom_adoption_removes_provenance(self) -> None:
         request = self._managed_request()
         publisher = Publication()
@@ -554,7 +592,8 @@ class PublicationGitTests(unittest.TestCase):
         with self.assertRaisesRegex(PublicationError, r"^custody action refused$"):
             publisher.publish_action(action)
         self.assertEqual(head, self.fixture._git("rev-parse", "HEAD").strip())
-        action.cleanup()
+        with self.assertRaises(PublicationRecoveryRequired):
+            action.cleanup()
 
     def test_catalog_reset_uses_exact_retained_tuple_and_returns_managed(self) -> None:
         publisher = Publication()
@@ -702,20 +741,20 @@ class PublicationGitTests(unittest.TestCase):
         renamed_parent = self.fixture.root / "guard-parent-renamed"
         safe_parent.rename(renamed_parent)
         with self.assertRaisesRegex(PublicationError, r"^custody action refused$"):
-            guard.revalidate()
+            guard.revalidate(action.publication._operation_budget)
         renamed_parent.rename(safe_parent)
 
         held_forbidden = self.fixture.root / "forbidden-held"
         forbidden.rename(held_forbidden); forbidden.mkdir(mode=0o700)
         with self.assertRaisesRegex(PublicationError, r"^custody action refused$"):
-            guard.revalidate()
+            guard.revalidate(action.publication._operation_budget)
         forbidden.rmdir(); held_forbidden.rename(forbidden)
 
         reset_root = action._reset_source_root
         held_reset = reset_root.with_name(reset_root.name + "-held")
         reset_root.rename(held_reset)
         with self.assertRaisesRegex(PublicationError, r"^custody action refused$"):
-            guard.revalidate()
+            guard.revalidate(action.publication._operation_budget)
         held_reset.rename(reset_root)
 
         held_private = safe_parent / "evidence-held"
@@ -726,14 +765,21 @@ class PublicationGitTests(unittest.TestCase):
             if path == "evidence" and not replaced:
                 replaced = True
                 private.rename(held_private); private.mkdir(mode=0o700)
+                (private / "foreign").write_text("preserve\n")
             return real_open(path, flags, *args, **kwargs)
         with mock.patch("catalog.publication.os.open", side_effect=replace_at_final_open):
             with self.assertRaisesRegex(PublicationError, r"^custody action refused$"):
-                guard.revalidate()
-        private.rmdir(); held_private.rename(private)
+                guard.revalidate(action.publication._operation_budget)
+        self.assertTrue(replaced)
+        replacement_private = safe_parent / "evidence-replacement"
+        if held_private.exists():
+            private.rename(replacement_private); held_private.rename(private)
+        else:
+            replacement_private = private
 
         self.assertEqual("preserve\n", marker.read_text())
         action.cleanup()
+        self.assertTrue(any(replacement_private.iterdir()))
         self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
 
     def test_reset_revalidates_ancestry_immediately_after_before_commit_hook(self) -> None:
@@ -776,6 +822,267 @@ class PublicationGitTests(unittest.TestCase):
         self.assertEqual(before, self.fixture._git("rev-parse", "HEAD").strip())
         safe_parent.unlink(); moved.rename(safe_parent)
         action.cleanup()
+        self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_reset_rejects_in_place_diff_mutate_restore_before_commit(self) -> None:
+        request = self.fixture._request()
+        Publication().publish(Publication().prepare(request))
+        reviewed = self.fixture._git("rev-parse", "HEAD").strip()
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"feature":"later"}\n'); settings.chmod(0o640)
+        with self.fixture.allowlist.open("a") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired(); Publication().publish(Publication().prepare(request))
+        before = self.fixture._git("rev-parse", "HEAD").strip()
+        private = self.fixture.root / "evidence-mutate-restore"; private.mkdir(mode=0o700)
+        intent = ActionIntent(
+            CustodyAction.RESET, request.project_name, request.service_id,
+            request.observing_host, "git:" + reviewed,
+        )
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+        action = Publication().prepare_reset(intent, ResetRequest(
+            project_name=request.project_name, service_id=request.service_id,
+            observing_host=request.observing_host, known_hosts=request.known_hosts,
+            source=GitResetSource(reviewed), catalog_path=request.catalog_path,
+            catalog_source_root=request.catalog_source_root,
+            repository_root=request.repository_root, transaction_root=request.transaction_root,
+            private_diff_root=private, prohibited_roots=(),
+        ))
+        original = action.diff_evidence.path.read_bytes()
+        def mutate_restore() -> None:
+            with action.diff_evidence.path.open("r+b", buffering=0) as stream:
+                stream.seek(0); stream.write(b"X"); os.fsync(stream.fileno())
+                stream.seek(0); stream.write(original); stream.truncate(); os.fsync(stream.fileno())
+        with self.assertRaises(PublicationRecoveryRequired):
+            Publication(before_commit_hook=mutate_restore).publish_action(action)
+        self.assertEqual(before, self.fixture._git("rev-parse", "HEAD").strip())
+        self.assertTrue((action.publication._session.path / "journal.json").exists())
+        self.assertEqual(
+            "recovered-precommit", Publication().recover(self._recovery_request(request)).outcome,
+        )
+        with self.assertRaises(PublicationRecoveryRequired):
+            action.cleanup()
+        self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_reset_request_rejects_hostile_runtime_shapes_without_invocation(self) -> None:
+        request = self.fixture._request()
+        private = self.fixture.root / "hostile-reset-private"; private.mkdir(mode=0o700)
+        intent = ActionIntent(
+            CustodyAction.RESET, request.project_name, request.service_id,
+            request.observing_host, "git:" + "0" * 40,
+        )
+        valid = ResetRequest(
+            project_name=request.project_name, service_id=request.service_id,
+            observing_host=request.observing_host,
+            known_hosts={request.observing_host: (request.project_name,)},
+            source=GitResetSource("0" * 40), catalog_path=request.catalog_path,
+            catalog_source_root=request.catalog_source_root,
+            repository_root=request.repository_root, transaction_root=request.transaction_root,
+            private_diff_root=private, prohibited_roots=(),
+        )
+        invoked = []
+        class HostilePath:
+            def __fspath__(self):
+                invoked.append("fspath"); raise AssertionError("invoked")
+        class HostileTuple(tuple):
+            def __iter__(self):
+                invoked.append("iter"); raise AssertionError("invoked")
+        class HostileAssignments(tuple):
+            def __contains__(self, item):
+                invoked.append("contains"); raise AssertionError("invoked")
+        cases = (
+            replace(valid, repository_root=HostilePath()),
+            replace(valid, prohibited_roots=HostileTuple()),
+            replace(valid, known_hosts={request.observing_host: HostileAssignments()}),
+        )
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+        for index, hostile in enumerate(cases):
+            with self.subTest(index=index):
+                with self.assertRaisesRegex(PublicationError, "^custody action refused$"):
+                    Publication().prepare_reset(intent, hostile)
+                self.assertEqual([], invoked)
+                self.assertEqual([], list(request.transaction_root.iterdir()))
+                self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_private_diff_parser_requires_closed_canonical_schema(self) -> None:
+        root = self.fixture.root / "malformed-private-diffs"; root.mkdir(mode=0o700)
+        valid = {
+            "schema_version": 1, "format": "wildstone-private-diff-v1",
+            "old_source": {"commit": "1" * 40},
+            "new_source": {"kind": "git", "commit": "2" * 40},
+            "changes": [{
+                "path": "compose.yaml", "old_mode": "100644",
+                "old_sha256": "3" * 64, "new_mode": "100644",
+                "new_sha256": "4" * 64,
+            }],
+        }
+        duplicate_path = {**valid, "changes": valid["changes"] * 2}
+        invalid_pair = dict(valid["changes"][0]); invalid_pair["new_mode"] = None
+        uppercase_hash = dict(valid["changes"][0]); uppercase_hash["new_sha256"] = "A" * 64
+        second = dict(valid["changes"][0]); second["path"] = "A.yaml"
+        case_duplicate = dict(valid["changes"][0]); case_duplicate["path"] = "COMPOSE.YAML"
+        malformed = (
+            {**valid, "changes": [1]},
+            {**valid, "extra": 1},
+            duplicate_path,
+            {**valid, "old_source": {"commit": "1" * 40, "extra": 1}},
+            {**valid, "new_source": {"kind": "unknown"}},
+            {**valid, "changes": [invalid_pair]},
+            {**valid, "changes": [uppercase_hash]},
+            {**valid, "changes": [valid["changes"][0], second]},
+            {**valid, "changes": [valid["changes"][0], case_duplicate]},
+            {**valid, "changes": [{**valid["changes"][0], "path": "../compose.yaml"}]},
+        )
+        raws = [
+            (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+            for value in malformed
+        ]
+        raws.extend((
+            (json.dumps(valid, indent=2, sort_keys=True) + "\n").encode(),
+            b'{"schema_version":1,"schema_version":1,"format":"wildstone-private-diff-v1","old_source":{"commit":"' + b'1' * 40 + b'"},"new_source":{"kind":"git","commit":"' + b'2' * 40 + b'"},"changes":[]}\n',
+        ))
+        for index, raw in enumerate(raws):
+            path = root / f"bad-{index}.json"; path.write_bytes(raw); path.chmod(0o600)
+            info = path.stat(follow_symlinks=False)
+            evidence = PrivateDiffEvidence(
+                path, hashlib.sha256(raw).hexdigest(), publication_module._object_identity(info),
+                publication_module._namespace_identity(root.stat()), tuple(sorted(os.listdir(root))),
+            )
+            with self.subTest(index=index), self.assertRaisesRegex(
+                PublicationError, "^custody action refused$",
+            ):
+                publication_module._verify_private_diff(evidence)
+
+    def test_adoption_evidence_read_has_exact_size_boundary_and_no_fd_leak(self) -> None:
+        root = self.fixture.root / "adoption-size-boundary"; root.mkdir()
+        exact = root / "exact"; exact.write_bytes(b"x" * publication_module._PRIVATE_DIFF_MAX_BYTES)
+        over = root / "over"
+        with over.open("wb") as stream:
+            stream.truncate(publication_module._PRIVATE_DIFF_MAX_BYTES + 1)
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+        descriptor = os.open(exact, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            budget = OperationBudget.start(OperationLimits(
+                filesystem_files=1,
+                filesystem_bytes=publication_module._PRIVATE_DIFF_MAX_BYTES,
+            ))
+            self.assertEqual(
+                publication_module._PRIVATE_DIFF_MAX_BYTES,
+                len(publication_module._read_retained_evidence(descriptor, budget)),
+            )
+        finally:
+            os.close(descriptor)
+        for _ in range(3):
+            descriptor = os.open(over, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                with self.assertRaisesRegex(PublicationError, "^custody action refused$"):
+                    publication_module._read_retained_evidence(
+                        descriptor, OperationBudget.start(OperationLimits()),
+                    )
+            finally:
+                os.close(descriptor)
+        self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_adoption_evidence_capture_rejects_short_read_growth_and_replacement(self) -> None:
+        request = self.fixture._request()
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+        original_reader = publication_module._read_retained_evidence
+
+        evidence = self._adoption_evidence(request, "custom", "catalog:test:1:" + "1" * 64)
+        original_os_read = publication_module.os.read
+        first = True
+        def short_read(descriptor, count):
+            nonlocal first
+            if first:
+                first = False
+                return b""
+            return original_os_read(descriptor, count)
+        with mock.patch.object(publication_module.os, "read", short_read):
+            with self.assertRaisesRegex(PublicationError, "^custody action refused$"):
+                publication_module._RetainedAdoptionEvidence.capture(
+                    evidence, project=request.project_name, service=request.service_id,
+                    host=request.observing_host, old_source="custom",
+                    new_source="catalog:test:1:" + "1" * 64,
+                    budget=OperationBudget.start(publication_module.PUBLICATION_OPERATION_LIMITS),
+                )
+        evidence.path.unlink()
+
+        evidence = self._adoption_evidence(request, "custom", "catalog:test:1:" + "1" * 64)
+        def grow(descriptor, budget):
+            with evidence.path.open("ab", buffering=0) as stream:
+                stream.write(b"x"); os.fsync(stream.fileno())
+            return original_reader(descriptor, budget)
+        with mock.patch.object(publication_module, "_read_retained_evidence", grow):
+            with self.assertRaisesRegex(PublicationError, "^custody action refused$"):
+                publication_module._RetainedAdoptionEvidence.capture(
+                    evidence, project=request.project_name, service=request.service_id,
+                    host=request.observing_host, old_source="custom",
+                    new_source="catalog:test:1:" + "1" * 64,
+                    budget=OperationBudget.start(publication_module.PUBLICATION_OPERATION_LIMITS),
+                )
+        evidence.path.unlink()
+
+        evidence = self._adoption_evidence(request, "custom", "catalog:test:1:" + "1" * 64)
+        held = evidence.path.with_suffix(".held")
+        def replace_path(descriptor, budget):
+            evidence.path.rename(held)
+            evidence.path.write_bytes(held.read_bytes()); evidence.path.chmod(0o600)
+            return original_reader(descriptor, budget)
+        with mock.patch.object(publication_module, "_read_retained_evidence", replace_path):
+            with self.assertRaisesRegex(PublicationError, "^custody action refused$"):
+                publication_module._RetainedAdoptionEvidence.capture(
+                    evidence, project=request.project_name, service=request.service_id,
+                    host=request.observing_host, old_source="custom",
+                    new_source="catalog:test:1:" + "1" * 64,
+                    budget=OperationBudget.start(publication_module.PUBLICATION_OPERATION_LIMITS),
+                )
+        self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_reset_diff_mutation_after_commit_preserves_child_and_journal(self) -> None:
+        request = self.fixture._request()
+        Publication().publish(Publication().prepare(request))
+        reviewed = self.fixture._git("rev-parse", "HEAD").strip()
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"feature":"later"}\n'); settings.chmod(0o640)
+        with self.fixture.allowlist.open("a") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired(); Publication().publish(Publication().prepare(request))
+        before = self.fixture._git("rev-parse", "HEAD").strip()
+        private = self.fixture.root / "postcommit-evidence-mutation"; private.mkdir(mode=0o700)
+        intent = ActionIntent(
+            CustodyAction.RESET, request.project_name, request.service_id,
+            request.observing_host, "git:" + reviewed,
+        )
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+        action = Publication().prepare_reset(intent, ResetRequest(
+            project_name=request.project_name, service_id=request.service_id,
+            observing_host=request.observing_host, known_hosts=request.known_hosts,
+            source=GitResetSource(reviewed), catalog_path=request.catalog_path,
+            catalog_source_root=request.catalog_source_root,
+            repository_root=request.repository_root, transaction_root=request.transaction_root,
+            private_diff_root=private, prohibited_roots=(),
+        ))
+        changed = False
+        def mutate_after_commit(phase, _plan) -> None:
+            nonlocal changed
+            if phase == "after_commit_response" and not changed:
+                changed = True
+                with action.diff_evidence.path.open("r+b", buffering=0) as stream:
+                    stream.write(b"X"); os.fsync(stream.fileno())
+        with self.assertRaises(PublicationRecoveryRequired):
+            Publication(_fault_injector=mutate_after_commit).publish_action(action)
+        head = self.fixture._git("rev-parse", "HEAD").strip()
+        self.assertNotEqual(before, head)
+        self.assertEqual(before, self.fixture._git("rev-parse", "HEAD^").strip())
+        self.assertTrue((action.publication._session.path / "journal.json").exists())
+        self.assertEqual(
+            "recovered-postcommit", Publication().recover(self._recovery_request(request)).outcome,
+        )
+        self.assertEqual(head, self.fixture._git("rev-parse", "HEAD").strip())
+        with self.assertRaises(PublicationRecoveryRequired):
+            action.cleanup()
         self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
 
     def test_reset_revalidates_ancestry_after_commit_response(self) -> None:

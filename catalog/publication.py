@@ -568,6 +568,9 @@ class PublicationPlan:
     _owned_reset_source: "_OwnedResetSource | None" = field(
         default=None, repr=False, compare=False,
     )
+    _adoption_evidence: "_RetainedAdoptionEvidence | None" = field(
+        default=None, repr=False, compare=False,
+    )
 
     def cleanup(self, reset_completion_check=None) -> None:
         """Remove only this plan's exact retained private session."""
@@ -588,8 +591,12 @@ class PublicationPlan:
                     if self._owned_reset_source is not None:
                         self._owned_reset_source.close()
                 finally:
-                    if self._reset_guard is not None:
-                        self._reset_guard.close()
+                    try:
+                        if self._reset_guard is not None:
+                            self._reset_guard.close()
+                    finally:
+                        if self._adoption_evidence is not None:
+                            self._adoption_evidence.close()
 
 
 @dataclass(frozen=True)
@@ -621,6 +628,36 @@ def _ancestry_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
         info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode),
         stat.S_IMODE(info.st_mode), info.st_uid,
     )
+
+
+def _evidence_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int, int, int, int]:
+    return (
+        info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode),
+        stat.S_IMODE(info.st_mode), info.st_nlink, info.st_uid, info.st_size,
+        info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+def _read_retained_evidence(descriptor: int, budget: OperationBudget) -> bytes:
+    budget.charge_durable_inspection()
+    info = os.fstat(descriptor)
+    if info.st_size < 1 or info.st_size > _PRIVATE_DIFF_MAX_BYTES:
+        raise _action_refused()
+    budget.ensure_filesystem_bytes(info.st_size)
+    budget.charge_file_operation()
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    chunks: list[bytes] = []
+    remaining = info.st_size
+    while remaining:
+        chunk = os.read(descriptor, min(65536, remaining))
+        if not chunk:
+            raise _action_refused()
+        chunks.append(chunk)
+        remaining -= len(chunk)
+        budget.charge_filesystem_bytes(len(chunk))
+    if os.read(descriptor, 1):
+        raise _action_refused()
+    return b"".join(chunks)
 
 
 @dataclass
@@ -710,12 +747,16 @@ class _ResetAncestryGuard:
     protected: tuple[_PathChainSnapshot, ...]
     forbidden_paths: tuple[Path, ...]
     forbidden: tuple[_PathChainSnapshot, ...]
+    evidence_descriptor: int
+    evidence_identity: tuple[int, int, int, int, int, int, int, int, int]
+    evidence_bytes: bytes
+    evidence_sha256: str
     closed: bool = False
 
     @classmethod
     def capture(
         cls, protected_paths: tuple[Path, ...], forbidden_paths: tuple[Path, ...],
-        budget: OperationBudget | None = None,
+        evidence: PrivateDiffEvidence, budget: OperationBudget | None = None,
     ) -> "_ResetAncestryGuard":
         snapshots: list[_PathChainSnapshot] = []
         try:
@@ -735,7 +776,25 @@ class _ResetAncestryGuard:
                 except FileNotFoundError:
                     continue
                 forbidden.append(snapshot); snapshots.append(snapshot)
-            guard = cls(protected, tuple(dict.fromkeys(forbidden_paths)), tuple(forbidden))
+            if budget is None or len(protected) < 3 or protected[2].path != evidence.path:
+                raise _action_refused()
+            evidence_descriptor = protected[2].descriptors[-1]
+            evidence_info = os.fstat(evidence_descriptor)
+            raw = _read_retained_evidence(evidence_descriptor, budget)
+            if (
+                not stat.S_ISREG(evidence_info.st_mode)
+                or stat.S_IMODE(evidence_info.st_mode) != 0o600
+                or evidence_info.st_nlink != 1 or evidence_info.st_uid != os.geteuid()
+                or hashlib.sha256(raw).hexdigest() != evidence.sha256
+                or _object_identity(evidence_info) != evidence.identity
+            ):
+                raise _action_refused()
+            _validate_private_diff_document(raw)
+            guard = cls(
+                protected, tuple(dict.fromkeys(forbidden_paths)), tuple(forbidden),
+                evidence_descriptor, _evidence_identity(evidence_info), raw,
+                evidence.sha256,
+            )
             guard.revalidate(budget)
             return guard
         except BaseException:
@@ -750,7 +809,18 @@ class _ResetAncestryGuard:
         self, budget: OperationBudget | None,
         removed_paths: tuple[Path, ...],
     ) -> None:
-        if self.closed:
+        if self.closed or budget is None:
+            raise _action_refused()
+        before = os.fstat(self.evidence_descriptor)
+        raw = _read_retained_evidence(self.evidence_descriptor, budget)
+        budget.charge_durable_inspection()
+        after = os.fstat(self.evidence_descriptor)
+        if (
+            _evidence_identity(before) != self.evidence_identity
+            or _evidence_identity(after) != self.evidence_identity
+            or raw != self.evidence_bytes
+            or hashlib.sha256(raw).hexdigest() != self.evidence_sha256
+        ):
             raise _action_refused()
         for snapshot in (*self.protected, *self.forbidden):
             removed = any(
@@ -2746,12 +2816,20 @@ def _validate_action_intent(intent: object, request: PublicationRequest) -> None
         raise _action_refused()
 
 
-def _validate_reset_request(intent: object, request: object) -> ResetRequest:
+def _sanitize_reset_request(intent: object, request: object) -> ResetRequest:
     if (
         type(request) is not ResetRequest
         or type(intent) is not ActionIntent
+        or type(intent.action) is not CustodyAction
         or intent.action is not CustodyAction.RESET
+        or type(intent.project_name) is not str
+        or type(intent.service_id) is not str
+        or type(intent.observing_host) is not str
         or type(intent.source) is not str
+        or intent.diff_evidence is not None
+        or type(request.project_name) is not str
+        or type(request.service_id) is not str
+        or type(request.observing_host) is not str
         or (intent.project_name, intent.service_id, intent.observing_host) != (
             request.project_name, request.service_id, request.observing_host,
         )
@@ -2760,24 +2838,74 @@ def _validate_reset_request(intent: object, request: object) -> ResetRequest:
         or _SERVICE_ID.fullmatch(request.service_id) is None
         or _HOST_ID.fullmatch(request.observing_host) is None
         or type(request.known_hosts) is not dict
-        or request.observing_host not in request.known_hosts
-        or request.project_name not in request.known_hosts[request.observing_host]
         or type(request.prohibited_roots) is not tuple
-        or any(type(path) is not _CONCRETE_PATH_TYPE for path in request.prohibited_roots)
+    ):
+        raise _action_refused()
+    paths = (
+        request.catalog_path, request.catalog_source_root, request.repository_root,
+        request.transaction_root, request.private_diff_root,
+    )
+    if any(type(path) is not _CONCRETE_PATH_TYPE for path in paths):
+        raise _action_refused()
+    if any(type(path) is not _CONCRETE_PATH_TYPE for path in request.prohibited_roots):
+        raise _action_refused()
+    copied_hosts: dict[str, tuple[str, ...]] = {}
+    if len(request.known_hosts) > MAX_KNOWN_HOSTS:
+        raise _action_refused()
+    assignment_count = 0
+    for host, assignments in request.known_hosts.items():
+        if type(host) is not str or type(assignments) not in (list, tuple):
+            raise _action_refused()
+        if len(assignments) > MAX_COLLECTION_ITEMS:
+            raise _action_refused()
+        copied: list[str] = []
+        for assignment in assignments:
+            if type(assignment) is not str:
+                raise _action_refused()
+            copied.append(assignment)
+        assignment_count += len(copied)
+        if assignment_count > MAX_HOST_ASSIGNMENTS:
+            raise _action_refused()
+        copied_hosts[host] = tuple(copied)
+    if (
+        request.observing_host not in copied_hosts
+        or request.project_name not in copied_hosts[request.observing_host]
     ):
         raise _action_refused()
     if type(request.source) is GitResetSource:
         if type(request.source.commit) is not str or intent.source != "git:" + request.source.commit:
             raise _action_refused()
+        source: GitResetSource | CatalogResetSource = GitResetSource(request.source.commit)
     elif type(request.source) is CatalogResetSource:
         reference = request.source.reference
-        if type(reference) is not CatalogReference or intent.source != (
+        if (
+            type(reference) is not CatalogReference
+            or type(reference.id) is not str
+            or type(reference.version) is not str
+            or type(reference.digest) is not str
+            or intent.source != (
             f"catalog:{reference.id}:{reference.version}:{reference.digest}"
+            )
         ):
             raise _action_refused()
+        try:
+            source = CatalogResetSource(CatalogReference(
+                reference.id, reference.version, reference.digest,
+            ))
+        except (TypeError, ValueError, ValidationError) as exc:
+            raise _action_refused(exc)
     else:
         raise _action_refused()
-    return request
+    return ResetRequest(
+        project_name=request.project_name, service_id=request.service_id,
+        observing_host=request.observing_host, known_hosts=copied_hosts,
+        source=source, catalog_path=request.catalog_path,
+        catalog_source_root=request.catalog_source_root,
+        repository_root=request.repository_root,
+        transaction_root=request.transaction_root,
+        private_diff_root=request.private_diff_root,
+        prohibited_roots=tuple(request.prohibited_roots),
+    )
 
 
 def _write_reset_file(root: Path, relative: str, content: bytes, executable: bool) -> None:
@@ -2981,12 +3109,156 @@ def _write_private_diff(root: Path, raw: bytes) -> PrivateDiffEvidence:
         os.close(root_fd)
 
 
+_PRIVATE_DIFF_MAX_BYTES = 1024 * 1024
+_PRIVATE_DIFF_MAX_CHANGES = 4096
+_LOWER_SHA256 = re.compile(r"[0-9a-f]{64}")
+_FULL_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+def _closed_json(raw: bytes) -> object:
+    depth = 0
+    in_string = False
+    escaped = False
+    for value in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif value == 0x5C:
+                escaped = True
+            elif value == 0x22:
+                in_string = False
+            continue
+        if value == 0x22:
+            in_string = True
+        elif value in (0x7B, 0x5B):
+            depth += 1
+            if depth > 8:
+                raise ValueError
+        elif value in (0x7D, 0x5D):
+            depth -= 1
+            if depth < 0:
+                raise ValueError
+    if in_string or depth != 0:
+        raise ValueError
+
+    def closed_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if type(key) is not str or key in result:
+                raise ValueError
+            result[key] = value
+        return result
+    return json.loads(raw, object_pairs_hook=closed_object)
+
+
+def _validate_private_diff_document(raw: bytes) -> dict[str, object]:
+    if not raw or len(raw) > _PRIVATE_DIFF_MAX_BYTES:
+        raise _action_refused()
+    try:
+        document = _closed_json(raw)
+        if type(document) is not dict or set(document) != {
+            "schema_version", "format", "old_source", "new_source", "changes",
+        }:
+            raise ValueError
+        old_source = document["old_source"]
+        if (
+            document["schema_version"] != 1
+            or document["format"] != "wildstone-private-diff-v1"
+            or type(old_source) is not dict or set(old_source) != {"commit"}
+            or type(old_source["commit"]) is not str
+            or _FULL_OID.fullmatch(old_source["commit"]) is None
+        ):
+            raise ValueError
+        source = document["new_source"]
+        if type(source) is not dict or type(source.get("kind")) is not str:
+            raise ValueError
+        if source["kind"] == "git":
+            if (
+                set(source) != {"kind", "commit"}
+                or type(source["commit"]) is not str
+                or _FULL_OID.fullmatch(source["commit"]) is None
+            ):
+                raise ValueError
+        elif source["kind"] == "catalog":
+            if set(source) != {
+                "kind", "catalog_id", "catalog_version", "catalog_digest",
+            }:
+                raise ValueError
+            if any(type(source[key]) is not str for key in (
+                "catalog_id", "catalog_version", "catalog_digest",
+            )):
+                raise ValueError
+            CatalogReference(
+                source["catalog_id"], source["catalog_version"],
+                source["catalog_digest"],
+            )
+        else:
+            raise ValueError
+        changes = document["changes"]
+        if type(changes) is not list or not changes or len(changes) > _PRIVATE_DIFF_MAX_CHANGES:
+            raise ValueError
+        paths: list[str] = []
+        for change in changes:
+            if type(change) is not dict or set(change) != {
+                "path", "old_mode", "old_sha256", "new_mode", "new_sha256",
+            }:
+                raise ValueError
+            path = change["path"]
+            if (
+                type(path) is not str or not path or path.startswith("/")
+                or PurePosixPath(path).as_posix() != path
+                or any(part in {"", ".", ".."} for part in path.split("/"))
+                or len(path.split("/")) > MAX_PROJECT_DEPTH
+                or len(path.encode("utf-8")) > _MAX_PROJECT_PATH_BYTES
+                or any(
+                    len(part.encode("utf-8")) > _MAX_PROJECT_COMPONENT_BYTES
+                    for part in path.split("/")
+                )
+                or unicodedata.normalize("NFC", path) != path
+                or any(unicodedata.category(char).startswith("C") for char in path)
+            ):
+                raise ValueError
+            sides = []
+            for prefix in ("old", "new"):
+                mode = change[prefix + "_mode"]
+                digest = change[prefix + "_sha256"]
+                if mode is None or digest is None:
+                    if mode is not None or digest is not None:
+                        raise ValueError
+                    sides.append(None)
+                else:
+                    if (
+                        type(mode) is not str or mode not in {"100644", "100755"}
+                        or type(digest) is not str
+                        or _LOWER_SHA256.fullmatch(digest) is None
+                    ):
+                        raise ValueError
+                    sides.append((mode, digest))
+            if sides[0] == sides[1] or sides == [None, None]:
+                raise ValueError
+            paths.append(path)
+        if paths != sorted(paths) or len({path.casefold() for path in paths}) != len(paths):
+            raise ValueError
+        canonical = (
+            json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        if raw != canonical:
+            raise ValueError
+        return document
+    except PublicationError:
+        raise
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError, ValidationError) as exc:
+        raise _action_refused(exc)
+
+
 def _verify_private_diff(evidence: PrivateDiffEvidence) -> dict[str, object]:
     try:
         info = evidence.path.stat(follow_symlinks=False)
         descriptor = os.open(evidence.path, _OPEN_FILE)
         try:
             current = os.fstat(descriptor)
+            if current.st_size < 1 or current.st_size > _PRIVATE_DIFF_MAX_BYTES:
+                raise _action_refused()
             raw = b""
             while len(raw) < current.st_size:
                 chunk = os.read(descriptor, current.st_size - len(raw))
@@ -2995,16 +3267,14 @@ def _verify_private_diff(evidence: PrivateDiffEvidence) -> dict[str, object]:
                 raw += chunk
         finally:
             os.close(descriptor)
-        document = json.loads(raw)
+        document = _validate_private_diff_document(raw)
         if (
             _object_identity(info) != evidence.identity
             or _object_identity(current) != evidence.identity
             or hashlib.sha256(raw).hexdigest() != evidence.sha256
+            or not stat.S_ISREG(current.st_mode)
+            or current.st_uid != os.geteuid()
             or stat.S_IMODE(current.st_mode) != 0o600 or current.st_nlink != 1
-            or set(document) != {"schema_version", "format", "old_source", "new_source", "changes"}
-            or document["schema_version"] != 1
-            or document["format"] != "wildstone-private-diff-v1"
-            or type(document["changes"]) is not list or not document["changes"]
             or evidence.root_identity != _namespace_identity(
                 evidence.path.parent.stat(follow_symlinks=False)
             )
@@ -3035,30 +3305,16 @@ def _inventory_provenance(inventory) -> CatalogReference | None:
     return CatalogReference(raw["id"], raw["version"], raw["digest"])
 
 
-def _verify_adoption_evidence(
-    evidence: PrivateDiffEvidence, *, project: str, service: str, host: str,
+def _validate_adoption_document(
+    raw: bytes, *, project: str, service: str, host: str,
     old_source: str, new_source: str,
 ) -> None:
     try:
-        info = evidence.path.stat(follow_symlinks=False)
-        descriptor = os.open(evidence.path, _OPEN_FILE)
-        try:
-            current = os.fstat(descriptor)
-            raw = b""
-            while len(raw) < current.st_size:
-                chunk = os.read(descriptor, current.st_size - len(raw))
-                if not chunk:
-                    break
-                raw += chunk
-        finally:
-            os.close(descriptor)
-        document = json.loads(raw)
+        if not raw or len(raw) > _PRIVATE_DIFF_MAX_BYTES:
+            raise ValueError
+        document = _closed_json(raw)
         if (
-            _object_identity(info) != evidence.identity
-            or _object_identity(current) != evidence.identity
-            or hashlib.sha256(raw).hexdigest() != evidence.sha256
-            or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-            or stat.S_IMODE(info.st_mode) != 0o600
+            type(document) is not dict
             or set(document) != {
                 "schema_version", "format", "project", "service_id", "host",
                 "old_source", "new_source", "changes",
@@ -3070,21 +3326,134 @@ def _verify_adoption_evidence(
             or document.get("host") != host
             or document.get("old_source") != old_source
             or document.get("new_source") != new_source
-            or type(document.get("changes")) is not list or not document["changes"]
-            or any(type(value) is not str or not value for value in document["changes"])
+            or type(document.get("changes")) is not list
+            or not document["changes"]
+            or len(document["changes"]) > MAX_COLLECTION_ITEMS
+            or any(
+                type(value) is not str or not value or len(value.encode("utf-8")) > 4096
+                for value in document["changes"]
+            )
+            or raw != (
+                json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n"
+            ).encode("utf-8")
+        ):
+            raise ValueError
+    except (TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        raise _action_refused(exc)
+
+
+@dataclass
+class _RetainedAdoptionEvidence:
+    path: Path
+    parent: _PathChainSnapshot
+    descriptor: int
+    identity: tuple[int, int, int, int, int, int, int, int, int]
+    raw: bytes
+    digest: str
+    closed: bool = False
+
+    @classmethod
+    def capture(
+        cls, evidence: object, *, project: str, service: str, host: str,
+        old_source: str, new_source: str, budget: OperationBudget,
+    ) -> "_RetainedAdoptionEvidence":
+        parent = None
+        descriptor = -1
+        try:
+            if (
+                type(evidence) is not PrivateDiffEvidence
+                or type(evidence.path) is not _CONCRETE_PATH_TYPE
+                or type(evidence.sha256) is not str
+                or _LOWER_SHA256.fullmatch(evidence.sha256) is None
+                or type(evidence.identity) is not tuple
+                or len(evidence.identity) != 7
+                or any(type(value) is not int for value in evidence.identity)
+            ):
+                raise _action_refused()
+            parent = _PathChainSnapshot.capture(evidence.path.parent, budget)
+            budget.charge_file_operation()
+            descriptor = os.open(
+                evidence.path.name, _OPEN_FILE, dir_fd=parent.descriptors[-1],
+            )
+            info = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_size < 1 or info.st_size > _PRIVATE_DIFF_MAX_BYTES
+                or _object_identity(info) != evidence.identity
+            ):
+                raise _action_refused()
+            raw = _read_retained_evidence(descriptor, budget)
+            current = os.fstat(descriptor)
+            path_info = os.stat(
+                evidence.path.name, dir_fd=parent.descriptors[-1],
+                follow_symlinks=False,
+            )
+            if (
+                _evidence_identity(current) != _evidence_identity(info)
+                or _evidence_identity(path_info) != _evidence_identity(info)
+                or hashlib.sha256(raw).hexdigest() != evidence.sha256
+            ):
+                raise _action_refused()
+            _validate_adoption_document(
+                raw, project=project, service=service, host=host,
+                old_source=old_source, new_source=new_source,
+            )
+            return cls(
+                evidence.path, parent, descriptor, _evidence_identity(info),
+                raw, evidence.sha256,
+            )
+        except BaseException:
+            if descriptor >= 0:
+                os.close(descriptor)
+            if parent is not None:
+                parent.close()
+            raise
+
+    def revalidate(self, budget: OperationBudget) -> None:
+        if self.closed:
+            raise _action_refused()
+        self.parent.revalidate(budget)
+        before = os.fstat(self.descriptor)
+        raw = _read_retained_evidence(self.descriptor, budget)
+        budget.charge_durable_inspection()
+        after = os.fstat(self.descriptor)
+        path_info = os.stat(
+            self.path.name, dir_fd=self.parent.descriptors[-1], follow_symlinks=False,
+        )
+        if (
+            _evidence_identity(before) != self.identity
+            or _evidence_identity(after) != self.identity
+            or _evidence_identity(path_info) != self.identity
+            or raw != self.raw
+            or hashlib.sha256(raw).hexdigest() != self.digest
         ):
             raise _action_refused()
-    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
-        raise _action_refused(exc)
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            os.close(self.descriptor)
+        finally:
+            self.parent.close()
+
+
+def _revalidate_plan_evidence(plan: PublicationPlan) -> None:
+    if plan._reset_guard is not None:
+        plan._reset_guard.revalidate(plan._operation_budget)
+    if plan._adoption_evidence is not None:
+        plan._adoption_evidence.revalidate(plan._operation_budget)
 
 
 def _defer_reset_guard_failure(
     plan: PublicationPlan, failure: BaseException | None = None,
 ) -> BaseException | None:
-    if plan._reset_guard is None:
+    if plan._reset_guard is None and plan._adoption_evidence is None:
         return failure
     try:
-        plan._reset_guard.revalidate(plan._operation_budget)
+        _revalidate_plan_evidence(plan)
     except (PublicationError, ValidationError, OSError, ValueError, TypeError) as exc:
         return failure or exc
     return failure
@@ -3164,7 +3533,14 @@ class Publication:
         if action.intent.action is CustodyAction.RESET:
             if action.diff_evidence is None or action._reset_source_root is None:
                 raise _action_refused()
-            evidence = _verify_private_diff(action.diff_evidence)
+            if action.publication._reset_guard is None:
+                raise _action_refused()
+            action.publication._reset_guard.revalidate(
+                action.publication._operation_budget,
+            )
+            evidence = _validate_private_diff_document(
+                action.publication._reset_guard.evidence_bytes,
+            )
             source = evidence["new_source"]
             if not isinstance(source, dict):
                 raise _action_refused()
@@ -3178,11 +3554,6 @@ class Publication:
             )
             if action.intent.source != expected_source:
                 raise _action_refused()
-            if action.publication._reset_guard is None:
-                raise _action_refused()
-            action.publication._reset_guard.revalidate(
-                action.publication._operation_budget,
-            )
         elif action.diff_evidence is not None or action._reset_source_root is not None:
             raise _action_refused()
         if action.publication._action_intent != action.intent:
@@ -3192,7 +3563,7 @@ class Publication:
 
     def prepare_reset(self, intent: ActionIntent, request: ResetRequest) -> CustodyPlan:
         """Prepare an exact historical/catalog candidate and private diff evidence."""
-        request = _validate_reset_request(intent, request)
+        request = _sanitize_reset_request(intent, request)
         budget = OperationBudget.start(self._operation_limits, clock=self._clock)
         namespace: _ProjectsNamespace | None = None
         reset_root: Path | None = None
@@ -3373,14 +3744,13 @@ class Publication:
                 old_commit, new_identity, old_inventory, source_inventory,
             )
             evidence = _write_private_diff(private_root, diff_raw)
-            _verify_private_diff(evidence)
             reset_guard = _ResetAncestryGuard.capture(
                 (
                     private_root, reset_root, evidence.path, source_root, allowlist,
                     *(source_root / item.path for item in source_inventory),
                 ),
                 tuple(dict.fromkeys((*mandatory, *prohibited, *derived))),
-                budget,
+                evidence, budget,
             )
             owned_reset_source = _OwnedResetSource.capture(reset_root, budget)
             namespace.close(); namespace = None
@@ -4276,8 +4646,7 @@ class Publication:
             )
             plan._source_snapshot.revalidate()
             plan._candidate_snapshot.revalidate()
-            if plan._reset_guard is not None:
-                plan._reset_guard.revalidate(budget)
+            _revalidate_plan_evidence(plan)
             namespace.revalidate()
             attribute_records = _git_command(
                 repository_fd,
@@ -4375,6 +4744,7 @@ class Publication:
                 self._fault("before_" + namespace_boundary, plan)
                 if self._before_publish_rename_hook is not None:
                     self._before_publish_rename_hook()
+                _revalidate_plan_evidence(plan)
             def after_namespace_syscall():
                 self._fault("after_" + namespace_boundary, plan)
                 if self._after_publish_rename_hook is not None:
@@ -4396,8 +4766,7 @@ class Publication:
             )
             self._transition(plan, "files-published")
             self._fault("after_namespace_publication", plan)
-            if plan._reset_guard is not None:
-                plan._reset_guard.revalidate(budget)
+            _revalidate_plan_evidence(plan)
             _exact_head_index(repository_fd, budget, pre_head, pre_tree)
             pathspec = f"projects/{plan.project_name}"
             self._fault("before_staging_add", plan)
@@ -4442,13 +4811,11 @@ class Publication:
             }:
                 raise PublicationRecoveryRequired(plan._session.name)
             self._fault("after_index_verification", plan)
-            if plan._reset_guard is not None:
-                plan._reset_guard.revalidate(budget)
+            _revalidate_plan_evidence(plan)
             self._transition(plan, "index-verified")
             if self._before_commit_hook is not None:
                 self._before_commit_hook()
-            if plan._reset_guard is not None:
-                plan._reset_guard.revalidate(budget)
+            _revalidate_plan_evidence(plan)
             destination_fd = os.open(
                 plan.project_name, _OPEN_DIRECTORY,
                 dir_fd=namespace.projects_fd,
@@ -4486,8 +4853,7 @@ class Publication:
             self._transition(plan, "commit-attempted")
             try:
                 self._fault("before_commit_launch", plan)
-                if plan._reset_guard is not None:
-                    plan._reset_guard.revalidate(budget)
+                _revalidate_plan_evidence(plan)
                 _git_command(
                     repository_fd,
                     ("commit", "--only", "--no-verify", "--no-gpg-sign", "-m",
@@ -4509,13 +4875,11 @@ class Publication:
                     plan, pre_head, pre_tree, expected_changed, ancestry_failure,
                 )
                 self._fault("after_postcommit_readback", plan)
-                if plan._reset_guard is not None:
-                    plan._reset_guard.revalidate(budget)
+                _revalidate_plan_evidence(plan)
                 self._transition(plan, "commit-verified")
                 self._transition(plan, "classification-verified")
-                if plan._reset_guard is not None:
-                    plan._reset_guard.revalidate(budget)
-                    plan._reset_guard.revalidate(budget)
+                _revalidate_plan_evidence(plan)
+                _revalidate_plan_evidence(plan)
                 cleanup_after_result(result)
                 return result
             plan._source_snapshot.revalidate()
@@ -4542,12 +4906,10 @@ class Publication:
                 plan, pre_head, pre_tree, expected_changed, ancestry_failure,
             )
             self._fault("after_postcommit_readback", plan)
-            if plan._reset_guard is not None:
-                plan._reset_guard.revalidate(budget)
+            _revalidate_plan_evidence(plan)
             self._transition(plan, "classification-verified")
-            if plan._reset_guard is not None:
-                plan._reset_guard.revalidate(budget)
-                plan._reset_guard.revalidate(budget)
+            _revalidate_plan_evidence(plan)
+            _revalidate_plan_evidence(plan)
             cleanup_after_result(result)
             return result
         except PublicationRecoveryRequired:
@@ -4625,6 +4987,7 @@ class Publication:
         owned_session: _OwnedSession | None = None
         transaction_root: _TransactionRoot | None = None
         projects_namespace: _ProjectsNamespace | None = None
+        adoption_evidence: _RetainedAdoptionEvidence | None = None
         candidate_fd = -1
         candidate_parent_fd = -1
         try:
@@ -4675,12 +5038,13 @@ class Publication:
                     elif intent.action is not CustodyAction.ADOPT:
                         raise _action_refused()
                     else:
-                        _verify_adoption_evidence(
+                        adoption_evidence = _RetainedAdoptionEvidence.capture(
                             intent.diff_evidence,
                             project=request.project_name, service=request.service_id,
                             host=request.observing_host,
                             old_source=_provenance_source(old_reference),
                             new_source=_provenance_source(request.catalog_ref),
+                            budget=operation_budget,
                         )
                 elif request.action_intent.action is CustodyAction.ADOPT:
                     raise _action_refused()
@@ -4915,6 +5279,8 @@ class Publication:
                 projects_namespace.repository_fd, operation_budget, preparation=True,
             ) != (prepared_head, prepared_index_tree, prepared_status):
                 raise PublicationError("publication preparation refused")
+            if adoption_evidence is not None:
+                adoption_evidence.revalidate(operation_budget)
             plan = PublicationPlan(
                 request.project_name,
                 request.service_id,
@@ -4944,6 +5310,8 @@ class Publication:
                 prepared_status,
                 request.action_intent,
             )
+            object.__setattr__(plan, "_adoption_evidence", adoption_evidence)
+            adoption_evidence = None
             owned_session = None
             projects_namespace = None
             source_snapshot = None
@@ -5004,3 +5372,5 @@ class Publication:
                 transaction_root.close()
             if projects_namespace is not None:
                 projects_namespace.close()
+            if adoption_evidence is not None:
+                adoption_evidence.close()
