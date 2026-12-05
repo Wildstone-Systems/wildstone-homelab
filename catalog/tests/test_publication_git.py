@@ -471,6 +471,106 @@ else:
             os.killpg(sentinel.pid, signal.SIGKILL)
             sentinel.wait()
 
+    def test_fast_git_leader_retains_owned_group_until_detached_child_is_gone(self) -> None:
+        helper = self.fixture.root / "fast-git-leader.py"
+        helper.write_text(
+            """#!/usr/bin/env python3
+import os, signal, subprocess, sys, time
+if sys.argv[1] == 'child':
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    open(sys.argv[2], 'w').write(str(os.getpid()))
+    time.sleep(30)
+    raise SystemExit(0)
+pidfile = sys.argv[1]
+subprocess.Popen([sys.executable, __file__, 'child', pidfile],
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                 stderr=subprocess.DEVNULL, close_fds=True)
+while not os.path.exists(pidfile):
+    time.sleep(0.001)
+os.write(1, b'x')
+"""
+        )
+        helper.chmod(0o700)
+        sentinel = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True,
+        )
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+
+        class Fatal(BaseException):
+            pass
+
+        def exited_leader_getpgid(pid: int) -> int:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    state = Path(f"/proc/{pid}/stat").read_text().split()[2]
+                except FileNotFoundError:
+                    break
+                if state == "Z":
+                    break
+                time.sleep(0.001)
+            raise ProcessLookupError(pid)
+
+        try:
+            for mode in ("success", "baseexception", "timeout"):
+                with self.subTest(mode=mode):
+                    pidfile = self.fixture.root / f"fast-{mode}.pid"
+                    limits = replace(
+                        publication_tests.publication_module.PUBLICATION_OPERATION_LIMITS,
+                        elapsed_seconds=2.0, subprocess_seconds=1.0,
+                        subprocesses=1, subprocess_output_bytes=1024,
+                        git_calls=1, git_output_bytes=1024,
+                    )
+                    budget = publication_tests.publication_module.OperationBudget.start(limits)
+
+                    def read_chunk(fd: int, size: int) -> bytes:
+                        chunk = os.read(fd, size)
+                        if mode == "baseexception" and chunk:
+                            raise Fatal()
+                        return chunk
+
+                    waitid = publication_tests.publication_module.os.waitid
+                    if mode == "timeout":
+                        waitid = mock.Mock(return_value=None)
+                    with mock.patch.object(
+                        publication_tests.publication_module.os,
+                        "getpgid",
+                        side_effect=exited_leader_getpgid,
+                    ), mock.patch.object(
+                        publication_tests.publication_module.os, "waitid", waitid,
+                    ):
+                        if mode == "success":
+                            self.assertEqual(
+                                b"x", publication_tests.publication_module._run_git_process(
+                                    (sys.executable, str(helper), str(pidfile)), (), {}, budget,
+                                    read_chunk=read_chunk,
+                                ),
+                            )
+                        elif mode == "baseexception":
+                            with self.assertRaises(Fatal):
+                                publication_tests.publication_module._run_git_process(
+                                    (sys.executable, str(helper), str(pidfile)), (), {}, budget,
+                                    read_chunk=read_chunk,
+                                )
+                        else:
+                            with self.assertRaisesRegex(PublicationError, r"^publication refused$"):
+                                publication_tests.publication_module._run_git_process(
+                                    (sys.executable, str(helper), str(pidfile)), (), {}, budget,
+                                    read_chunk=read_chunk,
+                                )
+                    child_pid = int(pidfile.read_text())
+                    for _ in range(100):
+                        if not Path(f"/proc/{child_pid}").exists():
+                            break
+                        time.sleep(0.01)
+                    self.assertFalse(Path(f"/proc/{child_pid}").exists())
+                    self.assertIsNone(sentinel.poll())
+                    self.assertLessEqual(len(os.listdir("/proc/self/fd")), baseline_fds + 1)
+        finally:
+            os.killpg(sentinel.pid, signal.SIGKILL)
+            sentinel.wait()
+
     def test_lost_commit_response_is_classified_by_read_back(self) -> None:
         calls = []
 

@@ -1146,50 +1146,40 @@ def _process_group_exists(process_group: int) -> bool:
         return False
 
 
-def _retire_process_group(
-    process: subprocess.Popen[bytes], process_group: int | None,
-) -> None:
-    """Retire only a group proven to have been created for this child."""
-    if process_group is None:
-        try:
-            process.kill()
-        except ProcessLookupError:
-            pass
-        try:
-            process.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            pass
-        return
+def _signal_owned_process_group(process_group: int, signal_number: int) -> bool:
+    """Signal the retained child group, confirming any reported absence."""
     try:
-        os.killpg(process_group, signal.SIGTERM)
+        os.killpg(process_group, signal_number)
+        return True
     except ProcessLookupError:
-        pass
-    leader_reaped = False
-    try:
-        process.wait(timeout=0.05)
-        leader_reaped = True
-    except subprocess.TimeoutExpired:
-        pass
+        if _process_group_exists(process_group):
+            os.killpg(process_group, signal_number)
+            return True
+        return False
+
+
+def _retire_process_group(
+    process: subprocess.Popen[bytes], process_group: int,
+) -> None:
+    """Retire an owned group before reaping its retained leader."""
+    _signal_owned_process_group(process_group, signal.SIGTERM)
     deadline = time.monotonic() + 0.1
-    while _process_group_exists(process_group) and time.monotonic() < deadline:
+    while time.monotonic() < deadline:
+        if not _process_group_exists(process_group):
+            break
         time.sleep(0.005)
-    if _process_group_exists(process_group):
-        try:
-            os.killpg(process_group, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    if not leader_reaped:
+    _signal_owned_process_group(process_group, signal.SIGKILL)
+
+    # Popen.wait is deliberately last: retaining the leader prevents its PID and
+    # process-group ID from being reused while descendants are being retired.
+    try:
+        process.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        _signal_owned_process_group(process_group, signal.SIGKILL)
         try:
             process.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-            try:
-                process.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                pass
+            pass
 
 
 def _run_git_process(
@@ -1214,10 +1204,7 @@ def _run_git_process(
                 pass_fds=pass_fds, close_fds=True, start_new_session=True,
                 bufsize=0,
             )
-            process_group = os.getpgid(process.pid)
-            if process_group != process.pid:
-                process_group = None
-                raise PublicationError("publication refused")
+            process_group = process.pid
         except OSError as exc:
             raise PublicationError("publication refused") from exc
         assert process.stdout is not None and process.stderr is not None
@@ -1265,7 +1252,11 @@ def _run_git_process(
     finally:
         selector.close()
         if process is not None:
-            _retire_process_group(process, process_group)
+            # A BaseException may land between Popen returning and the explicit
+            # assignment above; start_new_session still makes this PID our PGID.
+            _retire_process_group(
+                process, process.pid if process_group is None else process_group,
+            )
             if process.stdout is not None:
                 process.stdout.close()
             if process.stderr is not None:
