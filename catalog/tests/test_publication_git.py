@@ -941,6 +941,153 @@ class PublicationGitTests(unittest.TestCase):
             action.cleanup()
         self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
 
+    def test_action_dto_boundaries_reject_hostile_shapes_without_invocation(self) -> None:
+        request = self.fixture._request()
+        intent = ActionIntent(
+            CustodyAction.PUBLISH, request.project_name, request.service_id,
+            request.observing_host, "working-tree",
+        )
+        invoked: list[str] = []
+
+        class HostileRequest(type(request)):
+            def __getattribute__(self, name):
+                invoked.append("request-attribute")
+                raise AssertionError("hostile request invoked")
+
+        class HostileIntent(ActionIntent):
+            def __getattribute__(self, name):
+                invoked.append("intent-attribute")
+                raise AssertionError("hostile intent invoked")
+
+        class HostileString(str):
+            def _invoked(self, operation):
+                invoked.append(operation)
+                raise AssertionError("hostile string invoked")
+            def __eq__(self, other): return self._invoked("string-equality")
+            def __hash__(self): return self._invoked("string-hash")
+            def __str__(self): return self._invoked("string-format")
+
+        class HostileReference(CatalogReference):
+            def __getattribute__(self, name):
+                invoked.append("reference-attribute")
+                raise AssertionError("hostile reference invoked")
+
+        class EnumLike:
+            def __eq__(self, other):
+                invoked.append("enum-equality")
+                raise AssertionError("hostile enum invoked")
+
+        hostile_request = HostileRequest(**request.__dict__)
+        hostile_intent = HostileIntent(
+            intent.action, intent.project_name, intent.service_id,
+            intent.observing_host, intent.source,
+        )
+        hostile_string_intent = ActionIntent(
+            intent.action, HostileString(intent.project_name), intent.service_id,
+            intent.observing_host, intent.source,
+        )
+        hostile_enum_intent = ActionIntent(
+            EnumLike(), intent.project_name, intent.service_id,
+            intent.observing_host, intent.source,
+        )
+        hostile_evidence_intent = ActionIntent(
+            CustodyAction.ADOPT, intent.project_name, intent.service_id,
+            intent.observing_host, "custom", PrivateDiffEvidence(
+                request.source_directory / "never-opened",
+                HostileString("1" * 64), (0, 0, 0, 1, 1, 0, 0),
+            ),
+        )
+        hostile_reference_request = replace(
+            request,
+            catalog_ref=HostileReference("fixture", "1", "1" * 64),
+        )
+        hostile_reference_field = replace(
+            request,
+            catalog_ref=CatalogReference(
+                HostileString("fixture"), "1", "1" * 64,
+            ),
+        )
+        baseline_head = self.fixture._git("rev-parse", "HEAD").strip()
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+        cases = (
+            (intent, hostile_request),
+            (hostile_intent, request),
+            (hostile_string_intent, request),
+            (hostile_enum_intent, request),
+            (hostile_evidence_intent, request),
+            (intent, hostile_reference_request),
+            (intent, hostile_reference_field),
+        )
+        for index, (hostile_action, hostile_publication) in enumerate(cases):
+            with self.subTest(index=index), self.assertRaisesRegex(
+                PublicationError, "^custody action refused$",
+            ):
+                Publication().prepare_action(hostile_action, hostile_publication)
+            self.assertEqual([], invoked)
+            self.assertEqual([], list(request.transaction_root.iterdir()))
+            self.assertEqual(baseline_head, self.fixture._git("rev-parse", "HEAD").strip())
+            self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_publish_action_rejects_hostile_plan_shapes_without_invocation(self) -> None:
+        request = self.fixture._request()
+        invoked: list[str] = []
+
+        class HostileCustodyPlan(publication_module.CustodyPlan):
+            def __getattribute__(self, name):
+                invoked.append("custody-attribute")
+                raise AssertionError("hostile custody plan invoked")
+
+        class HostilePublicationPlan(publication_module.PublicationPlan):
+            def __getattribute__(self, name):
+                invoked.append("publication-attribute")
+                raise AssertionError("hostile publication plan invoked")
+
+        intent = ActionIntent(
+            CustodyAction.PUBLISH, request.project_name, request.service_id,
+            request.observing_host, "working-tree",
+        )
+        hostile_outer = object.__new__(HostileCustodyPlan)
+        hostile_publication = object.__new__(HostilePublicationPlan)
+        exact_outer = object.__new__(publication_module.CustodyPlan)
+        object.__setattr__(exact_outer, "intent", intent)
+        object.__setattr__(exact_outer, "publication", hostile_publication)
+        object.__setattr__(exact_outer, "diff_evidence", None)
+        object.__setattr__(exact_outer, "_reset_source_root", None)
+        exact_publication = object.__new__(publication_module.PublicationPlan)
+        for name, value in (
+            ("project_name", request.project_name), ("service_id", request.service_id),
+            ("observing_host", request.observing_host), ("_action_intent", intent),
+        ):
+            object.__setattr__(exact_publication, name, value)
+        hostile_primitive_intent = ActionIntent(
+            CustodyAction.PUBLISH, request.project_name, request.service_id,
+            str(request.observing_host), "working-tree",
+        )
+        class HostileString(str):
+            def __eq__(self, other):
+                invoked.append("string-equality")
+                raise AssertionError("hostile string invoked")
+        object.__setattr__(hostile_primitive_intent, "observing_host", HostileString(
+            request.observing_host,
+        ))
+        exact_hostile_primitive = object.__new__(publication_module.CustodyPlan)
+        for name, value in (
+            ("intent", hostile_primitive_intent), ("publication", exact_publication),
+            ("diff_evidence", None), ("_reset_source_root", None),
+        ):
+            object.__setattr__(exact_hostile_primitive, name, value)
+        baseline_head = self.fixture._git("rev-parse", "HEAD").strip()
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+        for hostile in (hostile_outer, exact_outer, exact_hostile_primitive):
+            with self.subTest(kind=type(hostile).__name__), self.assertRaisesRegex(
+                PublicationError, "^custody action refused$",
+            ):
+                Publication().publish_action(hostile)
+            self.assertEqual([], invoked)
+            self.assertEqual([], list(request.transaction_root.iterdir()))
+            self.assertEqual(baseline_head, self.fixture._git("rev-parse", "HEAD").strip())
+            self.assertEqual(baseline_fds, len(os.listdir("/proc/self/fd")))
+
     def test_reset_request_rejects_hostile_runtime_shapes_without_invocation(self) -> None:
         request = self.fixture._request()
         private = self.fixture.root / "hostile-reset-private"; private.mkdir(mode=0o700)
@@ -967,10 +1114,25 @@ class PublicationGitTests(unittest.TestCase):
         class HostileAssignments(tuple):
             def __contains__(self, item):
                 invoked.append("contains"); raise AssertionError("invoked")
+        class HostileResetRequest(ResetRequest):
+            def __getattribute__(self, name):
+                invoked.append("reset-attribute"); raise AssertionError("invoked")
+        class HostileGitSource(GitResetSource):
+            def __getattribute__(self, name):
+                invoked.append("source-attribute"); raise AssertionError("invoked")
+        class HostileDigest(str):
+            def __eq__(self, other):
+                invoked.append("digest-equality"); raise AssertionError("invoked")
+        hostile_outer = HostileResetRequest(**valid.__dict__)
         cases = (
+            hostile_outer,
             replace(valid, repository_root=HostilePath()),
             replace(valid, prohibited_roots=HostileTuple()),
             replace(valid, known_hosts={request.observing_host: HostileAssignments()}),
+            replace(valid, source=HostileGitSource("0" * 40)),
+            replace(valid, source=CatalogResetSource(CatalogReference(
+                "fixture", "1", HostileDigest("1" * 64),
+            ))),
         )
         baseline_fds = len(os.listdir("/proc/self/fd"))
         for index, hostile in enumerate(cases):

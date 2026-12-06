@@ -259,13 +259,11 @@ def _sanitize_request(request: object) -> PublicationRequest:
     if any(type(value) not in (str, _CONCRETE_PATH_TYPE) for value in path_fields):
         raise PublicationError("publication preparation refused")
     reference = request.catalog_ref
-    if reference is not None and (
-        type(reference) is not CatalogReference
-        or type(reference.id) is not str
-        or type(reference.version) is not str
-        or type(reference.digest) is not str
-    ):
-        raise PublicationError("publication preparation refused")
+    if reference is not None:
+        try:
+            reference = _sanitize_catalog_reference(reference)
+        except PublicationError as exc:
+            raise PublicationError("publication preparation refused") from exc
     known_hosts = request.known_hosts
     if type(known_hosts) is not dict or len(known_hosts) > MAX_KNOWN_HOSTS:
         raise PublicationError("publication preparation refused")
@@ -291,6 +289,11 @@ def _sanitize_request(request: object) -> PublicationRequest:
             CustodyAction.PUBLISH, request.project_name, request.service_id,
             request.observing_host, "working-tree",
         )
+    else:
+        try:
+            intent = _sanitize_action_intent(intent)
+        except PublicationError as exc:
+            raise PublicationError("publication preparation refused") from exc
     sanitized = PublicationRequest(
         source_directory=request.source_directory,
         project_name=request.project_name,
@@ -2808,74 +2811,171 @@ def _action_refused(exc: BaseException | None = None) -> PublicationError:
     return error
 
 
-def _validate_action_intent(intent: object, request: PublicationRequest) -> None:
+def _direct_fields(value: object, names: tuple[str, ...]) -> tuple[object, ...]:
+    try:
+        return tuple(object.__getattribute__(value, name) for name in names)
+    except (AttributeError, TypeError) as exc:
+        raise _action_refused(exc)
+
+
+def _sanitize_catalog_reference(reference: object) -> CatalogReference:
+    if type(reference) is not CatalogReference:
+        raise _action_refused()
+    catalog_id, version, digest = _direct_fields(
+        reference, ("id", "version", "digest"),
+    )
+    if not all(type(value) is str for value in (catalog_id, version, digest)):
+        raise _action_refused()
+    try:
+        return CatalogReference(catalog_id, version, digest)
+    except (TypeError, ValueError, ValidationError) as exc:
+        raise _action_refused(exc)
+
+
+def _sanitize_private_diff_evidence(evidence: object) -> PrivateDiffEvidence:
+    if type(evidence) is not PrivateDiffEvidence:
+        raise _action_refused()
+    path, digest, identity, root_identity, root_entries = _direct_fields(
+        evidence, ("path", "sha256", "identity", "root_identity", "root_entries"),
+    )
     if (
-        type(intent) is not ActionIntent
-        or type(intent.action) is not CustodyAction
-        or type(intent.source) is not str
-        or (intent.project_name, intent.service_id, intent.observing_host) != (
-            request.project_name, request.service_id, request.observing_host,
+        type(path) is not _CONCRETE_PATH_TYPE
+        or type(digest) is not str
+        or _LOWER_SHA256.fullmatch(digest) is None
+        or type(identity) is not tuple
+        or len(identity) != 7
+        or any(type(value) is not int for value in identity)
+        or (
+            root_identity is not None
+            and (
+                type(root_identity) is not tuple
+                or len(root_identity) != 3
+                or any(type(value) is not int for value in root_identity)
+            )
         )
+        or type(root_entries) is not tuple
+        or any(type(value) is not str for value in root_entries)
     ):
         raise _action_refused()
-    if intent.action is CustodyAction.PUBLISH:
-        valid_source = intent.source == "working-tree" and intent.diff_evidence is None
-    elif intent.action is CustodyAction.ADOPT:
-        if request.catalog_ref is None:
-            valid_source = intent.source == "custom"
+    return PrivateDiffEvidence(
+        path, digest, tuple(identity),
+        None if root_identity is None else tuple(root_identity),
+        tuple(root_entries),
+    )
+
+
+def _sanitize_action_intent(intent: object) -> ActionIntent:
+    if type(intent) is not ActionIntent:
+        raise _action_refused()
+    action, project, service, host, source, evidence = _direct_fields(
+        intent,
+        ("action", "project_name", "service_id", "observing_host", "source", "diff_evidence"),
+    )
+    if (
+        type(action) is not CustodyAction
+        or not (
+            action is CustodyAction.PUBLISH
+            or action is CustodyAction.ADOPT
+            or action is CustodyAction.RESET
+        )
+        or any(type(value) is not str for value in (project, service, host, source))
+        or _PROJECT.fullmatch(project) is None
+        or project == "managed"
+        or _SERVICE_ID.fullmatch(service) is None
+        or _HOST_ID.fullmatch(host) is None
+    ):
+        raise _action_refused()
+    sanitized_evidence = (
+        None if evidence is None else _sanitize_private_diff_evidence(evidence)
+    )
+    if (
+        action is CustodyAction.PUBLISH and sanitized_evidence is not None
+        or action is CustodyAction.ADOPT and sanitized_evidence is None
+        or action is CustodyAction.RESET and sanitized_evidence is not None
+    ):
+        raise _action_refused()
+    return ActionIntent(action, project, service, host, source, sanitized_evidence)
+
+
+def _validate_action_intent(intent: object, request: PublicationRequest) -> ActionIntent:
+    sanitized = _sanitize_action_intent(intent)
+    project, service, host, reference, reset_capability = _direct_fields(
+        request,
+        ("project_name", "service_id", "observing_host", "catalog_ref", "_reset_capability"),
+    )
+    if (
+        type(project) is not str
+        or type(service) is not str
+        or type(host) is not str
+        or (sanitized.project_name, sanitized.service_id, sanitized.observing_host)
+        != (project, service, host)
+    ):
+        raise _action_refused()
+    if reference is not None:
+        reference = _sanitize_catalog_reference(reference)
+    if sanitized.action is CustodyAction.PUBLISH:
+        valid_source = sanitized.source == "working-tree"
+    elif sanitized.action is CustodyAction.ADOPT:
+        if reference is None:
+            valid_source = sanitized.source == "custom"
         else:
-            valid_source = intent.source == (
-                f"catalog:{request.catalog_ref.id}:{request.catalog_ref.version}:"
-                f"{request.catalog_ref.digest}"
+            valid_source = sanitized.source == (
+                f"catalog:{reference.id}:{reference.version}:{reference.digest}"
             )
-        valid_source = valid_source and type(intent.diff_evidence) is PrivateDiffEvidence
-    elif intent.action is CustodyAction.RESET:
-        valid_source = request._reset_capability is _RESET_CAPABILITY
-    else:
+    elif sanitized.action is CustodyAction.RESET:
+        valid_source = reset_capability is _RESET_CAPABILITY
+    else:  # Defensive even though the sanitizer closes the enum above.
         valid_source = False
     if not valid_source:
         raise _action_refused()
+    return sanitized
 
 
-def _sanitize_reset_request(intent: object, request: object) -> ResetRequest:
+def _sanitize_reset_request(
+    intent: object, request: object,
+) -> tuple[ActionIntent, ResetRequest]:
+    if type(request) is not ResetRequest or type(intent) is not ActionIntent:
+        raise _action_refused()
+    sanitized_intent = _sanitize_action_intent(intent)
+    if sanitized_intent.action is not CustodyAction.RESET:
+        raise _action_refused()
+    (
+        project, service, host, known_hosts, source, catalog_path,
+        catalog_source_root, repository_root, transaction_root,
+        private_diff_root, prohibited_roots,
+    ) = _direct_fields(request, (
+        "project_name", "service_id", "observing_host", "known_hosts", "source",
+        "catalog_path", "catalog_source_root", "repository_root", "transaction_root",
+        "private_diff_root", "prohibited_roots",
+    ))
     if (
-        type(request) is not ResetRequest
-        or type(intent) is not ActionIntent
-        or type(intent.action) is not CustodyAction
-        or intent.action is not CustodyAction.RESET
-        or type(intent.project_name) is not str
-        or type(intent.service_id) is not str
-        or type(intent.observing_host) is not str
-        or type(intent.source) is not str
-        or intent.diff_evidence is not None
-        or type(request.project_name) is not str
-        or type(request.service_id) is not str
-        or type(request.observing_host) is not str
-        or (intent.project_name, intent.service_id, intent.observing_host) != (
-            request.project_name, request.service_id, request.observing_host,
-        )
-        or _PROJECT.fullmatch(request.project_name) is None
-        or request.project_name == "managed"
-        or _SERVICE_ID.fullmatch(request.service_id) is None
-        or _HOST_ID.fullmatch(request.observing_host) is None
-        or type(request.known_hosts) is not dict
-        or type(request.prohibited_roots) is not tuple
+        type(project) is not str
+        or type(service) is not str
+        or type(host) is not str
+        or (sanitized_intent.project_name, sanitized_intent.service_id,
+            sanitized_intent.observing_host) != (project, service, host)
+        or _PROJECT.fullmatch(project) is None
+        or project == "managed"
+        or _SERVICE_ID.fullmatch(service) is None
+        or _HOST_ID.fullmatch(host) is None
+        or type(known_hosts) is not dict
+        or type(prohibited_roots) is not tuple
     ):
         raise _action_refused()
     paths = (
-        request.catalog_path, request.catalog_source_root, request.repository_root,
-        request.transaction_root, request.private_diff_root,
+        catalog_path, catalog_source_root, repository_root,
+        transaction_root, private_diff_root,
     )
     if any(type(path) is not _CONCRETE_PATH_TYPE for path in paths):
         raise _action_refused()
-    if any(type(path) is not _CONCRETE_PATH_TYPE for path in request.prohibited_roots):
+    if any(type(path) is not _CONCRETE_PATH_TYPE for path in prohibited_roots):
         raise _action_refused()
     copied_hosts: dict[str, tuple[str, ...]] = {}
-    if len(request.known_hosts) > MAX_KNOWN_HOSTS:
+    if len(known_hosts) > MAX_KNOWN_HOSTS:
         raise _action_refused()
     assignment_count = 0
-    for host, assignments in request.known_hosts.items():
-        if type(host) is not str or type(assignments) not in (list, tuple):
+    for assigned_host, assignments in known_hosts.items():
+        if type(assigned_host) is not str or type(assignments) not in (list, tuple):
             raise _action_refused()
         if len(assignments) > MAX_COLLECTION_ITEMS:
             raise _action_refused()
@@ -2887,45 +2987,34 @@ def _sanitize_reset_request(intent: object, request: object) -> ResetRequest:
         assignment_count += len(copied)
         if assignment_count > MAX_HOST_ASSIGNMENTS:
             raise _action_refused()
-        copied_hosts[host] = tuple(copied)
-    if (
-        request.observing_host not in copied_hosts
-        or request.project_name not in copied_hosts[request.observing_host]
-    ):
+        copied_hosts[assigned_host] = tuple(copied)
+    if host not in copied_hosts or project not in copied_hosts[host]:
         raise _action_refused()
-    if type(request.source) is GitResetSource:
-        if type(request.source.commit) is not str or intent.source != "git:" + request.source.commit:
+    if type(source) is GitResetSource:
+        (commit,) = _direct_fields(source, ("commit",))
+        if type(commit) is not str or sanitized_intent.source != "git:" + commit:
             raise _action_refused()
-        source: GitResetSource | CatalogResetSource = GitResetSource(request.source.commit)
-    elif type(request.source) is CatalogResetSource:
-        reference = request.source.reference
-        if (
-            type(reference) is not CatalogReference
-            or type(reference.id) is not str
-            or type(reference.version) is not str
-            or type(reference.digest) is not str
-            or intent.source != (
-            f"catalog:{reference.id}:{reference.version}:{reference.digest}"
-            )
+        sanitized_source: GitResetSource | CatalogResetSource = GitResetSource(commit)
+    elif type(source) is CatalogResetSource:
+        (reference,) = _direct_fields(source, ("reference",))
+        sanitized_reference = _sanitize_catalog_reference(reference)
+        if sanitized_intent.source != (
+            f"catalog:{sanitized_reference.id}:{sanitized_reference.version}:"
+            f"{sanitized_reference.digest}"
         ):
             raise _action_refused()
-        try:
-            source = CatalogResetSource(CatalogReference(
-                reference.id, reference.version, reference.digest,
-            ))
-        except (TypeError, ValueError, ValidationError) as exc:
-            raise _action_refused(exc)
+        sanitized_source = CatalogResetSource(sanitized_reference)
     else:
         raise _action_refused()
-    return ResetRequest(
-        project_name=request.project_name, service_id=request.service_id,
-        observing_host=request.observing_host, known_hosts=copied_hosts,
-        source=source, catalog_path=request.catalog_path,
-        catalog_source_root=request.catalog_source_root,
-        repository_root=request.repository_root,
-        transaction_root=request.transaction_root,
-        private_diff_root=request.private_diff_root,
-        prohibited_roots=tuple(request.prohibited_roots),
+    return sanitized_intent, ResetRequest(
+        project_name=project, service_id=service,
+        observing_host=host, known_hosts=copied_hosts,
+        source=sanitized_source, catalog_path=catalog_path,
+        catalog_source_root=catalog_source_root,
+        repository_root=repository_root,
+        transaction_root=transaction_root,
+        private_diff_root=private_diff_root,
+        prohibited_roots=tuple(prohibited_roots),
     )
 
 
@@ -3274,6 +3363,7 @@ def _validate_private_diff_document(raw: bytes) -> dict[str, object]:
 
 
 def _verify_private_diff(evidence: PrivateDiffEvidence) -> dict[str, object]:
+    evidence = _sanitize_private_diff_evidence(evidence)
     try:
         info = evidence.path.stat(follow_symlinks=False)
         descriptor = os.open(evidence.path, _OPEN_FILE)
@@ -3538,39 +3628,67 @@ class Publication:
         self, intent: ActionIntent, request: PublicationRequest,
     ) -> CustodyPlan:
         """Prepare an explicit publish/adopt intent without persisting it."""
+        if type(request) is not PublicationRequest or type(intent) is not ActionIntent:
+            raise _action_refused()
+        (embedded_intent,) = _direct_fields(request, ("action_intent",))
+        sanitized_intent = _sanitize_action_intent(intent)
         try:
-            sanitized = _sanitize_request(replace(request, action_intent=intent))
-            _validate_action_intent(intent, sanitized)
-            return CustodyPlan(intent, self.prepare(sanitized))
+            sanitized_request = _sanitize_request(request)
         except PublicationError as exc:
-            if str(exc) == "custody action refused":
-                raise
-            raise
+            raise _action_refused(exc)
+        if embedded_intent is not None:
+            sanitized_embedded = _sanitize_action_intent(embedded_intent)
+            if sanitized_embedded != sanitized_intent:
+                raise _action_refused()
+        sanitized_request = replace(
+            sanitized_request, action_intent=sanitized_intent,
+        )
+        sanitized_intent = _validate_action_intent(
+            sanitized_intent, sanitized_request,
+        )
+        return CustodyPlan(
+            sanitized_intent, self.prepare(sanitized_request),
+        )
 
     def publish_action(self, action: CustodyPlan) -> PublicationResult:
-        """Verify ephemeral evidence, then use the existing publisher unchanged."""
-        if type(action) is not CustodyPlan or type(action.intent) is not ActionIntent:
+        """Verify sanitized ephemeral evidence, then use the existing publisher."""
+        if type(action) is not CustodyPlan:
             raise _action_refused()
+        intent, publication, diff_evidence, reset_source_root = _direct_fields(
+            action, ("intent", "publication", "diff_evidence", "_reset_source_root"),
+        )
+        if type(publication) is not PublicationPlan or type(intent) is not ActionIntent:
+            raise _action_refused()
+        sanitized_intent = _sanitize_action_intent(intent)
+        project, service, host, retained_intent = _direct_fields(
+            publication,
+            ("project_name", "service_id", "observing_host", "_action_intent"),
+        )
+        if any(type(value) is not str for value in (project, service, host)):
+            raise _action_refused()
+        sanitized_retained = _sanitize_action_intent(retained_intent)
         if (
-            type(action.intent.action) is not CustodyAction
-            or (action.intent.project_name, action.intent.service_id,
-                action.intent.observing_host) != (
-                    action.publication.project_name, action.publication.service_id,
-                    action.publication.observing_host,
-                )
+            (sanitized_intent.project_name, sanitized_intent.service_id,
+             sanitized_intent.observing_host) != (project, service, host)
+            or sanitized_retained != sanitized_intent
         ):
             raise _action_refused()
-        if action.intent.action is CustodyAction.RESET:
-            if action.diff_evidence is None or action._reset_source_root is None:
+        sanitized_diff = (
+            None if diff_evidence is None
+            else _sanitize_private_diff_evidence(diff_evidence)
+        )
+        if reset_source_root is not None and type(reset_source_root) is not _CONCRETE_PATH_TYPE:
+            raise _action_refused()
+        if sanitized_intent.action is CustodyAction.RESET:
+            if sanitized_diff is None or reset_source_root is None:
                 raise _action_refused()
-            if action.publication._reset_guard is None:
+            reset_guard, operation_budget = _direct_fields(
+                publication, ("_reset_guard", "_operation_budget"),
+            )
+            if type(reset_guard) is not _ResetAncestryGuard:
                 raise _action_refused()
-            action.publication._reset_guard.revalidate(
-                action.publication._operation_budget,
-            )
-            evidence = _validate_private_diff_document(
-                action.publication._reset_guard.evidence_bytes,
-            )
+            reset_guard.revalidate(operation_budget)
+            evidence = _validate_private_diff_document(reset_guard.evidence_bytes)
             source = evidence["new_source"]
             if not isinstance(source, dict):
                 raise _action_refused()
@@ -3582,18 +3700,17 @@ class Publication:
                     str(source.get("catalog_digest")),
                 )) if source.get("kind") == "catalog" else ""
             )
-            if action.intent.source != expected_source:
+            if sanitized_intent.source != expected_source:
                 raise _action_refused()
-        elif action.diff_evidence is not None or action._reset_source_root is not None:
+        elif sanitized_diff is not None or reset_source_root is not None:
             raise _action_refused()
-        if action.publication._action_intent != action.intent:
-            raise _action_refused()
-        result = self.publish(action.publication, _capability=_ACTION_PUBLISH_CAPABILITY)
-        return result
+        return self.publish(publication, _capability=_ACTION_PUBLISH_CAPABILITY)
 
     def prepare_reset(self, intent: ActionIntent, request: ResetRequest) -> CustodyPlan:
         """Prepare an exact historical/catalog candidate and private diff evidence."""
-        request = _sanitize_reset_request(intent, request)
+        if type(request) is not ResetRequest or type(intent) is not ActionIntent:
+            raise _action_refused()
+        intent, request = _sanitize_reset_request(intent, request)
         budget = OperationBudget.start(self._operation_limits, clock=self._clock)
         namespace: _ProjectsNamespace | None = None
         reset_root: Path | None = None
