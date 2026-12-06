@@ -7,11 +7,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
+from catalog.schema import OperationBudget, OperationLimits
+from recovery import secret_custody as secret_custody_module
 from recovery.backup_evidence import validate_backup_evidence
 from recovery.secret_custody import RecoveryRunner, export_custody, restore, snapshot_repository
 
@@ -42,10 +47,22 @@ class FakeCryptoRunner:
             raise ValueError("wrong recovery identity")
         return base64.b64decode(ciphertext.removeprefix(b"fake-encrypted:"), validate=True)
 
+    def decrypt_custody_descriptor(self, ciphertext: bytes, recovery_identity_fd: int) -> bytes:
+        return self.decrypt_custody(ciphertext, Path(f"/proc/self/fd/{recovery_identity_fd}"))
+
     def recipient_for_identity(self, identity: bytes) -> str:
         if identity.decode("utf-8") != self.deployment_identity:
             raise ValueError("wrong deployment identity")
         return self.deployment_recipient
+
+    def clone_bundle_descriptor(self, snapshot_fd: int, destination_parent: int, name: str) -> None:
+        self.clone_count += 1
+        destination = f"/proc/self/fd/{destination_parent}/{name}"
+        subprocess.run(
+            ("git", "clone", "--quiet", f"/proc/self/fd/{snapshot_fd}", destination),
+            check=True,
+            pass_fds=(snapshot_fd, destination_parent),
+        )
 
     def clone_bundle(self, snapshot: Path, destination_parent: int, name: str) -> None:
         self.clone_count += 1
@@ -66,22 +83,115 @@ class FakeCryptoRunner:
 class RecoveryTests(unittest.TestCase):
     def test_runner_uses_fixed_age_operation_minimal_environment_and_redacts_failure(self) -> None:
         secret = fake_identity("diagnostic")
-        completed = subprocess.CompletedProcess(args=(), returncode=1, stdout=b"", stderr=secret.encode())
-        with mock.patch("recovery.secret_custody.subprocess.run", return_value=completed) as run:
+        with mock.patch(
+            "recovery.secret_custody._run_git_process",
+            side_effect=RuntimeError(secret),
+        ) as run:
             with self.assertRaisesRegex(RuntimeError, "custody encryption failed") as caught:
                 RecoveryRunner().encrypt_custody(b"plaintext", "age1fakerecovery")
 
         self.assertNotIn(secret, str(caught.exception))
         call = run.call_args
         self.assertEqual(call.args[0], ("age", "--encrypt", "--recipient", "age1fakerecovery"))
-        self.assertEqual(call.kwargs["input"], b"plaintext")
-        self.assertEqual(call.kwargs["env"], {
+        self.assertEqual(call.args[1], ())
+        self.assertEqual(call.args[2], {
             "HOME": "/nonexistent", "LANG": "C", "LC_ALL": "C",
             "PATH": "/usr/local/bin:/usr/bin:/bin", "GIT_NO_REPLACE_OBJECTS": "1",
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false",
         })
-        self.assertFalse(call.kwargs["shell"])
+        self.assertEqual(call.kwargs["input_bytes"], b"plaintext")
+
+    def test_runner_streams_combined_output_under_shared_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            flood = root / "flood.py"
+            flood.write_text("import os\nos.write(2, b'x' * (2 * 1024 * 1024))\n", encoding="utf-8")
+            runner = RecoveryRunner(timeout_seconds=2.0, max_output=1)
+            limits = OperationLimits(
+                elapsed_seconds=2.0, filesystem_entries=1, filesystem_files=1,
+                filesystem_bytes=1, validation_objects=1, git_calls=2,
+                git_output_bytes=2, subprocesses=1, subprocess_output_bytes=1,
+                subprocess_seconds=2.0,
+            )
+            budget = OperationBudget.start(limits)
+
+            with self.assertRaisesRegex(RuntimeError, "^flood failed$"):
+                runner._run("flood", (sys.executable, str(flood)), budget=budget)
+            self.assertGreater(budget.subprocess_output_bytes, 0)
+
+    def test_runner_retires_fast_leader_descendants_on_success_and_baseexception(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            helper = root / "leader.py"
+            helper.write_text(
+                """import os, signal, subprocess, sys, time
+if sys.argv[1] == 'child':
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    open(sys.argv[2], 'w').write(str(os.getpid()))
+    time.sleep(30)
+else:
+    subprocess.Popen([sys.executable, __file__, 'child', sys.argv[2]],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, close_fds=True)
+    while not os.path.exists(sys.argv[2]): time.sleep(0.001)
+    os.write(1, b'ok')
+""",
+                encoding="utf-8",
+            )
+            for interrupt in (False, True):
+                with self.subTest(interrupt=interrupt):
+                    pidfile = root / f"child-{interrupt}.pid"
+                    runner = RecoveryRunner(timeout_seconds=2.0, max_output=1024)
+                    if interrupt:
+                        class Fatal(BaseException):
+                            pass
+
+                        def read_chunk(fd, size):
+                            chunk = os.read(fd, size)
+                            if chunk:
+                                raise Fatal()
+                            return chunk
+
+                        with self.assertRaises(Fatal):
+                            runner._run(
+                                "leader", (sys.executable, str(helper), "leader", str(pidfile)),
+                                read_chunk=read_chunk,
+                            )
+                    else:
+                        self.assertEqual(
+                            b"ok", runner._run("leader", (sys.executable, str(helper), "leader", str(pidfile))),
+                        )
+                    child_pid = int(pidfile.read_text(encoding="utf-8"))
+                    for _ in range(100):
+                        if not Path(f"/proc/{child_pid}").exists():
+                            break
+                        time.sleep(0.01)
+                    self.assertFalse(Path(f"/proc/{child_pid}").exists())
+
+    def test_runner_enforces_cumulative_subprocess_count_and_deadline(self) -> None:
+        runner = RecoveryRunner(timeout_seconds=2.0, max_output=1024)
+        budget = OperationBudget.start(OperationLimits(
+            elapsed_seconds=2.0, filesystem_entries=1, filesystem_files=1,
+            filesystem_bytes=1, validation_objects=1, git_calls=2,
+            git_output_bytes=2048, subprocesses=1, subprocess_output_bytes=2048,
+            subprocess_seconds=2.0,
+        ))
+        self.assertEqual(b"ok", runner._run("first", (sys.executable, "-c", "print('ok', end='')"), budget=budget))
+        with self.assertRaisesRegex(RuntimeError, "^second failed$"):
+            runner._run("second", (sys.executable, "-c", "print('unexpected')"), budget=budget)
+
+    def test_runner_enforces_cumulative_subprocess_time_before_second_command_finishes(self) -> None:
+        runner = RecoveryRunner(timeout_seconds=1.0, max_output=1024)
+        budget = OperationBudget.start(OperationLimits(
+            elapsed_seconds=1.0, filesystem_entries=1, filesystem_files=1,
+            filesystem_bytes=1, validation_objects=1, git_calls=3,
+            git_output_bytes=2048, subprocesses=2, subprocess_output_bytes=2048,
+            subprocess_seconds=0.35,
+        ))
+        runner._run("first", (sys.executable, "-c", "import time; time.sleep(0.09)"), budget=budget)
+        with self.assertRaisesRegex(RuntimeError, "^second failed$"):
+            runner._run("second", (sys.executable, "-c", "import time; time.sleep(30)"), budget=budget)
 
     def _repository(
         self, root: Path, *, with_secrets: bool = False, with_project_evidence: bool = False,
@@ -149,6 +259,267 @@ class RecoveryTests(unittest.TestCase):
             subprocess.run(("git", "-C", str(repository), "add", "."), check=True)
             subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "evidence"), check=True)
         return repository
+
+    def test_snapshot_binds_verified_inode_across_post_head_mutation_and_replacement(self) -> None:
+        for attack in ("overwrite", "mutate-restore", "replace"):
+            with self.subTest(attack=attack), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repository = self._repository(root)
+                output = root / "configuration.bundle"
+                previous = b"preserve-existing-output"
+                output.write_bytes(previous)
+                os.chmod(output, 0o600)
+                original = secret_custody_module._bundle_file_heads
+
+                def attack_after_heads(bundle_fd, oid_length, budget):
+                    heads = original(bundle_fd, oid_length, budget)
+                    retained_path = Path(os.readlink(f"/proc/self/fd/{bundle_fd}"))
+                    if attack == "replace":
+                        attacker = root / "attacker"
+                        attacker.write_bytes(b"invalid replacement bytes")
+                        os.replace(attacker, retained_path)
+                    else:
+                        descriptor = os.open(retained_path, os.O_RDWR)
+                        try:
+                            before = os.pread(descriptor, 4096, 0)
+                            os.pwrite(descriptor, b"invalid bytes", 0)
+                            if attack == "mutate-restore":
+                                os.pwrite(descriptor, before, 0)
+                                os.ftruncate(descriptor, len(before))
+                        finally:
+                            os.close(descriptor)
+                    return heads
+
+                with mock.patch.object(
+                    secret_custody_module, "_bundle_file_heads", side_effect=attack_after_heads,
+                ), self.assertRaisesRegex(ValueError, "^repository bundle separation refused$"):
+                    snapshot_repository(repository, output, RecoveryRunner())
+
+                self.assertEqual(previous, output.read_bytes())
+                self.assertEqual(list(root.glob(".snapshot-*")), [])
+
+    def test_snapshot_classifies_post_rename_exception_and_restores_prior_output(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root)
+            output = root / "configuration.bundle"
+            previous = b"preserve-existing-output"
+            output.write_bytes(previous)
+            os.chmod(output, 0o600)
+            original_replace = secret_custody_module.os.replace
+            raised = False
+
+            def replace_then_raise(source, destination, *args, **kwargs):
+                nonlocal raised
+                result = original_replace(source, destination, *args, **kwargs)
+                if destination == output.name and not str(source).startswith(".snapshot-backup-") and not raised:
+                    raised = True
+                    raise OSError("injected post-rename interruption")
+                return result
+
+            with mock.patch.object(secret_custody_module.os, "replace", side_effect=replace_then_raise), self.assertRaisesRegex(
+                ValueError, "^repository bundle separation refused$",
+            ):
+                snapshot_repository(repository, output, RecoveryRunner())
+            self.assertEqual(output.read_bytes(), previous)
+            self.assertEqual(list(root.glob(".snapshot-*")), [])
+
+    def test_snapshot_restores_prior_output_when_post_rename_directory_fsync_fails(self) -> None:
+        for prior in (False, True):
+            with self.subTest(prior=prior), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repository = self._repository(root)
+                output = root / "configuration.bundle"
+                previous = b"preserve-existing-output"
+                if prior:
+                    output.write_bytes(previous)
+                    os.chmod(output, 0o600)
+                original_replace = secret_custody_module.os.replace
+                original_fsync = secret_custody_module.os.fsync
+                published = False
+                failed = False
+
+                def replace(source, destination, *args, **kwargs):
+                    nonlocal published
+                    result = original_replace(source, destination, *args, **kwargs)
+                    if destination == output.name:
+                        published = True
+                    return result
+
+                def fsync(descriptor):
+                    nonlocal failed
+                    if published and not failed:
+                        failed = True
+                        raise OSError("injected directory fsync failure")
+                    return original_fsync(descriptor)
+
+                with mock.patch.object(secret_custody_module.os, "replace", side_effect=replace), mock.patch.object(
+                    secret_custody_module.os, "fsync", side_effect=fsync,
+                ), self.assertRaises(ValueError):
+                    snapshot_repository(repository, output, RecoveryRunner())
+
+                if prior:
+                    self.assertEqual(previous, output.read_bytes())
+                else:
+                    self.assertFalse(output.exists())
+                self.assertEqual(list(root.glob(".snapshot-*")), [])
+
+    def test_snapshot_preserves_both_artifacts_when_rollback_durability_is_ambiguous(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root)
+            output = root / "configuration.bundle"
+            previous = b"preserve-existing-output"
+            output.write_bytes(previous)
+            os.chmod(output, 0o600)
+            original_replace = secret_custody_module.os.replace
+            original_fsync = secret_custody_module.os.fsync
+            published = False
+            rollback = False
+            commit_failed = False
+
+            def replace(source, destination, *args, **kwargs):
+                nonlocal published, rollback
+                result = original_replace(source, destination, *args, **kwargs)
+                if destination == output.name:
+                    if str(source).startswith(".snapshot-backup-"):
+                        rollback = True
+                    else:
+                        published = True
+                return result
+
+            def fsync(descriptor):
+                nonlocal commit_failed
+                if published and not commit_failed:
+                    commit_failed = True
+                    raise OSError("injected commit fsync failure")
+                if rollback:
+                    raise OSError("injected rollback fsync failure")
+                return original_fsync(descriptor)
+
+            with mock.patch.object(secret_custody_module.os, "replace", side_effect=replace), mock.patch.object(
+                secret_custody_module.os, "fsync", side_effect=fsync,
+            ), self.assertRaisesRegex(ValueError, "^repository bundle recovery required$"):
+                snapshot_repository(repository, output, RecoveryRunner())
+
+            self.assertEqual(previous, output.read_bytes())
+            candidates = list(root.glob(".snapshot-recovery-candidate-*"))
+            self.assertEqual(len(candidates), 1)
+            subprocess.run(
+                ("git", "bundle", "verify", str(candidates[0])),
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+
+    def test_path_api_rejects_nonexact_noncanonical_and_hostile_values_before_behavior(self) -> None:
+        class HostilePath:
+            called = False
+
+            def __fspath__(self):
+                self.called = True
+                raise AssertionError("hostile path behavior executed")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root)
+            output = root / "configuration.bundle"
+            hostile = HostilePath()
+            invalid = (
+                (hostile, output),
+                (repository, hostile),
+                (str(repository), output),
+                (repository, str(output)),
+                (Path("relative"), output),
+                (repository, root / "alias" / ".." / "configuration.bundle"),
+                (repository, root / "bad name.bundle"),
+            )
+            for repo_value, output_value in invalid:
+                with self.subTest(repo=type(repo_value).__name__, output=type(output_value).__name__):
+                    with self.assertRaises(ValueError):
+                        snapshot_repository(repo_value, output_value, RecoveryRunner())
+            self.assertFalse(hostile.called)
+            self.assertFalse(output.exists())
+
+    def test_export_and_restore_reject_all_nonexact_paths_before_behavior(self) -> None:
+        class HostilePath:
+            called = False
+
+            def __fspath__(self):
+                self.called = True
+                raise AssertionError("hostile path behavior executed")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            identity = root / "identity.key"
+            identity.write_text("fixture\n", encoding="utf-8")
+            hostile = HostilePath()
+            runner = FakeCryptoRunner()
+            runner.encrypt_custody = mock.Mock(side_effect=AssertionError("must not encrypt"))
+            for identity_value, output_value in (
+                (hostile, root / "custody.age"),
+                (identity, hostile),
+                (str(identity), root / "custody.age"),
+                (identity, str(root / "custody.age")),
+            ):
+                with self.subTest(api="export", value=type(identity_value).__name__):
+                    with self.assertRaises(ValueError):
+                        export_custody(identity_value, "age1fakerecovery", output_value, runner)
+            runner.encrypt_custody.assert_not_called()
+
+            valid = [root / "snapshot.bundle", root / "custody.age", root / "recovery.key", root / "restored"]
+            runner.decrypt_custody = mock.Mock(side_effect=AssertionError("must not decrypt"))
+            for index in range(4):
+                arguments = valid.copy()
+                arguments[index] = hostile
+                with self.subTest(api="restore", index=index):
+                    with self.assertRaises(ValueError):
+                        restore(*arguments, runner)
+            runner.decrypt_custody.assert_not_called()
+            self.assertFalse(hostile.called)
+
+    def test_snapshot_refuses_output_ancestor_mutate_and_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root)
+            exports = root / "exports"
+            exports.mkdir()
+            parked = root / "parked-exports"
+            output = exports / "configuration.bundle"
+            original = secret_custody_module._bundle_file_heads
+
+            def race(bundle_fd, oid_length, budget):
+                heads = original(bundle_fd, oid_length, budget)
+                exports.rename(parked)
+                exports.mkdir()
+                exports.rmdir()
+                parked.rename(exports)
+                return heads
+
+            with mock.patch.object(secret_custody_module, "_bundle_file_heads", side_effect=race), self.assertRaisesRegex(
+                ValueError, "^repository bundle separation refused$",
+            ):
+                snapshot_repository(repository, output, RecoveryRunner())
+            self.assertFalse(output.exists())
+
+    def test_snapshot_verifies_bundle_pack_bytes_not_only_heads(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root)
+
+            class CorruptPackRunner(RecoveryRunner):
+                def create_bundle_descriptors(self, repository_fd, git_fd, output_parent_fd, output_name):
+                    super().create_bundle_descriptors(repository_fd, git_fd, output_parent_fd, output_name)
+                    descriptor = os.open(output_name, os.O_RDWR, dir_fd=output_parent_fd)
+                    try:
+                        size = os.fstat(descriptor).st_size
+                        tail = os.pread(descriptor, 1, size - 1)
+                        os.pwrite(descriptor, bytes([tail[0] ^ 0x01]), size - 1)
+                    finally:
+                        os.close(descriptor)
+
+            output = root / "configuration.bundle"
+            with self.assertRaisesRegex(ValueError, "^repository bundle separation refused$"):
+                snapshot_repository(repository, output, CorruptPackRunner())
+            self.assertFalse(output.exists())
 
     def test_snapshot_creates_bundle_from_clean_committed_repository(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -377,15 +748,9 @@ class RecoveryTests(unittest.TestCase):
                         parked.rename(repository)
 
             output = root / "snapshot.bundle"
-            snapshot_repository(repository, output, RacingRunner())
-            restored = root / "restored"
-            root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                RecoveryRunner().clone_bundle(output, root_fd, restored.name)
-            finally:
-                os.close(root_fd)
-            self.assertEqual((restored / "config.txt").read_text(encoding="utf-8"), "committed\n")
-            self.assertFalse((restored / "database").exists())
+            with self.assertRaisesRegex(ValueError, "^repository bundle separation refused$"):
+                snapshot_repository(repository, output, RacingRunner())
+            self.assertFalse(output.exists())
 
     def test_snapshot_refuses_ref_mutate_and_restore_during_bundle_creation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -675,6 +1040,34 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(len(runner.decrypted_documents), 1)
             self.assertEqual(runner.decrypted_documents[0].name, "age.key")
 
+    def test_restore_refuses_snapshot_same_inode_mutate_and_restore_before_clone(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root, with_secrets=True)
+            snapshot = root / "configuration.bundle"
+            snapshot_repository(repository, snapshot, RecoveryRunner())
+            deployment_identity = root / "deployment.key"
+            deployment_identity.write_text(fake_identity("deployment") + "\n", encoding="utf-8")
+            runner = FakeCryptoRunner()
+            custody_export = root / "identity.age"
+            export_custody(deployment_identity, "age1fakerecovery", custody_export, runner)
+            recovery_identity = root / "recovery.key"
+            recovery_identity.write_text(fake_identity("recovery") + "\n", encoding="utf-8")
+            original_decrypt = runner.decrypt_custody
+
+            def mutate_restore(ciphertext, identity_path):
+                content = snapshot.read_bytes()
+                snapshot.write_bytes(b"invalid bundle bytes")
+                snapshot.write_bytes(content)
+                os.chmod(snapshot, 0o600)
+                return original_decrypt(ciphertext, identity_path)
+
+            runner.decrypt_custody = mutate_restore
+            with self.assertRaises(ValueError):
+                restore(snapshot, custody_export, recovery_identity, root / "restored", runner)
+            self.assertEqual(runner.clone_count, 0)
+            self.assertFalse((root / "restored").exists())
+
     def test_restore_refuses_malformed_derived_recipient_before_cloning(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -712,8 +1105,11 @@ class RecoveryTests(unittest.TestCase):
                 recovery_identity.write_text(fake_identity("recovery") + "\n", encoding="utf-8")
                 runner = FakeCryptoRunner()
 
+                snapshot = root / "unused.bundle"
+                snapshot.write_bytes(b"placeholder bundle bytes")
+                os.chmod(snapshot, 0o600)
                 with self.assertRaises(ValueError):
-                    restore(root / "unused.bundle", custody_export, recovery_identity, root / "restored", runner)
+                    restore(snapshot, custody_export, recovery_identity, root / "restored", runner)
 
                 self.assertEqual(runner.clone_count, 0)
                 self.assertFalse((root / "restored").exists())

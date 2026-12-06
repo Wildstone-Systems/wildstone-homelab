@@ -2234,6 +2234,7 @@ def _run_git_process(
     command: tuple[str, ...] | list[str], pass_fds: tuple[int, ...],
     environment: dict[str, str], budget: OperationBudget, *,
     read_chunk: Callable[[int, int], bytes] = os.read,
+    input_bytes: bytes | None = None,
 ) -> bytes:
     """Stream one Git-compatible child under one deadline and output ceiling."""
     started = False
@@ -2245,9 +2246,12 @@ def _run_git_process(
         timeout = budget.start_subprocess(10.0)
         started = True
         deadline = budget.clock() + timeout
+        if input_bytes is not None and type(input_bytes) is not bytes:
+            raise PublicationError("publication refused")
         try:
             process = subprocess.Popen(
-                command, cwd="/", env=environment, stdin=subprocess.DEVNULL,
+                command, cwd="/", env=environment,
+                stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 pass_fds=pass_fds, close_fds=True, start_new_session=True,
                 bufsize=0,
@@ -2260,6 +2264,14 @@ def _run_git_process(
         for stream, name in streams:
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ, name)
+        input_offset = 0
+        if input_bytes is not None:
+            assert process.stdin is not None
+            if input_bytes:
+                os.set_blocking(process.stdin.fileno(), False)
+                selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
+            else:
+                process.stdin.close()
         stdout = bytearray()
         total = 0
         while selector.get_map():
@@ -2268,6 +2280,23 @@ def _run_git_process(
                 raise PublicationError("publication refused")
             events = selector.select(min(0.05, remaining))
             for key, _ in events:
+                if key.data == "stdin":
+                    try:
+                        written = os.write(
+                            key.fileobj.fileno(),
+                            input_bytes[input_offset:input_offset + 65536],
+                        )
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError:
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
+                        continue
+                    input_offset += written
+                    if input_offset == len(input_bytes):
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
+                    continue
                 try:
                     chunk = read_chunk(key.fileobj.fileno(), 65536)
                 except BlockingIOError:
@@ -2309,6 +2338,8 @@ def _run_git_process(
                 process.stdout.close()
             if process.stderr is not None:
                 process.stderr.close()
+            if process.stdin is not None and not process.stdin.closed:
+                process.stdin.close()
         if started:
             try:
                 budget.finish_subprocess()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 from itertools import islice
 import json
@@ -11,7 +12,6 @@ import re
 import secrets
 import shutil
 import stat
-import subprocess
 import tempfile
 import unicodedata
 from typing import Any
@@ -26,6 +26,7 @@ from recovery.backup_evidence import (
 )
 
 
+_CONCRETE_PATH = type(Path())
 _GIT_ISOLATION = (
     "git", "--no-replace-objects", "--no-optional-locks", "--literal-pathspecs",
     "-c", "core.quotepath=false", "-c", "core.autocrlf=false",
@@ -56,6 +57,7 @@ class RecoveryRunner:
         self.age_path = age_path
         self.age_keygen_path = age_keygen_path
         self.sops_path = sops_path
+        self._active_budget: OperationBudget | None = None
 
     def _run(
         self,
@@ -64,6 +66,9 @@ class RecoveryRunner:
         input_bytes: bytes | None = None,
         extra_env: dict[str, str] | None = None,
         pass_fds: tuple[int, ...] = (),
+        *,
+        budget: OperationBudget | None = None,
+        read_chunk: Any = os.read,
     ) -> bytes:
         environment = {
             "HOME": "/nonexistent", "LANG": "C", "LC_ALL": "C",
@@ -73,23 +78,23 @@ class RecoveryRunner:
         }
         if extra_env:
             environment.update(extra_env)
+        if budget is None:
+            budget = self._active_budget
+        if budget is None:
+            budget = OperationBudget.start(OperationLimits(
+                elapsed_seconds=self.timeout_seconds,
+                filesystem_entries=1, filesystem_files=1, filesystem_bytes=1,
+                validation_objects=1, git_calls=1, git_output_bytes=self.max_output,
+                subprocesses=1, subprocess_output_bytes=self.max_output,
+                subprocess_seconds=self.timeout_seconds,
+            ))
         try:
-            completed = subprocess.run(
-                argv,
-                input=input_bytes,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=self.timeout_seconds,
-                check=False,
-                env=environment,
-                shell=False,
-                pass_fds=pass_fds,
+            return _run_git_process(
+                argv, pass_fds, environment, budget,
+                read_chunk=read_chunk, input_bytes=input_bytes,
             )
-        except (OSError, subprocess.TimeoutExpired) as error:
+        except Exception as error:
             raise RuntimeError(f"{operation} failed") from error
-        if completed.returncode != 0 or len(completed.stdout) > self.max_output:
-            raise RuntimeError(f"{operation} failed")
-        return completed.stdout
 
     def repository_status_descriptors(self, repository_fd: int, git_fd: int) -> bytes:
         return self._run(
@@ -133,6 +138,14 @@ class RecoveryRunner:
             plaintext,
         )
 
+    def decrypt_custody_descriptor(self, ciphertext: bytes, recovery_identity_fd: int) -> bytes:
+        return self._run(
+            "custody decryption",
+            (self.age_path, "--decrypt", "--identity", f"/proc/self/fd/{recovery_identity_fd}"),
+            ciphertext,
+            pass_fds=(recovery_identity_fd,),
+        )
+
     def decrypt_custody(self, ciphertext: bytes, recovery_identity: Path) -> bytes:
         return self._run(
             "custody decryption",
@@ -146,6 +159,14 @@ class RecoveryRunner:
             return output.decode("utf-8").strip()
         except UnicodeDecodeError as error:
             raise RuntimeError("recipient derivation failed") from error
+
+    def clone_bundle_descriptor(self, snapshot_fd: int, destination_parent: int, name: str) -> None:
+        destination = f"/proc/self/fd/{destination_parent}/{name}"
+        self._run(
+            "repository restore",
+            _GIT_ISOLATION + ("clone", "--quiet", f"/proc/self/fd/{snapshot_fd}", destination),
+            pass_fds=(snapshot_fd, destination_parent),
+        )
 
     def clone_bundle(self, snapshot: Path, destination_parent: int, name: str) -> None:
         destination = f"/proc/self/fd/{destination_parent}/{name}"
@@ -162,6 +183,145 @@ class RecoveryRunner:
             ciphertext,
             {"SOPS_AGE_KEY_FILE": str(identity_path)},
         )
+
+
+def _canonical_path_input(value: object, error: str) -> Path:
+    if type(value) is not _CONCRETE_PATH:
+        raise ValueError(error)
+    spelling = str(value)
+    path = Path(spelling)
+    if (
+        not path.is_absolute() or path.as_posix() != spelling
+        or unicodedata.normalize("NFC", spelling) != spelling
+        or any(part in {".", ".."} for part in path.parts)
+        or any(unicodedata.category(character)[0] in {"C", "Z"} for character in spelling)
+    ):
+        raise ValueError(error)
+    return Path(spelling)
+
+
+def _full_identity(metadata: os.stat_result) -> tuple[int, int, int, int, int, int, int, int]:
+    return (
+        metadata.st_dev, metadata.st_ino, metadata.st_mode, metadata.st_uid,
+        metadata.st_nlink, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns,
+    )
+
+
+class _RetainedDirectoryChain:
+    def __init__(self, path: Path, descriptors: list[int]) -> None:
+        self.path = path
+        self.descriptors = descriptors
+        self.identities = tuple(_full_identity(os.fstat(item)) for item in descriptors)
+
+    @property
+    def descriptor(self) -> int:
+        return self.descriptors[-1]
+
+    @classmethod
+    def open(cls, path: Path, *, create: bool, mode: int = 0o700) -> "_RetainedDirectoryChain":
+        descriptors = [os.open(
+            path.anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        )]
+        try:
+            for part in path.parts[1:]:
+                if create:
+                    try:
+                        os.mkdir(part, mode, dir_fd=descriptors[-1])
+                    except FileExistsError:
+                        pass
+                descriptor = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=descriptors[-1],
+                )
+                descriptors.append(descriptor)
+            return cls(path, descriptors)
+        except BaseException:
+            for descriptor in reversed(descriptors):
+                os.close(descriptor)
+            raise
+
+    def refresh(self) -> None:
+        self.identities = tuple(_full_identity(os.fstat(item)) for item in self.descriptors)
+
+    def revalidate(
+        self, *, exact_from: int | None = None, watch_all: bool = False,
+        watch_final: bool = False, watch_parent: bool = False,
+        volatile_inodes: frozenset[tuple[int, int]] = frozenset(),
+    ) -> None:
+        final = len(self.descriptors) - 1
+        for index, (descriptor, identity) in enumerate(zip(self.descriptors, self.identities)):
+            observed = _full_identity(os.fstat(descriptor))
+            inode = (observed[0], observed[1])
+            if inode in volatile_inodes:
+                if observed[:5] != identity[:5]:
+                    raise _bundle_refused()
+            elif (
+                watch_all or (exact_from is not None and index >= exact_from)
+                or (watch_final and index == final) or (watch_parent and index == final - 1)
+            ):
+                if observed != identity:
+                    raise _bundle_refused()
+            elif observed[:5] != identity[:5]:
+                raise _bundle_refused()
+            if index:
+                visible = os.stat(
+                    self.path.parts[index], dir_fd=self.descriptors[index - 1],
+                    follow_symlinks=False,
+                )
+                if _full_identity(visible)[:5] != identity[:5]:
+                    raise _bundle_refused()
+
+    def close(self) -> None:
+        for descriptor in reversed(self.descriptors):
+            os.close(descriptor)
+        self.descriptors.clear()
+
+
+def _open_retained_regular(path: Path) -> tuple[_RetainedDirectoryChain, int]:
+    chain = _RetainedDirectoryChain.open(path.parent, create=False)
+    try:
+        descriptor = os.open(
+            path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            dir_fd=chain.descriptor,
+        )
+        metadata = os.fstat(descriptor)
+        visible = os.stat(path.name, dir_fd=chain.descriptor, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1
+            or metadata.st_uid != os.geteuid() or _full_identity(metadata) != _full_identity(visible)
+        ):
+            raise ValueError("recovery input refused")
+        return chain, descriptor
+    except BaseException:
+        chain.close()
+        raise
+
+
+def _read_retained_file(
+    descriptor: int, limit: int, budget: OperationBudget,
+) -> tuple[bytes, tuple[int, ...], str]:
+    before = os.fstat(descriptor)
+    if (
+        not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+        or before.st_uid != os.geteuid() or before.st_size < 1 or before.st_size > limit
+    ):
+        raise ValueError("recovery input refused")
+    budget.ensure_filesystem_bytes(before.st_size)
+    chunks: list[bytes] = []
+    digest = hashlib.sha256()
+    offset = 0
+    while offset < before.st_size:
+        budget.check()
+        chunk = os.pread(descriptor, min(65536, before.st_size - offset), offset)
+        if not chunk:
+            raise ValueError("recovery input refused")
+        chunks.append(chunk)
+        digest.update(chunk)
+        offset += len(chunk)
+    if os.pread(descriptor, 1, offset) or _full_identity(os.fstat(descriptor)) != _full_identity(before):
+        raise ValueError("recovery input refused")
+    budget.charge_file_read(offset)
+    return b"".join(chunks), _full_identity(before), digest.hexdigest()
 
 
 def _directory_identity(metadata: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -251,13 +411,19 @@ def _validate_recipient(value: str, label: str) -> str:
 
 
 def export_custody(identity: Path, recovery_recipient: str, output: Path, runner: RecoveryRunner) -> None:
+    identity_path = _canonical_path_input(identity, "custody path refused")
+    destination = _canonical_path_input(output, "custody path refused")
     _validate_recipient(recovery_recipient, "recovery")
-    destination = Path(os.path.abspath(output))
     if not destination.name:
         raise ValueError("custody output must name a file")
     output_parent = _open_absolute_directory(destination.parent, create=True)
+    bound_runner = isinstance(runner, RecoveryRunner)
+    if bound_runner:
+        if runner._active_budget is not None:
+            os.close(output_parent)
+            raise ValueError("custody operation refused")
+        runner._active_budget = _new_bundle_budget(runner)
     try:
-        identity_path = Path(identity)
         if identity_path.is_symlink() or not identity_path.is_file():
             raise ValueError("identity must be a regular file")
         with identity_path.open("rb") as stream:
@@ -278,6 +444,8 @@ def export_custody(identity: Path, recovery_recipient: str, output: Path, runner
             raise RuntimeError("custody encryption failed")
         _atomic_write_at(output_parent, destination.name, encrypted, ".recovery-")
     finally:
+        if bound_runner:
+            runner._active_budget = None
         os.close(output_parent)
 
 
@@ -450,13 +618,13 @@ def _bundle_ref_snapshot(
 
 
 def _bundle_file_heads(
-    output_parent_fd: int, output_name: str, oid_length: int, budget: OperationBudget,
+    bundle_fd: int, oid_length: int, budget: OperationBudget,
 ) -> tuple[tuple[str, str], ...]:
     command = [
         "/usr/bin/git", "--no-replace-objects", "--no-optional-locks",
         "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
         "-c", "credential.interactive=false", "-c", "protocol.allow=never",
-        "bundle", "list-heads", f"/proc/self/fd/{output_parent_fd}/{output_name}",
+        "bundle", "list-heads", f"/proc/self/fd/{bundle_fd}",
     ]
     environment = {
         "PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "C.UTF-8",
@@ -465,7 +633,7 @@ def _bundle_file_heads(
         "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false",
     }
     try:
-        raw = _run_git_process(command, (output_parent_fd,), environment, budget)
+        raw = _run_git_process(command, (bundle_fd,), environment, budget)
     except BaseException as exc:
         raise _bundle_refused(exc)
     heads: list[tuple[str, str]] = []
@@ -488,6 +656,61 @@ def _bundle_file_heads(
     if len({name for name, _oid in heads}) != len(heads):
         raise _bundle_refused()
     return tuple(sorted(heads))
+
+
+def _verify_bundle_checksum(
+    bundle_fd: int, object_format: str, budget: OperationBudget,
+) -> None:
+    metadata = os.fstat(bundle_fd)
+    trailer_size = 20 if object_format == "sha1" else 32
+    header_limit = min(metadata.st_size, 1024 * 1024)
+    header = os.pread(bundle_fd, header_limit, 0)
+    separator = header.find(b"\n\n")
+    if separator < 0:
+        raise _bundle_refused()
+    pack_offset = separator + 2
+    pack_size = metadata.st_size - pack_offset
+    if pack_size <= trailer_size or os.pread(bundle_fd, 4, pack_offset) != b"PACK":
+        raise _bundle_refused()
+    digest = hashlib.sha1() if object_format == "sha1" else hashlib.sha256()
+    remaining = pack_size - trailer_size
+    offset = pack_offset
+    while remaining:
+        budget.check()
+        chunk = os.pread(bundle_fd, min(65536, remaining), offset)
+        if not chunk:
+            raise _bundle_refused()
+        digest.update(chunk)
+        offset += len(chunk)
+        remaining -= len(chunk)
+    trailer = os.pread(bundle_fd, trailer_size, offset)
+    if len(trailer) != trailer_size or trailer != digest.digest():
+        raise _bundle_refused()
+    budget.charge_file_read(pack_size)
+
+
+def _verify_bundle_file(
+    repository_fd: int, git_fd: int, bundle_fd: int, budget: OperationBudget,
+) -> None:
+    command = [
+        "/usr/bin/git", "--no-replace-objects",
+        f"--git-dir=/proc/self/fd/{git_fd}", f"--work-tree=/proc/self/fd/{repository_fd}",
+        "--no-optional-locks", "-c", "core.hooksPath=/dev/null",
+        "-c", "credential.helper=", "-c", "credential.interactive=false",
+        "-c", "protocol.allow=never", "bundle", "verify", f"/proc/self/fd/{bundle_fd}",
+    ]
+    environment = {
+        "PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false",
+    }
+    try:
+        _run_git_process(
+            command, (repository_fd, git_fd, bundle_fd), environment, budget,
+        )
+    except BaseException as exc:
+        raise _bundle_refused(exc)
 
 
 def _path_compound_forms(component: str) -> frozenset[str]:
@@ -651,13 +874,15 @@ def _bundle_content_policy(path: str, content: bytes) -> Any | None:
             raise _bundle_refused()
 
 
-def _new_bundle_budget() -> OperationBudget:
+def _new_bundle_budget(runner: RecoveryRunner | None = None) -> OperationBudget:
+    elapsed = 60.0 if runner is None else runner.timeout_seconds
+    output = 768 * 1024 * 1024 if runner is None else runner.max_output
     return OperationBudget.start(OperationLimits(
-        elapsed_seconds=60.0, filesystem_entries=16384, filesystem_files=16384,
+        elapsed_seconds=elapsed, filesystem_entries=16384, filesystem_files=16384,
         filesystem_bytes=768 * 1024 * 1024, validation_objects=524288,
-        git_calls=50000, git_output_bytes=768 * 1024 * 1024,
-        subprocesses=50000, subprocess_output_bytes=768 * 1024 * 1024,
-        subprocess_seconds=60.0,
+        git_calls=50000, git_output_bytes=output,
+        subprocesses=50000, subprocess_output_bytes=output,
+        subprocess_seconds=elapsed,
     ))
 
 
@@ -797,28 +1022,258 @@ def _scan_bundle_repository(
             os.close(repository_fd)
 
 
-def snapshot_repository(repo: Path, output: Path, runner: RecoveryRunner) -> None:
-    repository = Path(os.path.abspath(repo))
-    destination = Path(os.path.abspath(output))
-    if not destination.name:
-        raise ValueError("snapshot output must name a file")
-    repository_fd = git_fd = output_parent_fd = -1
-    temporary_name = f".snapshot-{secrets.token_hex(12)}"
+_BUNDLE_RECOVERY_ERROR = "repository bundle recovery required"
+_BUNDLE_MAX_FILE_BYTES = 768 * 1024 * 1024
+_AT_FDCWD = -100
+_AT_SYMLINK_FOLLOW = 0x400
+
+
+def _bundle_file_identity(metadata: os.stat_result) -> tuple[int, int, int, int, int, int, int, int]:
+    return (
+        metadata.st_dev, metadata.st_ino, metadata.st_mode, metadata.st_nlink,
+        metadata.st_uid, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns,
+    )
+
+
+def _snapshot_bundle_fd(descriptor: int, budget: OperationBudget) -> tuple[tuple[int, ...], str]:
+    before = os.fstat(descriptor)
+    if (
+        not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+        or before.st_uid != os.geteuid() or before.st_mode & 0o777 != 0o600
+        or before.st_size < 1 or before.st_size > _BUNDLE_MAX_FILE_BYTES
+    ):
+        raise _bundle_refused()
+    budget.ensure_filesystem_bytes(before.st_size)
+    digest = hashlib.sha256()
+    offset = 0
+    while offset < before.st_size:
+        budget.check()
+        chunk = os.pread(descriptor, min(65536, before.st_size - offset), offset)
+        if not chunk:
+            raise _bundle_refused()
+        digest.update(chunk)
+        offset += len(chunk)
+    if os.pread(descriptor, 1, offset) or _bundle_file_identity(os.fstat(descriptor)) != _bundle_file_identity(before):
+        raise _bundle_refused()
+    budget.charge_file_read(offset)
+    return _bundle_file_identity(before), digest.hexdigest()
+
+
+def _link_retained_file(descriptor: int, parent_fd: int, name: str) -> None:
+    if not name or "/" in name or "\0" in name:
+        raise _bundle_refused()
+    libc = ctypes.CDLL(None, use_errno=True)
+    function = getattr(libc, "linkat", None)
+    if function is None:
+        raise _bundle_refused()
+    function.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    function.restype = ctypes.c_int
+    source = f"/proc/self/fd/{descriptor}".encode("ascii")
+    if function(_AT_FDCWD, source, parent_fd, name.encode("utf-8"), _AT_SYMLINK_FOLLOW) != 0:
+        raise _bundle_refused(OSError(ctypes.get_errno(), "retained bundle link failed"))
+
+
+def _same_inode(left: os.stat_result, right: os.stat_result) -> bool:
+    return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+
+
+def _unlink_owned(parent_fd: int, name: str | None, descriptor: int) -> bool:
+    if name is None:
+        return True
     try:
-        repository_fd = _open_absolute_directory(repository, create=False)
+        visible = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    if not _same_inode(visible, os.fstat(descriptor)):
+        return False
+    os.unlink(name, dir_fd=parent_fd)
+    return True
+
+
+def _restore_previous_bundle(
+    parent_fd: int, output_name: str, backup_name: str | None, old_fd: int,
+    old_digest: str, budget: OperationBudget,
+) -> bool:
+    try:
+        if backup_name is None:
+            visible = os.stat(output_name, dir_fd=parent_fd, follow_symlinks=False)
+            if not _same_inode(visible, os.fstat(old_fd)):
+                return False
+        else:
+            os.replace(backup_name, output_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        os.fsync(parent_fd)
+        restored_fd = os.open(output_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+        try:
+            metadata, digest = _snapshot_bundle_fd(restored_fd, budget)
+            return _same_inode(os.fstat(old_fd), os.fstat(restored_fd)) and digest == old_digest and metadata[5] > 0
+        finally:
+            os.close(restored_fd)
+    except BaseException:
+        return False
+
+
+def _publish_bundle_fd(
+    parent_fd: int, output_name: str, held_name: str, bundle_fd: int,
+    expected_identity: tuple[int, ...], expected_digest: str, budget: OperationBudget,
+) -> None:
+    install_name = f".snapshot-install-{secrets.token_hex(12)}"
+    backup_name: str | None = None
+    recovery_candidate_name: str | None = None
+    old_fd = -1
+    old_digest = ""
+    published = False
+    publication_durable = False
+    committed = False
+    try:
+        identity, digest = _snapshot_bundle_fd(bundle_fd, budget)
+        if identity != expected_identity or digest != expected_digest:
+            raise _bundle_refused()
+        _link_retained_file(bundle_fd, parent_fd, install_name)
+        if not _unlink_owned(parent_fd, held_name, bundle_fd):
+            raise _bundle_refused()
+        identity, digest = _snapshot_bundle_fd(bundle_fd, budget)
+        if digest != expected_digest:
+            raise _bundle_refused()
+        publication_identity = identity
+        try:
+            old_fd = os.open(output_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        else:
+            old_metadata = os.fstat(old_fd)
+            if (
+                not stat.S_ISREG(old_metadata.st_mode) or old_metadata.st_nlink != 1
+                or old_metadata.st_uid != os.geteuid() or old_metadata.st_mode & 0o777 != 0o600
+            ):
+                raise _bundle_refused()
+            _old_identity, old_digest = _snapshot_bundle_fd(old_fd, budget)
+            backup_name = f".snapshot-backup-{secrets.token_hex(12)}"
+            _link_retained_file(old_fd, parent_fd, backup_name)
+            os.fsync(parent_fd)
+            if not _same_inode(
+                os.stat(output_name, dir_fd=parent_fd, follow_symlinks=False), os.fstat(old_fd),
+            ):
+                raise _bundle_refused()
+        os.replace(install_name, output_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        published = True
+        os.fsync(parent_fd)
+        readback_fd = os.open(output_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+        try:
+            readback_identity, readback_digest = _snapshot_bundle_fd(readback_fd, budget)
+            if (
+                not _same_inode(os.fstat(readback_fd), os.fstat(bundle_fd))
+                or readback_identity[:6] != publication_identity[:6]
+                or readback_digest != expected_digest
+            ):
+                raise _bundle_refused()
+        finally:
+            os.close(readback_fd)
+        publication_durable = True
+        if backup_name is not None:
+            os.unlink(backup_name, dir_fd=parent_fd)
+            backup_name = None
+            os.fsync(parent_fd)
+        committed = True
+    except BaseException as exc:
+        if publication_durable:
+            raise ValueError(_BUNDLE_RECOVERY_ERROR) from exc
+        try:
+            visible = os.stat(output_name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            visible = None
+        except OSError as classify_exc:
+            raise ValueError(_BUNDLE_RECOVERY_ERROR) from classify_exc
+        if visible is not None and _same_inode(visible, os.fstat(bundle_fd)):
+            # A rename can have completed even when an injected wrapper raises.
+            published = True
+        elif backup_name is not None:
+            if visible is None or old_fd < 0 or not _same_inode(visible, os.fstat(old_fd)):
+                raise ValueError(_BUNDLE_RECOVERY_ERROR) from exc
+            try:
+                if not _unlink_owned(parent_fd, backup_name, old_fd):
+                    raise OSError("prior artifact backup changed")
+                os.fsync(parent_fd)
+                backup_name = None
+            except BaseException as cleanup_exc:
+                raise ValueError(_BUNDLE_RECOVERY_ERROR) from cleanup_exc
+        if published:
+            try:
+                recovery_candidate_name = f".snapshot-recovery-candidate-{secrets.token_hex(12)}"
+                _link_retained_file(bundle_fd, parent_fd, recovery_candidate_name)
+                os.fsync(parent_fd)
+            except BaseException as preserve_exc:
+                raise ValueError(_BUNDLE_RECOVERY_ERROR) from preserve_exc
+            if old_fd >= 0:
+                restored = _restore_previous_bundle(
+                    parent_fd, output_name, backup_name, old_fd, old_digest, budget,
+                )
+                if restored:
+                    backup_name = None
+                else:
+                    raise ValueError(_BUNDLE_RECOVERY_ERROR) from exc
+            else:
+                try:
+                    visible = os.stat(output_name, dir_fd=parent_fd, follow_symlinks=False)
+                    if not _same_inode(visible, os.fstat(bundle_fd)):
+                        raise OSError("published bundle identity changed")
+                    os.unlink(output_name, dir_fd=parent_fd)
+                    os.fsync(parent_fd)
+                except BaseException as cleanup_exc:
+                    raise ValueError(_BUNDLE_RECOVERY_ERROR) from cleanup_exc
+            try:
+                os.unlink(recovery_candidate_name, dir_fd=parent_fd)
+                os.fsync(parent_fd)
+                recovery_candidate_name = None
+            except BaseException as cleanup_exc:
+                raise ValueError(_BUNDLE_RECOVERY_ERROR) from cleanup_exc
+        if isinstance(exc, ValueError) and str(exc) in {_BUNDLE_ERROR, _BUNDLE_RECOVERY_ERROR}:
+            raise
+        raise _bundle_refused(exc)
+    finally:
+        if not committed:
+            try:
+                _unlink_owned(parent_fd, install_name, bundle_fd)
+            except OSError:
+                pass
+        if backup_name is not None and old_fd >= 0:
+            # Preserve the exact prior artifact when durable classification is ambiguous.
+            pass
+        if old_fd >= 0:
+            os.close(old_fd)
+
+
+def snapshot_repository(repo: Path, output: Path, runner: RecoveryRunner) -> None:
+    repository = _canonical_path_input(repo, _BUNDLE_ERROR)
+    destination = _canonical_path_input(output, _BUNDLE_ERROR)
+    if not destination.name:
+        raise _bundle_refused()
+    repository_fd = git_fd = output_parent_fd = bundle_fd = -1
+    repository_chain: _RetainedDirectoryChain | None = None
+    output_chain: _RetainedDirectoryChain | None = None
+    temporary_name = f".snapshot-create-{secrets.token_hex(12)}"
+    held_name = f".snapshot-held-{secrets.token_hex(12)}"
+    separation_budget = _new_bundle_budget(runner)
+    if runner._active_budget is not None:
+        raise _bundle_refused()
+    runner._active_budget = separation_budget
+    try:
+        repository_chain = _RetainedDirectoryChain.open(repository, create=False)
+        repository_fd = repository_chain.descriptor
         repository_identity = _directory_identity(os.fstat(repository_fd))
+        repository_full_identity = _full_identity(os.fstat(repository_fd))
         git_fd = os.open(
             ".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
             dir_fd=repository_fd,
         )
         git_identity = _directory_identity(os.fstat(git_fd))
-        separation_budget = _new_bundle_budget()
         separation_snapshot = _scan_bundle_repository(
             repository, separation_budget, repository_fd=repository_fd, git_fd=git_fd,
         )
         if runner.repository_status_descriptors(repository_fd, git_fd):
             raise ValueError("repository must be clean, including untracked files")
-        output_parent_fd = _open_absolute_directory(destination.parent, create=True)
+        output_chain = _RetainedDirectoryChain.open(destination.parent, create=True)
+        output_parent_fd = output_chain.descriptor
+        repository_chain.refresh()
         temporary_fd = os.open(
             temporary_name,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -829,13 +1284,39 @@ def snapshot_repository(repo: Path, output: Path, runner: RecoveryRunner) -> Non
         runner.create_bundle_descriptors(
             repository_fd, git_fd, output_parent_fd, temporary_name,
         )
+        bundle_fd = os.open(
+            temporary_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=output_parent_fd,
+        )
+        metadata = os.fstat(bundle_fd)
+        if (
+            not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1
+            or metadata.st_uid != os.geteuid()
+        ):
+            raise _bundle_refused()
+        os.fchmod(bundle_fd, 0o600)
+        os.fsync(bundle_fd)
+        os.replace(
+            temporary_name, held_name,
+            src_dir_fd=output_parent_fd, dst_dir_fd=output_parent_fd,
+        )
+        if not _same_inode(
+            os.stat(held_name, dir_fd=output_parent_fd, follow_symlinks=False),
+            os.fstat(bundle_fd),
+        ):
+            raise _bundle_refused()
+        # Establish the ancestry baseline only after all owned pre-verification
+        # namespace creation; no path component should change before publication.
+        repository_chain.refresh()
+        output_chain.refresh()
+        bundle_identity, bundle_digest = _snapshot_bundle_fd(bundle_fd, separation_budget)
         object_format, head, refs = separation_snapshot
         oid_length = 40 if object_format == "sha1" else 64
         expected_heads = tuple(sorted((*refs, ("HEAD", head))))
-        if _bundle_file_heads(
-            output_parent_fd, temporary_name, oid_length, separation_budget,
-        ) != expected_heads:
+        if _bundle_file_heads(bundle_fd, oid_length, separation_budget) != expected_heads:
             raise _bundle_refused()
+        _verify_bundle_checksum(bundle_fd, object_format, separation_budget)
+        _verify_bundle_file(repository_fd, git_fd, bundle_fd, separation_budget)
         if runner.repository_status_descriptors(repository_fd, git_fd):
             raise ValueError("repository must be clean, including untracked files")
         if _scan_bundle_repository(
@@ -850,43 +1331,61 @@ def snapshot_repository(repo: Path, output: Path, runner: RecoveryRunner) -> Non
         if (
             visible_repository_identity != repository_identity
             or visible_git_identity != git_identity
+            or _full_identity(os.fstat(repository_fd)) != repository_full_identity
             or _directory_identity(os.fstat(repository_fd)) != repository_identity
             or _directory_identity(os.fstat(git_fd)) != git_identity
         ):
             raise _bundle_refused()
-        bundle_fd = os.open(
-            temporary_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-            dir_fd=output_parent_fd,
+        common_parts = 0
+        for repository_part, output_part in zip(repository.parts, destination.parent.parts):
+            if repository_part != output_part:
+                break
+            common_parts += 1
+        if common_parts > 1:
+            repository_exact_from = output_exact_from = common_parts - 1
+        else:
+            repository_exact_from = max(1, len(repository_chain.descriptors) - 2)
+            output_exact_from = max(1, len(output_chain.descriptors) - 2)
+        repository_chain.revalidate(exact_from=repository_exact_from)
+        output_chain.revalidate(exact_from=output_exact_from)
+        _publish_bundle_fd(
+            output_parent_fd, destination.name, held_name, bundle_fd,
+            bundle_identity, bundle_digest, separation_budget,
         )
-        try:
-            bundle_metadata = os.fstat(bundle_fd)
-            if (
-                not stat.S_ISREG(bundle_metadata.st_mode) or bundle_metadata.st_nlink != 1
-                or bundle_metadata.st_uid != os.geteuid()
-            ):
-                raise _bundle_refused()
-            os.fchmod(bundle_fd, 0o600)
-            os.fsync(bundle_fd)
-        finally:
-            os.close(bundle_fd)
-        os.replace(
-            temporary_name, destination.name,
-            src_dir_fd=output_parent_fd, dst_dir_fd=output_parent_fd,
-        )
-        os.fsync(output_parent_fd)
-    except BaseException:
-        if output_parent_fd >= 0:
-            try:
-                os.unlink(temporary_name, dir_fd=output_parent_fd)
-            except FileNotFoundError:
-                pass
+        repository_chain.revalidate()
+        output_chain.revalidate()
+    except ValueError:
         raise
+    except BaseException as exc:
+        raise _bundle_refused(exc)
     finally:
+        runner._active_budget = None
         if output_parent_fd >= 0:
+            if bundle_fd >= 0:
+                for name in (temporary_name, held_name):
+                    try:
+                        if not _unlink_owned(output_parent_fd, name, bundle_fd):
+                            os.unlink(name, dir_fd=output_parent_fd)
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        pass
+            else:
+                try:
+                    os.unlink(temporary_name, dir_fd=output_parent_fd)
+                except FileNotFoundError:
+                    pass
+        if bundle_fd >= 0:
+            os.close(bundle_fd)
+        if output_chain is not None:
+            output_chain.close()
+        elif output_parent_fd >= 0:
             os.close(output_parent_fd)
         if git_fd >= 0:
             os.close(git_fd)
-        if repository_fd >= 0:
+        if repository_chain is not None:
+            repository_chain.close()
+        elif repository_fd >= 0:
             os.close(repository_fd)
 
 
@@ -985,10 +1484,23 @@ def restore(
     destination: Path,
     runner: RecoveryRunner,
 ) -> None:
-    target = Path(os.path.abspath(destination))
+    snapshot_path = _canonical_path_input(snapshot, "restore path refused")
+    custody_path = _canonical_path_input(custody_export, "restore path refused")
+    recovery_identity_path = _canonical_path_input(recovery_identity, "restore path refused")
+    target = _canonical_path_input(destination, "restore path refused")
     if not target.name:
         raise ValueError("restore destination must be empty")
     parent_descriptor = _open_absolute_directory(target.parent, create=True)
+    bound_runner = isinstance(runner, RecoveryRunner)
+    if bound_runner:
+        if runner._active_budget is not None:
+            os.close(parent_descriptor)
+            raise ValueError("restore operation refused")
+        runner._active_budget = _new_bundle_budget(runner)
+    operation_budget = runner._active_budget if bound_runner else _new_bundle_budget()
+    assert operation_budget is not None
+    snapshot_chain = custody_chain = recovery_identity_chain = None
+    snapshot_fd = custody_fd = recovery_identity_fd = -1
     staging_name: str | None = None
     staging_descriptor: int | None = None
     try:
@@ -1013,15 +1525,36 @@ def restore(
             finally:
                 os.close(target_descriptor)
 
-        encrypted = Path(custody_export).read_bytes()
-        if len(encrypted) > 4 * 1024 * 1024:
-            raise ValueError("custody export exceeds size limit")
+        snapshot_chain, snapshot_fd = _open_retained_regular(snapshot_path)
+        custody_chain, custody_fd = _open_retained_regular(custody_path)
+        recovery_identity_chain, recovery_identity_fd = _open_retained_regular(recovery_identity_path)
+        snapshot_identity, snapshot_digest = _snapshot_bundle_fd(snapshot_fd, operation_budget)
+        encrypted, custody_identity, custody_digest = _read_retained_file(
+            custody_fd, 4 * 1024 * 1024, operation_budget,
+        )
+        _recovery_bytes, recovery_identity_snapshot, recovery_identity_digest = _read_retained_file(
+            recovery_identity_fd, 64 * 1024, operation_budget,
+        )
         identity = _parse_escrow(
-            runner.decrypt_custody(encrypted, Path(recovery_identity))
+            runner.decrypt_custody_descriptor(encrypted, recovery_identity_fd)
         )
         recipient = _validate_recipient(
             runner.recipient_for_identity(identity), "derived"
         )
+        current_snapshot_identity, current_snapshot_digest = _snapshot_bundle_fd(
+            snapshot_fd, operation_budget,
+        )
+        current_custody = _read_retained_file(custody_fd, 4 * 1024 * 1024, operation_budget)
+        current_recovery = _read_retained_file(recovery_identity_fd, 64 * 1024, operation_budget)
+        if (
+            current_snapshot_identity != snapshot_identity or current_snapshot_digest != snapshot_digest
+            or current_custody[1:] != (custody_identity, custody_digest)
+            or current_recovery[1:] != (recovery_identity_snapshot, recovery_identity_digest)
+        ):
+            raise ValueError("restore input changed")
+        snapshot_chain.revalidate(watch_final=True)
+        custody_chain.revalidate(watch_final=True)
+        recovery_identity_chain.revalidate(watch_final=True)
 
         staging_name = f".restore-{secrets.token_hex(12)}"
         os.mkdir(staging_name, 0o700, dir_fd=parent_descriptor)
@@ -1030,9 +1563,17 @@ def restore(
             os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
             dir_fd=parent_descriptor,
         )
+        snapshot_chain.refresh()
+        custody_chain.refresh()
+        recovery_identity_chain.refresh()
         staging = Path(f"/proc/{os.getpid()}/fd/{staging_descriptor}")
         repository = staging / "repository"
-        runner.clone_bundle(Path(snapshot), staging_descriptor, "repository")
+        runner.clone_bundle_descriptor(snapshot_fd, staging_descriptor, "repository")
+        final_snapshot_identity, final_snapshot_digest = _snapshot_bundle_fd(
+            snapshot_fd, operation_budget,
+        )
+        if final_snapshot_identity != snapshot_identity or final_snapshot_digest != snapshot_digest:
+            raise ValueError("restore input changed")
         _secure_restored_evidence(repository)
         custody = staging / "custody"
         custody.mkdir(mode=0o700)
@@ -1058,6 +1599,18 @@ def restore(
                 raise ValueError("ciphertext recipient does not match restored identity")
             runner.decrypt_sops(ciphertext, restored_identity)
 
+        final_snapshot_identity, final_snapshot_digest = _snapshot_bundle_fd(snapshot_fd, operation_budget)
+        final_custody = _read_retained_file(custody_fd, 4 * 1024 * 1024, operation_budget)
+        final_recovery = _read_retained_file(recovery_identity_fd, 64 * 1024, operation_budget)
+        if (
+            final_snapshot_identity != snapshot_identity or final_snapshot_digest != snapshot_digest
+            or final_custody[1:] != (custody_identity, custody_digest)
+            or final_recovery[1:] != (recovery_identity_snapshot, recovery_identity_digest)
+        ):
+            raise ValueError("restore input changed")
+        snapshot_chain.revalidate(watch_final=True)
+        custody_chain.revalidate(watch_final=True)
+        recovery_identity_chain.revalidate(watch_final=True)
         if target_exists:
             os.rmdir(target.name, dir_fd=parent_descriptor)
         os.replace(
@@ -1068,8 +1621,16 @@ def restore(
         )
         staging_name = None
     finally:
+        for descriptor in (recovery_identity_fd, custody_fd, snapshot_fd):
+            if descriptor >= 0:
+                os.close(descriptor)
+        for chain in (recovery_identity_chain, custody_chain, snapshot_chain):
+            if chain is not None:
+                chain.close()
         if staging_descriptor is not None:
             os.close(staging_descriptor)
         if staging_name is not None:
             shutil.rmtree(staging_name, ignore_errors=True, dir_fd=parent_descriptor)
+        if bound_runner:
+            runner._active_budget = None
         os.close(parent_descriptor)

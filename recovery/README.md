@@ -147,11 +147,25 @@ databases, logs, volumes, sockets, runtime state, private keys, projected
 plaintext, backup payloads, and plaintext credentials make the snapshot fail
 closed without changing an existing output.
 
-The repository and `.git` directories remain descriptor-bound through the
-cleanliness checks, scan, and bundle creation, and their identities and refs are
-revalidated before publication. A successful snapshot writes a mode `0600` Git
-bundle through a temporary file, fsync, and atomic rename. Commit and review
-intended changes before taking a snapshot.
+The repository, output ancestry, and `.git` directories remain descriptor-bound
+through the cleanliness checks, scan, and bundle creation; their identities,
+ancestry, and refs are revalidated before publication. Public recovery APIs
+accept exact built-in absolute `Path` values only and reject lexical aliases,
+control/space characters, and symlink components before path behavior. Bundle
+creation, verification, list-heads, scans, and restore commands share one finite
+operation deadline, subprocess-count/time budget, and combined stdout/stderr
+ceiling; every owned process group is retired on success or failure.
+
+A successful snapshot retains the exact mode `0600` bundle inode, verifies heads,
+Git bundle structure, and the embedded pack checksum through that descriptor,
+then performs a bounded full digest and identity readback immediately before and
+after descriptor-relative publication. An existing output is hard-linked to a
+private retained backup until replacement and parent-directory fsync are durable.
+Pre-commit failure restores the prior exact inode and bytes. If rollback
+durability cannot be classified, recovery refuses with
+`repository bundle recovery required` and preserves the prior output plus a
+`.snapshot-recovery-candidate-*` bundle for deterministic operator recovery.
+Commit and review intended changes before taking a snapshot.
 
 ## Escrow contract
 
