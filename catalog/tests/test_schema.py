@@ -389,6 +389,41 @@ class SchemaNegativeTests(unittest.TestCase):
             for document in documents:
                 with self.subTest(document=document), self.assertRaises(ValidationError):
                     ProjectMetadata.from_json(json.dumps(document), project, {HOST: {"example-app"}})
+    def test_backup_contract_is_complete_and_closed(self):
+        base = json.loads(fixture_text("project-managed.json"))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            metadata = ProjectMetadata.from_json(json.dumps(base), project, {HOST: {"example-app"}})
+            self.assertEqual(metadata.backup.consistency, "stop")
+            self.assertEqual(metadata.backup.encryption, "required")
+            self.assertEqual(metadata.backup.retention, "operator-policy")
+            self.assertEqual(metadata.backup.artifacts, ("config",))
+            self.assertEqual(metadata.recovery.restore_order, ("config",))
+            self.assertEqual(
+                metadata.recovery.prerequisites,
+                ("configuration", "secret-custody", "application-data"),
+            )
+
+        documents = []
+        for section, fields in (
+            ("backup", ("consistency", "encryption", "retention", "artifacts")),
+            ("recovery", ("prerequisites", "restore_order", "single_writer")),
+        ):
+            for field in fields:
+                value = deepcopy(base)
+                del value[section][field]
+                documents.append(value)
+            value = deepcopy(base)
+            value[section]["payload_path"] = "/private/backup"
+            documents.append(value)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            for document in documents:
+                with self.subTest(document=document), self.assertRaises(ValidationError):
+                    ProjectMetadata.from_json(json.dumps(document), project, {HOST: {"example-app"}})
+
     def test_rejects_unsafe_secret_paths_and_projected_or_runtime_content(self):
         base = json.loads(fixture_text("project-managed.json"))
         documents = [json.loads((INVALID / "unsafe-secret-path.json").read_text(encoding="utf-8"))]

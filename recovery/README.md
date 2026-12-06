@@ -63,6 +63,62 @@ Replace the abbreviated recipient with the recipient derived from the offline
 recovery identity. Never put either private identity in source control or a
 command argument.
 
+## Backup evidence contract
+
+Declarative backup evidence is configuration, not a backup payload. Store one
+canonical file per service at
+`recovery/evidence/<service_id>.json` in the configuration repository. The file
+is compact, sorted-key UTF-8 JSON with one final newline and mode `0600`:
+
+```json
+{"backup_artifact_id":"backup-20261204-123456-a1b2c3","configuration_commit":"<full commit object ID>","metadata_sha256":"<lowercase SHA-256>","observed_at":"2026-12-04T12:34:56Z","restore_result":"verified","schema_version":1,"service_id":"svc_0123456789abcdef0123456789abcdef"}
+```
+
+`configuration_commit` is a full local commit object ID, never a branch, tag,
+abbreviation, or revision expression. `metadata_sha256` is the lowercase SHA-256
+of the exact `projects/<project>/project.metadata.json` bytes in that commit.
+Validation resolves the service identity to exactly one canonical project at
+that commit and validates that metadata, including its complete storage,
+backup, and recovery contract, through the current catalog schema. Evidence
+cannot repair incomplete project metadata.
+
+`backup_artifact_id` is an opaque identifier for correlation with a separately
+held private backup system. It is not a file path, URL, URI, DSN, credential,
+secret, or payload locator. The closed evidence record may contain only the
+seven fields shown above. Application data, database exports, logs, volumes,
+sockets, raw backup bytes, Caddy private keys, credentials, and projected
+plaintext—including `/run/wildstone/secrets/current`—must never enter this path
+or Git.
+
+`restore_result` has only these meanings:
+
+- `verified`: a separate restore exercise verified the private artifact;
+- `failed`: that restore exercise completed unsuccessfully; and
+- `not-tested`: no restore result has been established.
+
+A record documents an observation; it does not create a backup, perform a
+restore, prove retention, or claim application-data recoverability. Create or
+update the private backup first, perform the separately authorized restore test
+if applicable, then write the identifier-only evidence, validate it with
+`validate_backup_evidence`, review and commit it, and take a clean configuration
+snapshot. Never silently overwrite an existing evidence record. Dirty, staged,
+or untracked evidence and ciphertext make `snapshot_repository` refuse.
+
+The Git bundle recovers reviewed Compose configuration, SOPS ciphertext,
+project metadata, and identifier-only evidence. Git checkout cannot represent
+mode `0600`; restore reapplies and fsyncs that mode before publishing the
+restored repository. Private application backup payloads remain under separate
+backup custody and must be restored by their service procedure after
+single-writer fencing. Age identity escrow remains separately encrypted to an
+independent recovery identity.
+
+This separation preserves management independence: with Arcane, Homarr,
+Caddy, shared sign-in, and the application unavailable, an operator can recover
+the configuration bundle and age custody over SSH, inspect the evidence, and
+use the reviewed project with direct Docker Compose. Application-data recovery
+is a separate human-approved operation and is not implied by configuration
+bundle success.
+
 ## Snapshot contract
 
 `snapshot_repository` refuses staged, modified, deleted, or untracked content.

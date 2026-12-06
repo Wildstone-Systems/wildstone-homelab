@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import json
+from itertools import islice
 from pathlib import Path
 import re
 import secrets
@@ -281,6 +282,54 @@ def _ciphertext_recipients(ciphertext: bytes) -> list[str]:
     return recipients
 
 
+def _secure_restored_evidence(repository: Path) -> None:
+    """Restore Git's non-executable mode to the evidence API's private 0600 mode."""
+
+    repository_fd = os.open(repository, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    recovery_fd = evidence_fd = -1
+    try:
+        try:
+            recovery_fd = os.open(
+                "recovery", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=repository_fd,
+            )
+            evidence_fd = os.open(
+                "evidence", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=recovery_fd,
+            )
+        except FileNotFoundError:
+            return
+        with os.scandir(evidence_fd) as entries:
+            names = [entry.name for entry in islice(entries, 4097)]
+        if len(names) > 4096:
+            raise ValueError("restored evidence namespace is invalid")
+        for name in names:
+            if re.fullmatch(r"svc_[0-9a-f]{32}[.]json", name) is None:
+                raise ValueError("restored evidence namespace is invalid")
+            descriptor = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=evidence_fd,
+            )
+            try:
+                metadata = os.fstat(descriptor)
+                if (
+                    not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1
+                    or metadata.st_uid != os.geteuid()
+                ):
+                    raise ValueError("restored evidence file is invalid")
+                os.fchmod(descriptor, 0o600)
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        os.fsync(evidence_fd)
+    finally:
+        if evidence_fd >= 0:
+            os.close(evidence_fd)
+        if recovery_fd >= 0:
+            os.close(recovery_fd)
+        os.close(repository_fd)
+
+
 def restore(
     snapshot: Path,
     custody_export: Path,
@@ -336,6 +385,7 @@ def restore(
         staging = Path(f"/proc/{os.getpid()}/fd/{staging_descriptor}")
         repository = staging / "repository"
         runner.clone_bundle(Path(snapshot), staging_descriptor, "repository")
+        _secure_restored_evidence(repository)
         custody = staging / "custody"
         custody.mkdir(mode=0o700)
         os.chmod(custody, 0o700)

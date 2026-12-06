@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,11 @@ import tempfile
 import unittest
 from unittest import mock
 
+from recovery.backup_evidence import validate_backup_evidence
 from recovery.secret_custody import RecoveryRunner, export_custody, restore, snapshot_repository
+
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def fake_identity(label: str) -> str:
@@ -73,7 +78,9 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(call.kwargs["env"], {"HOME": "/nonexistent", "LANG": "C", "LC_ALL": "C", "PATH": "/usr/local/bin:/usr/bin:/bin"})
         self.assertFalse(call.kwargs["shell"])
 
-    def _repository(self, root: Path, *, with_secrets: bool = False) -> Path:
+    def _repository(
+        self, root: Path, *, with_secrets: bool = False, with_project_evidence: bool = False,
+    ) -> Path:
         repository = root / "source"
         subprocess.run(("git", "init", "--quiet", str(repository)), check=True)
         subprocess.run(("git", "-C", str(repository), "config", "user.name", "Test"), check=True)
@@ -91,8 +98,51 @@ class RecoveryTests(unittest.TestCase):
                 "data": "fake-ciphertext",
                 "sops": {"age": [{"recipient": recipient}]},
             }), encoding="utf-8")
+        metadata_bytes = b""
+        if with_project_evidence:
+            project = repository / "projects" / "example-app"
+            project.mkdir(parents=True)
+            (project / "compose.yaml").write_text("services:\n  app:\n    image: pinned\n", encoding="utf-8")
+            model = {"services": {"app": {
+                "image": "docker.io/library/busybox@sha256:" + "d" * 64,
+                "expose": ["8080"],
+                "volumes": [
+                    {"type": "bind", "source": "/srv/wildstone/apps/example-app/config", "target": "/config", "read_only": False},
+                    {"type": "bind", "source": "/srv/example-media", "target": "/media", "read_only": True},
+                ],
+            }}}
+            (project / "compose.rendered.json").write_text(
+                json.dumps(model, separators=(",", ":"), sort_keys=True) + "\n", encoding="utf-8",
+            )
+            metadata = json.loads((ROOT / "catalog/fixtures/valid/project-managed.json").read_text(encoding="utf-8"))
+            metadata["catalog"] = None
+            metadata_bytes = (json.dumps(metadata, separators=(",", ":"), sort_keys=True) + "\n").encode()
+            (project / "project.metadata.json").write_bytes(metadata_bytes)
         subprocess.run(("git", "-C", str(repository), "add", "."), check=True)
         subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "fixture"), check=True)
+        if with_project_evidence:
+            commit = subprocess.run(
+                ("git", "-C", str(repository), "rev-parse", "HEAD"), check=True,
+                capture_output=True, text=True,
+            ).stdout.strip()
+            service_id = "svc_0123456789abcdef0123456789abcdef"
+            evidence = {
+                "schema_version": 1,
+                "service_id": service_id,
+                "configuration_commit": commit,
+                "observed_at": "2026-12-04T12:34:56Z",
+                "backup_artifact_id": "backup-20261204-123456-a1b2c3",
+                "restore_result": "verified",
+                "metadata_sha256": hashlib.sha256(metadata_bytes).hexdigest(),
+            }
+            evidence_path = repository / "recovery" / "evidence" / f"{service_id}.json"
+            evidence_path.parent.mkdir(parents=True)
+            evidence_path.write_text(
+                json.dumps(evidence, separators=(",", ":"), sort_keys=True) + "\n", encoding="utf-8",
+            )
+            os.chmod(evidence_path, 0o600)
+            subprocess.run(("git", "-C", str(repository), "add", "."), check=True)
+            subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "evidence"), check=True)
         return repository
 
     def test_snapshot_creates_bundle_from_clean_committed_repository(self) -> None:
@@ -110,6 +160,44 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual((clone / "config.txt").read_text(encoding="utf-8"), "committed\n")
             self.assertEqual(os.stat(output).st_mode & 0o777, 0o600)
 
+    def test_snapshot_restores_project_metadata_without_application_data(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root, with_secrets=True, with_project_evidence=True)
+            service_id = "svc_0123456789abcdef0123456789abcdef"
+            evidence_path = repository / "recovery" / "evidence" / f"{service_id}.json"
+            validate_backup_evidence(repository, evidence_path)
+            application_data = root / "application-data"
+            application_data.mkdir()
+            (application_data / "database.db").write_text("private application state\n", encoding="utf-8")
+            snapshot = root / "configuration.bundle"
+            snapshot_repository(repository, snapshot, RecoveryRunner())
+            deployment_identity = root / "deployment.key"
+            deployment_identity.write_text(fake_identity("deployment") + "\n", encoding="utf-8")
+            custody_export = root / "identity.age"
+            runner = FakeCryptoRunner()
+            export_custody(deployment_identity, "age1fakerecovery", custody_export, runner)
+            recovery_identity = root / "recovery.key"
+            recovery_identity.write_text(fake_identity("recovery") + "\n", encoding="utf-8")
+            destination = root / "restored"
+
+            restore(snapshot, custody_export, recovery_identity, destination, runner)
+
+            restored = destination / "repository"
+            restored_evidence = restored / "recovery" / "evidence" / f"{service_id}.json"
+            validated = validate_backup_evidence(restored, restored_evidence)
+            self.assertEqual(validated.service_id, service_id)
+            self.assertTrue((restored / "projects/example-app/project.metadata.json").is_file())
+            self.assertTrue((restored / "config/service.sops.json").is_file())
+            forbidden = (
+                restored / "application-data", restored / "database", restored / "logs",
+                restored / "volumes", restored / "sockets", restored / "backup-payload",
+                restored / "run/wildstone/secrets/current",
+            )
+            self.assertTrue(all(not path.exists() for path in forbidden))
+            self.assertEqual((application_data / "database.db").read_text(encoding="utf-8"), "private application state\n")
+            self.assertEqual(os.stat(snapshot).st_mode & 0o777, 0o600)
+
     def test_snapshot_refuses_dirty_or_untracked_repository(self) -> None:
         for change in ("dirty", "untracked"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
@@ -125,6 +213,31 @@ class RecoveryTests(unittest.TestCase):
                     snapshot_repository(repository, output, RecoveryRunner())
 
                 self.assertFalse(output.exists())
+
+    def test_snapshot_refuses_dirty_staged_or_untracked_evidence_and_ciphertext(self) -> None:
+        for target in ("evidence", "ciphertext"):
+            for state in ("dirty", "staged", "untracked"):
+                with self.subTest(target=target, state=state), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    repository = self._repository(root, with_secrets=True, with_project_evidence=True)
+                    if target == "evidence":
+                        tracked = repository / "recovery/evidence/svc_0123456789abcdef0123456789abcdef.json"
+                        untracked = tracked.with_name("svc_abcdefabcdefabcdefabcdefabcdefab.json")
+                    else:
+                        tracked = repository / "config/service.sops.json"
+                        untracked = repository / "config/other.sops.json"
+                    if state == "untracked":
+                        untracked.write_text("not committed\n", encoding="utf-8")
+                    else:
+                        tracked.write_text("changed\n", encoding="utf-8")
+                        if state == "staged":
+                            subprocess.run(("git", "-C", str(repository), "add", os.fspath(tracked.relative_to(repository))), check=True)
+                    output = root / "configuration.bundle"
+
+                    with self.assertRaisesRegex(ValueError, "clean"):
+                        snapshot_repository(repository, output, RecoveryRunner())
+
+                    self.assertFalse(output.exists())
 
     def test_export_encrypts_bounded_identity_json_without_plaintext_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
