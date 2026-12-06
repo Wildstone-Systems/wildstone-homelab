@@ -36,21 +36,20 @@ _MAX_JSON_OBJECTS = 128
 _MAX_TREE_ENTRIES = 4096
 _MAX_PROJECT_BYTES = 64 * 1024 * 1024
 _FORBIDDEN_TEXT = re.compile(
-    r"(?:^|[^a-z0-9])(?:password|passwd|secret|credential|token|private[-_.]?key|"
-    r"database|sqlite|logs?|volumes?|sockets?|payload|content|dsn|uri|url)(?:$|[^a-z0-9])",
+    r"(?:^|[^a-z0-9])(?:password|passwd|dsn|uri|url)(?:$|[^a-z0-9])",
     re.IGNORECASE,
 )
-_FORBIDDEN_ARTIFACT_COMPOUNDS = frozenset({
-    "database", "sqlite", "log", "logs", "archive", "volume", "socket",
-    "privatekey", "projectedplaintext", "runtimestate", "runtime",
-    "applicationdata", "appdata", "credential", "secret", "token", "payload",
-    "rawcontent", "content", "copy", "export", "dump", "store",
-    "logarchive", "databasedump", "databaseexport", "databasecopy",
-    "volumestore", "socketcopy", "privatekeyexport",
-    "credentialstore", "secretexport", "tokendump", "payloadcopy",
-    "backupdata", "rawdata", "runtimedata", "datadump", "dataexport",
-    "datacopy", "datastore",
-})
+_FORBIDDEN_ARTIFACT_ROOTS = (
+    "payload", "archive", "database", "privatekey", "projectedplaintext",
+    "applicationdata", "runtimestate", "credential", "secret", "token",
+    "volume", "socket", "rawdata", "backupdata", "runtimedata", "appdata",
+    "rawcontent", "sqlite",
+)
+_ARTIFACT_CONTEXT_ROOTS = (
+    "backup", "data", "payload", "private", "secret", "token", "database",
+    "volume", "socket",
+)
+_ARTIFACT_ACTION_ROOTS = ("content", "bytes", "image", "dump", "export", "copy", "store")
 _OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _OPEN_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _ERROR = "backup evidence validation refused"
@@ -195,6 +194,17 @@ def _compound_forms(value: str) -> frozenset[str]:
     return frozenset(forms)
 
 
+def _forbidden_artifact_semantics(forms: frozenset[str]) -> bool:
+    for form in forms:
+        if any(root in form for root in _FORBIDDEN_ARTIFACT_ROOTS):
+            return True
+        for context in _ARTIFACT_CONTEXT_ROOTS:
+            for action in _ARTIFACT_ACTION_ROOTS:
+                if f"{context}{action}" in form or f"{action}{context}" in form:
+                    return True
+    return False
+
+
 def _validate_document(raw: bytes) -> BackupEvidence:
     document = _bounded_json(raw)
     if set(document) != _EVIDENCE_KEYS or _canonical_bytes(document) != raw:
@@ -232,7 +242,7 @@ def _validate_document(raw: bytes) -> BackupEvidence:
         or artifact in {".", ".."}
         or not compound_forms
         or _FORBIDDEN_TEXT.search(artifact) is not None
-        or not compound_forms.isdisjoint(_FORBIDDEN_ARTIFACT_COMPOUNDS)
+        or _forbidden_artifact_semantics(compound_forms)
     ):
         raise _refused()
     if result not in {"verified", "failed", "not-tested"}:

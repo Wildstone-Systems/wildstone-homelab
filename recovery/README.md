@@ -85,11 +85,16 @@ cannot repair incomplete project metadata.
 `backup_artifact_id` is an opaque identifier for correlation with a separately
 held private backup system. It is not a file path, URL, URI, DSN, credential,
 secret, payload locator, or data-bearing label. Canonical compound-token checks
-reject delimiter-free or delimited meanings such as `backupdata`, `rawdata`,
-`runtimedata`, `applicationdata`, `datadump`, `dataexport`, `datacopy`, and
-`datastore`; unrelated opaque tokens such as `metadata` are not rejected merely
-for containing the letters `data`. The closed evidence record may contain only
-the seven fields shown above. Application data, database exports, logs, volumes,
+reject forbidden semantic roots anywhere inside a token or compact ID, including
+payload, archive, database, private-key, projected-plaintext, application-data,
+runtime-state, credential, secret, token, volume, socket, raw-data, and
+backup-data meanings. Content, bytes, image, dump, export, copy, and store
+semantics are refused when combined with backup, data, payload, private, secret,
+token, database, volume, or socket context. A plain `backup` prefix followed by
+an opaque date, digest, or random suffix remains valid; unrelated tokens such as
+`metadata` are not rejected merely for containing the letters `data`. The closed
+evidence record may contain only the seven fields shown above. Application data,
+database exports, logs, volumes,
 sockets, raw backup bytes, Caddy private keys, credentials, and projected
 plaintext—including `/run/wildstone/secrets/current`—must never enter this path
 or Git.

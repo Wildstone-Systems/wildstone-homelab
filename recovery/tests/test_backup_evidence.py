@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from recovery.backup_evidence import validate_backup_evidence
+from recovery.backup_evidence import _validate_document, validate_backup_evidence
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -289,6 +289,62 @@ class BackupEvidenceTests(unittest.TestCase):
                 evidence["backup_artifact_id"] = value
                 self._write_evidence(evidence_path, evidence)
                 self.assertEqual(validate_backup_evidence(repository, evidence_path).backup_artifact_id, value)
+
+    def test_closed_artifact_semantics_reject_embedded_roots_and_context_actions(self) -> None:
+        evidence = {
+            "schema_version": 1,
+            "service_id": SERVICE_ID,
+            "configuration_commit": "a" * 40,
+            "observed_at": "2026-12-04T12:34:56Z",
+            "backup_artifact_id": "backup-20261204-a1b2c3",
+            "restore_result": "not-tested",
+            "metadata_sha256": "b" * 64,
+        }
+        root_parts = {
+            "payload": ("payload",), "archive": ("archive",),
+            "database": ("database",), "privatekey": ("private", "key"),
+            "projectedplaintext": ("projected", "plaintext"),
+            "applicationdata": ("application", "data"),
+            "runtimestate": ("runtime", "state"), "credential": ("credential",),
+            "secret": ("secret",), "token": ("token",), "volume": ("volume",),
+            "socket": ("socket",), "rawdata": ("raw", "data"),
+            "backupdata": ("backup", "data"),
+        }
+        values: set[str] = set()
+        for root, parts in root_parts.items():
+            values.update((
+                root, f"opaque{root}", f"{root}opaque", f"opaque{root}opaque",
+                root.upper(), f"opaque-{root}", f"{root}_opaque",
+                "-".join(parts), "_".join(parts),
+            ))
+        contexts = ("backup", "data", "payload", "private", "secret", "token", "database", "volume", "socket")
+        actions = ("content", "bytes", "image", "dump", "export", "copy", "store")
+        for context in contexts:
+            for action in actions:
+                values.update((
+                    f"{context}{action}", f"{action}{context}",
+                    f"opaque{context}{action}opaque", f"opaque{action}{context}opaque",
+                    f"{context}-{action}", f"{action}_{context}",
+                ))
+        values.update(("OpaquePayload", "backup\u2010image", "\uff42ackupdata"))
+
+        for value in sorted(values):
+            with self.subTest(value=value):
+                evidence["backup_artifact_id"] = value
+                with self.assertRaisesRegex(ValueError, "^backup evidence validation refused$") as raised:
+                    _validate_document(canonical_json(evidence))
+                self.assertNotIn(value, str(raised.exception))
+
+        accepted = (
+            "backup-20261204-a1b2c3", "backup-a1b2c3d4", "metadata-checkpoint-a1b2",
+            "candidate-20261204-a1b2", "content-a1b2c3", "bytes-a1b2c3",
+            "image-a1b2c3", "dump-a1b2c3", "export-a1b2c3", "copy-a1b2c3",
+            "store-a1b2c3",
+        )
+        for value in accepted:
+            with self.subTest(value=value):
+                evidence["backup_artifact_id"] = value
+                self.assertEqual(_validate_document(canonical_json(evidence)).backup_artifact_id, value)
 
     def test_evidence_cannot_compensate_for_incomplete_committed_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
