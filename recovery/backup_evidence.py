@@ -40,6 +40,12 @@ _FORBIDDEN_TEXT = re.compile(
     r"database|sqlite|logs?|volumes?|sockets?|payload|content|dsn|uri|url)(?:$|[^a-z0-9])",
     re.IGNORECASE,
 )
+_FORBIDDEN_ARTIFACT_SEMANTICS = (
+    "database", "sqlite", "archive", "volume", "socket", "privatekey",
+    "projectedplaintext", "runtimestate", "runtime", "applicationdata", "appdata",
+    "credential", "secret", "token", "payload", "rawcontent", "content", "copy",
+    "export", "dump", "store",
+)
 _OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _OPEN_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _ERROR = "backup evidence validation refused"
@@ -197,12 +203,22 @@ def _validate_document(raw: bytes) -> BackupEvidence:
         raise _refused(exc)
     if parsed.strftime("%Y-%m-%dT%H:%M:%SZ") != observed:
         raise _refused()
+    artifact_nfc = unicodedata.normalize("NFC", artifact)
+    artifact_casefold = artifact_nfc.casefold()
+    semantic = "".join(character for character in artifact_casefold if character.isascii() and character.isalnum())
+    semantic_tokens = tuple(filter(None, re.split(r"[^a-z0-9]+", artifact_casefold)))
     if (
         not artifact or len(artifact.encode("utf-8")) > 128
-        or unicodedata.normalize("NFC", artifact) != artifact
+        or artifact_nfc != artifact
+        or artifact_casefold != artifact
+        or any(unicodedata.category(character)[0] in {"C", "Z"} for character in artifact)
         or _ARTIFACT_ID.fullmatch(artifact) is None
         or artifact in {".", ".."}
+        or not semantic
         or _FORBIDDEN_TEXT.search(artifact) is not None
+        or any(stem in semantic for stem in _FORBIDDEN_ARTIFACT_SEMANTICS)
+        or semantic.startswith("log")
+        or "log" in semantic_tokens
     ):
         raise _refused()
     if result not in {"verified", "failed", "not-tested"}:
@@ -210,17 +226,44 @@ def _validate_document(raw: bytes) -> BackupEvidence:
     return BackupEvidence(1, service_id, commit, observed, artifact, result, digest)
 
 
+def _reject_git_indirection(git_fd: int) -> None:
+    for relative in (("info", "grafts"), ("shallow",), ("objects", "info", "alternates")):
+        descriptor = os.dup(git_fd)
+        try:
+            for component in relative[:-1]:
+                try:
+                    child = os.open(component, _OPEN_DIR, dir_fd=descriptor)
+                except FileNotFoundError:
+                    break
+                os.close(descriptor)
+                descriptor = child
+            else:
+                try:
+                    metadata = os.stat(relative[-1], dir_fd=descriptor, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != 0:
+                    raise _refused()
+        finally:
+            os.close(descriptor)
+
+
 def _git(git_fd: int, repository_fd: int, arguments: tuple[str, ...], budget: OperationBudget) -> bytes:
+    _reject_git_indirection(git_fd)
     command = [
-        "/usr/bin/git", f"--git-dir=/proc/self/fd/{git_fd}",
+        "/usr/bin/git", "--no-replace-objects",
+        f"--git-dir=/proc/self/fd/{git_fd}",
         f"--work-tree=/proc/self/fd/{repository_fd}", "--no-optional-locks",
-        "--literal-pathspecs", "-c", "core.quotepath=false", "-c", "core.fsmonitor=false",
-        "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.hooksPath=/dev/null",
-        "-c", "credential.helper=", "-c", "protocol.allow=never", *arguments,
+        "--literal-pathspecs", "-c", "core.quotepath=false", "-c", "core.autocrlf=false",
+        "-c", "core.filemode=true", "-c", "core.fsmonitor=false", "-c", "maintenance.auto=false",
+        "-c", "gc.auto=0", "-c", "gc.autoDetach=false", "-c", "core.attributesFile=/dev/null",
+        "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
+        "-c", "credential.interactive=false", "-c", "protocol.allow=never", *arguments,
     ]
     environment = {
         "PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_NO_REPLACE_OBJECTS": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_OPTIONAL_LOCKS": "0",
         "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false",
     }
@@ -385,6 +428,7 @@ def validate_backup_evidence(repository: Path, evidence_path: Path) -> BackupEvi
         repository_identity = _identity(os.fstat(repository_fd))
         git_fd = os.open(".git", _OPEN_DIR, dir_fd=repository_fd)
         descriptors.append(git_fd)
+        _reject_git_indirection(git_fd)
         git_identity = _identity(os.fstat(git_fd))
         if _identity(os.stat(".git", dir_fd=repository_fd, follow_symlinks=False)) != git_identity:
             raise _refused()

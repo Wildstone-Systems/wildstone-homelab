@@ -211,6 +211,63 @@ class BackupEvidenceTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "^backup evidence validation refused$"):
                         validate_backup_evidence(repository, evidence_path)
 
+    def test_git_replace_cannot_substitute_configuration_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repository, evidence_path, evidence = self._repository(Path(directory))
+            commit_a = str(evidence["configuration_commit"])
+            metadata_path = repository / "projects/example-app/project.metadata.json"
+            metadata_a = metadata_path.read_bytes()
+            metadata_b_document = json.loads(metadata_a)
+            metadata_b_document["desired_configuration_sha256"] = "b" * 64
+            metadata_b = canonical_json(metadata_b_document)
+            metadata_path.write_bytes(metadata_b)
+            subprocess.run(("git", "-C", str(repository), "add", "."), check=True)
+            subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "replacement"), check=True)
+            commit_b = subprocess.run(
+                ("git", "-C", str(repository), "rev-parse", "HEAD"), check=True,
+                capture_output=True, text=True,
+            ).stdout.strip()
+            subprocess.run(("git", "-C", str(repository), "replace", commit_a, commit_b), check=True)
+
+            evidence["configuration_commit"] = commit_a
+            evidence["metadata_sha256"] = hashlib.sha256(metadata_b).hexdigest()
+            self._write_evidence(evidence_path, evidence)
+            with self.assertRaisesRegex(ValueError, "^backup evidence validation refused$"):
+                validate_backup_evidence(repository, evidence_path)
+
+            evidence["metadata_sha256"] = hashlib.sha256(metadata_a).hexdigest()
+            self._write_evidence(evidence_path, evidence)
+            validated = validate_backup_evidence(repository, evidence_path)
+            self.assertEqual(validated.configuration_commit, commit_a)
+
+    def test_rejects_git_grafts_shallow_and_alternates(self) -> None:
+        for relative in ("info/grafts", "shallow", "objects/info/alternates"):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as directory:
+                repository, evidence_path, _evidence = self._repository(Path(directory))
+                control = repository / ".git" / relative
+                control.parent.mkdir(parents=True, exist_ok=True)
+                control.write_text("ambient-object-indirection\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "^backup evidence validation refused$"):
+                    validate_backup_evidence(repository, evidence_path)
+
+    def test_rejects_compound_encoded_and_unicode_artifact_semantics(self) -> None:
+        values = (
+            "databasedump", "database-dump", "logarchive", "volumeStore",
+            "socketcopy", "privatekeyexport", "projectedplaintext", "runtimestate",
+            "applicationdata", "credentialstore", "secretexport", "tokendump",
+            "payloadcopy", "rawcontent", "backup%2fitem", "backup%252fitem",
+            "backup item", "backup\u00a0item", "pay\u200bload", "\uff50ayloadcopy",
+            "postgresql:fixture", "user@host", "backup\\item",
+        )
+        for value in values:
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                repository, evidence_path, evidence = self._repository(Path(directory))
+                evidence["backup_artifact_id"] = value
+                self._write_evidence(evidence_path, evidence)
+                with self.assertRaisesRegex(ValueError, "^backup evidence validation refused$") as raised:
+                    validate_backup_evidence(repository, evidence_path)
+                self.assertNotIn(value, str(raised.exception))
+
     def test_evidence_cannot_compensate_for_incomplete_committed_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repository, evidence_path, evidence = self._repository(Path(directory))

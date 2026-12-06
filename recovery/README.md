@@ -122,9 +122,22 @@ bundle success.
 ## Snapshot contract
 
 `snapshot_repository` refuses staged, modified, deleted, or untracked content.
-It writes a mode `0600` Git bundle through a temporary file and atomic rename,
-so the artifact represents committed configuration and ciphertext only. Commit
-and review intended changes before taking a snapshot.
+Before creating any temporary bundle, it scans `HEAD`, every bundled ref, and
+all reachable history with replacement objects, grafts, shallow boundaries,
+and alternates disabled. Every reachable tree path and blob must be bounded,
+canonical configuration: ordinary files only, valid SOPS ciphertext, complete
+project metadata, or identifier-only evidence whose exact commit and metadata
+digest linkage validates. Symlinks, submodules, unsafe modes, case collisions,
+Unicode paths, forbidden case aliases, application data, databases, logs,
+volumes, sockets, runtime state, private keys, projected plaintext, backup
+payloads, and plaintext credentials make the snapshot fail closed without
+changing an existing output.
+
+The repository and `.git` directories remain descriptor-bound through the
+cleanliness checks, scan, and bundle creation, and their identities and refs are
+revalidated before publication. A successful snapshot writes a mode `0600` Git
+bundle through a temporary file, fsync, and atomic rename. Commit and review
+intended changes before taking a snapshot.
 
 ## Escrow contract
 

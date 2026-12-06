@@ -75,7 +75,12 @@ class RecoveryTests(unittest.TestCase):
         call = run.call_args
         self.assertEqual(call.args[0], ("age", "--encrypt", "--recipient", "age1fakerecovery"))
         self.assertEqual(call.kwargs["input"], b"plaintext")
-        self.assertEqual(call.kwargs["env"], {"HOME": "/nonexistent", "LANG": "C", "LC_ALL": "C", "PATH": "/usr/local/bin:/usr/bin:/bin"})
+        self.assertEqual(call.kwargs["env"], {
+            "HOME": "/nonexistent", "LANG": "C", "LC_ALL": "C",
+            "PATH": "/usr/local/bin:/usr/bin:/bin", "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false",
+        })
         self.assertFalse(call.kwargs["shell"])
 
     def _repository(
@@ -238,6 +243,280 @@ class RecoveryTests(unittest.TestCase):
                         snapshot_repository(repository, output, RecoveryRunner())
 
                     self.assertFalse(output.exists())
+
+    def test_snapshot_refuses_forbidden_paths_in_clean_committed_head_without_touching_output(self) -> None:
+        forbidden_paths = (
+            "application-data/state.bin",
+            "backup-payload/archive.bin",
+            "databases/app.db",
+            "reviewed/app.sqlite-wal",
+            "reviewed/app.db-shm",
+            "reviewed/app.log.1",
+            "state/app.sqlite",
+            "logs/app.log",
+            "volumes/state.bin",
+            "sockets/app.sock",
+            "run/wildstone/secrets/current/example-token",
+            "private-key.pem",
+            "runtime/state.bin",
+            "container-data/config.json",
+            "LOGS/ordinary.txt",
+            "\uff44atabase/archive.bin",
+        )
+        for relative in forbidden_paths:
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repository = self._repository(root)
+                path = repository / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("ordinary fixture bytes\n", encoding="utf-8")
+                subprocess.run(("git", "-C", str(repository), "add", "."), check=True)
+                subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "forbidden"), check=True)
+                output = root / "configuration.bundle"
+                output.write_bytes(b"preserve-existing-output")
+                os.chmod(output, 0o600)
+
+                with self.assertRaisesRegex(ValueError, "bundle separation"):
+                    snapshot_repository(repository, output, RecoveryRunner())
+
+                self.assertEqual(output.read_bytes(), b"preserve-existing-output")
+                self.assertEqual(list(output.parent.glob(".snapshot-*")), [])
+
+    def test_snapshot_refuses_forbidden_deleted_history_and_non_head_refs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root)
+            forbidden = repository / "database/app.db"
+            forbidden.parent.mkdir()
+            forbidden.write_text("historical payload\n", encoding="utf-8")
+            subprocess.run(("git", "-C", str(repository), "add", "."), check=True)
+            subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "historical forbidden"), check=True)
+            forbidden.unlink()
+            forbidden.parent.rmdir()
+            subprocess.run(("git", "-C", str(repository), "add", "-A"), check=True)
+            subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "delete forbidden"), check=True)
+            with self.assertRaisesRegex(ValueError, "bundle separation"):
+                snapshot_repository(repository, root / "history.bundle", RecoveryRunner())
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root)
+            primary = subprocess.run(
+                ("git", "-C", str(repository), "branch", "--show-current"), check=True,
+                capture_output=True, text=True,
+            ).stdout.strip()
+            subprocess.run(("git", "-C", str(repository), "checkout", "--quiet", "-b", "retained"), check=True)
+            forbidden = repository / "logs/retained.log"
+            forbidden.parent.mkdir()
+            forbidden.write_text("branch payload\n", encoding="utf-8")
+            subprocess.run(("git", "-C", str(repository), "add", "."), check=True)
+            subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "retained forbidden"), check=True)
+            subprocess.run(("git", "-C", str(repository), "checkout", "--quiet", primary), check=True)
+            with self.assertRaisesRegex(ValueError, "bundle separation"):
+                snapshot_repository(repository, root / "refs.bundle", RecoveryRunner())
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root)
+            payload = repository / "untracked-name.bin"
+            payload.write_bytes(b"directly tagged raw payload")
+            blob = subprocess.run(
+                ("git", "-C", str(repository), "hash-object", "-w", str(payload)), check=True,
+                capture_output=True, text=True,
+            ).stdout.strip()
+            payload.unlink()
+            subprocess.run(("git", "-C", str(repository), "tag", "raw-object", blob), check=True)
+            with self.assertRaisesRegex(ValueError, "bundle separation"):
+                snapshot_repository(repository, root / "blob-ref.bundle", RecoveryRunner())
+
+    def test_snapshot_refuses_evidence_with_invalid_exact_commit_linkage(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root, with_project_evidence=True)
+            evidence_path = next((repository / "recovery/evidence").glob("*.json"))
+            evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+            evidence["metadata_sha256"] = "f" * 64
+            evidence_path.write_text(
+                json.dumps(evidence, separators=(",", ":"), sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(evidence_path, 0o600)
+            subprocess.run(("git", "-C", str(repository), "add", "."), check=True)
+            subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "bad linkage"), check=True)
+
+            with self.assertRaisesRegex(ValueError, "^repository bundle separation refused$"):
+                snapshot_repository(repository, root / "invalid-evidence.bundle", RecoveryRunner())
+
+    def test_snapshot_pins_repository_across_mutate_and_restore_race(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root)
+            malicious = root / "malicious"
+            subprocess.run(("git", "init", "--quiet", str(malicious)), check=True)
+            subprocess.run(("git", "-C", str(malicious), "config", "user.name", "Test"), check=True)
+            subprocess.run(("git", "-C", str(malicious), "config", "user.email", "test.invalid@example.invalid"), check=True)
+            payload = malicious / "database/app.db"
+            payload.parent.mkdir()
+            payload.write_bytes(b"forbidden application bytes")
+            subprocess.run(("git", "-C", str(malicious), "add", "."), check=True)
+            subprocess.run(("git", "-C", str(malicious), "commit", "--quiet", "-m", "malicious"), check=True)
+            parked = root / "parked"
+
+            class RacingRunner(RecoveryRunner):
+                def create_bundle_descriptors(
+                    self, repository_fd: int, git_fd: int, output_parent_fd: int, output_name: str,
+                ) -> None:
+                    repository.rename(parked)
+                    malicious.rename(repository)
+                    try:
+                        super().create_bundle_descriptors(
+                            repository_fd, git_fd, output_parent_fd, output_name,
+                        )
+                    finally:
+                        repository.rename(malicious)
+                        parked.rename(repository)
+
+            output = root / "snapshot.bundle"
+            snapshot_repository(repository, output, RacingRunner())
+            restored = root / "restored"
+            root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                RecoveryRunner().clone_bundle(output, root_fd, restored.name)
+            finally:
+                os.close(root_fd)
+            self.assertEqual((restored / "config.txt").read_text(encoding="utf-8"), "committed\n")
+            self.assertFalse((restored / "database").exists())
+
+    def test_snapshot_refuses_ref_mutate_and_restore_during_bundle_creation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root)
+            commit_a = subprocess.run(
+                ("git", "-C", str(repository), "rev-parse", "HEAD"), check=True,
+                capture_output=True, text=True,
+            ).stdout.strip()
+            branch = subprocess.run(
+                ("git", "-C", str(repository), "branch", "--show-current"), check=True,
+                capture_output=True, text=True,
+            ).stdout.strip()
+            payload = repository / "database/app.db"
+            payload.parent.mkdir()
+            payload.write_bytes(b"forbidden race payload")
+            subprocess.run(("git", "-C", str(repository), "add", "."), check=True)
+            subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "race payload"), check=True)
+            commit_b = subprocess.run(
+                ("git", "-C", str(repository), "rev-parse", "HEAD"), check=True,
+                capture_output=True, text=True,
+            ).stdout.strip()
+            subprocess.run(("git", "-C", str(repository), "reset", "--hard", "--quiet", commit_a), check=True)
+
+            class RefRacingRunner(RecoveryRunner):
+                def create_bundle_descriptors(
+                    self, repository_fd: int, git_fd: int, output_parent_fd: int, output_name: str,
+                ) -> None:
+                    ref = f"refs/heads/{branch}"
+                    subprocess.run(("git", "-C", str(repository), "update-ref", ref, commit_b, commit_a), check=True)
+                    try:
+                        super().create_bundle_descriptors(
+                            repository_fd, git_fd, output_parent_fd, output_name,
+                        )
+                    finally:
+                        subprocess.run(("git", "-C", str(repository), "update-ref", ref, commit_a, commit_b), check=True)
+
+            output = root / "configuration.bundle"
+            output.write_bytes(b"preserve-existing-output")
+            with self.assertRaisesRegex(ValueError, "^repository bundle separation refused$"):
+                snapshot_repository(repository, output, RefRacingRunner())
+            self.assertEqual(output.read_bytes(), b"preserve-existing-output")
+            self.assertEqual(list(root.glob(".snapshot-*")), [])
+
+    def test_snapshot_scan_ignores_replace_refs_and_rejects_git_object_indirection(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root)
+            forbidden = repository / "database/app.db"
+            forbidden.parent.mkdir()
+            forbidden.write_text("literal forbidden object\n", encoding="utf-8")
+            subprocess.run(("git", "-C", str(repository), "add", "."), check=True)
+            subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "literal A"), check=True)
+            commit_a = subprocess.run(
+                ("git", "-C", str(repository), "rev-parse", "HEAD"), check=True,
+                capture_output=True, text=True,
+            ).stdout.strip()
+            subprocess.run(("git", "-C", str(repository), "branch", "retained-a", commit_a), check=True)
+            forbidden.unlink()
+            forbidden.parent.rmdir()
+            subprocess.run(("git", "-C", str(repository), "add", "-A"), check=True)
+            subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "clean B"), check=True)
+            commit_b = subprocess.run(
+                ("git", "-C", str(repository), "rev-parse", "HEAD"), check=True,
+                capture_output=True, text=True,
+            ).stdout.strip()
+            subprocess.run(("git", "-C", str(repository), "replace", commit_a, commit_b), check=True)
+
+            with self.assertRaisesRegex(ValueError, "bundle separation"):
+                snapshot_repository(repository, root / "replace.bundle", RecoveryRunner())
+
+        for relative in ("info/grafts", "info/attributes", "shallow", "objects/info/alternates"):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repository = self._repository(root)
+                control = repository / ".git" / relative
+                control.parent.mkdir(parents=True, exist_ok=True)
+                control.write_text("ambient-object-indirection\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "bundle separation"):
+                    snapshot_repository(repository, root / "indirection.bundle", RecoveryRunner())
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root)
+            marker = root / "filter-executed"
+            (repository / ".gitattributes").write_text("*.txt filter=hostile\n", encoding="utf-8")
+            subprocess.run(
+                ("git", "-C", str(repository), "config", "filter.hostile.clean", f"touch {marker}"),
+                check=True,
+            )
+            subprocess.run(("git", "-C", str(repository), "add", ".gitattributes"), check=True)
+            subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "hostile filter"), check=True)
+            marker.unlink(missing_ok=True)
+            with self.assertRaisesRegex(ValueError, "bundle separation"):
+                snapshot_repository(repository, root / "filter.bundle", RecoveryRunner())
+            self.assertFalse(marker.exists())
+
+    def test_snapshot_refuses_forbidden_plaintext_content_in_safe_path(self) -> None:
+        contents = (
+            "PASSWORD: literal-value\n",
+            "-----BEGIN PRIVATE KEY-----\nfixture\n",
+            "source: /run/wildstone/secrets/current/example/token\n",
+            "dsn: postgresql://fixture-user:literal@database.invalid/app\n",
+        )
+        for content in contents:
+            with self.subTest(content=content.splitlines()[0]), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repository = self._repository(root)
+                config = repository / "reviewed/config.yaml"
+                config.parent.mkdir()
+                config.write_text(content, encoding="utf-8")
+                subprocess.run(("git", "-C", str(repository), "add", "."), check=True)
+                subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "unsafe content"), check=True)
+                with self.assertRaisesRegex(ValueError, "bundle separation"):
+                    snapshot_repository(repository, root / "content.bundle", RecoveryRunner())
+
+    def test_snapshot_allows_structurally_similar_configuration_names(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root)
+            path = repository / "catalog/dialogue.yaml"
+            path.parent.mkdir()
+            path.write_text("feature: enabled\n", encoding="utf-8")
+            subprocess.run(("git", "-C", str(repository), "add", "."), check=True)
+            subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "safe similar"), check=True)
+            subprocess.run(("git", "-C", str(repository), "tag", "-a", "-m", "reviewed", "v1"), check=True)
+            output = root / "valid.bundle"
+
+            snapshot_repository(repository, output, RecoveryRunner())
+
+            self.assertTrue(output.is_file())
 
     def test_export_encrypts_bounded_identity_json_without_plaintext_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
