@@ -268,6 +268,28 @@ class BackupEvidenceTests(unittest.TestCase):
                     validate_backup_evidence(repository, evidence_path)
                 self.assertNotIn(value, str(raised.exception))
 
+    def test_rejects_data_bearing_compounds_without_rejecting_opaque_ids(self) -> None:
+        rejected = (
+            "backupdata", "backup-data", "rawdata", "raw_data", "applicationdata",
+            "runtime-data", "runtimedata", "datadump", "data-export", "datacopy",
+            "data.store", "BackupData", "backup\u2010data", "\uff42ackupdata",
+        )
+        for value in rejected:
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                repository, evidence_path, evidence = self._repository(Path(directory))
+                evidence["backup_artifact_id"] = value
+                self._write_evidence(evidence_path, evidence)
+                with self.assertRaisesRegex(ValueError, "^backup evidence validation refused$"):
+                    validate_backup_evidence(repository, evidence_path)
+
+        accepted = ("metadata-checkpoint-a1b2", "candidate-20261204-a1b2", "updated-at-20261204-a1b2")
+        for value in accepted:
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                repository, evidence_path, evidence = self._repository(Path(directory))
+                evidence["backup_artifact_id"] = value
+                self._write_evidence(evidence_path, evidence)
+                self.assertEqual(validate_backup_evidence(repository, evidence_path).backup_artifact_id, value)
+
     def test_evidence_cannot_compensate_for_incomplete_committed_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             repository, evidence_path, evidence = self._repository(Path(directory))

@@ -483,6 +483,70 @@ class RecoveryTests(unittest.TestCase):
                 snapshot_repository(repository, root / "filter.bundle", RecoveryRunner())
             self.assertFalse(marker.exists())
 
+    def test_snapshot_refuses_compound_payload_components_and_filename_stems_current_and_historical(self) -> None:
+        forbidden_paths = (
+            "applicationData/config.yaml",
+            "runtimeState/config.yaml",
+            "backupPayload/config.yaml",
+            "projectedPlaintext/config.yaml",
+            "containerData/config.yaml",
+            "privateKey/config.yaml",
+            "reviewed/application.data.yaml",
+            "reviewed/ApplicationData.yaml",
+            "reviewed/runtimeState.json",
+            "reviewed/backup_payload.yaml",
+            "reviewed/projected-plaintext.txt",
+            "reviewed/containerData.json",
+            "reviewed/databaseConfig.yaml",
+            "reviewed/logArchive.yaml",
+            "reviewed/volumeStore.yaml",
+            "reviewed/socketCopy.yaml",
+            "reviewed/privateKeyExport.yaml",
+            "reviewed/\uff43ontainer-data.yaml",
+        )
+        for relative in forbidden_paths:
+            with self.subTest(scope="current", relative=relative), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repository = self._repository(root)
+                path = repository / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(
+                    "{}\n" if path.suffix.casefold() == ".json" else "ordinary fixture bytes\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(("git", "-C", str(repository), "add", "."), check=True)
+                subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "compound path"), check=True)
+                output = root / "configuration.bundle"
+                output.write_bytes(b"preserve-existing-output")
+                with self.assertRaisesRegex(ValueError, "^repository bundle separation refused$"):
+                    snapshot_repository(repository, output, RecoveryRunner())
+                self.assertEqual(output.read_bytes(), b"preserve-existing-output")
+                self.assertEqual(list(root.glob(".snapshot-*")), [])
+
+            with self.subTest(scope="historical", relative=relative), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repository = self._repository(root)
+                path = repository / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(
+                    "{}\n" if path.suffix.casefold() == ".json" else "historical fixture bytes\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(("git", "-C", str(repository), "add", "."), check=True)
+                subprocess.run(
+                    ("git", "-C", str(repository), "commit", "--quiet", "-m", "historical compound"),
+                    check=True,
+                )
+                path.unlink()
+                path.parent.rmdir()
+                subprocess.run(("git", "-C", str(repository), "add", "-A"), check=True)
+                subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "remove compound"), check=True)
+                output = root / "historical.bundle"
+                with self.assertRaisesRegex(ValueError, "^repository bundle separation refused$"):
+                    snapshot_repository(repository, output, RecoveryRunner())
+                self.assertFalse(output.exists())
+                self.assertEqual(list(root.glob(".snapshot-*")), [])
+
     def test_snapshot_refuses_forbidden_plaintext_content_in_safe_path(self) -> None:
         contents = (
             "PASSWORD: literal-value\n",
@@ -509,6 +573,14 @@ class RecoveryTests(unittest.TestCase):
             path = repository / "catalog/dialogue.yaml"
             path.parent.mkdir()
             path.write_text("feature: enabled\n", encoding="utf-8")
+            reviewed = repository / "reviewed"
+            reviewed.mkdir()
+            (reviewed / "metadata.yaml").write_text("kind: configuration\n", encoding="utf-8")
+            (reviewed / "candidate-data.yaml").write_text("kind: configuration\n", encoding="utf-8")
+            docs = repository / "docs"
+            docs.mkdir()
+            (docs / "application-data-recovery.md").write_text("identifier-only boundary\n", encoding="utf-8")
+            (docs / "database-log-volume-socket.md").write_text("prose only\n", encoding="utf-8")
             subprocess.run(("git", "-C", str(repository), "add", "."), check=True)
             subprocess.run(("git", "-C", str(repository), "commit", "--quiet", "-m", "safe similar"), check=True)
             subprocess.run(("git", "-C", str(repository), "tag", "-a", "-m", "reviewed", "v1"), check=True)

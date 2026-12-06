@@ -40,12 +40,17 @@ _FORBIDDEN_TEXT = re.compile(
     r"database|sqlite|logs?|volumes?|sockets?|payload|content|dsn|uri|url)(?:$|[^a-z0-9])",
     re.IGNORECASE,
 )
-_FORBIDDEN_ARTIFACT_SEMANTICS = (
-    "database", "sqlite", "archive", "volume", "socket", "privatekey",
-    "projectedplaintext", "runtimestate", "runtime", "applicationdata", "appdata",
-    "credential", "secret", "token", "payload", "rawcontent", "content", "copy",
-    "export", "dump", "store",
-)
+_FORBIDDEN_ARTIFACT_COMPOUNDS = frozenset({
+    "database", "sqlite", "log", "logs", "archive", "volume", "socket",
+    "privatekey", "projectedplaintext", "runtimestate", "runtime",
+    "applicationdata", "appdata", "credential", "secret", "token", "payload",
+    "rawcontent", "content", "copy", "export", "dump", "store",
+    "logarchive", "databasedump", "databaseexport", "databasecopy",
+    "volumestore", "socketcopy", "privatekeyexport",
+    "credentialstore", "secretexport", "tokendump", "payloadcopy",
+    "backupdata", "rawdata", "runtimedata", "datadump", "dataexport",
+    "datacopy", "datastore",
+})
 _OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _OPEN_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _ERROR = "backup evidence validation refused"
@@ -178,6 +183,18 @@ def _canonical_bytes(document: dict[str, Any]) -> bytes:
         raise _refused(exc)
 
 
+def _compound_forms(value: str) -> frozenset[str]:
+    folded = unicodedata.normalize("NFC", value).casefold()
+    tokens = tuple(filter(None, re.split(r"[^a-z0-9]+", folded)))
+    forms: set[str] = set(tokens)
+    for start in range(len(tokens)):
+        joined = ""
+        for token in tokens[start:]:
+            joined += token
+            forms.add(joined)
+    return frozenset(forms)
+
+
 def _validate_document(raw: bytes) -> BackupEvidence:
     document = _bounded_json(raw)
     if set(document) != _EVIDENCE_KEYS or _canonical_bytes(document) != raw:
@@ -205,8 +222,7 @@ def _validate_document(raw: bytes) -> BackupEvidence:
         raise _refused()
     artifact_nfc = unicodedata.normalize("NFC", artifact)
     artifact_casefold = artifact_nfc.casefold()
-    semantic = "".join(character for character in artifact_casefold if character.isascii() and character.isalnum())
-    semantic_tokens = tuple(filter(None, re.split(r"[^a-z0-9]+", artifact_casefold)))
+    compound_forms = _compound_forms(artifact_casefold)
     if (
         not artifact or len(artifact.encode("utf-8")) > 128
         or artifact_nfc != artifact
@@ -214,11 +230,9 @@ def _validate_document(raw: bytes) -> BackupEvidence:
         or any(unicodedata.category(character)[0] in {"C", "Z"} for character in artifact)
         or _ARTIFACT_ID.fullmatch(artifact) is None
         or artifact in {".", ".."}
-        or not semantic
+        or not compound_forms
         or _FORBIDDEN_TEXT.search(artifact) is not None
-        or any(stem in semantic for stem in _FORBIDDEN_ARTIFACT_SEMANTICS)
-        or semantic.startswith("log")
-        or "log" in semantic_tokens
+        or not compound_forms.isdisjoint(_FORBIDDEN_ARTIFACT_COMPOUNDS)
     ):
         raise _refused()
     if result not in {"verified", "failed", "not-tested"}:

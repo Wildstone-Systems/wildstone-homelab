@@ -84,8 +84,12 @@ cannot repair incomplete project metadata.
 
 `backup_artifact_id` is an opaque identifier for correlation with a separately
 held private backup system. It is not a file path, URL, URI, DSN, credential,
-secret, or payload locator. The closed evidence record may contain only the
-seven fields shown above. Application data, database exports, logs, volumes,
+secret, payload locator, or data-bearing label. Canonical compound-token checks
+reject delimiter-free or delimited meanings such as `backupdata`, `rawdata`,
+`runtimedata`, `applicationdata`, `datadump`, `dataexport`, `datacopy`, and
+`datastore`; unrelated opaque tokens such as `metadata` are not rejected merely
+for containing the letters `data`. The closed evidence record may contain only
+the seven fields shown above. Application data, database exports, logs, volumes,
 sockets, raw backup bytes, Caddy private keys, credentials, and projected
 plaintext—including `/run/wildstone/secrets/current`—must never enter this path
 or Git.
@@ -128,10 +132,15 @@ and alternates disabled. Every reachable tree path and blob must be bounded,
 canonical configuration: ordinary files only, valid SOPS ciphertext, complete
 project metadata, or identifier-only evidence whose exact commit and metadata
 digest linkage validates. Symlinks, submodules, unsafe modes, case collisions,
-Unicode paths, forbidden case aliases, application data, databases, logs,
-volumes, sockets, runtime state, private keys, projected plaintext, backup
-payloads, and plaintext credentials make the snapshot fail closed without
-changing an existing output.
+Unicode paths, forbidden case aliases, and normalized component or filename-stem
+compounds such as `applicationdata`, `runtimestate`, `backuppayload`,
+`projectedplaintext`, `containerdata`, `databaseconfig`, `logarchive`,
+`volumestore`, `socketcopy`, and `privatekeyexport` are refused. Exact canonical
+project metadata, evidence metadata, SOPS files, and prose under `docs/` remain
+allowed; generic `data` substrings are not a denial rule. Application data,
+databases, logs, volumes, sockets, runtime state, private keys, projected
+plaintext, backup payloads, and plaintext credentials make the snapshot fail
+closed without changing an existing output.
 
 The repository and `.git` directories remain descriptor-bound through the
 cleanliness checks, scan, and bundle creation, and their identities and refs are

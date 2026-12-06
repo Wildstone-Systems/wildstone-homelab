@@ -287,11 +287,19 @@ _BUNDLE_ENTRY_LIMIT = 65536
 _BUNDLE_BLOB_LIMIT = 8192
 _BUNDLE_BLOB_BYTES = 4 * 1024 * 1024
 _BUNDLE_TOTAL_BLOB_BYTES = 256 * 1024 * 1024
-_BUNDLE_FORBIDDEN_COMPONENTS = {
-    "applicationdata", "appdata", "backuppayload", "payload", "payloads",
-    "database", "databases", "log", "logs", "volume", "volumes", "socket",
-    "sockets", "runtime", "state", "containerdata",
-}
+_BUNDLE_FORBIDDEN_PATH_COMPOUNDS = frozenset({
+    "applicationdata", "applicationdatacopy", "applicationdatadump",
+    "applicationdataexport", "applicationdatastore", "appdata",
+    "runtime", "runtimedata", "runtimestate", "runtimestore",
+    "backupdata", "backuppayload", "projectedplaintext", "containerdata",
+    "payload", "payloads", "state",
+    "database", "databases", "databaseconfig", "databasecopy", "databasedump",
+    "databaseexport", "databasestore",
+    "log", "logs", "logarchive", "logcopy", "logdump", "logexport", "logstore",
+    "volume", "volumes", "volumecopy", "volumedump", "volumeexport", "volumestore",
+    "socket", "sockets", "socketcopy", "socketexport", "socketstore",
+    "privatekey", "privatekeycopy", "privatekeyexport", "privatekeystore",
+})
 _BUNDLE_FORBIDDEN_EXTENSIONS = (
     ".key", ".tar", ".tgz", ".gz", ".zip", ".bak", ".backup", ".dump",
 )
@@ -482,6 +490,18 @@ def _bundle_file_heads(
     return tuple(sorted(heads))
 
 
+def _path_compound_forms(component: str) -> frozenset[str]:
+    folded = unicodedata.normalize("NFC", component).casefold()
+    tokens = tuple(filter(None, re.split(r"[^a-z0-9]+", folded)))
+    forms: set[str] = set(tokens)
+    for start in range(len(tokens)):
+        joined = ""
+        for token in tokens[start:]:
+            joined += token
+            forms.add(joined)
+    return frozenset(forms)
+
+
 def _bundle_path_policy(path: str) -> str:
     if (
         not path or not path.isascii() or path.startswith("/") or "\\" in path or "//" in path
@@ -492,20 +512,41 @@ def _bundle_path_policy(path: str) -> str:
     components = path.split("/")
     if any(component in {"", ".", ".."} for component in components):
         raise _bundle_refused()
-    normalized: list[str] = []
+    normalized = [unicodedata.normalize("NFC", component).casefold() for component in components]
+    filename = normalized[-1]
+    docs_prose = (
+        normalized[0] == "docs"
+        and filename.endswith((".md", ".rst", ".txt"))
+    )
+    protected_metadata = filename == "project.metadata.json"
+    protected_sops = filename.endswith(".sops.json")
+    protected_evidence = (
+        len(normalized) == 3
+        and normalized[:2] == ["recovery", "evidence"]
+        and re.fullmatch(r"svc_[0-9a-f]{32}[.]json", filename) is not None
+    )
     compact_components: list[str] = []
-    for component in components:
-        folded = unicodedata.normalize("NFKC", component).casefold()
-        normalized.append(folded)
-        compact = "".join(character for character in folded if character.isascii() and character.isalnum())
+    for index, component in enumerate(normalized):
+        compact = "".join(
+            character for character in component
+            if character.isascii() and character.isalnum()
+        )
         compact_components.append(compact)
-        if compact in _BUNDLE_FORBIDDEN_COMPONENTS or compact.startswith("privatekey"):
+        if docs_prose and index > 0:
+            continue
+        if (
+            index == len(normalized) - 1
+            and (protected_metadata or protected_sops or protected_evidence)
+        ):
+            continue
+        if not _path_compound_forms(component).isdisjoint(
+            _BUNDLE_FORBIDDEN_PATH_COMPOUNDS,
+        ):
             raise _bundle_refused()
     if len(compact_components) >= 4:
         for index in range(len(compact_components) - 3):
             if compact_components[index:index + 4] == ["run", "wildstone", "secrets", "current"]:
                 raise _bundle_refused()
-    filename = normalized[-1]
     if (
         filename.endswith(_BUNDLE_FORBIDDEN_EXTENSIONS)
         or _BUNDLE_FORBIDDEN_FILE_SUFFIX.search(filename)
