@@ -41,32 +41,47 @@ Backups are not required to finish installation. Wildstone must report recovery 
 
 Application state defaults to `/srv/wildstone`. NAS mounts are optional and intended primarily for bulk media.
 
-## Application sources and ownership
+## Application sources and unified custody
 
-### Wildstone-managed applications
+The [unified catalog project custody contract](../../catalog/README.md) is the
+canonical operator contract. Every durable application definition lives at
+`/srv/wildstone/config/projects/<project>`. The exact states are `managed`,
+`modified`, `custom`, `dirty`, and `pending`; invalid or ambiguous observations
+fail closed before any state. Publish, adopt, and reset are explicit actions,
+not states, and adoption is never inferred.
 
-The bundled, versioned catalog supplies reviewed Compose projects, immutable image references, host requirements, persistent paths, routing, identity integration where supported, Homarr links, health checks, and backup and restore guidance.
+The bundled, versioned catalog may supply reviewed Compose projects, immutable
+image references, host requirements, persistent paths, routing, identity
+integration where supported, health checks, and backup and restore guidance.
+This branch intentionally keeps the production catalog empty: Homarr is
+platform-only, and the first real catalog application lands in a later issue
+after its install, persistence, and recovery contract is proven.
 
-Audiobookshelf is the first qualified catalog application. Immich, Jellyfin and Home Assistant are the next intended applications, but each enters the catalog slowly and only after its own install, persistence and recovery contract is proven.
+Arcane remains a full Docker administrator and may edit a canonical project,
+but it receives no `.git`, repository, Git credential, private key, or
+repository write mount. Its direct Docker authority is host-root-equivalent.
+A change is preserved byte-for-byte until an administrator explicitly keeps it,
+reviews bounded private diff evidence and publishes/adopts it, or performs an
+exact deliberate reset. Publication never deploys or restarts containers and
+never mutates application data; deployment requires separate approval.
 
-### Arcane-local applications
-
-Arcane is a full administrator workspace. Administrators may create, import, edit, deploy, redeploy and operate local stacks using Arcane's supported features.
-
-Arcane-local stacks are not automatically promised Wildstone SSO, dashboard, backup, upgrade or recovery support. They remain separate unless an administrator explicitly adopts them into local Git or a future private catalog.
-
-### Modified Wildstone applications
-
-Arcane may modify a Wildstone-managed stack. Wildstone must detect divergence and label the stack modified. It must not silently overwrite local changes. The administrator may keep the local definition, inspect the difference, adopt it into Git, or deliberately return to the bundled baseline.
+A later application issue may publish reviewed Homarr link and visibility
+metadata only. Operators apply it with conflict-preserving manual onboarding;
+existing boards and user edits are never reset or overwritten.
 
 ## Configuration authority
 
-- Local Git records Wildstone-managed configuration, explicit host assignment, image digests, required mounts, routing, backup metadata and adopted local changes.
+- Local Git records canonical project configuration, explicit host assignment,
+  image digests, required mounts, routing, backup metadata, and adopted changes.
 - Beginners do not need to operate Git directly.
-- Git is not required for short-lived Arcane experiments.
-- Arcane may fully administer Docker. Access to Arcane or a rootful Docker engine is host-level authority and is restricted to administrators.
-- SSH and direct Compose remain independent break-glass paths when Arcane, Homarr or shared sign-in is unavailable.
-- The bundled catalog is available without a live GitHub dependency during ordinary operation. Private catalogs are deferred.
+- Arcane may fully administer Docker. Access to Arcane or a rootful Docker engine
+  is host-level authority and is restricted to administrators.
+- SSH and direct Compose from the canonical path remain independent break-glass
+  paths when Arcane, Homarr, identity, or Caddy is unavailable.
+- The bundled catalog is available without a live GitHub dependency during
+  ordinary operation. Private catalogs are deferred.
+- The Caddy public root may be referenced; its private key never crosses the
+  Caddy custody boundary.
 
 ## Secret custody
 

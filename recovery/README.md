@@ -212,6 +212,44 @@ approved identity location if needed, retain its permissions, and run the
 normal configuration deployment procedure. Rotate the recovery and deployment
 identities if custody may have been exposed.
 
+## Catalog transaction recovery
+
+[`catalog/README.md`](../catalog/README.md) is the canonical operator contract
+for unified project custody. Catalog recovery always holds the one root-owned
+transaction lock and keeps the Arcane writer stopped.
+
+**Precommit recovery** restores the exact prior HEAD, index, and canonical
+project namespace; moves any partial candidate into private quarantine; must
+preserve the source; and performs no application mutation. It does not start,
+stop, deploy, restart, or alter an application's data.
+
+**Postcommit recovery** proves the exact expected child commit and tree, must
+finish classification and exact commit read-back, preserve the old source in
+private custody, and stop before the separate deployment approval. A committed
+configuration is not authorization to change a running application.
+
+**Ambiguous recovery** is fail closed. Preserve the journal and all bytes, keep
+Arcane stopped, and do not delete, move, or retry any source, destination,
+quarantine, or transaction path. Stable inspection is limited to recorded
+object identities and digests, `git status`, `git show --stat`, and
+`python3 -m catalog status`; obtain manual review before another mutation.
+
+Configuration recovery and application-data recovery are separate. Git excludes
+application data, databases, logs, volumes, sockets, raw backup payloads, and
+runtime plaintext. Backup evidence contains identifiers, digests, and status only.
+The configuration bundle contains reviewed definitions, project metadata,
+SOPS ciphertext, and identifier-only evidence; application backup payloads stay
+under private service custody. Deployment age custody is encrypted to an
+independent age custody identity and is restored independently from both the
+configuration bundle and application data. Single-writer service procedures and
+separate approval govern application-data recovery.
+
+Break-glass configuration inspection works over SSH and direct Compose from
+`/srv/wildstone/config/projects/<project>` while Arcane, Homarr, identity, and
+Caddy are unavailable. Caddy's public root certificate may be recovered with
+configuration; its private key never enters Git, evidence, or a project bundle.
+None of these procedures authorizes a live deployment.
+
 ## Tests
 
 Run the recovery unit suite and architecture boundary checker from the
