@@ -74,8 +74,7 @@ class ArcaneComposeTests(unittest.TestCase):
         expected = {
             "/app/data": "/tmp/wildstone-arcane-fixture/data",
             "/var/run/docker.sock": "/var/run/docker.sock",
-            "/srv/wildstone/config/projects/managed": "/srv/wildstone/config/projects/managed",
-            "/srv/wildstone/platform/arcane/projects": "/srv/wildstone/platform/arcane/projects",
+            "/srv/wildstone/config/projects": "/srv/wildstone/config/projects",
         }
         self.assertEqual(set(expected), set(mounts))
         for target, source in expected.items():
@@ -93,8 +92,7 @@ class ArcaneComposeTests(unittest.TestCase):
             {
                 "/app/data": "${ARCANE_DATA_PATH:-/srv/wildstone/platform/arcane/data}",
                 "/var/run/docker.sock": "/var/run/docker.sock",
-                "/srv/wildstone/config/projects/managed": "/srv/wildstone/config/projects/managed",
-                "/srv/wildstone/platform/arcane/projects": "/srv/wildstone/platform/arcane/projects",
+                "/srv/wildstone/config/projects": "/srv/wildstone/config/projects",
             },
         )
 
@@ -111,19 +109,17 @@ class ArcaneComposeTests(unittest.TestCase):
             model["x-wildstone-authority"],
         )
 
-    def test_primary_and_additional_project_directories_are_disjoint(self) -> None:
+    def test_single_canonical_project_directory_withholds_repository_authority(self) -> None:
         environment = render_compose()["services"]["arcane"]["environment"]
-        local_root = "/srv/wildstone/platform/arcane/projects"
-        managed_root = "/srv/wildstone/config/projects/managed"
+        canonical_root = "/srv/wildstone/config/projects"
 
-        self.assertEqual(local_root, environment["ARCANE_PROJECTS_DIRECTORY"])
-        self.assertEqual(
-            [{"path": managed_root, "enabled": True}],
-            json.loads(environment["ARCANE_PROJECTS_DIRECTORIES"]),
-        )
-        self.assertNotEqual(local_root, managed_root)
-        self.assertFalse(local_root.startswith(managed_root + "/"))
-        self.assertFalse(managed_root.startswith(local_root + "/"))
+        self.assertEqual(canonical_root, environment["ARCANE_PROJECTS_DIRECTORY"])
+        self.assertNotIn("ARCANE_PROJECTS_DIRECTORIES", environment)
+        compose_source = COMPOSE.read_text(encoding="utf-8")
+        for obsolete in ("projects/managed", "/srv/wildstone/platform/arcane/projects"):
+            self.assertNotIn(obsolete, compose_source)
+        for forbidden in (".git", "GIT_", "SSH_", "PRIVATE_KEY", "CREDENTIAL"):
+            self.assertNotIn(forbidden, compose_source)
 
     def test_private_publication_uses_only_external_routing_alias(self) -> None:
         model = render_compose()

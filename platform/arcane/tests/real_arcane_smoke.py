@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Bounded, isolated real-container qualification for Arcane Manager."""
+"""Bounded, isolated real-container qualification for Arcane Manager.
+
+The old two-root names below identify the inherited PR #387 compatibility
+fixture and its negative separation checks. They are not operator authority;
+the production Compose and custody contract use the single canonical project
+root.
+"""
 from __future__ import annotations
 
 import base64

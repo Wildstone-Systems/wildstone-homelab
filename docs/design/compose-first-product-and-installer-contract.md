@@ -118,7 +118,7 @@ Rerunning setup validates and resumes or enters management. It never silently re
 
 - No automatic disk formatting or destructive rerun.
 - No plaintext secrets in Git, logs, shell history or evidence artifacts.
-- No mutable image tags for Wildstone-managed releases.
+- No mutable image tags for reviewed Wildstone releases.
 - Required media mounts fail closed; Docker must not create an empty substitute directory.
 - Stateful recovery permits only one writable application instance.
 - DNS cutover follows source fencing and application-level restore verification.

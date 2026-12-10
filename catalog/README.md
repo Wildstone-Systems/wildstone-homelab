@@ -49,35 +49,70 @@ and exact commit read-back.
 ## Writer fence and current CLI
 
 One root-owned transaction lock, `/run/lock/wildstone-catalog.lock`, covers the
-whole prepare/publish/recover decision. The Arcane writer fence stops Arcane and
-observes it stopped before source relocation; Arcane remains stopped through
-publication, exact commit read-back, classification, and recovery. The private
-transaction root, private quarantine, and private source custody are distinct
-mode-`0700` roots outside Git, Arcane writable storage, application data, and
-runtime plaintext:
+whole prepare/publish/reset/recover decision. The Arcane writer fence stops
+Arcane and observes it stopped before source relocation; Arcane remains stopped
+through publication, exact commit read-back, classification, and recovery. The
+private transaction root, private quarantine, private source custody, private
+allowlist, and private diff root are distinct mode-`0700` roots outside Git,
+Arcane writable storage, application data, and runtime plaintext.
 
-- `/srv/wildstone/private/catalog-publication-transactions`
-- `/srv/wildstone/private/catalog-quarantine`
-- `/srv/wildstone/private/catalog-source-custody`
-
-Use the CLI implemented and tested by `catalog/__main__.py`. Replace every angle
-bracket and exported variable with a reviewed exact value. The allowlist contains
-only reviewed definition files; it excludes secrets, state, databases, logs,
-volumes, sockets, `.git`, and application data.
+For a new pending project authored at the canonical path, relocate its exact
+bytes into transient private custody before publication. This is not a second
+ownership root: after relocation the source is sealed evidence, and only a
+successful publication recreates the project at the canonical path. Replace all
+angle-bracket values before running this root shell.
 
 ```bash
-sudo -i
+# catalog-source-custody-setup
+set -Eeuo pipefail
+umask 077
+test "$(id -u)" -eq 0
 cd /srv/wildstone
 exec 9>/run/lock/wildstone-catalog.lock
 flock -n 9 || { echo 'catalog transaction already active' >&2; exit 73; }
 export WILDSTONE_HOST_ID='<enrolled-host-id>'
 export PROJECT='<project>'
 export SERVICE_ID='<service-id>'
-export SOURCE='/srv/wildstone/private/catalog-source-custody/<transaction>/source'
-export ALLOWLIST='/srv/wildstone/private/catalog-source-custody/<transaction>/allowlist'
+export SESSION_ID='<32-lowercase-hex>'
+install -d -o root -g root -m 0700 \
+  /srv/wildstone/private/catalog-source-custody \
+  /srv/wildstone/private/catalog-publication-transactions \
+  /srv/wildstone/private/catalog-allowlists \
+  /srv/wildstone/private/catalog-source-digests \
+  /srv/wildstone/private/catalog-diffs
 arcane=(docker compose --env-file /srv/wildstone/config/platform/arcane/compose.env -f platform/arcane/compose.yaml)
 timeout 120 "${arcane[@]}" stop arcane
 test -z "$("${arcane[@]}" ps --status running -q arcane)"
+relocation="$(python3 platform/arcane/source_custody.py relocate \
+  --source "/srv/wildstone/config/projects/$PROJECT" \
+  --arcane-root /srv/wildstone/config/projects \
+  --custody-root /srv/wildstone/private/catalog-source-custody \
+  --transaction-root /srv/wildstone/private/catalog-publication-transactions \
+  --session-id "$SESSION_ID")"
+test "$relocation" = "{\"result\":\"relocated\",\"session\":\"custody-$SESSION_ID\"}"
+export SOURCE="/srv/wildstone/private/catalog-source-custody/custody-$SESSION_ID/source"
+export ALLOWLIST="/srv/wildstone/private/catalog-allowlists/$SESSION_ID"
+export SOURCE_DIGESTS="/srv/wildstone/private/catalog-source-digests/$SESSION_ID.sha256"
+install -o root -g root -m 0600 /dev/null "$ALLOWLIST"
+sudoedit "$ALLOWLIST"
+chmod 0600 "$ALLOWLIST"
+test -s "$ALLOWLIST"
+find "$SOURCE" -xdev -type f -exec sha256sum -- {} + > "$SOURCE_DIGESTS"
+chmod 0600 "$SOURCE_DIGESTS"
+```
+
+The relocation CLI validates and seals the complete source tree before moving
+it. The root-owned allowlist remains separate so Arcane cannot change publication
+intent. Keep the lock descriptor open for the following prepare, publish,
+read-back, and any recovery. Restart Arcane only after publication and
+classification are unambiguous, or after recovery proves an unambiguous outcome;
+otherwise preserve all bytes and keep Arcane stopped.
+
+Use the CLI implemented and tested by `catalog/__main__.py`. The allowlist
+contains only reviewed definition files; it excludes secrets, state, databases,
+logs, volumes, sockets, `.git`, and application data.
+
+```bash
 python3 -m catalog prepare \
   --repo /srv/wildstone/config \
   --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
@@ -103,6 +138,8 @@ python3 -m catalog status \
   --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
   --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json \
   --host "$WILDSTONE_HOST_ID"
+test -z "$(find /srv/wildstone/private/catalog-publication-transactions -mindepth 1 -maxdepth 1 -print -quit)"
+"${arcane[@]}" up -d --wait --wait-timeout 180 arcane
 ```
 
 For adoption, preserve the same inputs and add exactly `--action adopt`,
@@ -110,6 +147,46 @@ For adoption, preserve the same inputs and add exactly `--action adopt`,
 `--diff-evidence /srv/wildstone/private/catalog-diffs/<reviewed-file>`, and
 `--diff-sha256 <lowercase-sha256>`. The bounded evidence must be reviewed before
 invocation. Do not invent a module-level `catalog.publication` command.
+
+A deliberate reset is a separate two-step command, never `--action reset` on an
+ordinary publication. First create mode-`0600` private evidence without changing
+Git, inspect that exact file privately, and verify its printed SHA-256. Then pass
+both reviewed values to `reset`; the command recomputes the reset candidate and
+requires byte-identical evidence before creating Git intent.
+
+```bash
+export REVIEWED_COMMIT='<exact-full-ancestor-commit>'
+python3 -m catalog reset-prepare \
+  --repo /srv/wildstone/config \
+  --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
+  --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json \
+  --host "$WILDSTONE_HOST_ID" --project "$PROJECT" \
+  --private-root /srv/wildstone/private/catalog-publication-transactions \
+  --service-id "$SERVICE_ID" \
+  --catalog-source-root /srv/wildstone/config/catalog/bundled \
+  --private-diff-root /srv/wildstone/private/catalog-diffs \
+  --reset-commit "$REVIEWED_COMMIT"
+export REVIEWED_DIFF='<exact-path-printed-by-reset-prepare>'
+export REVIEWED_DIFF_SHA256='<exact-sha256-printed-by-reset-prepare>'
+test "$(sha256sum "$REVIEWED_DIFF" | cut -d ' ' -f 1)" = "$REVIEWED_DIFF_SHA256"
+python3 -m catalog reset \
+  --repo /srv/wildstone/config \
+  --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
+  --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json \
+  --host "$WILDSTONE_HOST_ID" --project "$PROJECT" \
+  --private-root /srv/wildstone/private/catalog-publication-transactions \
+  --service-id "$SERVICE_ID" \
+  --catalog-source-root /srv/wildstone/config/catalog/bundled \
+  --private-diff-root /srv/wildstone/private/catalog-diffs \
+  --reset-commit "$REVIEWED_COMMIT" \
+  --diff-evidence "$REVIEWED_DIFF" \
+  --diff-sha256 "$REVIEWED_DIFF_SHA256"
+```
+
+Catalog reset uses the same commands with the exact catalog ID, version, and
+digest tuple instead of `--reset-commit`. The reset API derives mandatory
+forbidden roots and application-data roots from both current and candidate
+metadata; the CLI exposes no option to weaken that set.
 
 ## Journal and recovery boundary
 

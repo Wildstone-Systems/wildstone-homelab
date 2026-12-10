@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 
 from catalog.publication import (
-    ActionIntent, CustodyAction, PrivateDiffEvidence, Publication,
-    PublicationRecoveryRequired, PublicationRequest, RecoveryRequest,
+    ActionIntent, CatalogResetSource, CustodyAction, GitResetSource,
+    PrivateDiffEvidence, Publication, PublicationRecoveryRequired,
+    PublicationRequest, RecoveryRequest, ResetRequest,
 )
 from catalog.schema import CatalogReference
 
@@ -27,6 +31,21 @@ _PREPARE = _COMMON | {
 _ADOPT = {"--adopt-source", "--diff-evidence", "--diff-sha256"}
 _RECOVER = _COMMON | {"--project", "--private-root"}
 _CATALOG_TUPLE = {"--catalog-id", "--catalog-version", "--catalog-digest"}
+_RESET_BASE = _COMMON | {
+    "--project", "--private-root", "--service-id", "--catalog-source-root",
+    "--private-diff-root",
+}
+_RESET_REVIEW = {"--diff-evidence", "--diff-sha256"}
+_RESET_GIT = {"--reset-commit"}
+_HELP = {
+    None: "usage: python3 -m catalog <prepare|publish|reset-prepare|reset|recover|status> [exact options]",
+    "prepare": "usage: python3 -m catalog prepare --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --source PATH --allowlist PATH --service-id ID --catalog-source-root PATH [--action publish|adopt] [catalog/adoption options]",
+    "publish": "usage: python3 -m catalog publish --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --source PATH --allowlist PATH --service-id ID --catalog-source-root PATH [--action publish|adopt] [catalog/adoption options]",
+    "reset-prepare": "usage: python3 -m catalog reset-prepare --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --service-id ID --catalog-source-root PATH --private-diff-root PATH (--reset-commit OID | catalog tuple)",
+    "reset": "usage: python3 -m catalog reset --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --service-id ID --catalog-source-root PATH --private-diff-root PATH (--reset-commit OID | catalog tuple) --diff-evidence PATH --diff-sha256 SHA256",
+    "recover": "usage: python3 -m catalog recover --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH",
+    "status": "usage: python3 -m catalog status --repo PATH --catalog PATH --known-hosts PATH --host ID",
+}
 
 
 def _parse(arguments: list[str], allowed: set[str]) -> dict[str, str]:
@@ -99,6 +118,78 @@ def _request(values: dict[str, str]) -> PublicationRequest:
     )
 
 
+def _reset_request(values: dict[str, str]) -> tuple[ActionIntent, ResetRequest]:
+    if "--reset-commit" in values:
+        if _CATALOG_TUPLE & set(values):
+            raise ValueError
+        source = GitResetSource(values["--reset-commit"])
+        source_name = "git:" + values["--reset-commit"]
+    else:
+        if (_CATALOG_TUPLE & set(values)) != _CATALOG_TUPLE:
+            raise ValueError
+        reference = CatalogReference(
+            values["--catalog-id"], values["--catalog-version"],
+            values["--catalog-digest"],
+        )
+        source = CatalogResetSource(reference)
+        source_name = "catalog:" + ":".join((
+            reference.id, reference.version, reference.digest,
+        ))
+    intent = ActionIntent(
+        CustodyAction.RESET, values["--project"], values["--service-id"],
+        values["--host"], source_name,
+    )
+    return intent, ResetRequest(
+        project_name=values["--project"], service_id=values["--service-id"],
+        observing_host=values["--host"],
+        known_hosts=_known_hosts(Path(values["--known-hosts"])),
+        source=source, catalog_path=Path(values["--catalog"]),
+        catalog_source_root=Path(values["--catalog-source-root"]),
+        repository_root=Path(values["--repo"]),
+        transaction_root=Path(values["--private-root"]),
+        private_diff_root=Path(values["--private-diff-root"]),
+        # The approved API derives mandatory and application-data roots from
+        # both old and reset inventories; the CLI cannot weaken that set.
+        prohibited_roots=(),
+    )
+
+
+def _reviewed_reset_evidence(values: dict[str, str], generated: PrivateDiffEvidence) -> None:
+    path = Path(values["--diff-evidence"])
+    root = Path(values["--private-diff-root"])
+    expected = values["--diff-sha256"]
+    if (
+        not path.is_absolute() or not root.is_absolute() or path.parent != root
+        or len(expected) != 64 or any(value not in "0123456789abcdef" for value in expected)
+    ):
+        raise ValueError
+    descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.geteuid()
+            or info.st_size < 1 or info.st_size > 1024 * 1024
+        ):
+            raise ValueError
+        raw = b""
+        while len(raw) < info.st_size:
+            chunk = os.read(descriptor, info.st_size - len(raw))
+            if not chunk:
+                raise ValueError
+            raw += chunk
+        if publication_module._object_identity(os.fstat(descriptor)) != publication_module._object_identity(info):
+            raise ValueError
+    finally:
+        os.close(descriptor)
+    generated_raw = generated.path.read_bytes()
+    if (
+        hashlib.sha256(raw).hexdigest() != expected
+        or generated.sha256 != expected or generated_raw != raw
+    ):
+        raise ValueError
+
+
 def _recover(values: dict[str, str]) -> int:
     catalog = Path(values["--catalog"])
     result = Publication().recover(RecoveryRequest(
@@ -116,7 +207,13 @@ def _recover(values: dict[str, str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
-    if not arguments or arguments[0] not in {"prepare", "publish", "recover", "status"}:
+    if arguments == ["--help"]:
+        print(_HELP[None])
+        return 0
+    if len(arguments) == 2 and arguments[1] == "--help" and arguments[0] in _HELP:
+        print(_HELP[arguments[0]])
+        return 0
+    if not arguments or arguments[0] not in {"prepare", "publish", "reset-prepare", "reset", "recover", "status"}:
         print(_ERROR, file=sys.stderr)
         return 2
     command, remaining = arguments[0], arguments[1:]
@@ -132,6 +229,44 @@ def main(argv: list[str] | None = None) -> int:
             ])
         if command == "recover":
             return _recover(_parse(remaining, _RECOVER))
+        if command in {"reset-prepare", "reset"}:
+            option_names = set(remaining[::2])
+            source_options = (
+                _RESET_GIT if "--reset-commit" in option_names else _CATALOG_TUPLE
+            )
+            allowed = _RESET_BASE | source_options | (
+                _RESET_REVIEW if command == "reset" else set()
+            )
+            values = _parse(remaining, allowed)
+            intent, request = _reset_request(values)
+            publication = Publication()
+            plan = publication.prepare_reset(intent, request)
+            if command == "reset-prepare":
+                evidence = plan.diff_evidence
+                if evidence is None:
+                    raise ValueError
+                output = {
+                    "diff_evidence": str(evidence.path),
+                    "diff_sha256": evidence.sha256,
+                    "project": plan.publication.project_name,
+                    "result": "reset-prepared",
+                }
+                cleanup_plan = plan
+                plan = None
+                cleanup_plan.cleanup()
+                _json(output)
+                return 0
+            if plan.diff_evidence is None:
+                raise ValueError
+            _reviewed_reset_evidence(values, plan.diff_evidence)
+            result = publication.publish_action(plan)
+            plan = None
+            _json({
+                "commit": result.commit, "parent": result.parent_commit,
+                "project": result.project_name, "result": "reset",
+                "state": result.state,
+            })
+            return 0
         if "--action" not in remaining[::2]:
             remaining.extend(("--action", "publish"))
         option_names = set(remaining[::2])

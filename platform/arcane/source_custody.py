@@ -710,6 +710,12 @@ def _parse_arguments(argv: list[str]) -> _Arguments:
 
 
 def main() -> int:
+    if sys.argv[1:] == ["--help"]:
+        sys.stdout.write(
+            "usage: source_custody.py relocate --source PATH --arcane-root PATH "
+            "--custody-root PATH --transaction-root PATH --session-id HEX32\n"
+        )
+        return 0
     try:
         args = _parse_arguments(sys.argv[1:])
         result = relocate(args)

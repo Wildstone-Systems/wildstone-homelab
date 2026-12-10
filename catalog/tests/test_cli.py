@@ -68,6 +68,49 @@ class CatalogCliTests(unittest.TestCase):
             "--host", HOST_ID,
         ]
 
+    def _reset_fixture(self):
+        from catalog.publication import Publication
+
+        request = self.fixture._request()
+        helper = publication_git_tests.PublicationGitTests()
+        helper.fixture = self.fixture
+        publisher = Publication()
+        publisher.publish(publisher.prepare(request))
+        reviewed = self.fixture._git("rev-parse", "HEAD").strip()
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"feature":"later"}\n', encoding="utf-8")
+        settings.chmod(0o640)
+        with self.fixture.allowlist.open("a", encoding="utf-8") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        helper._refresh_source_desired()
+        publisher.publish(publisher.prepare(request))
+        current = self.fixture._git("rev-parse", "HEAD").strip()
+        private = self.fixture.root / "private-reset-diffs"
+        private.mkdir(mode=0o700)
+        return request, reviewed, current, private
+
+    def _reset_arguments(
+        self, command: str, request, reviewed: str, private: Path,
+        *, evidence: Path | None = None, digest: str | None = None,
+    ) -> list[str]:
+        arguments = [
+            sys.executable, "-m", "catalog", command,
+            "--repo", str(request.repository_root),
+            "--catalog", str(request.catalog_path),
+            "--known-hosts", str(self.known_hosts),
+            "--host", request.observing_host,
+            "--project", request.project_name,
+            "--private-root", str(request.transaction_root),
+            "--service-id", request.service_id,
+            "--catalog-source-root", str(request.catalog_source_root),
+            "--private-diff-root", str(private),
+            "--reset-commit", reviewed,
+        ]
+        if evidence is not None and digest is not None:
+            arguments.extend(("--diff-evidence", str(evidence), "--diff-sha256", digest))
+        return arguments
+
     def _run(self, arguments: list[str], **environment: str) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.update(environment)
@@ -80,6 +123,29 @@ class CatalogCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr, REFUSAL)
+
+    def test_root_and_subcommand_help_are_closed_deterministic_and_side_effect_free(self) -> None:
+        expected = {
+            (): "usage: python3 -m catalog <prepare|publish|reset-prepare|reset|recover|status> [exact options]\n",
+            ("prepare",): "usage: python3 -m catalog prepare --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --source PATH --allowlist PATH --service-id ID --catalog-source-root PATH [--action publish|adopt] [catalog/adoption options]\n",
+            ("publish",): "usage: python3 -m catalog publish --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --source PATH --allowlist PATH --service-id ID --catalog-source-root PATH [--action publish|adopt] [catalog/adoption options]\n",
+            ("reset-prepare",): "usage: python3 -m catalog reset-prepare --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --service-id ID --catalog-source-root PATH --private-diff-root PATH (--reset-commit OID | catalog tuple)\n",
+            ("reset",): "usage: python3 -m catalog reset --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --service-id ID --catalog-source-root PATH --private-diff-root PATH (--reset-commit OID | catalog tuple) --diff-evidence PATH --diff-sha256 SHA256\n",
+            ("recover",): "usage: python3 -m catalog recover --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH\n",
+            ("status",): "usage: python3 -m catalog status --repo PATH --catalog PATH --known-hosts PATH --host ID\n",
+        }
+        marker = self.fixture.root / "must-not-be-read"
+        for command, output in expected.items():
+            with self.subTest(command=command):
+                result = self._run([
+                    sys.executable, "-m", "catalog", *command, "--help",
+                ], HOME=str(marker), CATALOG_SECRET="attacker-value")
+                self.assertEqual(0, result.returncode)
+                self.assertEqual(output, result.stdout)
+                self.assertEqual("", result.stderr)
+                self.assertLessEqual(len(result.stdout.encode()), 512)
+                self.assertNotIn(str(marker), result.stdout + result.stderr)
+                self.assertNotIn("attacker-value", result.stdout + result.stderr)
 
     def test_custom_prepare_publish_and_status_exact_contract(self) -> None:
         before = self.fixture._git("rev-parse", "HEAD").strip()
@@ -112,6 +178,114 @@ class CatalogCliTests(unittest.TestCase):
         status_document = json.loads(status.stdout)
         self.assertEqual(status_document["result"], "clean")
         self.assertEqual(status_document["projects"][0]["state"], "custom")
+
+    def test_deliberate_reset_cli_requires_reviewed_private_diff_and_resets_exact_commit(self) -> None:
+        request, reviewed, current, private = self._reset_fixture()
+        sentinel = self.fixture.application_data / "sentinel"
+        before_data = sentinel.read_bytes()
+
+        prepared = self._run(self._reset_arguments("reset-prepare", request, reviewed, private))
+        self.assertEqual(0, prepared.returncode, prepared.stderr)
+        preview = json.loads(prepared.stdout)
+        self.assertEqual("reset-prepared", preview["result"])
+        self.assertEqual(request.project_name, preview["project"])
+        evidence = Path(preview["diff_evidence"])
+        self.assertEqual(private, evidence.parent)
+        self.assertTrue(evidence.is_file())
+        self.assertEqual(0o600, evidence.stat().st_mode & 0o777)
+        self.assertEqual(64, len(preview["diff_sha256"]))
+        self.assertEqual(current, self.fixture._git("rev-parse", "HEAD").strip())
+
+        reset = self._run(self._reset_arguments(
+            "reset", request, reviewed, private,
+            evidence=evidence, digest=preview["diff_sha256"],
+        ))
+        self.assertEqual(0, reset.returncode, reset.stderr)
+        result = json.loads(reset.stdout)
+        self.assertEqual("reset", result["result"])
+        self.assertEqual(current, result["parent"])
+        self.assertEqual(
+            self.fixture._git("show", "-s", "--format=%T", reviewed).strip(),
+            self.fixture._git("show", "-s", "--format=%T", "HEAD").strip(),
+        )
+        self.assertFalse((request.repository_root / "projects/custom-app/settings.json").exists())
+        self.assertEqual(before_data, sentinel.read_bytes())
+
+    def test_deliberate_reset_cli_refuses_missing_wrong_and_hostile_evidence_before_git_mutation(self) -> None:
+        request, reviewed, current, private = self._reset_fixture()
+        missing = self._reset_arguments("reset", request, reviewed, private)
+        self.assert_refused(self._run(missing))
+        self.assertEqual(current, self.fixture._git("rev-parse", "HEAD").strip())
+
+        prepared = self._run(self._reset_arguments("reset-prepare", request, reviewed, private))
+        self.assertEqual(0, prepared.returncode, prepared.stderr)
+        preview = json.loads(prepared.stdout)
+        evidence = Path(preview["diff_evidence"])
+        wrong = self._reset_arguments(
+            "reset", request, reviewed, private,
+            evidence=evidence, digest="0" * 64,
+        )
+        self.assert_refused(self._run(wrong))
+        self.assertEqual(current, self.fixture._git("rev-parse", "HEAD").strip())
+
+        hostile = self.fixture.root / "credential-reset-evidence"
+        hostile.symlink_to(evidence)
+        hostile_args = self._reset_arguments(
+            "reset", request, reviewed, private,
+            evidence=hostile, digest=preview["diff_sha256"],
+        )
+        refused = self._run(hostile_args)
+        self.assert_refused(refused)
+        self.assertNotIn("credential-reset-evidence", refused.stdout + refused.stderr)
+        self.assertEqual(current, self.fixture._git("rev-parse", "HEAD").strip())
+
+        app_root_args = self._reset_arguments(
+            "reset-prepare", request, reviewed, self.fixture.application_data,
+        )
+        self.assert_refused(self._run(app_root_args))
+        self.assertEqual(current, self.fixture._git("rev-parse", "HEAD").strip())
+        self.assertEqual("unchanged\n", (self.fixture.application_data / "sentinel").read_text())
+
+    def test_deliberate_reset_lost_response_recovers_postcommit_without_replaying_reset(self) -> None:
+        import catalog.__main__ as cli
+        from catalog.publication import Publication
+
+        request, reviewed, current, private = self._reset_fixture()
+        prepared = self._run(self._reset_arguments("reset-prepare", request, reviewed, private))
+        self.assertEqual(0, prepared.returncode, prepared.stderr)
+        preview = json.loads(prepared.stdout)
+        arguments = self._reset_arguments(
+            "reset", request, reviewed, private,
+            evidence=Path(preview["diff_evidence"]), digest=preview["diff_sha256"],
+        )[3:]
+
+        def stop(phase, _plan) -> None:
+            if phase == "before_phase_commit-verified":
+                raise KeyboardInterrupt()
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli, "Publication", return_value=Publication(_fault_injector=stop)), \
+             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(arguments)
+        self.assertEqual(2, code)
+        self.assertEqual("", stdout.getvalue())
+        self.assertEqual(REFUSAL, stderr.getvalue())
+        committed = self.fixture._git("rev-parse", "HEAD").strip()
+        self.assertNotEqual(current, committed)
+
+        recovered = self._run([
+            sys.executable, "-m", "catalog", "recover",
+            "--repo", str(request.repository_root), "--catalog", str(request.catalog_path),
+            "--known-hosts", str(self.known_hosts), "--host", request.observing_host,
+            "--project", request.project_name, "--private-root", str(request.transaction_root),
+        ])
+        self.assertEqual(0, recovered.returncode, recovered.stderr)
+        self.assertEqual("recovered-postcommit", json.loads(recovered.stdout)["result"])
+        self.assertEqual(committed, self.fixture._git("rev-parse", "HEAD").strip())
+        self.assertEqual(
+            self.fixture._git("show", "-s", "--format=%T", reviewed).strip(),
+            self.fixture._git("show", "-s", "--format=%T", "HEAD").strip(),
+        )
 
     def test_exact_managed_tuple_and_existing_customization_are_qualified(self) -> None:
         helper = publication_git_tests.PublicationGitTests()

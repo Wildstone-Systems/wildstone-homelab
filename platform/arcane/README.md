@@ -439,7 +439,7 @@ trap - ERR
 
 After `verify_arcane` succeeds, use the private Caddy URL to sign in as the local
 `wildstone-operator`; verify the login, administrator view, existing Arcane
-state/database identity, and every expected managed and Arcane-local project.
+state/database identity, and every expected canonical project.
 Compare the ownership status with the pre-change report. If any command or that
 manual verification fails, invoke `rollback_image` before leaving the root
 shell: it restores the prior exact digest, rerenders, reruns both validators,

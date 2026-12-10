@@ -70,6 +70,19 @@ class SourceCustodyTests(unittest.TestCase):
             command.extend(("--" + key, str(value)))
         return command
 
+    def test_closed_help_describes_exact_relocation_inputs_without_path_access(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(HELPER), "--help"], cwd=ROOT,
+            text=True, capture_output=True, env={"HOME": "/must-not-be-read"},
+        )
+        self.assertEqual(0, result.returncode)
+        self.assertEqual(
+            "usage: source_custody.py relocate --source PATH --arcane-root PATH --custody-root PATH --transaction-root PATH --session-id HEX32\n",
+            result.stdout,
+        )
+        self.assertEqual("", result.stderr)
+        self.assertLessEqual(len(result.stdout.encode()), 192)
+
     def test_relocate_then_publish_keeps_source_custody_separate(self) -> None:
         before = self.live_source.stat(follow_symlinks=False)
         result = subprocess.run(self._command(), cwd=ROOT, capture_output=True)
