@@ -666,6 +666,7 @@ class UnifiedCatalogCustodyDocumentationContracts(unittest.TestCase):
         from catalog import __main__ as cli
 
         expected = {
+            "prepare-source": cli._PREPARE_SOURCE,
             "prepare": cli._PREPARE,
             "publish": cli._PREPARE,
             "reset-prepare": cli._RESET_BASE | cli._CATALOG_TUPLE,
@@ -677,7 +678,7 @@ class UnifiedCatalogCustodyDocumentationContracts(unittest.TestCase):
         for raw_block in re.findall(r"```bash\n(.*?)```", self.catalog, re.DOTALL):
             logical = re.sub(r"\\\n\s*", " ", raw_block)
             for match in re.finditer(
-                r"python3 -m catalog (prepare|publish|reset-prepare|reset|recover|status)\b([^\n]*)",
+                r"python3 -m catalog (prepare-source|prepare|publish|reset-prepare|reset|recover|status)\b([^\n]*)",
                 logical,
             ):
                 observed[match.group(1)].append(set(re.findall(r"--[a-z0-9-]+", match.group(2))))
@@ -718,10 +719,22 @@ class UnifiedCatalogCustodyDocumentationContracts(unittest.TestCase):
             'export SOURCE="/srv/wildstone/private/catalog-source-custody/custody-$SESSION_ID/source"',
             'install -o root -g root -m 0600 /dev/null "$SOURCE/compose.yaml"',
             'sudoedit "$SOURCE/compose.yaml"',
-            "sha256sum",
+            'project.metadata.contract.json',
+            'desired_configuration_sha256',
             "chmod 0600",
         ):
             self.assertIn(command, script)
+        author = re.search(
+            r"```bash\n# catalog-custom-source-authoring\n(.*?)```",
+            self.catalog, re.DOTALL,
+        )
+        self.assertIsNotNone(author)
+        for command in (
+            "python3 -m catalog prepare-source", "--metadata-contract",
+            "--allowlist", "--project", "--service-id", "--host",
+        ):
+            self.assertIn(command, author.group(1))
+        self.assertIn("sha256sum", self.catalog)
         self.assertNotIn('--source "/srv/wildstone/config/projects/$PROJECT"', script)
         self.assertNotIn("source_custody.py relocate", script)
         self.assertRegex(self.catalog_flat, r"(?is)restart Arcane only after.{0,180}unambiguous")
@@ -753,7 +766,7 @@ class UnifiedCatalogCustodyDocumentationContracts(unittest.TestCase):
             'RESET_RESULT="$(python3 -m catalog reset \\',
             "git -C /srv/wildstone/config rev-parse HEAD",
             "python3 -m catalog status",
-            'r["name"]==project',
+            'aggregate_exit',
             'trap - EXIT HUP INT TERM',
             '"${arcane[@]}" up -d --wait --wait-timeout 180 arcane',
         )
@@ -773,6 +786,56 @@ class UnifiedCatalogCustodyDocumentationContracts(unittest.TestCase):
             self.catalog_flat,
             r"(?is)ambiguous.{0,180}(?:lock|journal).{0,180}evidence.{0,180}Arcane stopped",
         )
+
+    def test_reset_status_readback_accepts_only_exact_target_and_aggregate_contract(self) -> None:
+        block = re.search(
+            r"```bash\n# catalog-reset-fenced-procedure\n(.*?)```",
+            self.catalog, re.DOTALL,
+        )
+        self.assertIsNotNone(block)
+        script = block.group(1)
+        status_start = script.index('set +e\nSTATUS_RESULT="$(python3 -m catalog status')
+        status_end = script.index('set -e', status_start)
+        self.assertLess(status_start, status_end)
+        validators = re.findall(r"python3 -c '([^']+)'", script)
+        validator = next(code for code in validators if "aggregate_exit" in code)
+
+        def verify(payload: dict, state: str, exit_code: int) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-c", validator, "sample-app",
+                 "svc_0123456789abcdef0123456789abcdef", state, str(exit_code)],
+                input=json.dumps(payload), text=True, capture_output=True,
+            )
+
+        target = {
+            "name": "sample-app", "relative_path": "projects/sample-app",
+            "service_id": "svc_0123456789abcdef0123456789abcdef",
+            "designated_host": "host_0123456789abcdef0123456789abcdef",
+        }
+        for state, result, exit_code in (
+            ("modified", "modified", 1),
+            ("managed", "clean", 0),
+            ("custom", "modified", 1),
+        ):
+            with self.subTest(state=state):
+                payload = {
+                    "schema_version": 1, "result": result,
+                    "projects": [dict(target, state=state), {
+                        "name": "other", "relative_path": "projects/other",
+                        "service_id": "svc_11111111111111111111111111111111",
+                        "designated_host": target["designated_host"], "state": "modified",
+                    }],
+                }
+                self.assertEqual(0, verify(payload, state, exit_code).returncode)
+        refused = [
+            ({"schema_version": 1, "result": "invalid", "projects": [dict(target, state="modified")]}, "modified", 2),
+            ({"schema_version": 1, "result": "clean", "projects": [dict(target, state="custom")]}, "managed", 0),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(target, state="dirty")]}, "dirty", 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(target, state="modified"), dict(target, state="modified")]}, "modified", 1),
+        ]
+        for payload, state, exit_code in refused:
+            with self.subTest(payload=payload):
+                self.assertNotEqual(0, verify(payload, state, exit_code).returncode)
 
     def test_break_glass_homarr_and_public_ca_scope_are_explicit(self) -> None:
         self.assertIn("docker compose -f /srv/wildstone/config/projects/<project>/compose.yaml config", self.catalog)

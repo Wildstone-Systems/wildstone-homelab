@@ -66,7 +66,7 @@ class PublicationGitTests(unittest.TestCase):
             transaction_root=request.transaction_root,
         )
 
-    def _managed_request(self):
+    def _managed_request(self, service_id=publication_tests.SERVICE_ID):
         entry = catalog_entry()
         catalog_root = self.fixture.root / "generic-catalog"
         template = catalog_root / entry.template_root
@@ -103,7 +103,7 @@ class PublicationGitTests(unittest.TestCase):
         shutil.rmtree(self.fixture.source)
         self.fixture.source.mkdir()
         rendered = render_catalog_project(
-            entry, RenderBindings(publication_tests.SERVICE_ID, publication_tests.HOST_ID), template,
+            entry, RenderBindings(service_id, publication_tests.HOST_ID), template,
         )
         for item in rendered.inventory:
             path = self.fixture.source / item.path
@@ -117,6 +117,7 @@ class PublicationGitTests(unittest.TestCase):
         self.fixture.allowlist.chmod(0o600)
         return self.fixture._request(
             project_name="render-project",
+            service_id=service_id,
             known_hosts={publication_tests.HOST_ID: ("render-project",)},
             catalog_ref=CatalogReference(entry.catalog_project_id, entry.catalog_project_version, entry.catalog_project_digest),
             catalog_path=catalog_path,
@@ -176,6 +177,96 @@ class PublicationGitTests(unittest.TestCase):
         )
         metadata_path.chmod(0o640)
 
+    def _seed_unrelated_modified_project(self):
+        custom_source = self.fixture.root / "saved-custom-source"
+        shutil.copytree(self.fixture.source, custom_source)
+        custom_allowlist = self.fixture.allowlist.read_bytes()
+        request = self._managed_request("svc_11111111111111111111111111111111")
+        publisher = Publication()
+        self.assertEqual(
+            "managed", publisher.publish(publisher.prepare(request)).state,
+        )
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"intentional":"local-derivative"}\n', encoding="utf-8")
+        settings.chmod(0o640)
+        with self.fixture.allowlist.open("a", encoding="utf-8") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired(include_catalog_fixture=True)
+        self.assertEqual(
+            "modified", publisher.publish(publisher.prepare(request)).state,
+        )
+        return request, custom_source, custom_allowlist
+
+    def _second_managed_request(self, catalog_request):
+        name = "managed-target"
+        service_id = "svc_22222222222222222222222222222222"
+        template = catalog_request.catalog_source_root / "projects" / name
+        fixture_template = Path(__file__).resolve().parents[1] / "fixtures/valid/render-project"
+        shutil.copytree(fixture_template, template)
+        for path in template.iterdir():
+            if path.is_file():
+                path.write_text(
+                    path.read_text(encoding="utf-8").replace("render-project", name),
+                    encoding="utf-8",
+                )
+                path.chmod(0o640)
+        compose_path = template / "compose.yaml"
+        compose_path.write_text(
+            compose_path.read_text(encoding="utf-8").replace(
+                "${STATE_PATH:?set by compose.fixture.env}",
+                f"/srv/wildstone/apps/{name}/config",
+            ).replace(
+                "${MEDIA_PATH:?set by compose.fixture.env}", "/srv/fixture-media",
+            ),
+            encoding="utf-8",
+        )
+        entry = replace(
+            catalog_entry(), catalog_project_id=name,
+            template_root=f"projects/{name}",
+            catalog_project_digest=canonical_project_digest(
+                (path.name, False, path.read_bytes())
+                for path in sorted(template.iterdir()) if path.is_file()
+            ),
+        )
+        catalog = json.loads(catalog_request.catalog_path.read_text(encoding="utf-8"))
+        catalog["projects"].append({
+            "catalog_project_id": entry.catalog_project_id,
+            "catalog_project_version": entry.catalog_project_version,
+            "catalog_project_digest": entry.catalog_project_digest,
+            "template_root": entry.template_root,
+            "metadata_template": entry.metadata_template,
+        })
+        catalog_request.catalog_path.write_text(
+            json.dumps(catalog, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        shutil.rmtree(self.fixture.source)
+        self.fixture.source.mkdir()
+        rendered = render_catalog_project(
+            entry, RenderBindings(service_id, publication_tests.HOST_ID), template,
+        )
+        for item in rendered.inventory:
+            path = self.fixture.source / item.path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(item.content)
+            path.chmod(0o640)
+        self.fixture.allowlist.write_text("".join(
+            item.path + "\n" for item in rendered.inventory
+            if item.path != "compose.fixture.env"
+        ), encoding="utf-8")
+        self.fixture.allowlist.chmod(0o600)
+        return self.fixture._request(
+            project_name=name, service_id=service_id,
+            known_hosts={publication_tests.HOST_ID: ("render-project", name)},
+            catalog_ref=CatalogReference(
+                entry.catalog_project_id, entry.catalog_project_version,
+                entry.catalog_project_digest,
+            ),
+            catalog_path=catalog_request.catalog_path,
+            catalog_source_root=catalog_request.catalog_source_root,
+        )
+
     def test_custom_publish_commits_only_canonical_project_and_reads_back(self) -> None:
         before = self.fixture._git("rev-parse", "HEAD").strip()
         plan = Publication().prepare(self.fixture._request())
@@ -205,9 +296,131 @@ class PublicationGitTests(unittest.TestCase):
         self.assertEqual(list(self.fixture.transactions.iterdir()), [])
         self.assertEqual((self.fixture.application_data / "sentinel").read_text(), "unchanged\n")
 
+    def test_custom_publication_ignores_unrelated_valid_modified_warning(self) -> None:
+        managed, custom_source, custom_allowlist = self._seed_unrelated_modified_project()
+        shutil.rmtree(self.fixture.source)
+        shutil.copytree(custom_source, self.fixture.source)
+        self.fixture.allowlist.write_bytes(custom_allowlist)
+        self.fixture.allowlist.chmod(0o600)
+        request = self.fixture._request(
+            known_hosts={publication_tests.HOST_ID: ("custom-app", "render-project")},
+            catalog_path=managed.catalog_path,
+            catalog_source_root=managed.catalog_source_root,
+        )
+
+        publisher = Publication()
+        result = publisher.publish(publisher.prepare(request))
+        self.assertEqual("custom", result.state)
+        self.assertEqual([], list(self.fixture.transactions.iterdir()))
+        recovery = self._recovery_request(request)
+        report, code = publication_module.ownership.build_report(
+            self.fixture.repo, request.catalog_path,
+            recovery.known_hosts_path, request.observing_host,
+        )
+        self.assertEqual(("modified", 1), (report["result"], code))
+        target = [
+            row for row in report["projects"]
+            if row["relative_path"] == "projects/custom-app"
+        ]
+        self.assertEqual(1, len(target))
+        self.assertEqual(("custom-app", publication_tests.SERVICE_ID, "custom"), (
+            target[0]["name"], target[0]["service_id"], target[0]["state"],
+        ))
+
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"later":"publication"}\n', encoding="utf-8")
+        settings.chmod(0o640)
+        with self.fixture.allowlist.open("a", encoding="utf-8") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired()
+        later = publisher.publish(publisher.prepare(request))
+        self.assertEqual("custom", later.state)
+        self.assertEqual([], list(self.fixture.transactions.iterdir()))
+
+    def test_managed_publication_ignores_unrelated_valid_modified_warning(self) -> None:
+        unrelated, _custom_source, _custom_allowlist = self._seed_unrelated_modified_project()
+        request = self._second_managed_request(unrelated)
+
+        result = Publication().publish(Publication().prepare(request))
+
+        self.assertEqual("managed", result.state)
+        self.assertEqual([], list(self.fixture.transactions.iterdir()))
+        report, code = publication_module.ownership.build_report(
+            self.fixture.repo, request.catalog_path,
+            self._recovery_request(request).known_hosts_path, request.observing_host,
+        )
+        self.assertEqual(("modified", 1), (report["result"], code))
+        targets = [
+            row for row in report["projects"]
+            if row["relative_path"] == "projects/managed-target"
+            and row["service_id"] == request.service_id
+            and row["name"] == request.project_name
+        ]
+        self.assertEqual(1, len(targets))
+        self.assertEqual("managed", targets[0]["state"])
+
+    def test_lost_response_recovery_with_unrelated_modified_is_idempotent(self) -> None:
+        managed, custom_source, custom_allowlist = self._seed_unrelated_modified_project()
+        shutil.rmtree(self.fixture.source)
+        shutil.copytree(custom_source, self.fixture.source)
+        self.fixture.allowlist.write_bytes(custom_allowlist)
+        self.fixture.allowlist.chmod(0o600)
+        request = self.fixture._request(
+            known_hosts={publication_tests.HOST_ID: ("custom-app", "render-project")},
+            catalog_path=managed.catalog_path,
+            catalog_source_root=managed.catalog_source_root,
+        )
+        plan = Publication().prepare(request)
+
+        def lose_response(phase, _plan) -> None:
+            if phase == "before_phase_commit-verified":
+                raise KeyboardInterrupt()
+
+        with self.assertRaises(PublicationRecoveryRequired):
+            Publication(_fault_injector=lose_response).publish(plan)
+        committed = self.fixture._git("rev-parse", "HEAD").strip()
+        count = self.fixture._git("rev-list", "--count", "HEAD").strip()
+        recovery = self._recovery_request(request)
+        self.assertEqual("recovered-postcommit", Publication().recover(recovery).outcome)
+        self.assertEqual("no-journal", Publication().recover(recovery).outcome)
+        self.assertEqual(committed, self.fixture._git("rev-parse", "HEAD").strip())
+        self.assertEqual(count, self.fixture._git("rev-list", "--count", "HEAD").strip())
+        self.assertEqual([], list(self.fixture.transactions.iterdir()))
+
     def test_exact_catalog_publication_becomes_managed(self) -> None:
         result = Publication().publish(Publication().prepare(self._managed_request()))
         self.assertEqual(result.state, "managed")
+
+    def test_target_classification_rejects_global_invalid_and_ambiguous_target(self) -> None:
+        target = {
+            "name": "custom-app", "service_id": publication_tests.SERVICE_ID,
+            "relative_path": "projects/custom-app",
+            "designated_host": publication_tests.HOST_ID, "state": "custom",
+        }
+        selected = publication_module._validated_target_classification(
+            {"schema_version": 1, "result": "modified", "projects": [target]}, 1,
+            project_name="custom-app", service_id=publication_tests.SERVICE_ID,
+            relative_path="projects/custom-app", designated_host=publication_tests.HOST_ID,
+            expected_state="custom",
+        )
+        self.assertEqual("custom", selected)
+        refused = (
+            ({"schema_version": 1, "result": "invalid", "projects": [target]}, 2),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(target, state="dirty")]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(target, state="pending")]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [target, dict(target)]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(target, service_id="svc_33333333333333333333333333333333")]}, 1),
+        )
+        for report, code in refused:
+            with self.subTest(report=report), self.assertRaises(PublicationRecoveryRequired):
+                publication_module._validated_target_classification(
+                    report, code, project_name="custom-app",
+                    service_id=publication_tests.SERVICE_ID,
+                    relative_path="projects/custom-app",
+                    designated_host=publication_tests.HOST_ID,
+                    expected_state="custom",
+                )
 
     def test_managed_readback_uses_retained_catalog_after_path_replacement(self) -> None:
         request = self._managed_request()

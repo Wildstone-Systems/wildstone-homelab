@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import sys
+import tempfile
 from pathlib import Path
 
 from catalog.publication import (
@@ -14,7 +15,7 @@ from catalog.publication import (
     PrivateDiffEvidence, Publication, PublicationRecoveryRequired,
     PublicationRequest, RecoveryRequest, ResetRequest,
 )
-from catalog.schema import CatalogReference
+from catalog.schema import CatalogReference, MAX_PROJECT_FILE_BYTES
 
 # ``platform`` is also a repository directory, so load the approved reporter
 # through publication's descriptor-neutral module loader rather than importing a
@@ -24,6 +25,10 @@ from catalog import publication as publication_module
 
 _ERROR = "catalog command refused"
 _COMMON = {"--repo", "--catalog", "--known-hosts", "--host"}
+_PREPARE_SOURCE = {
+    "--repo", "--source", "--allowlist", "--metadata-contract", "--project",
+    "--service-id", "--host",
+}
 _PREPARE = _COMMON | {
     "--project", "--private-root", "--source", "--allowlist",
     "--service-id", "--catalog-source-root", "--action",
@@ -38,7 +43,8 @@ _RESET_BASE = _COMMON | {
 _RESET_REVIEW = {"--diff-evidence", "--diff-sha256"}
 _RESET_GIT = {"--reset-commit"}
 _HELP = {
-    None: "usage: python3 -m catalog <prepare|publish|reset-prepare|reset|recover|status> [exact options]",
+    None: "usage: python3 -m catalog <prepare-source|prepare|publish|reset-prepare|reset|recover|status> [exact options]",
+    "prepare-source": "usage: python3 -m catalog prepare-source --repo PATH --source PATH --allowlist PATH --metadata-contract PATH --project NAME --service-id ID --host ID",
     "prepare": "usage: python3 -m catalog prepare --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --source PATH --allowlist PATH --service-id ID --catalog-source-root PATH; action: [--action publish] | --action adopt --adopt-source LABEL --diff-evidence PATH --diff-sha256 SHA256; optional catalog: --catalog-id ID --catalog-version VERSION --catalog-digest SHA256",
     "publish": "usage: python3 -m catalog publish --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --source PATH --allowlist PATH --service-id ID --catalog-source-root PATH; action: [--action publish] | --action adopt --adopt-source LABEL --diff-evidence PATH --diff-sha256 SHA256; optional catalog: --catalog-id ID --catalog-version VERSION --catalog-digest SHA256",
     "reset-prepare": "usage: python3 -m catalog reset-prepare --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --service-id ID --catalog-source-root PATH --private-diff-root PATH; source: --reset-commit OID | --catalog-id ID --catalog-version VERSION --catalog-digest SHA256",
@@ -80,6 +86,113 @@ def _known_hosts(path: Path) -> dict[str, tuple[str, ...]]:
         path, publication_module.ownership.MAX_MANIFEST_BYTES, "invalid known-host registry",
     )
     return publication_module.ownership._known_hosts(raw)
+
+
+def _prepare_source(values: dict[str, str]) -> int:
+    source = Path(values["--source"])
+    repository = Path(values["--repo"])
+    allowlist = Path(values["--allowlist"])
+    contract_path = Path(values["--metadata-contract"])
+    project = values["--project"]
+    service_id = values["--service-id"]
+    host = values["--host"]
+    if not all(path.is_absolute() for path in (source, repository, allowlist, contract_path)):
+        raise ValueError
+    inventory = publication_module.inventory_project_files(source)
+    if len(inventory) != 1 or inventory[0].path != "compose.yaml" or inventory[0].executable:
+        raise ValueError
+    compose = inventory[0].content
+    budget = publication_module.OperationBudget.start(publication_module.OperationLimits())
+    rendered = publication_module._canonical_compose_model(
+        source, repository / "projects" / project, operation_budget=budget,
+    )
+    desired = publication_module.canonical_project_digest((
+        ("compose.rendered.json", False, rendered),
+        ("compose.yaml", False, compose),
+    ))
+    raw_contract = publication_module.ownership._read_bounded_file(
+        contract_path, MAX_PROJECT_FILE_BYTES,
+        "invalid custom metadata contract",
+    )
+    contract = publication_module.load_bounded_json(raw_contract)
+    if type(contract) is not dict:
+        raise ValueError
+    evidence = contract.get("evidence")
+    if (
+        contract.get("project_name") != project
+        or contract.get("service_id") != service_id
+        or contract.get("designated_host") != host
+        or contract.get("desired_configuration_sha256") != "$DESIRED_CONFIGURATION_SHA256"
+        or contract.get("catalog") is not None
+        or type(evidence) is not dict
+        or evidence.get("service_id") != service_id
+    ):
+        raise ValueError
+    contract["desired_configuration_sha256"] = desired
+    metadata = (
+        json.dumps(contract, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        + "\n"
+    ).encode("utf-8")
+    with tempfile.TemporaryDirectory(prefix="wildstone-custom-source-") as temporary:
+        validation_root = Path(temporary) / "projects" / project
+        validation_root.mkdir(parents=True, mode=0o700)
+        (validation_root / "compose.yaml").write_bytes(compose)
+        (validation_root / "compose.rendered.json").write_bytes(rendered)
+        (validation_root / "project.metadata.json").write_bytes(metadata)
+        parsed = publication_module.ProjectMetadata.from_json(
+            metadata, validation_root, {host: (project,)}, operation_budget=budget,
+        )
+    if (
+        parsed.project_name != project or parsed.service_id != service_id
+        or parsed.designated_host != host or parsed.catalog is not None
+        or parsed.desired_configuration_sha256 != desired
+    ):
+        raise ValueError
+    outputs = (
+        (source / "compose.rendered.json", rendered),
+        (source / "project.metadata.json", metadata),
+    )
+    created: list[Path] = []
+    allowlist_fd = os.open(allowlist, os.O_WRONLY | os.O_NOFOLLOW)
+    try:
+        allowlist_info = os.fstat(allowlist_fd)
+        if (
+            not stat.S_ISREG(allowlist_info.st_mode)
+            or allowlist_info.st_nlink != 1
+            or stat.S_IMODE(allowlist_info.st_mode) != 0o600
+            or allowlist_info.st_uid != os.geteuid()
+            or allowlist_info.st_size != 0
+        ):
+            raise ValueError
+        for path, content in outputs:
+            descriptor = os.open(
+                path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+            )
+            try:
+                if os.write(descriptor, content) != len(content):
+                    raise OSError
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            created.append(path)
+        allowlist_raw = b"compose.rendered.json\ncompose.yaml\nproject.metadata.json\n"
+        os.ftruncate(allowlist_fd, 0)
+        if os.write(allowlist_fd, allowlist_raw) != len(allowlist_raw):
+            raise OSError
+        os.fsync(allowlist_fd)
+    except BaseException:
+        for path in reversed(created):
+            path.unlink(missing_ok=True)
+        raise
+    finally:
+        os.close(allowlist_fd)
+    _json({
+        "desired_configuration_sha256": desired,
+        "files": ["compose.rendered.json", "compose.yaml", "project.metadata.json"],
+        "project": project,
+        "result": "source-prepared",
+    })
+    return 0
 
 
 def _request(values: dict[str, str]) -> PublicationRequest:
@@ -213,12 +326,14 @@ def main(argv: list[str] | None = None) -> int:
     if len(arguments) == 2 and arguments[1] == "--help" and arguments[0] in _HELP:
         print(_HELP[arguments[0]])
         return 0
-    if not arguments or arguments[0] not in {"prepare", "publish", "reset-prepare", "reset", "recover", "status"}:
+    if not arguments or arguments[0] not in {"prepare-source", "prepare", "publish", "reset-prepare", "reset", "recover", "status"}:
         print(_ERROR, file=sys.stderr)
         return 2
     command, remaining = arguments[0], arguments[1:]
     plan = None
     try:
+        if command == "prepare-source":
+            return _prepare_source(_parse(remaining, _PREPARE_SOURCE))
         if command == "status":
             values = _parse(remaining, _COMMON)
             return publication_module.ownership.main([

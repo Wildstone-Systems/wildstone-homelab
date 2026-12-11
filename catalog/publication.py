@@ -3613,6 +3613,49 @@ def _defer_reset_guard_failure(
     return failure
 
 
+def _validated_target_classification(
+    report: object, exit_code: object, *, project_name: str, service_id: str,
+    relative_path: str, designated_host: str, expected_state: str,
+) -> str:
+    """Validate global authority and select one exact target record."""
+    if (
+        any(type(value) is not str for value in (
+            project_name, service_id, relative_path, designated_host, expected_state,
+        ))
+        or expected_state not in {"managed", "modified", "custom"}
+        or type(report) is not dict
+        or type(exit_code) is not int
+        or report.get("schema_version") != 1
+        or (report.get("result"), exit_code) not in {("clean", 0), ("modified", 1)}
+        or type(report.get("projects")) is not list
+    ):
+        raise PublicationRecoveryRequired(project_name)
+    projects = report["projects"]
+    related = []
+    for record in projects:
+        if type(record) is not dict:
+            raise PublicationRecoveryRequired(project_name)
+        if (
+            record.get("name") == project_name
+            or record.get("service_id") == service_id
+            or record.get("relative_path") == relative_path
+        ):
+            related.append(record)
+    if len(related) != 1:
+        raise PublicationRecoveryRequired(project_name)
+    target = related[0]
+    if (
+        target.get("name") != project_name
+        or target.get("service_id") != service_id
+        or target.get("relative_path") != relative_path
+        or target.get("designated_host") != designated_host
+        or target.get("state") != expected_state
+        or target.get("state") in {"invalid", "dirty", "pending"}
+    ):
+        raise PublicationRecoveryRequired(project_name)
+    return expected_state
+
+
 class Publication:
     """Prepare and publish one exact canonical project."""
 
@@ -4180,16 +4223,14 @@ class Publication:
                 raise PublicationError("publication refused")
         except PublicationError as exc:
             raise PublicationRecoveryRequired(plan._session.name) from exc
-        records = [
-            record for record in report.get("projects", ())
-            if record.get("relative_path") == prefix[:-1]
-        ]
-        expected_exit = 1 if plan.expected_state == "modified" else 0
-        if exit_code != expected_exit or len(records) != 1:
-            raise PublicationRecoveryRequired(plan._session.name)
-        state = records[0].get("state")
-        if state != plan.expected_state:
-            raise PublicationRecoveryRequired(plan._session.name)
+        state = _validated_target_classification(
+            report, exit_code,
+            project_name=plan.project_name,
+            service_id=plan.service_id,
+            relative_path=prefix[:-1],
+            designated_host=plan.observing_host,
+            expected_state=plan.expected_state,
+        )
         self._fault("after_classification_result", plan)
         ancestry_failure = _defer_reset_guard_failure(plan, ancestry_failure)
         if ancestry_failure is not None:
@@ -4417,16 +4458,14 @@ class Publication:
         )
         self._fault("after_classification_start", request)
         self._fault("before_classification_result", request)
-        records = [
-            item for item in report.get("projects", ())
-            if item.get("relative_path") == prefix
-        ]
-        expected_exit = 1 if document["expected_state"] == "modified" else 0
-        if (
-            exit_code != expected_exit or len(records) != 1
-            or records[0].get("state") != document["expected_state"]
-        ):
-            raise PublicationRecoveryRequired(str(document["request_id"]))
+        _validated_target_classification(
+            report, exit_code,
+            project_name=request.project_name,
+            service_id=document["service_id"],
+            relative_path=prefix,
+            designated_host=request.observing_host,
+            expected_state=document["expected_state"],
+        )
         self._fault("after_classification_result", request)
         return True
 

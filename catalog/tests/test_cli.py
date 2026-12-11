@@ -128,7 +128,8 @@ class CatalogCliTests(unittest.TestCase):
 
     def test_root_and_subcommand_help_are_closed_deterministic_and_side_effect_free(self) -> None:
         expected = {
-            (): "usage: python3 -m catalog <prepare|publish|reset-prepare|reset|recover|status> [exact options]\n",
+            (): "usage: python3 -m catalog <prepare-source|prepare|publish|reset-prepare|reset|recover|status> [exact options]\n",
+            ("prepare-source",): "usage: python3 -m catalog prepare-source --repo PATH --source PATH --allowlist PATH --metadata-contract PATH --project NAME --service-id ID --host ID\n",
             ("prepare",): "usage: python3 -m catalog prepare --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --source PATH --allowlist PATH --service-id ID --catalog-source-root PATH; action: [--action publish] | --action adopt --adopt-source LABEL --diff-evidence PATH --diff-sha256 SHA256; optional catalog: --catalog-id ID --catalog-version VERSION --catalog-digest SHA256\n",
             ("publish",): "usage: python3 -m catalog publish --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --source PATH --allowlist PATH --service-id ID --catalog-source-root PATH; action: [--action publish] | --action adopt --adopt-source LABEL --diff-evidence PATH --diff-sha256 SHA256; optional catalog: --catalog-id ID --catalog-version VERSION --catalog-digest SHA256\n",
             ("reset-prepare",): "usage: python3 -m catalog reset-prepare --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --service-id ID --catalog-source-root PATH --private-diff-root PATH; source: --reset-commit OID | --catalog-id ID --catalog-version VERSION --catalog-digest SHA256\n",
@@ -153,6 +154,7 @@ class CatalogCliTests(unittest.TestCase):
         import catalog.__main__ as cli
 
         accepted = {
+            "prepare-source": cli._PREPARE_SOURCE,
             "prepare": cli._PREPARE | cli._ADOPT | cli._CATALOG_TUPLE,
             "publish": cli._PREPARE | cli._ADOPT | cli._CATALOG_TUPLE,
             "reset-prepare": cli._RESET_BASE | cli._RESET_GIT | cli._CATALOG_TUPLE,
@@ -165,6 +167,70 @@ class CatalogCliTests(unittest.TestCase):
                 result = self._run([sys.executable, "-m", "catalog", command, "--help"])
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertEqual(options, set(re.findall(r"--[a-z0-9-]+", result.stdout)))
+
+    def test_documented_custom_source_authoring_executes_through_prepare(self) -> None:
+        readme = (ROOT / "catalog" / "README.md").read_text(encoding="utf-8")
+        match = re.search(
+            r"```bash\n# catalog-custom-source-authoring\n(.*?)```",
+            readme, re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        source = self.fixture.source
+        metadata = json.loads((source / "project.metadata.json").read_text(encoding="utf-8"))
+        metadata["desired_configuration_sha256"] = "$DESIRED_CONFIGURATION_SHA256"
+        contract = self.fixture.root / "metadata-contract.json"
+        contract.write_text(
+            json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        (source / "compose.rendered.json").unlink()
+        (source / "project.metadata.json").unlink()
+        self.fixture.allowlist.write_text("", encoding="utf-8")
+        self.fixture.allowlist.chmod(0o600)
+        arguments = [
+            sys.executable, "-m", "catalog", "prepare-source",
+            "--repo", str(self.fixture.repo), "--source", str(source),
+            "--allowlist", str(self.fixture.allowlist),
+            "--metadata-contract", str(contract),
+            "--project", "custom-app", "--service-id", publication_tests.SERVICE_ID,
+            "--host", HOST_ID,
+        ]
+        missing = arguments.copy()
+        missing[missing.index("--metadata-contract") + 1] = str(self.fixture.root / "missing.json")
+        self.assert_refused(self._run(missing))
+        contract.write_text("{}\n", encoding="utf-8")
+        self.assert_refused(self._run(arguments))
+        metadata["desired_configuration_sha256"] = "$DESIRED_CONFIGURATION_SHA256"
+        contract.write_text(
+            json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+
+        environment = os.environ.copy()
+        environment.update({
+            "REPOSITORY": str(self.fixture.repo), "SOURCE": str(source),
+            "ALLOWLIST": str(self.fixture.allowlist), "METADATA_CONTRACT": str(contract),
+            "PROJECT": "custom-app", "SERVICE_ID": publication_tests.SERVICE_ID,
+            "WILDSTONE_HOST_ID": HOST_ID,
+        })
+        authored = subprocess.run(
+            ["bash", "-Eeuo", "pipefail", "-c", match.group(1)],
+            cwd=ROOT, text=True, capture_output=True, env=environment,
+        )
+        self.assertEqual(0, authored.returncode, authored.stderr)
+        self.assertEqual(
+            ["compose.rendered.json", "compose.yaml", "project.metadata.json"],
+            self.fixture.allowlist.read_text(encoding="utf-8").splitlines(),
+        )
+        prepared = self._run([
+            *self._request_arguments("prepare"), "--action", "publish",
+        ])
+        self.assertEqual(0, prepared.returncode, prepared.stderr)
+        self.assertEqual("prepared", json.loads(prepared.stdout)["result"])
+        (source / "compose.rendered.json").unlink()
+        self.assert_refused(self._run([
+            *self._request_arguments("prepare"), "--action", "publish",
+        ]))
 
     def test_documented_publish_command_transforms_to_closed_adoption_prepare(self) -> None:
         from catalog import __main__ as cli

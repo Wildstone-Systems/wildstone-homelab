@@ -77,6 +77,7 @@ cd /srv/wildstone
 exec 9>/run/lock/wildstone-catalog.lock
 flock -n 9 || { echo 'catalog transaction already active' >&2; exit 73; }
 export WILDSTONE_HOST_ID='<enrolled-host-id>'
+export REPOSITORY='/srv/wildstone/config'
 export PROJECT='<project>'
 export SERVICE_ID='<service-id>'
 export SESSION_ID='<32-lowercase-hex>'
@@ -95,14 +96,38 @@ test ! -e "$SESSION_ROOT"
 install -d -o root -g root -m 0700 "$SESSION_ROOT" "$SESSION_ROOT/source"
 export SOURCE="/srv/wildstone/private/catalog-source-custody/custody-$SESSION_ID/source"
 export ALLOWLIST="/srv/wildstone/private/catalog-allowlists/$SESSION_ID"
+export METADATA_CONTRACT="$SESSION_ROOT/project.metadata.contract.json"
 export SOURCE_DIGESTS="/srv/wildstone/private/catalog-source-digests/$SESSION_ID.sha256"
 install -o root -g root -m 0600 /dev/null "$SOURCE/compose.yaml"
 sudoedit "$SOURCE/compose.yaml"
 test -s "$SOURCE/compose.yaml"
+CONFIGURATION_COMMIT="$(git -C /srv/wildstone/config rev-parse --verify HEAD^{commit})"
+cat > "$METADATA_CONTRACT" <<EOF
+{"backup":{"artifacts":["config"],"consistency":"stop","encryption":"required","retention":"operator-policy"},"catalog":null,"designated_host":"$WILDSTONE_HOST_ID","desired_configuration_sha256":"\$DESIRED_CONFIGURATION_SHA256","evidence":{"configuration_commit":"$CONFIGURATION_COMMIT","latest_restore_evidence":null,"service_id":"$SERVICE_ID"},"health_checks":[{"kind":"compose-health","service":"app"}],"persistent_storage":[{"id":"config","kind":"bind","source":"/srv/wildstone/apps/$PROJECT/config","target":"/config"}],"project_name":"$PROJECT","recovery":{"prerequisites":["configuration","secret-custody","application-data"],"restore_order":["config"],"single_writer":true},"required_mounts":[],"routes":[{"homarr":{"label":"$PROJECT","visibility":"household"},"hostname":"$PROJECT.wildstone.home.arpa","target_port":8080,"target_service":"app","visibility":"household"}],"schema_version":1,"secret_references":[],"service_id":"$SERVICE_ID"}
+EOF
+chmod 0600 "$METADATA_CONTRACT"
 install -o root -g root -m 0600 /dev/null "$ALLOWLIST"
-printf '%s\n' 'compose.yaml' > "$ALLOWLIST"
-chmod 0600 "$ALLOWLIST"
-test -s "$ALLOWLIST"
+```
+
+The metadata contract above is complete: customize its route, storage, mount,
+secret, health, recovery, and backup declarations to match the reviewed Compose
+source. Keep the literal digest sentinel; the bounded command below renders
+Compose with the production renderer, canonicalizes `compose.rendered.json`,
+calculates the exact desired digest over both definition files, substitutes that
+digest, validates the complete metadata contract, and writes the exact allowlist.
+It refuses missing or malformed contracts and does not contact a registry.
+
+```bash
+# catalog-custom-source-authoring
+python3 -m catalog prepare-source \
+  --repo "$REPOSITORY" --source "$SOURCE" --allowlist "$ALLOWLIST" \
+  --metadata-contract "$METADATA_CONTRACT" --project "$PROJECT" \
+  --service-id "$SERVICE_ID" --host "$WILDSTONE_HOST_ID"
+```
+
+Continue source custody only after the generated files validate:
+
+```bash
 find "$SOURCE" -xdev -type f -exec sha256sum -- {} + > "$SOURCE_DIGESTS"
 chmod 0600 "$SOURCE_DIGESTS"
 ```
@@ -232,12 +257,15 @@ RESET_RESULT="$(python3 -m catalog reset \
 RESET_COMMIT="$(printf '%s\n' "$RESET_RESULT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["result"]=="reset"; print(d["commit"])')"
 RESET_STATE="$(printf '%s\n' "$RESET_RESULT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["state"])')"
 test "$(git -C /srv/wildstone/config rev-parse HEAD)" = "$RESET_COMMIT"
+set +e
 STATUS_RESULT="$(python3 -m catalog status \
   --repo /srv/wildstone/config \
   --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
   --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json \
   --host "$WILDSTONE_HOST_ID")"
-printf '%s\n' "$STATUS_RESULT" | python3 -c 'import json,sys; project,state=sys.argv[1:]; d=json.load(sys.stdin); rows=[r for r in d["projects"] if r["name"]==project]; assert d["result"]=="clean" and len(rows)==1 and rows[0]["state"]==state' "$PROJECT" "$RESET_STATE"
+STATUS_EXIT=$?
+set -e
+printf '%s\n' "$STATUS_RESULT" | python3 -c 'import json,sys; project,service,state,aggregate_exit=sys.argv[1:]; d=json.load(sys.stdin); assert type(d) is dict and d.get("schema_version")==1 and (d.get("result"),aggregate_exit) in {("clean","0"),("modified","1")} and type(d.get("projects")) is list; related=[r for r in d["projects"] if type(r) is dict and (r.get("name")==project or r.get("service_id")==service or r.get("relative_path")=="projects/"+project)]; assert len(related)==1; r=related[0]; assert r.get("name")==project and r.get("service_id")==service and r.get("relative_path")=="projects/"+project and r.get("state")==state and state not in {"invalid","dirty","pending"}' "$PROJECT" "$SERVICE_ID" "$RESET_STATE" "$STATUS_EXIT"
 test -z "$(find "$TRANSACTIONS" -mindepth 1 -maxdepth 1 -print -quit)"
 trap - EXIT HUP INT TERM
 "${arcane[@]}" up -d --wait --wait-timeout 180 arcane
