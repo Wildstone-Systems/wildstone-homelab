@@ -464,6 +464,38 @@ class PublicationGitTests(unittest.TestCase):
     def test_unrelated_pending_refuses_postcommit_recovery_and_retains_journal(self) -> None:
         self._assert_unsafe_unrelated_recovery_retains_journal("pending")
 
+    def test_unrelated_wrong_host_refuses_postcommit_recovery_and_retains_journal(self) -> None:
+        request = self._custom_target_with_unrelated_modified()
+        plan = Publication().prepare(request)
+
+        def lose_response(phase, _plan) -> None:
+            if phase == "before_phase_commit-verified":
+                raise KeyboardInterrupt()
+
+        with self.assertRaises(PublicationRecoveryRequired):
+            Publication(_fault_injector=lose_response).publish(plan)
+        original = publication_module.ownership.build_report
+
+        def wrong_host(*args, **kwargs):
+            report, exit_code = original(*args, **kwargs)
+            report = json.loads(json.dumps(report))
+            unrelated = next(row for row in report["projects"] if row["name"] == "render-project")
+            unrelated["designated_host"] = "host_11111111111111111111111111111111"
+            return report, exit_code
+
+        with mock.patch.object(
+            publication_module.ownership, "build_report", side_effect=wrong_host,
+        ):
+            self.assertEqual(
+                "manual-recovery-required",
+                Publication().recover(self._recovery_request(request)).outcome,
+            )
+        self.assertNotEqual([], list(self.fixture.transactions.iterdir()))
+        self.assertEqual(
+            "recovered-postcommit",
+            Publication().recover(self._recovery_request(request)).outcome,
+        )
+
     def test_exact_catalog_publication_becomes_managed(self) -> None:
         result = Publication().publish(Publication().prepare(self._managed_request()))
         self.assertEqual(result.state, "managed")
@@ -490,7 +522,22 @@ class PublicationGitTests(unittest.TestCase):
             expected_state="custom",
         )
         self.assertEqual("custom", selected)
+
+        class IntSubclass(int):
+            pass
+
+        class HostileString(str):
+            def __eq__(self, other):
+                raise AssertionError("hostile equality invoked")
+
+            __hash__ = str.__hash__
+
         refused = (
+            ({"schema_version": IntSubclass(1), "result": "modified", "projects": [other, target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, designated_host=HostileString(publication_tests.HOST_ID)), target]}, 1),
+            ({"schema_version": True, "result": "modified", "projects": [other, target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, designated_host="host_11111111111111111111111111111111"), target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, designated_host=""), target]}, 1),
             ({"schema_version": 1, "result": "invalid", "projects": [target]}, 2),
             ({"schema_version": 1, "result": "modified", "projects": [dict(other, state="dirty"), target]}, 1),
             ({"schema_version": 1, "result": "modified", "projects": [dict(other, state="pending"), target]}, 1),

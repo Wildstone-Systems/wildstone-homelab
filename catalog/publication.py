@@ -3631,24 +3631,53 @@ def _validated_target_classification(
         ))
         or expected_state not in valid_states
         or type(report) is not dict
-        or set(report) != report_fields
         or type(exit_code) is not int
-        or report.get("schema_version") != 1
-        or (report.get("result"), exit_code) not in {("clean", 0), ("modified", 1)}
-        or type(report.get("projects")) is not list
     ):
         raise PublicationRecoveryRequired(project_name)
-    projects = report["projects"]
+    report_keys = tuple(report.keys())
+    if any(type(key) is not str for key in report_keys) or set(report_keys) != report_fields:
+        raise PublicationRecoveryRequired(project_name)
+    schema_version = report["schema_version"]
+    result = report["result"]
+    report_projects = report["projects"]
+    if (
+        type(schema_version) is not int
+        or schema_version != 1
+        or type(result) is not str
+        or (result, exit_code) not in {("clean", 0), ("modified", 1)}
+        or type(report_projects) is not list
+    ):
+        raise PublicationRecoveryRequired(project_name)
+    projects = tuple(report_projects)
     related = []
     names: set[str] = set()
     paths: set[str] = set()
     services: set[str] = set()
     observed_modified = False
-    for record in projects:
-        if type(record) is not dict or set(record) != record_fields:
+    for raw_record in projects:
+        if type(raw_record) is not dict:
             raise PublicationRecoveryRequired(project_name)
+        record_keys = tuple(raw_record.keys())
+        if (
+            any(type(key) is not str for key in record_keys)
+            or set(record_keys) != record_fields
+        ):
+            raise PublicationRecoveryRequired(project_name)
+        record = dict(raw_record)
         catalog = record["catalog"]
-        changes = record["changes"]
+        catalog_keys: tuple[str, ...] | None = None
+        if catalog is not None:
+            if type(catalog) is not dict:
+                raise PublicationRecoveryRequired(project_name)
+            raw_catalog_keys = tuple(catalog.keys())
+            if any(type(key) is not str for key in raw_catalog_keys):
+                raise PublicationRecoveryRequired(project_name)
+            catalog_keys = raw_catalog_keys
+            catalog = dict(catalog)
+        changes_value = record["changes"]
+        if type(changes_value) is not list:
+            raise PublicationRecoveryRequired(project_name)
+        changes = tuple(changes_value)
         strings = (
             record["name"], record["service_id"], record["relative_path"],
             record["designated_host"], record["state"], record["ownership"],
@@ -3658,20 +3687,20 @@ def _validated_target_classification(
             any(type(value) is not str for value in strings)
             or record["state"] not in valid_states
             or record["ownership"] not in {"catalog-project", "custom-project"}
-            or type(changes) is not list
             or any(type(change) is not str for change in changes)
             or len(changes) != len(set(changes))
             or digest_pattern.fullmatch(record["desired_configuration_sha256"]) is None
             or digest_pattern.fullmatch(record["observed_sha256"]) is None
             or not record["name"] or not record["service_id"]
+            or record["designated_host"] != designated_host
             or record["relative_path"] != f"projects/{record['name']}"
             or not record["designated_host"]
             or (record["ownership"] == "custom-project" and catalog is not None)
             or (
                 record["ownership"] == "catalog-project"
                 and (
-                    type(catalog) is not dict
-                    or set(catalog) != {"id", "version", "digest"}
+                    catalog_keys is None
+                    or set(catalog_keys) != {"id", "version", "digest"}
                     or any(type(catalog.get(field)) is not str for field in ("id", "version", "digest"))
                     or digest_pattern.fullmatch(catalog["digest"]) is None
                 )
@@ -3692,7 +3721,7 @@ def _validated_target_classification(
         ):
             related.append(record)
     if (
-        (report["result"] == "modified") != observed_modified
+        (result == "modified") != observed_modified
         or len(related) != 1
     ):
         raise PublicationRecoveryRequired(project_name)

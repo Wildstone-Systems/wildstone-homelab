@@ -834,7 +834,13 @@ class UnifiedCatalogCustodyDocumentationContracts(unittest.TestCase):
                 }
                 self.assertEqual(0, verify(payload, state, exit_code).returncode)
         wrong_host = dict(target, state="managed", designated_host="host_11111111111111111111111111111111")
+        wrong_unrelated = dict(
+            other, designated_host="host_11111111111111111111111111111111",
+        )
         refused = [
+            ({"schema_version": True, "result": "modified", "projects": [dict(target, state="modified")]}, "modified", 1),
+            ({"schema_version": 1, "result": "clean", "projects": [dict(wrong_unrelated, state="managed"), dict(target, state="managed")]}, "managed", 0),
+            ({"schema_version": 1, "result": "modified", "projects": [wrong_unrelated, dict(target, state="custom")]}, "custom", 1),
             ({"schema_version": 1, "result": "invalid", "projects": [dict(target, state="modified")]}, "modified", 2),
             ({"schema_version": 1, "result": "clean", "projects": [dict(target, state="custom")]}, "managed", 0),
             ({"schema_version": 1, "result": "modified", "projects": [dict(other, state="dirty"), dict(target, state="custom")]}, "custom", 1),

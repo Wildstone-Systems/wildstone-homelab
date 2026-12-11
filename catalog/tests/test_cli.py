@@ -250,7 +250,9 @@ class CatalogCliTests(unittest.TestCase):
             encoding="utf-8",
         )
         contract.chmod(0o600)
-        allowlist = self.fixture.root / f"allowlist-{name}.txt"
+        allowlist_parent = self.fixture.root / f"allowlists-{name}"
+        allowlist_parent.mkdir(mode=0o700)
+        allowlist = allowlist_parent / "allowlist.txt"
         return ({
             "--repo": str(self.fixture.repo), "--source": str(source),
             "--allowlist": str(allowlist), "--metadata-contract": str(contract),
@@ -293,6 +295,57 @@ class CatalogCliTests(unittest.TestCase):
                 self.assertEqual(0, cli._prepare_source(values))
                 self.assertEqual(0, cli._prepare_source(values))
                 self._assert_complete_authored_source(source, allowlist)
+
+    def test_prepare_source_revalidates_source_and_allowlist_ancestry_at_every_fault_hook(self) -> None:
+        from catalog import __main__ as cli
+
+        for index, (phase, ancestry) in enumerate(itertools.product(
+            cli.SOURCE_PREPARATION_FAULT_BOUNDARIES, ("source", "allowlist"),
+        )):
+            with self.subTest(phase=phase, ancestry=ancestry):
+                values, source, allowlist = self._authoring_case(f"ancestry-{index}")
+                target = source if ancestry == "source" else allowlist.parent
+                held = target.with_name(target.name + ".held")
+                replacement_marker = target.with_name(target.name + ".replacement-marker")
+
+                def detach(boundary: str, _context: object) -> None:
+                    if boundary != phase:
+                        return
+                    target.rename(held)
+                    target.mkdir(mode=0o700)
+                    replacement_marker.write_text("foreign\n", encoding="utf-8")
+
+                with self.assertRaises(cli.SourcePreparationRecoveryRequired):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        cli._prepare_source(values, _fault_injector=detach)
+                self.assertEqual("foreign\n", replacement_marker.read_text(encoding="utf-8"))
+                self.assertTrue(held.is_dir())
+                self.assertTrue(target.is_dir())
+
+    def test_prepare_source_detects_move_restore_and_same_inode_namespace_mutation(self) -> None:
+        from catalog import __main__ as cli
+
+        for index, mutation in enumerate(("move-restore", "same-inode")):
+            with self.subTest(mutation=mutation):
+                values, source, _allowlist = self._authoring_case(f"restore-{index}")
+                held = source.with_name(source.name + ".held")
+
+                def mutate(boundary: str, _context: object) -> None:
+                    if boundary != "rendered_temp_fsync":
+                        return
+                    if mutation == "move-restore":
+                        source.rename(held)
+                        held.rename(source)
+                    else:
+                        marker = source / ".foreign-namespace-mutation"
+                        marker.write_bytes(b"foreign")
+                        marker.unlink()
+
+                with self.assertRaises(cli.SourcePreparationRecoveryRequired):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        cli._prepare_source(values, _fault_injector=mutate)
+                self.assertTrue(source.is_dir())
+                self.assertFalse(held.exists())
 
     def test_prepare_source_io_failure_cleans_only_owned_temps_and_retry_converges(self) -> None:
         from catalog import __main__ as cli

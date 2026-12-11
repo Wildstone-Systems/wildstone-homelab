@@ -123,22 +123,6 @@ def _open_absolute_directory(path: Path) -> int:
         raise
 
 
-def _open_child_directory(parent_fd: int, name: str) -> int:
-    if not name or name in {".", ".."} or "/" in name or "\x00" in name:
-        raise ValueError
-    return os.open(name, _OPEN_DIRECTORY, dir_fd=parent_fd)
-
-
-def _revalidate_child_directory(parent_fd: int, name: str, descriptor: int) -> None:
-    named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    retained = os.fstat(descriptor)
-    if (
-        not stat.S_ISDIR(named.st_mode)
-        or _identity(named) != _identity(retained)
-    ):
-        raise SourcePreparationRecoveryRequired
-
-
 def _bounded_entry_names(directory_fd: int, maximum: int) -> tuple[str, ...]:
     names: list[str] = []
     with os.scandir(directory_fd) as entries:
@@ -149,6 +133,159 @@ def _bounded_entry_names(directory_fd: int, maximum: int) -> tuple[str, ...]:
                 raise ValueError
             names.append(entry.name)
     return tuple(names)
+
+
+def _chain_stable_identity(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode),
+        stat.S_IMODE(info.st_mode), info.st_uid, info.st_nlink,
+    )
+
+
+class _DirectoryChainGuard:
+    """Retain and revalidate every no-follow directory component."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.descriptors: list[int] = []
+        self.names = list(path.parts[1:])
+        self.closed = False
+        try:
+            current = os.open("/", _OPEN_DIRECTORY)
+            self.descriptors.append(current)
+            for name in self.names:
+                current = os.open(name, _OPEN_DIRECTORY, dir_fd=current)
+                self.descriptors.append(current)
+            self.stable = [
+                _chain_stable_identity(os.fstat(descriptor))
+                for descriptor in self.descriptors
+            ]
+            self.full = [_identity(os.fstat(descriptor)) for descriptor in self.descriptors]
+            self.full_start = len(self.descriptors) - 1
+            self.revalidate()
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def descriptor(self) -> int:
+        if self.closed:
+            raise SourcePreparationRecoveryRequired
+        return self.descriptors[-1]
+
+    def revalidate(self, *, allow_full_identity: tuple[int, ...] | None = None) -> None:
+        if self.closed:
+            raise SourcePreparationRecoveryRequired
+        try:
+            for index, descriptor in enumerate(self.descriptors):
+                retained = os.fstat(descriptor)
+                if _chain_stable_identity(retained) != self.stable[index]:
+                    raise SourcePreparationRecoveryRequired
+                if (
+                    index >= self.full_start
+                    and self.stable[index] != allow_full_identity
+                    and _identity(retained) != self.full[index]
+                ):
+                    raise SourcePreparationRecoveryRequired
+                if index:
+                    visible = os.stat(
+                        self.names[index - 1], dir_fd=self.descriptors[index - 1],
+                        follow_symlinks=False,
+                    )
+                    if _chain_stable_identity(visible) != self.stable[index]:
+                        raise SourcePreparationRecoveryRequired
+                    if (
+                        index >= self.full_start
+                        and self.stable[index] != allow_full_identity
+                        and _identity(visible) != self.full[index]
+                    ):
+                        raise SourcePreparationRecoveryRequired
+        except SourcePreparationRecoveryRequired:
+            raise
+        except BaseException as error:
+            raise SourcePreparationRecoveryRequired from error
+
+    def refresh_after_owned_namespace_change(self, identity: tuple[int, ...]) -> None:
+        self.revalidate(allow_full_identity=identity)
+        matched = False
+        for index, stable in enumerate(self.stable):
+            if stable != identity:
+                continue
+            matched = True
+            retained = os.fstat(self.descriptors[index])
+            if index:
+                visible = os.stat(
+                    self.names[index - 1], dir_fd=self.descriptors[index - 1],
+                    follow_symlinks=False,
+                )
+                if _identity(retained) != _identity(visible):
+                    raise SourcePreparationRecoveryRequired
+            self.full[index] = _identity(retained)
+        if not matched:
+            self.revalidate()
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        for descriptor in reversed(self.descriptors):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+
+class _AncestryGuards:
+    def __init__(self, guards: tuple[_DirectoryChainGuard, ...]) -> None:
+        unique: list[_DirectoryChainGuard] = []
+        for guard in guards:
+            if guard not in unique:
+                unique.append(guard)
+        self.guards = tuple(unique)
+        common = Path(os.path.commonpath([str(guard.path) for guard in self.guards]))
+        common_index = len(common.parts) - 1
+        for guard in self.guards:
+            if common_index >= len(guard.descriptors):
+                raise SourcePreparationRecoveryRequired
+            guard.full_start = common_index
+            guard.revalidate()
+
+    def revalidate(self) -> None:
+        for guard in self.guards:
+            guard.revalidate()
+
+    def refresh_after_owned_namespace_change(
+        self, directory_guard: _DirectoryChainGuard,
+    ) -> None:
+        identity = directory_guard.stable[-1]
+        for guard in self.guards:
+            guard.refresh_after_owned_namespace_change(identity)
+        self.revalidate()
+
+    def refresh_path_after_owned_namespace_change(self, path: Path) -> None:
+        canonical = Path(os.path.abspath(path))
+        identity = None
+        for guard in self.guards:
+            current = Path("/")
+            for index, name in enumerate(guard.names, start=1):
+                current /= name
+                if current == canonical:
+                    identity = guard.stable[index]
+                    break
+            if identity is not None:
+                break
+        if identity is None:
+            self.revalidate()
+            return
+        for guard in self.guards:
+            guard.refresh_after_owned_namespace_change(identity)
+        self.revalidate()
+
+    def fault(self, injector, phase: str, context: object) -> None:
+        self.revalidate()
+        if injector is not None:
+            injector(phase, context)
+        self.revalidate()
 
 
 def _write_all(descriptor: int, content: bytes) -> None:
@@ -256,7 +393,9 @@ def _open_verified_final(directory_fd: int, name: str, expected: bytes) -> bool:
 def _cleanup_owned_temp(
     directory_fd: int, name: str, descriptor: int,
     retained_identity: tuple[int, ...], *, exact: bytes | None,
+    ancestry: _AncestryGuards, directory_guard: _DirectoryChainGuard,
 ) -> None:
+    ancestry.revalidate()
     try:
         current = os.fstat(descriptor)
         named = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
@@ -267,8 +406,12 @@ def _cleanup_owned_temp(
         ):
             raise SourcePreparationRecoveryRequired
         os.unlink(name, dir_fd=directory_fd)
+        ancestry.refresh_after_owned_namespace_change(directory_guard)
+        ancestry.revalidate()
         try:
+            ancestry.revalidate()
             _fsync_directory(directory_fd)
+            ancestry.revalidate()
         except BaseException as error:
             raise SourcePreparationRecoveryRequired from error
     except FileNotFoundError:
@@ -284,8 +427,10 @@ def _artifact_temp_name(final_name: str, content: bytes, label: str) -> str:
 
 def _install_source_artifact(
     directory_fd: int, final_name: str, content: bytes, label: str,
+    ancestry: _AncestryGuards, directory_guard: _DirectoryChainGuard,
     fault_injector=None,
 ) -> None:
+    ancestry.revalidate()
     if len(content) > MAX_PROJECT_FILE_BYTES:
         raise ValueError
     temp_name = _artifact_temp_name(final_name, content, label)
@@ -300,15 +445,19 @@ def _install_source_artifact(
                 temporary_identity = _verify_regular_descriptor(temporary, content)
                 _cleanup_owned_temp(
                     directory_fd, temp_name, temporary, temporary_identity, exact=content,
+                    ancestry=ancestry, directory_guard=directory_guard,
                 )
             finally:
                 os.close(temporary)
         try:
+            ancestry.revalidate()
             _fsync_directory(directory_fd)
+            ancestry.revalidate()
         except BaseException as error:
             raise SourcePreparationRecoveryRequired from error
-        if fault_injector is not None:
-            fault_injector(f"{label}_dir_fsync", {"directory_fd": directory_fd})
+        ancestry.fault(
+            fault_injector, f"{label}_dir_fsync", {"directory_fd": directory_fd},
+        )
         return
 
     created = False
@@ -317,6 +466,7 @@ def _install_source_artifact(
     retained_identity = None
     try:
         try:
+            ancestry.revalidate()
             descriptor = os.open(
                 temp_name,
                 os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
@@ -324,26 +474,35 @@ def _install_source_artifact(
             )
             created = True
             retained_identity = _identity(os.fstat(descriptor))
+            named_created = os.stat(temp_name, dir_fd=directory_fd, follow_symlinks=False)
+            if _identity(named_created) != retained_identity:
+                raise SourcePreparationRecoveryRequired
+            ancestry.refresh_after_owned_namespace_change(directory_guard)
+            ancestry.revalidate()
             _write_all(descriptor, content)
+            ancestry.revalidate()
             retained_identity = _identity(os.fstat(descriptor))
-            if fault_injector is not None:
-                exposed = True
-                fault_injector(f"{label}_temp_write", {
-                    "directory_fd": directory_fd, "descriptor": descriptor,
-                    "temp_name": temp_name,
-                })
+            exposed = fault_injector is not None
+            ancestry.fault(fault_injector, f"{label}_temp_write", {
+                "directory_fd": directory_fd, "descriptor": descriptor,
+                "temp_name": temp_name,
+            })
+            ancestry.revalidate()
             _fsync_file(descriptor)
+            ancestry.revalidate()
             retained_identity = _identity(os.fstat(descriptor))
-            if fault_injector is not None:
-                exposed = True
-                fault_injector(f"{label}_temp_fsync", {
-                    "directory_fd": directory_fd, "descriptor": descriptor,
-                    "temp_name": temp_name,
-                })
+            exposed = fault_injector is not None
+            ancestry.fault(fault_injector, f"{label}_temp_fsync", {
+                "directory_fd": directory_fd, "descriptor": descriptor,
+                "temp_name": temp_name,
+            })
         except FileExistsError:
+            ancestry.revalidate()
             descriptor = os.open(temp_name, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory_fd)
             retained_identity = _verify_regular_descriptor(descriptor, content)
+            ancestry.revalidate()
             _fsync_file(descriptor)
+            ancestry.revalidate()
             if _verify_regular_descriptor(descriptor, content) != retained_identity:
                 raise SourcePreparationRecoveryRequired
         if retained_identity is None:
@@ -356,10 +515,13 @@ def _install_source_artifact(
         os.close(descriptor)
         descriptor = -1
         try:
+            ancestry.revalidate()
             publication_module._renameat2(
                 directory_fd, temp_name, directory_fd, final_name,
                 publication_module._RENAME_NOREPLACE,
             )
+            ancestry.refresh_after_owned_namespace_change(directory_guard)
+            ancestry.revalidate()
         except OSError as error:
             if error.errno not in {errno.EEXIST, errno.ENOENT}:
                 raise
@@ -373,25 +535,31 @@ def _install_source_artifact(
                 retained_identity = _verify_regular_descriptor(descriptor, content)
                 _cleanup_owned_temp(
                     directory_fd, temp_name, descriptor, retained_identity, exact=content,
+                    ancestry=ancestry, directory_guard=directory_guard,
                 )
                 os.close(descriptor)
                 descriptor = -1
         if not _open_verified_final(directory_fd, final_name, content):
             raise SourcePreparationRecoveryRequired
-        if fault_injector is not None:
-            fault_injector(f"{label}_install", {"directory_fd": directory_fd})
+        ancestry.fault(
+            fault_injector, f"{label}_install", {"directory_fd": directory_fd},
+        )
         try:
+            ancestry.revalidate()
             _fsync_directory(directory_fd)
+            ancestry.revalidate()
         except BaseException as error:
             raise SourcePreparationRecoveryRequired from error
-        if fault_injector is not None:
-            fault_injector(f"{label}_dir_fsync", {"directory_fd": directory_fd})
+        ancestry.fault(
+            fault_injector, f"{label}_dir_fsync", {"directory_fd": directory_fd},
+        )
     except Exception:
         if descriptor >= 0 and retained_identity is not None and created:
             try:
                 _cleanup_owned_temp(
                     directory_fd, temp_name, descriptor, retained_identity,
                     exact=content if exposed else None,
+                    ancestry=ancestry, directory_guard=directory_guard,
                 )
             except BaseException as cleanup_error:
                 raise SourcePreparationRecoveryRequired from cleanup_error
@@ -418,19 +586,21 @@ def _prepare_source(values: dict[str, str], *, _fault_injector=None) -> int:
         or any(value != os.path.abspath(value) or value.startswith("//") for value in raw_paths)
     ):
         raise ValueError
-    source_parent_fd = _open_absolute_directory(source.parent)
+    source_guard = _DirectoryChainGuard(source)
     try:
-        source_fd = _open_child_directory(source_parent_fd, source.name)
+        allowlist_guard = (
+            source_guard
+            if allowlist.parent == source
+            else _DirectoryChainGuard(allowlist.parent)
+        )
     except BaseException:
-        os.close(source_parent_fd)
+        source_guard.close()
         raise
+    ancestry = _AncestryGuards((source_guard, allowlist_guard))
+    source_fd = source_guard.descriptor
+    allowlist_parent_fd = allowlist_guard.descriptor
     try:
-        allowlist_parent_fd = _open_absolute_directory(allowlist.parent)
-    except BaseException:
-        os.close(source_fd)
-        os.close(source_parent_fd)
-        raise
-    try:
+        ancestry.revalidate()
         entries = set(_bounded_entry_names(source_fd, 16))
         allowed_entries = {
             "compose.yaml", "compose.rendered.json", "project.metadata.json",
@@ -509,6 +679,7 @@ def _prepare_source(values: dict[str, str], *, _fault_injector=None) -> int:
             parsed = publication_module.ProjectMetadata.from_json(
                 metadata, validation_root, {host: (project,)}, operation_budget=budget,
             )
+        ancestry.refresh_path_after_owned_namespace_change(Path(tempfile.gettempdir()))
         if (
             parsed.project_name != project or parsed.service_id != service_id
             or parsed.designated_host != host or parsed.catalog is not None
@@ -537,23 +708,26 @@ def _prepare_source(values: dict[str, str], *, _fault_injector=None) -> int:
             for entry in _bounded_entry_names(allowlist_parent_fd, 4096)
         ):
             raise ValueError
-        _revalidate_child_directory(source_parent_fd, source.name, source_fd)
+        ancestry.revalidate()
         _install_source_artifact(
-            source_fd, "compose.rendered.json", rendered, "rendered", _fault_injector,
+            source_fd, "compose.rendered.json", rendered, "rendered",
+            ancestry, source_guard, _fault_injector,
         )
-        _revalidate_child_directory(source_parent_fd, source.name, source_fd)
+        ancestry.revalidate()
         _install_source_artifact(
-            source_fd, "project.metadata.json", metadata, "metadata", _fault_injector,
+            source_fd, "project.metadata.json", metadata, "metadata",
+            ancestry, source_guard, _fault_injector,
         )
-        _revalidate_child_directory(source_parent_fd, source.name, source_fd)
+        ancestry.revalidate()
         _install_source_artifact(
-            allowlist_parent_fd, allowlist.name, allowlist_raw, "allowlist", _fault_injector,
+            allowlist_parent_fd, allowlist.name, allowlist_raw, "allowlist",
+            ancestry, allowlist_guard, _fault_injector,
         )
-        _revalidate_child_directory(source_parent_fd, source.name, source_fd)
+        ancestry.revalidate()
     finally:
-        os.close(allowlist_parent_fd)
-        os.close(source_fd)
-        os.close(source_parent_fd)
+        if allowlist_guard is not source_guard:
+            allowlist_guard.close()
+        source_guard.close()
     _json({
         "desired_configuration_sha256": desired,
         "files": ["compose.rendered.json", "compose.yaml", "project.metadata.json"],
