@@ -1,0 +1,81 @@
+"""Structural contract for the unconditional catalog CI job."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import json
+import re
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = ROOT / ".github/workflows/architecture.yml"
+REQUIRED_JOBS = {"bootstrap", "secret-custody", "boundaries", "compose", "identity", "arcane", "homarr", "catalog"}
+CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+COMPOSE_SHA256 = "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372"
+
+
+def job_blocks(text: str) -> dict[str, str]:
+    match = re.search(r"(?m)^jobs:\s*$", text)
+    if match is None:
+        raise AssertionError("jobs mapping missing")
+    body = text[match.end():]
+    starts = list(re.finditer(r"(?m)^  ([a-z0-9-]+):\s*$", body))
+    result: dict[str, str] = {}
+    for index, start in enumerate(starts):
+        end = starts[index + 1].start() if index + 1 < len(starts) else len(body)
+        result[start.group(1)] = body[start.start():end]
+    return result
+
+
+class CatalogCIContracts(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = WORKFLOW.read_text(encoding="utf-8")
+        cls.jobs = job_blocks(cls.text)
+
+    def test_existing_job_set_is_preserved_and_catalog_is_unconditional(self) -> None:
+        self.assertTrue(REQUIRED_JOBS.issubset(self.jobs), REQUIRED_JOBS - set(self.jobs))
+        block = self.jobs["catalog"]
+        self.assertIn("runs-on: ubuntu-latest", block)
+        self.assertNotIn("self-hosted", block)
+        self.assertNotRegex(block, r"(?m)^\s+if:")
+        self.assertNotIn("paths:", self.text)
+        self.assertNotIn("secrets:", block)
+        self.assertRegex(block, r"permissions:\s*\n\s+contents: read")
+
+    def test_every_action_is_exact_sha_pinned(self) -> None:
+        uses = re.findall(r"(?m)^\s*- uses:\s*([^\s#]+)", self.text)
+        self.assertTrue(uses)
+        for action in uses:
+            with self.subTest(action=action):
+                self.assertRegex(action, r"^[^@]+@[0-9a-f]{40}$")
+        self.assertIn(f"actions/checkout@{CHECKOUT_SHA}", uses)
+
+    def test_catalog_reuses_pinned_compose_and_runs_complete_gates(self) -> None:
+        block = self.jobs["catalog"]
+        self.assertIn("v=v2.40.3", block)
+        self.assertIn(COMPOSE_SHA256, block)
+        self.assertIn("PyYAML==6.0.3", block)
+        required = (
+            "python3 -m unittest discover -s catalog/tests -p 'test_*.py' -v",
+            "python3 catalog/tests/real_publication_smoke.py",
+            "python3 -m unittest discover -s platform/arcane/tests -p 'test_*.py' -v",
+            "python3 tools/architecture/check_boundaries.py",
+            "python3 tools/architecture/check_compose.py",
+            "gitleaks_${v}_linux_x64.tar.gz",
+            "gitleaks\" dir --redact --no-banner",
+        )
+        for command in required:
+            with self.subTest(command=command):
+                self.assertIn(command, block)
+        self.assertRegex(block, r"WILDSTONE_CATALOG_EVIDENCE:\s*\$\{\{ runner\.temp \}\}/catalog-evidence")
+
+    def test_production_catalog_stays_empty_and_homarr_stays_platform_only(self) -> None:
+        catalog = json.loads((ROOT / "catalog/bundled/catalog-v1.json").read_text(encoding="utf-8"))
+        self.assertEqual(catalog["projects"], [])
+        self.assertNotIn("catalog/", self.jobs["homarr"])
+
+
+if __name__ == "__main__":
+    unittest.main()
