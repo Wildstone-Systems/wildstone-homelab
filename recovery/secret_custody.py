@@ -1247,18 +1247,20 @@ def _publish_bundle_fd(
             os.close(old_fd)
 
 
-def _repository_exact_from(repository: Path, output_parent: Path) -> int:
-    repository_parts = repository.parts
-    output_parts = output_parent.parts
+def _exact_ancestry_from(path: Path, peer: Path) -> int:
+    path_parts = path.parts
+    peer_parts = peer.parts
     common_parts = 0
-    common_bound = min(len(repository_parts), len(output_parts))
+    common_bound = min(len(path_parts), len(peer_parts))
     while common_parts < common_bound:
-        if repository_parts[common_parts] != output_parts[common_parts]:
+        if path_parts[common_parts] != peer_parts[common_parts]:
             break
         common_parts += 1
-    repository_final = len(repository_parts) - 1
-    first_repository_only = common_parts
-    return min(max(first_repository_only, 1), repository_final)
+    path_final = len(path_parts) - 1
+    first_path_only = common_parts
+    # When this path is entirely shared, its final directory is still the
+    # protected endpoint (and, for output, the publication namespace).
+    return min(max(first_path_only, 1), path_final)
 
 
 def snapshot_repository(
@@ -1267,7 +1269,12 @@ def snapshot_repository(
 ) -> None:
     repository = _canonical_path_input(repo, _BUNDLE_ERROR)
     destination = _canonical_path_input(output, _BUNDLE_ERROR)
-    if not destination.name:
+    if (
+        not destination.name
+        or destination == repository
+        or repository in destination.parents
+        or destination in repository.parents
+    ):
         raise _bundle_refused()
     repository_fd = git_fd = output_parent_fd = bundle_fd = -1
     repository_chain: _RetainedDirectoryChain | None = None
@@ -1360,8 +1367,8 @@ def snapshot_repository(
             or _directory_identity(os.fstat(git_fd)) != git_identity
         ):
             raise _bundle_refused()
-        repository_exact_from = _repository_exact_from(repository, destination.parent)
-        output_exact_from = len(output_chain.descriptors) - 1
+        repository_exact_from = _exact_ancestry_from(repository, destination.parent)
+        output_exact_from = _exact_ancestry_from(destination.parent, repository)
         repository_chain.revalidate(exact_from=repository_exact_from)
         output_chain.revalidate(exact_from=output_exact_from)
         _publish_bundle_fd(

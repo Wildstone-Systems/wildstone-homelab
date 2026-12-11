@@ -516,41 +516,144 @@ else:
 
             self.assertTrue(output.is_file())
 
-    def test_repository_exact_tracking_starts_at_owned_common_prefix_boundary(self) -> None:
+    def test_repository_and_output_exact_tracking_start_at_owned_common_prefix_boundaries(self) -> None:
         cases = (
-            (Path("/runner/root/team/repository"), Path("/runner/root/exports"), 3),
-            (Path("/runner/root/repository"), Path("/runner/root"), 3),
-            (Path("/runner/root"), Path("/runner/root"), 2),
-            (Path("/runner/root/repository"), Path("/runner/root/repository/exports"), 3),
+            (Path("/runner/root/team/repository"), Path("/runner/root/exports"), 3, 3),
+            (Path("/runner/root/repository"), Path("/runner/root"), 3, 2),
+            (Path("/runner/root"), Path("/runner/root"), 2, 2),
+            (Path("/runner/root/repository"), Path("/runner/root/repository/exports"), 3, 4),
         )
-        for repository, output_parent, expected in cases:
+        for repository, output_parent, repository_expected, output_expected in cases:
             with self.subTest(repository=repository, output_parent=output_parent):
                 self.assertEqual(
-                    secret_custody_module._repository_exact_from(repository, output_parent),
-                    expected,
+                    secret_custody_module._exact_ancestry_from(repository, output_parent),
+                    repository_expected,
+                )
+                self.assertEqual(
+                    secret_custody_module._exact_ancestry_from(output_parent, repository),
+                    output_expected,
                 )
 
-    def test_snapshot_refuses_output_ancestor_mutate_and_restore(self) -> None:
+    def test_snapshot_rejects_repository_output_overlap_before_filesystem_behavior(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root)
+            for output in (
+                repository,
+                root,
+                repository / "configuration.bundle",
+                repository / "nested" / "configuration.bundle",
+            ):
+                with self.subTest(output=output), mock.patch.object(
+                    secret_custody_module._RetainedDirectoryChain,
+                    "open",
+                    side_effect=AssertionError("filesystem behavior must not run"),
+                ) as open_chain:
+                    with self.assertRaisesRegex(ValueError, "^repository bundle separation refused$"):
+                        snapshot_repository(repository, output, RecoveryRunner())
+                    open_chain.assert_not_called()
+
+    def test_snapshot_refuses_output_first_and_middle_component_move_restore(self) -> None:
+        for component in ("first", "middle"):
+            with self.subTest(component=component), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repository = self._repository(root)
+                exports = root / "exports"
+                nested = exports / "nested"
+                output_parent = nested / "publication"
+                output_parent.mkdir(parents=True)
+                output = output_parent / "configuration.bundle"
+                target = exports if component == "first" else nested
+                parked = root / f"parked-{component}"
+                original = secret_custody_module._bundle_file_heads
+
+                def race(bundle_fd, oid_length, budget):
+                    heads = original(bundle_fd, oid_length, budget)
+                    target.rename(parked)
+                    parked.rename(target)
+                    return heads
+
+                with mock.patch.object(
+                    secret_custody_module, "_bundle_file_heads", side_effect=race,
+                ), self.assertRaisesRegex(ValueError, "^repository bundle separation refused$"):
+                    snapshot_repository(repository, output, RecoveryRunner())
+                self.assertFalse(output.exists())
+
+    def test_snapshot_refuses_output_only_ancestor_namespace_mutate_restore(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository = self._repository(root)
             exports = root / "exports"
-            exports.mkdir()
-            parked = root / "parked-exports"
-            output = exports / "configuration.bundle"
+            output_parent = exports / "nested" / "publication"
+            output_parent.mkdir(parents=True)
+            output = output_parent / "configuration.bundle"
+            transient = exports / "transient-sibling"
             original = secret_custody_module._bundle_file_heads
 
             def race(bundle_fd, oid_length, budget):
                 heads = original(bundle_fd, oid_length, budget)
-                exports.rename(parked)
-                exports.mkdir()
-                exports.rmdir()
-                parked.rename(exports)
+                transient.mkdir()
+                transient.rmdir()
                 return heads
 
-            with mock.patch.object(secret_custody_module, "_bundle_file_heads", side_effect=race), self.assertRaisesRegex(
-                ValueError, "^repository bundle separation refused$",
-            ):
+            with mock.patch.object(
+                secret_custody_module, "_bundle_file_heads", side_effect=race,
+            ), self.assertRaisesRegex(ValueError, "^repository bundle separation refused$"):
+                snapshot_repository(repository, output, RecoveryRunner())
+            self.assertFalse(output.exists())
+
+    def test_snapshot_refuses_output_only_ancestor_symlink_and_replacement_restore(self) -> None:
+        for attack in ("symlink", "replacement"):
+            with self.subTest(attack=attack), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repository = self._repository(root)
+                exports = root / "exports"
+                nested = exports / "nested"
+                output_parent = nested / "publication"
+                output_parent.mkdir(parents=True)
+                output = output_parent / "configuration.bundle"
+                parked = exports / "parked-nested"
+                original = secret_custody_module._bundle_file_heads
+
+                def race(bundle_fd, oid_length, budget):
+                    heads = original(bundle_fd, oid_length, budget)
+                    nested.rename(parked)
+                    if attack == "symlink":
+                        nested.symlink_to(parked.name, target_is_directory=True)
+                        nested.unlink()
+                    else:
+                        nested.mkdir()
+                        nested.rmdir()
+                    parked.rename(nested)
+                    return heads
+
+                with mock.patch.object(
+                    secret_custody_module, "_bundle_file_heads", side_effect=race,
+                ), self.assertRaisesRegex(ValueError, "^repository bundle separation refused$"):
+                    snapshot_repository(repository, output, RecoveryRunner())
+                self.assertFalse(output.exists())
+
+    def test_snapshot_refuses_concurrent_sibling_create_remove_under_output_only_ancestor(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = self._repository(root)
+            exports = root / "exports"
+            nested = exports / "nested"
+            output_parent = nested / "publication"
+            output_parent.mkdir(parents=True)
+            output = output_parent / "configuration.bundle"
+            sibling = nested / "concurrent-sibling"
+            original = secret_custody_module._bundle_file_heads
+
+            def race(bundle_fd, oid_length, budget):
+                heads = original(bundle_fd, oid_length, budget)
+                sibling.mkdir()
+                sibling.rmdir()
+                return heads
+
+            with mock.patch.object(
+                secret_custody_module, "_bundle_file_heads", side_effect=race,
+            ), self.assertRaisesRegex(ValueError, "^repository bundle separation refused$"):
                 snapshot_repository(repository, output, RecoveryRunner())
             self.assertFalse(output.exists())
 
