@@ -50,6 +50,7 @@ services:
       - type: bind
         source: /srv/wildstone/config/projects
         target: /srv/wildstone/config/projects
+        read_only: true
         bind:
           create_host_path: false
     networks:

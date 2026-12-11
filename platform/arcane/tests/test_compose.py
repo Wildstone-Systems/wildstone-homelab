@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 import subprocess
 import unittest
 from pathlib import Path
@@ -42,17 +43,15 @@ def assert_bind_creation_disabled(
 ) -> None:
     for target, source in expected.items():
         with testcase.subTest(target=target, source=source):
-            testcase.assertIn(
-                "\n".join(
-                    (
-                        "      - type: bind",
-                        f"        source: {source}",
-                        f"        target: {target}",
-                        "        bind:",
-                        "          create_host_path: false",
-                    )
-                ),
+            testcase.assertRegex(
                 compose_source,
+                "\n".join((
+                    r"      - type: bind",
+                    rf"        source: {re.escape(source)}",
+                    rf"        target: {re.escape(target)}",
+                    r"(?:        read_only: true\n)?        bind:",
+                    r"          create_host_path: false",
+                )),
             )
 
 
@@ -65,7 +64,7 @@ class ArcaneComposeTests(unittest.TestCase):
         self.assertEqual(IMAGE, model["services"]["arcane"]["image"])
         self.assertEqual("linux/amd64", model["services"]["arcane"]["platform"])
 
-    def test_required_writable_bind_mounts_preserve_absolute_project_paths(self) -> None:
+    def test_canonical_project_bind_is_read_only_and_preserves_absolute_path(self) -> None:
         model = render_compose()
         mounts = {
             mount["target"]: mount
@@ -81,7 +80,9 @@ class ArcaneComposeTests(unittest.TestCase):
             with self.subTest(target=target):
                 self.assertEqual("bind", mounts[target]["type"])
                 self.assertEqual(source, mounts[target]["source"])
-                self.assertFalse(mounts[target].get("read_only", False))
+        self.assertFalse(mounts["/app/data"].get("read_only", False))
+        self.assertFalse(mounts["/var/run/docker.sock"].get("read_only", False))
+        self.assertTrue(mounts["/srv/wildstone/config/projects"].get("read_only", False))
 
         self.assertNotIn("DOCKER_HOST", model["services"]["arcane"].get("environment", {}))
 
@@ -109,7 +110,7 @@ class ArcaneComposeTests(unittest.TestCase):
             model["x-wildstone-authority"],
         )
 
-    def test_single_canonical_project_directory_withholds_repository_authority(self) -> None:
+    def test_single_canonical_project_directory_declares_no_repository_bind(self) -> None:
         environment = render_compose()["services"]["arcane"]["environment"]
         canonical_root = "/srv/wildstone/config/projects"
 

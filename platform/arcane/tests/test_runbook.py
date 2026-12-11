@@ -592,13 +592,53 @@ class UnifiedCatalogCustodyDocumentationContracts(unittest.TestCase):
 
     def test_arcane_authority_and_explicit_operator_choices_are_bounded(self) -> None:
         for phrase in (
-            "host-root-equivalent", "no `.git`", "no repository mount",
-            "no Git credential", "no private key", "no repository write mount",
+            "host-root-equivalent", "no `.git`", "Git credential",
+            "private key", "repository write bind",
+            "direct declared bind authority only", "read-only",
             "Keep", "bounded private diff evidence", "publish or adopt",
             "deliberate reset", "No inferred adoption",
         ):
             self.assertIn(phrase.lower(), self.catalog.lower())
         self.assertRegex(self.catalog, r"(?is)Arcane writer fence.{0,240}stopped.{0,240}commit read-back")
+
+    def test_arcane_authority_language_does_not_claim_socket_containment(self) -> None:
+        authoritative = {
+            "catalog": self.catalog,
+            "arcane": self.arcane,
+            "architecture": self.architecture,
+            "design": self.design,
+            "recovery": self.recovery,
+        }
+        for name, text in authoritative.items():
+            flat = " ".join(text.split())
+            with self.subTest(document=name):
+                self.assertRegex(flat, r"(?is)direct declared bind authority only")
+                self.assertRegex(flat, r"(?is)rootful Docker socket.{0,180}not a containment or security boundary|not a containment or security boundary.{0,180}rootful Docker")
+                self.assertRegex(flat, r"(?is)read-only.{0,180}(?:project|canonical)|(?:project|canonical).{0,180}read-only")
+        self.assertRegex(
+            self.catalog_flat,
+            r"(?is)inspect or restart applications.{0,160}must not edit reviewed Git intent",
+        )
+        for phrase in (
+            "direct declared bind authority only",
+            "not a containment or security boundary",
+            "mount, read, or write any host path",
+            "operator trust",
+        ):
+            self.assertIn(phrase, self.docs_flat.lower())
+        for false_claim in (
+            "Arcane may edit a mounted canonical project definition",
+            "Arcane remains a full Docker administrator and may edit a canonical project",
+        ):
+            self.assertNotIn(false_claim, self.docs)
+        self.assertRegex(
+            self.docs_flat,
+            r"(?is)stop(?:ping)? Arcane.{0,180}verif(?:y|ying|ied).{0,80}stopped.{0,220}(?:custody|reset|recovery)",
+        )
+        self.assertRegex(
+            self.docs_flat,
+            r"(?is)SSH.{0,120}direct Compose.{0,180}independent",
+        )
 
     def test_current_cli_inputs_lock_custody_and_publication_boundary_are_exact(self) -> None:
         commands = shell_blocks(self.catalog)
@@ -622,6 +662,29 @@ class UnifiedCatalogCustodyDocumentationContracts(unittest.TestCase):
         self.assertRegex(self.catalog_flat, r"(?is)unknown or unassigned host.{0,120}fails closed")
         self.assertRegex(self.catalog_flat, r"(?is)publication never.{0,160}(?:deploys|restarts) containers.{0,160}application data")
 
+    def test_readme_command_examples_match_closed_help_option_sets(self) -> None:
+        from catalog import __main__ as cli
+
+        expected = {
+            "prepare": cli._PREPARE,
+            "publish": cli._PREPARE,
+            "reset-prepare": cli._RESET_BASE | cli._CATALOG_TUPLE,
+            "reset": cli._RESET_BASE | cli._CATALOG_TUPLE | cli._RESET_REVIEW,
+            "recover": cli._RECOVER,
+            "status": cli._COMMON,
+        }
+        observed: dict[str, list[set[str]]] = {name: [] for name in expected}
+        for raw_block in re.findall(r"```bash\n(.*?)```", self.catalog, re.DOTALL):
+            logical = re.sub(r"\\\n\s*", " ", raw_block)
+            for match in re.finditer(
+                r"python3 -m catalog (prepare|publish|reset-prepare|reset|recover|status)\b([^\n]*)",
+                logical,
+            ):
+                observed[match.group(1)].append(set(re.findall(r"--[a-z0-9-]+", match.group(2))))
+        for command, options in expected.items():
+            with self.subTest(command=command):
+                self.assertIn(options, observed[command])
+
     def test_recovery_and_git_payload_boundaries_are_explicit(self) -> None:
         for phrase in (
             "application data", "databases", "logs", "volumes", "sockets",
@@ -638,7 +701,7 @@ class UnifiedCatalogCustodyDocumentationContracts(unittest.TestCase):
         ):
             self.assertIn(phrase.lower(), self.recovery_flat.lower())
 
-    def test_source_custody_setup_uses_the_tested_cli_and_holds_the_writer_fence(self) -> None:
+    def test_custom_candidate_authoring_uses_private_transient_source_and_writer_fence(self) -> None:
         block = re.search(
             r"```bash\n# catalog-source-custody-setup\n(.*?)```",
             self.catalog, re.DOTALL,
@@ -651,44 +714,65 @@ class UnifiedCatalogCustodyDocumentationContracts(unittest.TestCase):
             "install -d -o root -g root -m 0700",
             'timeout 120 "${arcane[@]}" stop arcane',
             'test -z "$("${arcane[@]}" ps --status running -q arcane)"',
-            "python3 platform/arcane/source_custody.py relocate",
-            "--arcane-root /srv/wildstone/config/projects",
-            "--custody-root /srv/wildstone/private/catalog-source-custody",
-            "--transaction-root /srv/wildstone/private/catalog-publication-transactions",
+            "docker ps --quiet --filter label=com.docker.compose.project=wildstone-arcane --filter label=com.docker.compose.service=arcane",
+            'export SOURCE="/srv/wildstone/private/catalog-source-custody/custody-$SESSION_ID/source"',
+            'install -o root -g root -m 0600 /dev/null "$SOURCE/compose.yaml"',
+            'sudoedit "$SOURCE/compose.yaml"',
             "sha256sum",
             "chmod 0600",
         ):
             self.assertIn(command, script)
+        self.assertNotIn('--source "/srv/wildstone/config/projects/$PROJECT"', script)
+        self.assertNotIn("source_custody.py relocate", script)
         self.assertRegex(self.catalog_flat, r"(?is)restart Arcane only after.{0,180}unambiguous")
-        result = subprocess.run(
-            [sys.executable, str(ROOT / "platform/arcane/source_custody.py"), "--help"],
-            cwd=ROOT, text=True, capture_output=True, env={},
+        syntax = subprocess.run(
+            ["bash", "-n"], input=script, text=True, capture_output=True, env={},
         )
-        self.assertEqual(0, result.returncode, result.stderr)
-        help_options = set(re.findall(r"--[a-z-]+", result.stdout))
-        documented = set(re.findall(
-            r"--[a-z-]+", re.search(
-                r"python3 platform/arcane/source_custody\.py relocate(.*?)(?:\n\S|\Z)",
-                re.sub(r"\\\n\s*", " ", script), re.DOTALL,
-            ).group(1),
-        ))
-        self.assertEqual(help_options, documented)
+        self.assertEqual(0, syntax.returncode, syntax.stderr)
 
-    def test_deliberate_reset_commands_require_preview_and_exact_reviewed_evidence(self) -> None:
-        commands = shell_blocks(self.catalog)
-        self.assertIn("python3 -m catalog reset-prepare", commands)
-        self.assertIn("python3 -m catalog reset", commands)
-        self.assertIn("--reset-commit \"$REVIEWED_COMMIT\"", commands)
-        self.assertIn("--private-diff-root /srv/wildstone/private/catalog-diffs", commands)
-        self.assertIn("--diff-evidence \"$REVIEWED_DIFF\"", commands)
-        self.assertIn("--diff-sha256 \"$REVIEWED_DIFF_SHA256\"", commands)
-        for command in ("reset-prepare", "reset"):
-            result = subprocess.run(
-                [sys.executable, "-m", "catalog", command, "--help"], cwd=ROOT,
-                text=True, capture_output=True, env={},
-            )
-            self.assertEqual(0, result.returncode, result.stderr)
-            self.assertIn("--private-diff-root", result.stdout)
+    def test_deliberate_reset_is_one_executable_fenced_catalog_procedure(self) -> None:
+        block = re.search(
+            r"```bash\n# catalog-reset-fenced-procedure\n(.*?)```",
+            self.catalog, re.DOTALL,
+        )
+        self.assertIsNotNone(block)
+        script = block.group(1)
+        syntax = subprocess.run(
+            ["bash", "-n"], input=script, text=True, capture_output=True, env={},
+        )
+        self.assertEqual(0, syntax.returncode, syntax.stderr)
+        ordered = (
+            "exec 9>/run/lock/wildstone-catalog.lock",
+            "flock -n 9",
+            'timeout 120 "${arcane[@]}" stop arcane',
+            '"${arcane[@]}" ps --status running -q arcane',
+            "docker ps --quiet --filter label=com.docker.compose.project=wildstone-arcane --filter label=com.docker.compose.service=arcane",
+            'trap preserve_ambiguous EXIT HUP INT TERM',
+            "python3 -m catalog reset-prepare",
+            "sha256sum -- \"$REVIEWED_DIFF\"",
+            'RESET_RESULT="$(python3 -m catalog reset \\',
+            "git -C /srv/wildstone/config rev-parse HEAD",
+            "python3 -m catalog status",
+            'r["name"]==project',
+            'trap - EXIT HUP INT TERM',
+            '"${arcane[@]}" up -d --wait --wait-timeout 180 arcane',
+        )
+        positions = [script.index(token) for token in ordered]
+        self.assertEqual(sorted(positions), positions)
+        for option in (
+            "--catalog-id", "--catalog-version", "--catalog-digest",
+            "--diff-evidence", "--diff-sha256", "--private-diff-root",
+        ):
+            self.assertIn(option, script)
+        self.assertNotIn("--fence-confirmed", script)
+        self.assertRegex(
+            self.catalog_flat,
+            r"(?is)direct subcommand invocation.{0,160}unsupported.{0,160}operator policy",
+        )
+        self.assertRegex(
+            self.catalog_flat,
+            r"(?is)ambiguous.{0,180}(?:lock|journal).{0,180}evidence.{0,180}Arcane stopped",
+        )
 
     def test_break_glass_homarr_and_public_ca_scope_are_explicit(self) -> None:
         self.assertIn("docker compose -f /srv/wildstone/config/projects/<project>/compose.yaml config", self.catalog)

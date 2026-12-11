@@ -216,7 +216,12 @@ identities if custody may have been exposed.
 
 [`catalog/README.md`](../catalog/README.md) is the canonical operator contract
 for unified project custody. Catalog recovery always holds the one root-owned
-transaction lock and keeps the Arcane writer stopped.
+transaction lock and keeps the Arcane writer stopped. Arcane's read-only
+canonical project bind and absent repository bind limit direct declared bind
+authority only. Its writable rootful Docker socket can mount, read, or write any
+host path and is not a containment or security boundary. Operator trust,
+stopping Arcane, and verifying it stopped are required before custody, reset, or
+recovery. SSH and direct Compose recovery remain independent.
 
 **Precommit recovery** restores the exact prior HEAD, index, and canonical
 project namespace; moves any partial candidate into private quarantine; must

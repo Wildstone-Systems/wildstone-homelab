@@ -5,6 +5,7 @@ import io
 import itertools
 import json
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -127,10 +128,10 @@ class CatalogCliTests(unittest.TestCase):
     def test_root_and_subcommand_help_are_closed_deterministic_and_side_effect_free(self) -> None:
         expected = {
             (): "usage: python3 -m catalog <prepare|publish|reset-prepare|reset|recover|status> [exact options]\n",
-            ("prepare",): "usage: python3 -m catalog prepare --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --source PATH --allowlist PATH --service-id ID --catalog-source-root PATH [--action publish|adopt] [catalog/adoption options]\n",
-            ("publish",): "usage: python3 -m catalog publish --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --source PATH --allowlist PATH --service-id ID --catalog-source-root PATH [--action publish|adopt] [catalog/adoption options]\n",
-            ("reset-prepare",): "usage: python3 -m catalog reset-prepare --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --service-id ID --catalog-source-root PATH --private-diff-root PATH (--reset-commit OID | catalog tuple)\n",
-            ("reset",): "usage: python3 -m catalog reset --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --service-id ID --catalog-source-root PATH --private-diff-root PATH (--reset-commit OID | catalog tuple) --diff-evidence PATH --diff-sha256 SHA256\n",
+            ("prepare",): "usage: python3 -m catalog prepare --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --source PATH --allowlist PATH --service-id ID --catalog-source-root PATH; action: [--action publish] | --action adopt --adopt-source LABEL --diff-evidence PATH --diff-sha256 SHA256; optional catalog: --catalog-id ID --catalog-version VERSION --catalog-digest SHA256\n",
+            ("publish",): "usage: python3 -m catalog publish --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --source PATH --allowlist PATH --service-id ID --catalog-source-root PATH; action: [--action publish] | --action adopt --adopt-source LABEL --diff-evidence PATH --diff-sha256 SHA256; optional catalog: --catalog-id ID --catalog-version VERSION --catalog-digest SHA256\n",
+            ("reset-prepare",): "usage: python3 -m catalog reset-prepare --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --service-id ID --catalog-source-root PATH --private-diff-root PATH; source: --reset-commit OID | --catalog-id ID --catalog-version VERSION --catalog-digest SHA256\n",
+            ("reset",): "usage: python3 -m catalog reset --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH --service-id ID --catalog-source-root PATH --private-diff-root PATH; source: --reset-commit OID | --catalog-id ID --catalog-version VERSION --catalog-digest SHA256; review: --diff-evidence PATH --diff-sha256 SHA256\n",
             ("recover",): "usage: python3 -m catalog recover --repo PATH --catalog PATH --known-hosts PATH --host ID --project NAME --private-root PATH\n",
             ("status",): "usage: python3 -m catalog status --repo PATH --catalog PATH --known-hosts PATH --host ID\n",
         }
@@ -146,6 +147,23 @@ class CatalogCliTests(unittest.TestCase):
                 self.assertLessEqual(len(result.stdout.encode()), 512)
                 self.assertNotIn(str(marker), result.stdout + result.stderr)
                 self.assertNotIn("attacker-value", result.stdout + result.stderr)
+
+    def test_help_option_tokens_exactly_match_every_accepted_option_set(self) -> None:
+        import catalog.__main__ as cli
+
+        accepted = {
+            "prepare": cli._PREPARE | cli._ADOPT | cli._CATALOG_TUPLE,
+            "publish": cli._PREPARE | cli._ADOPT | cli._CATALOG_TUPLE,
+            "reset-prepare": cli._RESET_BASE | cli._RESET_GIT | cli._CATALOG_TUPLE,
+            "reset": cli._RESET_BASE | cli._RESET_GIT | cli._CATALOG_TUPLE | cli._RESET_REVIEW,
+            "recover": cli._RECOVER,
+            "status": cli._COMMON,
+        }
+        for command, options in accepted.items():
+            with self.subTest(command=command):
+                result = self._run([sys.executable, "-m", "catalog", command, "--help"])
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(options, set(re.findall(r"--[a-z0-9-]+", result.stdout)))
 
     def test_custom_prepare_publish_and_status_exact_contract(self) -> None:
         before = self.fixture._git("rev-parse", "HEAD").strip()

@@ -44,7 +44,9 @@ docker network inspect wildstone-routing
 
 Create `compose.env` with a private editor. It contains only paths, PUID/PGID,
 the routing-network name, and the exact trusted-proxy CIDR. It never contains a
-password or encryption key. Mount only `/srv/wildstone/config/projects`; Arcane receives no repository or `.git` mount.
+password or encryption key. Mount `/srv/wildstone/config/projects` read-only.
+The absence of a repository or `.git` bind withholds direct declared bind
+authority only; the rootful Docker socket can bypass it.
 
 ## SOPS/age projection and first local administrator
 
@@ -474,10 +476,12 @@ transaction lock, Arcane writer fence, private diff/source/quarantine custody,
 exact commit read-back, and journal recovery. This runbook does not duplicate or
 override it.
 
-Arcane receives only `/srv/wildstone/config/projects`; it receives no `.git`,
-repository, Git credential, private key, or repository write mount. All durable
-projects use `/srv/wildstone/config/projects/<project>`. Arcane's direct Docker
-authority is host-root-equivalent. Keep preserves bytes; publish, adopt, and
+Arcane's direct declared project bind is read-only and includes only
+`/srv/wildstone/config/projects`; no `.git`, repository, Git credential, private
+key, or repository write bind is declared. This is not a containment or
+security boundary: Arcane's rootful Docker authority is host-root-equivalent and
+can mount, read, or write any host path. The model relies on operator trust. All
+durable projects use `/srv/wildstone/config/projects/<project>`. Keep preserves bytes; publish, adopt, and
 deliberate reset are explicit actions, never inferred states. The catalog
 publisher does not deploy or restart an application and does not mutate its data.
 

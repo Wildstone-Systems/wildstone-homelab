@@ -40,17 +40,23 @@ administrator: local authentication is enabled, OIDC is disabled, and a
 household Owner does not receive Arcane authority. This issue performs no live
 deployment.
 
-Arcane receives the canonical project subtree but no `.git`, repository, Git
-credential, private key, or repository write mount. Local Git is the authority.
+Arcane's canonical project bind is read-only and declares no `.git`, repository,
+Git credential, private key, or repository write bind. That withholds direct
+declared bind authority only, not effective host authority. The writable
+rootful Docker socket is not a containment or security boundary: Arcane can ask
+Docker to mount, read, or write any host path. The model requires operator trust,
+and local Git remains the configuration authority.
 The exact states are `managed`, `modified`, `custom`, `dirty`, and `pending`;
 invalid observations take fail-closed precedence. There is no silent or
 automatic reset, no managed Git write-back, no Git Sync, and
 `ARCANE_AUTO_UPDATE=false`. Keep, bounded private diff, publish/adopt, and exact
 deliberate reset are explicit operator decisions; adoption is never inferred.
 
-Recovery depends on SSH and direct Compose from the canonical project path with
-Arcane stopped or unavailable, not Arcane, Caddy, Homarr, Authelia, or shared
-sign-in. Configuration Git/ciphertext, Arcane state, application data, and
+Stopping Arcane and verifying it stopped is the required writer fence before
+custody, reset, or recovery. Recovery depends on SSH and direct Compose from the
+canonical project path with Arcane stopped or unavailable, not Arcane, Caddy,
+Homarr, Authelia, or shared sign-in; SSH and direct Compose recovery remain
+independent. Configuration Git/ciphertext, Arcane state, application data, and
 independent age-key escrow have separate backup custody. Executable Arcane
 credential and state procedures are in
 [`platform/arcane/README.md`](../../platform/arcane/README.md); catalog

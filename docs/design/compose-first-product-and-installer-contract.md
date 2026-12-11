@@ -57,9 +57,12 @@ This branch intentionally keeps the production catalog empty: Homarr is
 platform-only, and the first real catalog application lands in a later issue
 after its install, persistence, and recovery contract is proven.
 
-Arcane remains a full Docker administrator and may edit a canonical project,
-but it receives no `.git`, repository, Git credential, private key, or
-repository write mount. Its direct Docker authority is host-root-equivalent.
+Arcane's canonical project bind is read-only and declares no `.git`, repository,
+Git credential, private key, or repository write bind. That limits direct
+declared bind authority only. Its writable rootful Docker socket remains
+host-root-equivalent and can mount, read, or write any host path; it is not a
+containment or security boundary. Operator trust plus stopping Arcane and
+verifying it stopped is the writer fence before custody, reset, or recovery.
 A change is preserved byte-for-byte until an administrator explicitly keeps it,
 reviews bounded private diff evidence and publishes/adopts it, or performs an
 exact deliberate reset. Publication never deploys or restarts containers and
