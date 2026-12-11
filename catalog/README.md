@@ -149,7 +149,8 @@ test -z "$(find /srv/wildstone/private/catalog-publication-transactions -mindept
 "${arcane[@]}" up -d --wait --wait-timeout 180 arcane
 ```
 
-For adoption, preserve the same inputs and add exactly `--action adopt`,
+For adoption, preserve the same inputs, replace `--action publish` with
+`--action adopt`, then add exactly
 `--adopt-source <reviewed-source-label>`,
 `--diff-evidence /srv/wildstone/private/catalog-diffs/<reviewed-file>`, and
 `--diff-sha256 <lowercase-sha256>`. The bounded evidence must be reviewed before

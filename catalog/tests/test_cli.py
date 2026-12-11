@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import unittest
@@ -164,6 +165,89 @@ class CatalogCliTests(unittest.TestCase):
                 result = self._run([sys.executable, "-m", "catalog", command, "--help"])
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertEqual(options, set(re.findall(r"--[a-z0-9-]+", result.stdout)))
+
+    def test_documented_publish_command_transforms_to_closed_adoption_prepare(self) -> None:
+        from catalog import __main__ as cli
+
+        readme = (ROOT / "catalog" / "README.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "replace `--action publish` with `--action adopt`",
+            " ".join(readme.split()),
+        )
+        documented = re.search(
+            r"python3 -m catalog publish \\\n(.*?\n  --action publish)",
+            readme,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(documented)
+        tokens = shlex.split(
+            "python3 -m catalog publish "
+            + documented.group(1).replace("\\\n", " ")
+        )
+        self.assertEqual(tokens[:4], ["python3", "-m", "catalog", "publish"])
+        option_names = tokens[4::2]
+        self.assertEqual(len(option_names), len(set(option_names)))
+        self.assertEqual(option_names.count("--action"), 1)
+
+        request = self.fixture._request()
+        helper = publication_git_tests.PublicationGitTests()
+        helper.fixture = self.fixture
+        evidence = helper._adoption_evidence(request, "custom", "custom")
+        values = {
+            "--repo": str(request.repository_root),
+            "--catalog": str(request.catalog_path),
+            "--known-hosts": str(self.known_hosts),
+            "--host": request.observing_host,
+            "--project": request.project_name,
+            "--private-root": str(request.transaction_root),
+            "--source": str(request.source_directory),
+            "--allowlist": str(request.allowlist),
+            "--service-id": request.service_id,
+            "--catalog-source-root": str(request.catalog_source_root),
+            "--action": "adopt",
+        }
+        adoption: list[str] = []
+        for option in option_names:
+            adoption.extend((option, values[option]))
+        adoption.extend((
+            "--adopt-source", "custom",
+            "--diff-evidence", str(evidence.path),
+            "--diff-sha256", evidence.sha256,
+        ))
+        transformed_names = adoption[::2]
+        self.assertEqual(len(transformed_names), len(set(transformed_names)))
+        self.assertEqual(transformed_names.count("--action"), 1)
+
+        publication_plan = mock.Mock(
+            desired_configuration_sha256="a" * 64,
+            project_name=request.project_name,
+        )
+        action_plan = mock.Mock(publication=publication_plan)
+        with mock.patch.object(cli, "Publication") as publication_type:
+            publication_type.return_value.prepare_action.return_value = action_plan
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                result = cli.main(["prepare", *adoption])
+            self.assertEqual(result, 0, stderr.getvalue())
+            self.assertEqual(json.loads(stdout.getvalue())["result"], "prepared")
+            publication_type.return_value.prepare_action.assert_called_once()
+            action_plan.cleanup.assert_called_once_with()
+
+            publication_type.return_value.prepare_action.reset_mock()
+            for malformed in (
+                [item for index, item in enumerate(adoption) if index not in {
+                    adoption.index("--action"), adoption.index("--action") + 1,
+                }],
+                [*adoption, "--action", "adopt"],
+            ):
+                with self.subTest(malformed=malformed[-2:]):
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                        result = cli.main(["prepare", *malformed])
+                    self.assertEqual(result, 2)
+                    self.assertEqual(stdout.getvalue(), "")
+                    self.assertEqual(stderr.getvalue(), REFUSAL)
+                    publication_type.return_value.prepare_action.assert_not_called()
 
     def test_custom_prepare_publish_and_status_exact_contract(self) -> None:
         before = self.fixture._git("rev-parse", "HEAD").strip()
