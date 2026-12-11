@@ -514,6 +514,8 @@ class PublicationGitTests(unittest.TestCase):
         other = dict(
             target, name="other", relative_path="projects/other",
             service_id="svc_11111111111111111111111111111111", state="modified",
+            ownership="catalog-project",
+            catalog={"id": "other", "version": "1", "digest": "b" * 64},
         )
         selected = publication_module._validated_target_classification(
             {"schema_version": 1, "result": "modified", "projects": [other, target]}, 1,
@@ -559,6 +561,43 @@ class PublicationGitTests(unittest.TestCase):
                     relative_path="projects/custom-app",
                     designated_host=publication_tests.HOST_ID,
                     expected_state="custom",
+                )
+
+    def test_target_classification_rejects_semantically_contradictory_records(self) -> None:
+        digest = "a" * 64
+        catalog = {"id": "custom-app", "version": "1", "digest": "b" * 64}
+        base = {
+            "catalog": catalog, "changes": [],
+            "designated_host": publication_tests.HOST_ID,
+            "desired_configuration_sha256": digest,
+            "name": "custom-app", "observed_sha256": digest,
+            "ownership": "catalog-project",
+            "relative_path": "projects/custom-app",
+            "service_id": publication_tests.SERVICE_ID, "state": "managed",
+        }
+        contradictions = (
+            {"state": "managed", "ownership": "custom-project", "catalog": None},
+            {"state": "managed", "catalog": None},
+            {"state": "modified", "ownership": "custom-project", "catalog": None},
+            {"state": "custom", "ownership": "catalog-project", "catalog": catalog},
+            {"state": "custom", "ownership": "custom-project", "catalog": catalog},
+            {"changes": ["compose.yaml"]},
+            {"observed_sha256": "c" * 64},
+        )
+        for changes in contradictions:
+            record = dict(base, **changes)
+            with self.subTest(changes=changes), self.assertRaises(PublicationRecoveryRequired):
+                publication_module._validated_target_classification(
+                    {"schema_version": 1, "result": (
+                        "modified" if record["state"] == "modified" else "clean"
+                    ), "projects": [record]},
+                    1 if record["state"] == "modified" else 0,
+                    project_name="custom-app", service_id=publication_tests.SERVICE_ID,
+                    relative_path="projects/custom-app",
+                    designated_host=publication_tests.HOST_ID,
+                    expected_state=record["state"] if record["state"] in {
+                        "managed", "modified", "custom",
+                    } else "managed",
                 )
 
     def test_managed_readback_uses_retained_catalog_after_path_replacement(self) -> None:

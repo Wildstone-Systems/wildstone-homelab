@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import itertools
 import json
+import multiprocessing
 import os
 import re
 import shlex
@@ -296,6 +298,30 @@ class CatalogCliTests(unittest.TestCase):
                 self.assertEqual(0, cli._prepare_source(values))
                 self._assert_complete_authored_source(source, allowlist)
 
+    def test_prepare_source_process_death_releases_lock_and_retry_converges(self) -> None:
+        from catalog import __main__ as cli
+
+        context = multiprocessing.get_context("fork")
+        for index, phase in enumerate(cli.SOURCE_PREPARATION_FAULT_BOUNDARIES):
+            with self.subTest(phase=phase):
+                values, source, allowlist = self._authoring_case(f"death-{index}")
+
+                def leader() -> None:
+                    def die(boundary: str, _details: object) -> None:
+                        if boundary == phase:
+                            os._exit(71)
+
+                    cli._prepare_source(values, _fault_injector=die)
+
+                process = context.Process(target=leader)
+                process.start()
+                process.join(timeout=15)
+                self.assertFalse(process.is_alive())
+                self.assertEqual(71, process.exitcode)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(0, cli._prepare_source(values))
+                self._assert_complete_authored_source(source, allowlist)
+
     def test_prepare_source_revalidates_source_and_allowlist_ancestry_at_every_fault_hook(self) -> None:
         from catalog import __main__ as cli
 
@@ -423,23 +449,49 @@ class CatalogCliTests(unittest.TestCase):
     def test_prepare_source_concurrent_writers_never_mix_artifacts(self) -> None:
         from catalog import __main__ as cli
 
-        values, source, allowlist = self._authoring_case("concurrent")
-        barrier = threading.Barrier(2)
+        for iteration in range(50):
+            with self.subTest(iteration=iteration):
+                values, source, allowlist = self._authoring_case(f"concurrent-{iteration}")
+                barrier = threading.Barrier(2)
 
-        def run() -> object:
-            barrier.wait()
-            try:
-                return cli._prepare_source(values)
-            except (ValueError, cli.SourcePreparationRecoveryRequired) as exc:
-                return exc
+                def run() -> object:
+                    barrier.wait()
+                    try:
+                        return cli._prepare_source(values)
+                    except (ValueError, cli.SourcePreparationRecoveryRequired) as exc:
+                        return exc
 
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            outcomes = list(executor.map(lambda _index: run(), range(2)))
-        self.assertTrue(all(outcome == 0 or isinstance(
-            outcome, (ValueError, cli.SourcePreparationRecoveryRequired),
-        ) for outcome in outcomes))
-        self.assertIn(0, outcomes)
-        self._assert_complete_authored_source(source, allowlist)
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    outcomes = list(executor.map(lambda _index: run(), range(2)))
+                self.assertEqual([0, 0], outcomes)
+                self._assert_complete_authored_source(source, allowlist)
+
+    def test_prepare_source_lock_errors_fail_closed_without_artifacts(self) -> None:
+        from catalog import __main__ as cli
+
+        values, source, allowlist = self._authoring_case("lock-error")
+        with mock.patch.object(cli.fcntl, "flock", side_effect=OSError(errno.ENOTSUP, "unsupported")):
+            with self.assertRaises(cli.SourcePreparationRecoveryRequired):
+                cli._prepare_source(values)
+        self.assertFalse((source / "compose.rendered.json").exists())
+        self.assertFalse((source / "project.metadata.json").exists())
+        self.assertFalse(allowlist.exists())
+        self.assertEqual([], list(source.glob(".wildstone-prepare-source.*.tmp")))
+
+    def test_prepare_source_multi_process_writers_serialize_and_converge(self) -> None:
+        for iteration in range(50):
+            with self.subTest(iteration=iteration):
+                values, source, allowlist = self._authoring_case(f"process-{iteration}")
+                arguments = [sys.executable, "-m", "catalog", "prepare-source"]
+                for option, value in values.items():
+                    arguments.extend((option, value))
+                processes = [subprocess.Popen(
+                    arguments, cwd=ROOT, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                ) for _index in range(4)]
+                results = [process.communicate(timeout=30) for process in processes]
+                self.assertEqual([0, 0, 0, 0], [process.returncode for process in processes], results)
+                self._assert_complete_authored_source(source, allowlist)
 
     def test_documented_publish_command_transforms_to_closed_adoption_prepare(self) -> None:
         from catalog import __main__ as cli

@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import errno
+import fcntl
 import hashlib
 import json
 import os
 import stat
 import sys
 import tempfile
+import threading
+import time
+import weakref
 from pathlib import Path
 
 from catalog.publication import (
@@ -145,11 +149,12 @@ def _chain_stable_identity(info: os.stat_result) -> tuple[int, ...]:
 class _DirectoryChainGuard:
     """Retain and revalidate every no-follow directory component."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, stable_only: bool = False) -> None:
         self.path = path
         self.descriptors: list[int] = []
         self.names = list(path.parts[1:])
         self.closed = False
+        self.stable_only = stable_only
         try:
             current = os.open("/", _OPEN_DIRECTORY)
             self.descriptors.append(current)
@@ -161,7 +166,10 @@ class _DirectoryChainGuard:
                 for descriptor in self.descriptors
             ]
             self.full = [_identity(os.fstat(descriptor)) for descriptor in self.descriptors]
-            self.full_start = len(self.descriptors) - 1
+            self.identity_start = len(self.descriptors) - 1
+            self.full_start = (
+                len(self.descriptors) if stable_only else self.identity_start
+            )
             self.revalidate()
         except BaseException:
             self.close()
@@ -173,13 +181,19 @@ class _DirectoryChainGuard:
             raise SourcePreparationRecoveryRequired
         return self.descriptors[-1]
 
+    def _stable_matches(self, index: int, observed: tuple[int, ...]) -> bool:
+        expected = self.stable[index]
+        if index < self.identity_start:
+            return observed[:-1] == expected[:-1]
+        return observed == expected
+
     def revalidate(self, *, allow_full_identity: tuple[int, ...] | None = None) -> None:
         if self.closed:
             raise SourcePreparationRecoveryRequired
         try:
             for index, descriptor in enumerate(self.descriptors):
                 retained = os.fstat(descriptor)
-                if _chain_stable_identity(retained) != self.stable[index]:
+                if not self._stable_matches(index, _chain_stable_identity(retained)):
                     raise SourcePreparationRecoveryRequired
                 if (
                     index >= self.full_start
@@ -192,7 +206,7 @@ class _DirectoryChainGuard:
                         self.names[index - 1], dir_fd=self.descriptors[index - 1],
                         follow_symlinks=False,
                     )
-                    if _chain_stable_identity(visible) != self.stable[index]:
+                    if not self._stable_matches(index, _chain_stable_identity(visible)):
                         raise SourcePreparationRecoveryRequired
                     if (
                         index >= self.full_start
@@ -286,6 +300,72 @@ class _AncestryGuards:
         if injector is not None:
             injector(phase, context)
         self.revalidate()
+
+
+_SOURCE_LOCK_TIMEOUT_SECONDS = 5.0
+_SOURCE_LOCK_RETRY_SECONDS = 0.01
+_SOURCE_THREAD_LOCKS_GUARD = threading.Lock()
+_SOURCE_THREAD_LOCKS: weakref.WeakValueDictionary[
+    tuple[int, int], threading.Lock,
+] = weakref.WeakValueDictionary()
+
+
+def _source_thread_lock(guard: _DirectoryChainGuard) -> threading.Lock:
+    key = (guard.stable[-1][0], guard.stable[-1][1])
+    with _SOURCE_THREAD_LOCKS_GUARD:
+        return _SOURCE_THREAD_LOCKS.setdefault(key, threading.Lock())
+
+
+def _acquire_source_authority_lock(
+    guard: _DirectoryChainGuard,
+) -> threading.Lock:
+    deadline = time.monotonic() + _SOURCE_LOCK_TIMEOUT_SECONDS
+    thread_lock = _source_thread_lock(guard)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SourcePreparationRecoveryRequired
+        if thread_lock.acquire(timeout=min(_SOURCE_LOCK_RETRY_SECONDS, remaining)):
+            break
+    try:
+        while True:
+            guard.revalidate()
+            try:
+                fcntl.flock(guard.descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                guard.revalidate()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SourcePreparationRecoveryRequired
+                time.sleep(min(_SOURCE_LOCK_RETRY_SECONDS, remaining))
+                continue
+            except OSError as error:
+                raise SourcePreparationRecoveryRequired from error
+            try:
+                guard.revalidate()
+            except BaseException:
+                try:
+                    fcntl.flock(guard.descriptor, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                raise
+            return thread_lock
+    except BaseException:
+        thread_lock.release()
+        raise
+
+
+def _release_source_authority_lock(
+    guard: _DirectoryChainGuard, thread_lock: threading.Lock,
+) -> None:
+    try:
+        guard.revalidate()
+        try:
+            fcntl.flock(guard.descriptor, fcntl.LOCK_UN)
+        except OSError as error:
+            raise SourcePreparationRecoveryRequired from error
+    finally:
+        thread_lock.release()
 
 
 def _write_all(descriptor: int, content: bytes) -> None:
@@ -586,20 +666,25 @@ def _prepare_source(values: dict[str, str], *, _fault_injector=None) -> int:
         or any(value != os.path.abspath(value) or value.startswith("//") for value in raw_paths)
     ):
         raise ValueError
-    source_guard = _DirectoryChainGuard(source)
+    lock_guard = _DirectoryChainGuard(source, stable_only=True)
+    locked = False
+    thread_lock = None
+    source_guard = None
+    allowlist_guard = None
     try:
+        thread_lock = _acquire_source_authority_lock(lock_guard)
+        locked = True
+        source_guard = _DirectoryChainGuard(source)
+        if source_guard.stable[-1] != lock_guard.stable[-1]:
+            raise SourcePreparationRecoveryRequired
         allowlist_guard = (
             source_guard
             if allowlist.parent == source
             else _DirectoryChainGuard(allowlist.parent)
         )
-    except BaseException:
-        source_guard.close()
-        raise
-    ancestry = _AncestryGuards((source_guard, allowlist_guard))
-    source_fd = source_guard.descriptor
-    allowlist_parent_fd = allowlist_guard.descriptor
-    try:
+        ancestry = _AncestryGuards((source_guard, allowlist_guard))
+        source_fd = source_guard.descriptor
+        allowlist_parent_fd = allowlist_guard.descriptor
         ancestry.revalidate()
         entries = set(_bounded_entry_names(source_fd, 16))
         allowed_entries = {
@@ -725,9 +810,15 @@ def _prepare_source(values: dict[str, str], *, _fault_injector=None) -> int:
         )
         ancestry.revalidate()
     finally:
-        if allowlist_guard is not source_guard:
+        if allowlist_guard is not None and allowlist_guard is not source_guard:
             allowlist_guard.close()
-        source_guard.close()
+        if source_guard is not None:
+            source_guard.close()
+        try:
+            if locked and thread_lock is not None:
+                _release_source_authority_lock(lock_guard, thread_lock)
+        finally:
+            lock_guard.close()
     _json({
         "desired_configuration_sha256": desired,
         "files": ["compose.rendered.json", "compose.yaml", "project.metadata.json"],

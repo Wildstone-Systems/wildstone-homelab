@@ -816,17 +816,26 @@ class UnifiedCatalogCustodyDocumentationContracts(unittest.TestCase):
             "desired_configuration_sha256": digest, "observed_sha256": digest,
             "ownership": "custom-project",
         }
+        catalog = {"id": "sample-app", "version": "1", "digest": "b" * 64}
         other = dict(
             target, name="other", relative_path="projects/other",
             service_id="svc_11111111111111111111111111111111", state="modified",
+            ownership="catalog-project",
+            catalog={"id": "other", "version": "1", "digest": "c" * 64},
         )
+
+        def record_for_state(state: str) -> dict:
+            if state == "custom":
+                return dict(target, state=state)
+            return dict(target, state=state, ownership="catalog-project", catalog=catalog)
+
         for state, result, exit_code in (
             ("modified", "modified", 1),
             ("managed", "clean", 0),
             ("custom", "modified", 1),
         ):
             with self.subTest(state=state):
-                projects = [dict(target, state=state)]
+                projects = [record_for_state(state)]
                 if result == "modified" and state != "modified":
                     projects.insert(0, other)
                 payload = {
@@ -851,6 +860,12 @@ class UnifiedCatalogCustodyDocumentationContracts(unittest.TestCase):
             ({"schema_version": 1, "result": "clean", "projects": [wrong_host]}, "managed", 0),
             ({"schema_version": 1, "result": "modified", "projects": [dict(wrong_host, state="modified")]}, "modified", 1),
             ({"schema_version": 1, "result": "clean", "projects": [dict(target, state="managed", designated_host=None)]}, "managed", 0),
+            ({"schema_version": 1, "result": "clean", "projects": [dict(target, state="managed")]}, "managed", 0),
+            ({"schema_version": 1, "result": "clean", "projects": [dict(record_for_state("managed"), catalog={"id": "BAD", "version": "1", "digest": "b" * 64})]}, "managed", 0),
+            ({"schema_version": 1, "result": "clean", "projects": [dict(record_for_state("managed"), catalog={"id": "sample-app", "version": "01", "digest": "b" * 64})]}, "managed", 0),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, ownership="custom-project", catalog=None)]}, "modified", 1),
+            ({"schema_version": 1, "result": "clean", "projects": [dict(target, state="custom", changes=["compose.yaml"])]}, "custom", 0),
+            ({"schema_version": 1, "result": "clean", "projects": [dict(target, state="custom", observed_sha256="d" * 64)]}, "custom", 0),
         ]
         for payload, state, exit_code in refused:
             with self.subTest(payload=payload):

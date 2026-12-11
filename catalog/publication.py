@@ -3695,20 +3695,39 @@ def _validated_target_classification(
             or record["designated_host"] != designated_host
             or record["relative_path"] != f"projects/{record['name']}"
             or not record["designated_host"]
-            or (record["ownership"] == "custom-project" and catalog is not None)
-            or (
-                record["ownership"] == "catalog-project"
-                and (
-                    catalog_keys is None
-                    or set(catalog_keys) != {"id", "version", "digest"}
-                    or any(type(catalog.get(field)) is not str for field in ("id", "version", "digest"))
-                    or digest_pattern.fullmatch(catalog["digest"]) is None
-                )
-            )
             or record["name"] in names
             or record["relative_path"] in paths
             or record["service_id"] in services
         ):
+            raise PublicationRecoveryRequired(project_name)
+        catalog_valid = False
+        if catalog is not None:
+            if (
+                catalog_keys is None
+                or set(catalog_keys) != {"id", "version", "digest"}
+                or any(type(catalog.get(field)) is not str for field in ("id", "version", "digest"))
+                or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?", catalog["id"]) is None
+                or re.fullmatch(r"[1-9][0-9]{0,9}", catalog["version"]) is None
+                or digest_pattern.fullmatch(catalog["digest"]) is None
+            ):
+                raise PublicationRecoveryRequired(project_name)
+            catalog_valid = True
+        semantically_clean = (
+            not changes
+            and record["observed_sha256"] == record["desired_configuration_sha256"]
+        )
+        state_coherent = (
+            record["state"] in {"managed", "modified"}
+            and record["ownership"] == "catalog-project"
+            and catalog_valid
+            and semantically_clean
+        ) or (
+            record["state"] == "custom"
+            and record["ownership"] == "custom-project"
+            and catalog is None
+            and semantically_clean
+        )
+        if not state_coherent:
             raise PublicationRecoveryRequired(project_name)
         names.add(record["name"])
         paths.add(record["relative_path"])

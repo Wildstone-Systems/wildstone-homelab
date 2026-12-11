@@ -142,14 +142,78 @@ class StateCheckpointTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 self.assertIs(classify_state(valid_input(**changes)), StateResult.INVALID)
 
+    def test_public_boundary_rejects_hostile_outer_nested_and_scalar_subclasses_without_invocation(self):
+        calls = {"outer": 0, "nested": 0, "string": 0}
+
+        class HostileInput(StateInput):
+            def __getattribute__(self, name):
+                if name not in {"__class__"}:
+                    calls["outer"] += 1
+                    raise AssertionError("hostile outer getter invoked")
+                return super().__getattribute__(name)
+
+        class HostileProvenance(CatalogProvenance):
+            def __getattribute__(self, name):
+                if name not in {"__class__"}:
+                    calls["nested"] += 1
+                    raise AssertionError("hostile nested getter invoked")
+                return super().__getattribute__(name)
+
+        class HostileString(str):
+            def __eq__(self, other):
+                calls["string"] += 1
+                raise AssertionError("hostile string equality invoked")
+
+            def __str__(self):
+                calls["string"] += 1
+                raise AssertionError("hostile string conversion invoked")
+
+            __hash__ = str.__hash__
+
+        hostile_outer = HostileInput(**valid_input().__dict__)
+        self.assertIs(classify_state(hostile_outer), StateResult.INVALID)
+        self.assertEqual(0, calls["outer"])
+
+        hostile_nested = valid_input(catalog_provenance=HostileProvenance(
+            "example-app", "1", "c" * 64,
+        ))
+        self.assertIs(classify_state(hostile_nested), StateResult.INVALID)
+        self.assertEqual(0, calls["nested"])
+
+        for field in ("metadata_digest", "head_digest", "catalog_desired_digest"):
+            with self.subTest(field=field):
+                self.assertIs(
+                    classify_state(valid_input(**{field: HostileString(DIGEST_A)})),
+                    StateResult.INVALID,
+                )
+        self.assertEqual(0, calls["string"])
+
     def test_malformed_scalar_types_fail_closed(self):
+        calls = {"bool": 0}
+
+        class BoolLike(int):
+            def __bool__(self):
+                calls["bool"] += 1
+                raise AssertionError("hostile boolean conversion invoked")
+
+            def __eq__(self, other):
+                calls["bool"] += 1
+                raise AssertionError("hostile boolean equality invoked")
+
+            __hash__ = int.__hash__
+
+        class StringSubclass(str):
+            pass
+
         cases = (
             {"head_present": "yes"},
+            {"head_present": BoolLike(1)},
             {"head_valid": 1},
             {"candidate_differs": 0},
             {"catalog_resolves": "true"},
             {"input_valid": 1},
             {"metadata_digest": "a"},
+            {"metadata_digest": StringSubclass(DIGEST_A)},
             {"head_digest": "a"},
             {"catalog_desired_digest": "a"},
             {"catalog_provenance": ()},
@@ -160,6 +224,7 @@ class StateCheckpointTests(unittest.TestCase):
         for changes in cases:
             with self.subTest(changes=changes):
                 self.assertIs(classify_state(valid_input(**changes)), StateResult.INVALID)
+        self.assertEqual(0, calls["bool"])
 
     def test_contradictory_head_and_catalog_combinations_fail_closed(self):
         cases = (

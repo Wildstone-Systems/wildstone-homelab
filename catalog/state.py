@@ -45,15 +45,15 @@ def _exact_bool(value: object) -> bool:
 
 
 def _valid_digest(value: object) -> bool:
-    return isinstance(value, str) and _DIGEST_PATTERN.fullmatch(value) is not None
+    return type(value) is str and _DIGEST_PATTERN.fullmatch(value) is not None
 
 
 def _valid_provenance(value: object) -> bool:
     return (
-        isinstance(value, CatalogProvenance)
-        and isinstance(value.project_id, str)
+        type(value) is CatalogProvenance
+        and type(value.project_id) is str
         and _ID_PATTERN.fullmatch(value.project_id) is not None
-        and isinstance(value.version, str)
+        and type(value.version) is str
         and _VERSION_PATTERN.fullmatch(value.version) is not None
         and _valid_digest(value.digest)
     )
@@ -62,7 +62,7 @@ def _valid_provenance(value: object) -> bool:
 def classify_state(evidence: StateInput) -> StateResult:
     """Classify custody evidence without reading Git or the filesystem."""
 
-    if not isinstance(evidence, StateInput):
+    if type(evidence) is not StateInput:
         return StateResult.INVALID
     booleans = (
         evidence.head_present,
@@ -71,7 +71,32 @@ def classify_state(evidence: StateInput) -> StateResult:
         evidence.catalog_resolves,
         evidence.input_valid,
     )
-    if not all(_exact_bool(value) for value in booleans) or not evidence.input_valid:
+    if not all(_exact_bool(value) for value in booleans):
+        return StateResult.INVALID
+    provenance = evidence.catalog_provenance
+    if provenance is not None and not _valid_provenance(provenance):
+        return StateResult.INVALID
+    digests = (
+        evidence.metadata_digest, evidence.head_digest,
+        evidence.catalog_desired_digest,
+    )
+    if any(value is not None and type(value) is not str for value in digests):
+        return StateResult.INVALID
+    safe_provenance = None if provenance is None else CatalogProvenance(
+        provenance.project_id, provenance.version, provenance.digest,
+    )
+    evidence = StateInput(
+        head_present=evidence.head_present,
+        head_valid=evidence.head_valid,
+        candidate_differs=evidence.candidate_differs,
+        catalog_provenance=safe_provenance,
+        catalog_resolves=evidence.catalog_resolves,
+        metadata_digest=evidence.metadata_digest,
+        head_digest=evidence.head_digest,
+        catalog_desired_digest=evidence.catalog_desired_digest,
+        input_valid=evidence.input_valid,
+    )
+    if not evidence.input_valid:
         return StateResult.INVALID
 
     if not evidence.head_present:
