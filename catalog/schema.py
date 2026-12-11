@@ -499,8 +499,58 @@ def _array(value: Any, path: str) -> list[Any]:
     return value
 
 
+def _validate_public_identifier(
+    value: object, pattern: re.Pattern[str], label: str,
+) -> str:
+    if (
+        type(value) is not str
+        or not value
+        or unicodedata.normalize("NFC", value) != value
+        or any(unicodedata.category(character).startswith("C") for character in value)
+        or pattern.fullmatch(value) is None
+    ):
+        raise ValidationError(f"invalid {label}")
+    return value
+
+
+def validate_project_name(value: object) -> str:
+    """Return one exact canonical public project identifier."""
+
+    return _validate_public_identifier(value, _ID, "project name")
+
+
+def validate_service_id(value: object) -> str:
+    """Return one exact canonical public service identifier."""
+
+    return _validate_public_identifier(value, _SERVICE_ID, "service id")
+
+
+def validate_host_id(value: object) -> str:
+    """Return one exact canonical public host identifier."""
+
+    return _validate_public_identifier(value, _HOST_ID, "host id")
+
+
+def validate_canonical_project_path(value: object, project_name: object) -> str:
+    """Bind one canonical ``projects/<name>`` path to its validated name."""
+
+    name = validate_project_name(project_name)
+    if type(value) is not str:
+        raise ValidationError("unsafe canonical project path")
+    path = validate_project_relative_path(value)
+    if path != "projects/" + name:
+        raise ValidationError("unsafe canonical project path")
+    return path
+
+
 def _string(value: Any, pattern: re.Pattern[str] | None, path: str) -> str:
-    if not isinstance(value, str) or not value or (pattern is not None and pattern.fullmatch(value) is None):
+    if pattern is _ID:
+        return validate_project_name(value)
+    if pattern is _SERVICE_ID:
+        return validate_service_id(value)
+    if pattern is _HOST_ID:
+        return validate_host_id(value)
+    if type(value) is not str or not value or (pattern is not None and pattern.fullmatch(value) is None):
         raise ValidationError(f"invalid {path}")
     return value
 

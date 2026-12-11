@@ -3,8 +3,9 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
 
+from catalog.schema import ValidationError, validate_project_name
 
-_ID_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
+
 _VERSION_PATTERN = re.compile(r"[1-9][0-9]{0,9}")
 _DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}")
 
@@ -49,11 +50,14 @@ def _valid_digest(value: object) -> bool:
 
 
 def _valid_provenance(value: object) -> bool:
+    if type(value) is not CatalogProvenance:
+        return False
+    try:
+        validate_project_name(value.project_id)
+    except ValidationError:
+        return False
     return (
-        type(value) is CatalogProvenance
-        and type(value.project_id) is str
-        and _ID_PATTERN.fullmatch(value.project_id) is not None
-        and type(value.version) is str
+        type(value.version) is str
         and _VERSION_PATTERN.fullmatch(value.version) is not None
         and _valid_digest(value.digest)
     )

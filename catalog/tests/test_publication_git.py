@@ -464,6 +464,39 @@ class PublicationGitTests(unittest.TestCase):
     def test_unrelated_pending_refuses_postcommit_recovery_and_retains_journal(self) -> None:
         self._assert_unsafe_unrelated_recovery_retains_journal("pending")
 
+    def test_unrelated_lexically_invalid_record_refuses_postcommit_recovery_and_retains_journal(self) -> None:
+        request = self._custom_target_with_unrelated_modified()
+        plan = Publication().prepare(request)
+
+        def lose_response(phase, _plan) -> None:
+            if phase == "before_phase_commit-verified":
+                raise KeyboardInterrupt()
+
+        with self.assertRaises(PublicationRecoveryRequired):
+            Publication(_fault_injector=lose_response).publish(plan)
+        original = publication_module.ownership.build_report
+
+        def invalid_name(*args, **kwargs):
+            report, exit_code = original(*args, **kwargs)
+            report = json.loads(json.dumps(report))
+            unrelated = next(row for row in report["projects"] if row["name"] == "render-project")
+            unrelated["name"] = "../escape"
+            unrelated["relative_path"] = "projects/../escape"
+            return report, exit_code
+
+        with mock.patch.object(
+            publication_module.ownership, "build_report", side_effect=invalid_name,
+        ):
+            self.assertEqual(
+                "manual-recovery-required",
+                Publication().recover(self._recovery_request(request)).outcome,
+            )
+        self.assertNotEqual([], list(self.fixture.transactions.iterdir()))
+        self.assertEqual(
+            "recovered-postcommit",
+            Publication().recover(self._recovery_request(request)).outcome,
+        )
+
     def test_unrelated_wrong_host_refuses_postcommit_recovery_and_retains_journal(self) -> None:
         request = self._custom_target_with_unrelated_modified()
         plan = Publication().prepare(request)
@@ -551,6 +584,15 @@ class PublicationGitTests(unittest.TestCase):
             ({"schema_version": 1, "result": "modified", "projects": [dict(other, relative_path=target["relative_path"]), target]}, 1),
             ({"schema_version": 1, "result": "modified", "projects": [dict(other, service_id=target["service_id"]), target]}, 1),
             ({"schema_version": 1, "result": "clean", "projects": [other, target]}, 0),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, name="../escape", relative_path="projects/../escape"), target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, name="other/app", relative_path="projects/other/app"), target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, name="Other", relative_path="projects/Other"), target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, name="other\u200b", relative_path="projects/other\u200b"), target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, service_id="svc_" + "A" * 32), target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, designated_host="host_" + "A" * 32), target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, relative_path="projects/./other"), target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, relative_path="projects/other/"), target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, name="CUSTOM-APP", relative_path="projects/CUSTOM-APP"), target]}, 1),
             ({"schema_version": 1, "result": "modified", "projects": [dict(target, service_id="svc_33333333333333333333333333333333")]}, 1),
         )
         for report, code in refused:

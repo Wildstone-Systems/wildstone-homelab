@@ -865,6 +865,13 @@ class UnifiedCatalogCustodyDocumentationContracts(unittest.TestCase):
             ({"schema_version": 1, "result": "clean", "projects": [dict(record_for_state("managed"), catalog={"id": "sample-app", "version": "01", "digest": "b" * 64})]}, "managed", 0),
             ({"schema_version": 1, "result": "modified", "projects": [dict(other, ownership="custom-project", catalog=None)]}, "modified", 1),
             ({"schema_version": 1, "result": "clean", "projects": [dict(target, state="custom", changes=["compose.yaml"])]}, "custom", 0),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, name="../escape", relative_path="projects/../escape"), dict(target, state="custom")]}, "custom", 1),
+            ({"schema_version": 1, "result": "clean", "projects": [dict(target, state="managed", name="sample/app", relative_path="projects/sample/app")]}, "managed", 0),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, name="Other", relative_path="projects/Other"), dict(target, state="custom")]}, "custom", 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, name="other\u200b", relative_path="projects/other\u200b"), dict(target, state="custom")]}, "custom", 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, service_id="svc_" + "A" * 32), dict(target, state="custom")]}, "custom", 1),
+            ({"schema_version": 1, "result": "clean", "projects": [dict(target, state="managed", designated_host="host_" + "A" * 32)]}, "managed", 0),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, relative_path="projects/./other"), dict(target, state="custom")]}, "custom", 1),
             ({"schema_version": 1, "result": "clean", "projects": [dict(target, state="custom", observed_sha256="d" * 64)]}, "custom", 0),
         ]
         for payload, state, exit_code in refused:

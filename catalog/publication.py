@@ -41,7 +41,11 @@ from catalog.schema import (
     ValidationError,
     inventory_project_files,
     load_bounded_json,
+    validate_canonical_project_path,
+    validate_host_id,
+    validate_project_name,
     validate_project_relative_path,
+    validate_service_id,
 )
 
 
@@ -3634,6 +3638,13 @@ def _validated_target_classification(
         or type(exit_code) is not int
     ):
         raise PublicationRecoveryRequired(project_name)
+    try:
+        project_name = validate_project_name(project_name)
+        service_id = validate_service_id(service_id)
+        designated_host = validate_host_id(designated_host)
+        relative_path = validate_canonical_project_path(relative_path, project_name)
+    except ValidationError as error:
+        raise PublicationRecoveryRequired(project_name) from error
     report_keys = tuple(report.keys())
     if any(type(key) is not str for key in report_keys) or set(report_keys) != report_fields:
         raise PublicationRecoveryRequired(project_name)
@@ -3691,13 +3702,26 @@ def _validated_target_classification(
             or len(changes) != len(set(changes))
             or digest_pattern.fullmatch(record["desired_configuration_sha256"]) is None
             or digest_pattern.fullmatch(record["observed_sha256"]) is None
-            or not record["name"] or not record["service_id"]
-            or record["designated_host"] != designated_host
-            or record["relative_path"] != f"projects/{record['name']}"
-            or not record["designated_host"]
-            or record["name"] in names
-            or record["relative_path"] in paths
-            or record["service_id"] in services
+        ):
+            raise PublicationRecoveryRequired(project_name)
+        try:
+            record_name = validate_project_name(record["name"])
+            record_service = validate_service_id(record["service_id"])
+            record_host = validate_host_id(record["designated_host"])
+            record_path = validate_canonical_project_path(
+                record["relative_path"], record_name,
+            )
+        except ValidationError as error:
+            raise PublicationRecoveryRequired(project_name) from error
+        record = dict(
+            record, name=record_name, service_id=record_service,
+            designated_host=record_host, relative_path=record_path,
+        )
+        if (
+            record_host != designated_host
+            or record_name in names
+            or record_path in paths
+            or record_service in services
         ):
             raise PublicationRecoveryRequired(project_name)
         catalog_valid = False
@@ -3706,11 +3730,14 @@ def _validated_target_classification(
                 catalog_keys is None
                 or set(catalog_keys) != {"id", "version", "digest"}
                 or any(type(catalog.get(field)) is not str for field in ("id", "version", "digest"))
-                or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?", catalog["id"]) is None
                 or re.fullmatch(r"[1-9][0-9]{0,9}", catalog["version"]) is None
                 or digest_pattern.fullmatch(catalog["digest"]) is None
             ):
                 raise PublicationRecoveryRequired(project_name)
+            try:
+                catalog["id"] = validate_project_name(catalog["id"])
+            except ValidationError as error:
+                raise PublicationRecoveryRequired(project_name) from error
             catalog_valid = True
         semantically_clean = (
             not changes

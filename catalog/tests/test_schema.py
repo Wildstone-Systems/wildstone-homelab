@@ -6,7 +6,15 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from catalog.schema import BundledCatalog, ProjectMetadata, ValidationError
+from catalog.schema import (
+    BundledCatalog,
+    ProjectMetadata,
+    ValidationError,
+    validate_canonical_project_path,
+    validate_host_id,
+    validate_project_name,
+    validate_service_id,
+)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -40,6 +48,89 @@ def write_project(root, metadata_text=None, model=None, project_name="example-ap
     }
     (project / "compose.rendered.json").write_text(json.dumps(rendered), encoding="utf-8")
     return project
+
+
+class PublicIdentifierValidatorTests(unittest.TestCase):
+    def test_accepts_exact_boundary_identifiers_and_canonical_path(self):
+        project = "a" + "b" * 62 + "c"
+        service = "svc_" + "a" * 32
+        host = "host_" + "f" * 32
+        self.assertEqual(project, validate_project_name(project))
+        self.assertEqual(service, validate_service_id(service))
+        self.assertEqual(host, validate_host_id(host))
+        self.assertEqual(
+            f"projects/{project}",
+            validate_canonical_project_path(f"projects/{project}", project),
+        )
+
+    def test_rejects_noncanonical_or_malformed_identifiers(self):
+        invalid_projects = (
+            "../escape", "a/b", ".", "..", "Upper", " white", "white ",
+            "two words", "a\u202eb", "a\u200bb", "a" * 65, "-start", "end-",
+        )
+        invalid_services = (
+            "svc_" + "a" * 31, "svc_" + "a" * 33,
+            "svc_" + "A" * 32, "svc-" + "a" * 32, " svc_" + "a" * 32,
+        )
+        invalid_hosts = (
+            "host_" + "a" * 31, "host_" + "a" * 33,
+            "host_" + "A" * 32, "host-" + "a" * 32, "host_" + "a" * 31 + " ",
+        )
+        invalid_paths = (
+            "../projects/app", "projects/../app", "projects/app/", "projects//app",
+            "./projects/app", "projects/App", "projects/app/child", "projects/%61pp",
+        )
+        for value in invalid_projects:
+            with self.subTest(kind="project", value=value), self.assertRaises(ValidationError):
+                validate_project_name(value)
+        for value in invalid_services:
+            with self.subTest(kind="service", value=value), self.assertRaises(ValidationError):
+                validate_service_id(value)
+        for value in invalid_hosts:
+            with self.subTest(kind="host", value=value), self.assertRaises(ValidationError):
+                validate_host_id(value)
+        for value in invalid_paths:
+            with self.subTest(kind="path", value=value), self.assertRaises(ValidationError):
+                validate_canonical_project_path(value, "app")
+
+    def test_case_normalization_and_confusable_variants_cannot_form_duplicate_ids(self):
+        candidates = (
+            "sample-app", "SAMPLE-APP", "sample-App", "sample-app\u200b",
+            "sample-a\u0301pp", "sample-\u0430pp",
+        )
+        accepted = []
+        for candidate in candidates:
+            try:
+                accepted.append(validate_project_name(candidate))
+            except ValidationError:
+                pass
+        self.assertEqual(["sample-app"], accepted)
+
+    def test_rejects_hostile_string_subclasses_without_invocation(self):
+        calls = {"equal": 0, "format": 0}
+
+        class HostileString(str):
+            def __eq__(self, other):
+                calls["equal"] += 1
+                raise AssertionError("hostile equality invoked")
+
+            def __str__(self):
+                calls["format"] += 1
+                raise AssertionError("hostile formatting invoked")
+
+            __hash__ = str.__hash__
+
+        values = (
+            (validate_project_name, (HostileString("app"),)),
+            (validate_service_id, (HostileString("svc_" + "a" * 32),)),
+            (validate_host_id, (HostileString("host_" + "a" * 32),)),
+            (validate_canonical_project_path, (HostileString("projects/app"), "app")),
+            (validate_canonical_project_path, ("projects/app", HostileString("app"))),
+        )
+        for validator, arguments in values:
+            with self.assertRaises(ValidationError):
+                validator(*arguments)
+        self.assertEqual({"equal": 0, "format": 0}, calls)
 
 
 class SchemaPositiveTests(unittest.TestCase):
