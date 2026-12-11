@@ -33,9 +33,13 @@ _MODULE_ROOT = Path(__file__).resolve().parents[2]
 if str(_MODULE_ROOT) not in sys.path:
     sys.path.insert(0, str(_MODULE_ROOT))
 
-from catalog.publication import Publication, PublicationError, PublicationRequest
+from catalog.publication import (
+    PUBLICATION_OPERATION_LIMITS, Publication, PublicationError, PublicationRequest,
+)
 from catalog.render import RenderBindings, canonical_project_digest, render_catalog_project
-from catalog.schema import CatalogProject, CatalogReference
+from catalog.schema import (
+    CatalogProject, CatalogReference, OperationBudget, OperationLimits, ValidationError,
+)
 from recovery.backup_evidence import validate_backup_evidence
 from recovery.secret_custody import RecoveryRunner, snapshot_repository
 
@@ -144,6 +148,19 @@ class _Budget:
         self.reads = 0
         self.entries = 0
         self.bytes = 0
+        self._operations: set[int] = set()
+        self.production = OperationBudget.start(OperationLimits(
+            elapsed_seconds=_DEADLINE_SECONDS,
+            filesystem_entries=_MAX_ENTRIES,
+            filesystem_files=_MAX_ENTRIES,
+            filesystem_bytes=_MAX_BYTES,
+            validation_objects=1024 * 1024,
+            git_calls=_MAX_COMMANDS,
+            git_output_bytes=_MAX_OUTPUT,
+            subprocesses=_MAX_COMMANDS,
+            subprocess_output_bytes=_MAX_OUTPUT,
+            subprocess_seconds=_DEADLINE_SECONDS,
+        ))
 
     def check(self) -> None:
         if time.monotonic() >= self.deadline:
@@ -165,16 +182,107 @@ class _Budget:
             raise _refused()
 
     def scan(self, root: Path) -> None:
-        for path in root.rglob("*"):
-            self.check()
-            self.entries += 1
-            if self.entries > _MAX_ENTRIES:
-                raise _refused()
-            info = path.lstat()
-            if stat.S_ISREG(info.st_mode):
-                self.bytes += info.st_size
-                if self.bytes > _MAX_BYTES:
-                    raise _refused()
+        descriptor = os.open(
+            root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        )
+        try:
+            def visit(current: int) -> None:
+                with os.scandir(current) as iterator:
+                    for entry in iterator:
+                        self.check()
+                        self.entries += 1
+                        if self.entries > _MAX_ENTRIES:
+                            raise _refused()
+                        name = entry.name
+                        info = os.stat(name, dir_fd=current, follow_symlinks=False)
+                        if stat.S_ISREG(info.st_mode):
+                            self.bytes += info.st_size
+                            if self.bytes > _MAX_BYTES:
+                                raise _refused()
+                        elif stat.S_ISDIR(info.st_mode):
+                            child = os.open(
+                                name,
+                                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                dir_fd=current,
+                            )
+                            try:
+                                visit(child)
+                            finally:
+                                os.close(child)
+                        else:
+                            raise _refused()
+
+            visit(descriptor)
+        finally:
+            os.close(descriptor)
+
+    def new_operation_budget(
+        self, maximum: OperationLimits | None = None,
+    ) -> OperationBudget:
+        aggregate = self.production
+        try:
+            aggregate.check()
+            elapsed = min(
+                self.deadline - time.monotonic(),
+                aggregate.deadline - aggregate.clock(),
+            )
+            if elapsed <= 0:
+                raise ValidationError("publication work budget exhausted")
+            remaining = OperationLimits(
+                elapsed_seconds=elapsed,
+                filesystem_entries=max(0, aggregate.limits.filesystem_entries - aggregate.filesystem_entries),
+                filesystem_files=max(0, aggregate.limits.filesystem_files - aggregate.filesystem_files),
+                filesystem_bytes=max(0, aggregate.limits.filesystem_bytes - aggregate.filesystem_bytes),
+                validation_objects=max(0, aggregate.limits.validation_objects - aggregate.validation_objects),
+                git_calls=max(0, aggregate.limits.git_calls - aggregate.git_calls),
+                git_output_bytes=max(0, aggregate.limits.git_output_bytes - aggregate.git_output_bytes),
+                subprocesses=max(0, aggregate.limits.subprocesses - aggregate.subprocesses),
+                subprocess_output_bytes=max(
+                    0, aggregate.limits.subprocess_output_bytes - aggregate.subprocess_output_bytes,
+                ),
+                subprocess_seconds=max(
+                    0.000001, aggregate.limits.subprocess_seconds - aggregate.subprocess_seconds,
+                ),
+            )
+            if maximum is None:
+                limits = remaining
+            else:
+                limits = OperationLimits(
+                    elapsed_seconds=min(remaining.elapsed_seconds, maximum.elapsed_seconds),
+                    filesystem_entries=min(remaining.filesystem_entries, maximum.filesystem_entries),
+                    filesystem_files=min(remaining.filesystem_files, maximum.filesystem_files),
+                    filesystem_bytes=min(remaining.filesystem_bytes, maximum.filesystem_bytes),
+                    validation_objects=min(remaining.validation_objects, maximum.validation_objects),
+                    git_calls=min(remaining.git_calls, maximum.git_calls),
+                    git_output_bytes=min(remaining.git_output_bytes, maximum.git_output_bytes),
+                    subprocesses=min(remaining.subprocesses, maximum.subprocesses),
+                    subprocess_output_bytes=min(
+                        remaining.subprocess_output_bytes, maximum.subprocess_output_bytes,
+                    ),
+                    subprocess_seconds=min(remaining.subprocess_seconds, maximum.subprocess_seconds),
+                )
+            return OperationBudget.start(limits)
+        except ValidationError as exc:
+            raise _refused(exc)
+
+    def absorb_operation(self, operation: OperationBudget) -> None:
+        if type(operation) is not OperationBudget or id(operation) in self._operations:
+            raise _refused()
+        try:
+            usage = operation.usage_snapshot()
+            self.production.absorb_usage(usage)
+        except ValidationError as exc:
+            raise _refused(exc)
+        self._operations.add(id(operation))
+
+    def absorb_usage(self, token: object, usage: object) -> None:
+        if id(token) in self._operations:
+            raise _refused()
+        try:
+            self.production.absorb_usage(usage)  # type: ignore[arg-type]
+        except ValidationError as exc:
+            raise _refused(exc)
+        self._operations.add(id(token))
 
 
 def _live_group_members(group: int) -> tuple[int, ...]:
@@ -234,9 +342,22 @@ _GIT_LOCAL_COMMANDS = frozenset({
     "update-index", "update-ref", "verify-pack", "write-tree",
 })
 _GIT_NETWORK_COMMANDS = frozenset({"fetch", "pull", "push", "ls-remote", "remote", "submodule"})
+_GIT_SAFE_CONFIG = frozenset({
+    "core.quotepath=false", "core.autocrlf=false", "core.filemode=true",
+    "core.fsmonitor=false", "maintenance.auto=false", "gc.auto=0",
+    "gc.autoDetach=false", "core.attributesFile=/dev/null",
+    "core.hooksPath=/dev/null", "commit.gpgSign=false", "tag.gpgSign=false",
+    "credential.helper=", "credential.interactive=false", "core.askPass=/bin/false",
+    "protocol.allow=never", "protocol.file.allow=always",
+})
+_GIT_FLAG_GLOBALS = frozenset({
+    "--no-replace-objects", "--no-optional-locks", "--literal-pathspecs",
+})
 
 
-def _validate_local_command(arguments: object) -> tuple[str, ...]:
+def _validate_local_command(
+    arguments: object, authority: "_OwnedRoot | None" = None,
+) -> tuple[str, ...]:
     if type(arguments) not in (tuple, list) or not arguments or any(
         type(item) is not str or not item or "\0" in item for item in arguments
     ):
@@ -250,36 +371,72 @@ def _validate_local_command(arguments: object) -> tuple[str, ...]:
     ):
         raise _refused()
     if executable in {"git", "/usr/bin/git"}:
-        lowered = {item.casefold() for item in command[1:]}
-        if lowered & _GIT_NETWORK_COMMANDS:
+        position = 1
+        while position < len(command):
+            item = command[position]
+            if item in _GIT_FLAG_GLOBALS:
+                position += 1
+                continue
+            if item == "-c":
+                if position + 1 >= len(command) or command[position + 1] not in _GIT_SAFE_CONFIG:
+                    raise _refused()
+                position += 2
+                continue
+            if item == "-C":
+                if position + 1 >= len(command) or authority is None:
+                    raise _refused()
+                authority.authorize_path(command[position + 1], directory=True)
+                position += 2
+                continue
+            if item.startswith(("--git-dir=", "--work-tree=")):
+                if authority is None:
+                    raise _refused()
+                authority.authorize_path(item.split("=", 1)[1], directory=True)
+                position += 1
+                continue
+            if item.startswith("-"):
+                raise _refused()
+            break
+        if position >= len(command):
             raise _refused()
-        subcommands = [item for item in command[1:] if item in _GIT_LOCAL_COMMANDS]
-        if len(subcommands) != 1:
+        subcommand = command[position]
+        if subcommand in _GIT_NETWORK_COMMANDS or subcommand not in _GIT_LOCAL_COMMANDS:
             raise _refused()
-        if subcommands[0] == "config":
-            position = command.index("config")
-            if command[position + 1:] not in (
+        operands = command[position + 1:]
+        if subcommand == "config":
+            if operands not in (
                 ("user.name", "Qualification"),
                 ("user.email", "qualification@example.invalid"),
             ):
                 raise _refused()
-        if any(
-            "credential" in item.casefold()
-            and item not in {"credential.helper=", "credential.interactive=false"}
-            for item in command[1:]
-        ):
-            raise _refused()
-        for item in command[1:]:
-            if item.startswith("protocol.allow=") and item != "protocol.allow=never":
+        for item in operands:
+            lowered = item.casefold()
+            if (
+                item.startswith("--exec-path") or lowered.startswith(("alias.", "include.", "includeif.", "url."))
+                or "://" in item or item.startswith(("git@", "ssh://"))
+                or re.fullmatch(r"[^/:@]+@[^/:]+:.*", item) is not None
+            ):
                 raise _refused()
-            if item.startswith("protocol.file.allow=") and item != "protocol.file.allow=always":
-                raise _refused()
+            if item.startswith("/"):
+                if authority is None:
+                    raise _refused()
+                authority.authorize_path(item, allow_missing_leaf=subcommand in {"clone", "bundle"})
         return command
     if executable in {"docker", "/usr/bin/docker"}:
-        if len(command) < 3 or command[1] != "compose" or "config" not in command:
+        if len(command) not in (9, 10) or command[1:3] != ("compose", "--project-directory"):
             raise _refused()
-        if any(item in {"up", "down", "pull", "push", "build", "run", "exec"} for item in command[2:]):
+        tail = command[6:]
+        if (
+            command[4] != "-f"
+            or tail not in (
+                ("config", "--format", "json"),
+                ("config", "--no-path-resolution", "--format", "json"),
+            )
+            or authority is None
+        ):
             raise _refused()
+        authority.authorize_path(command[3], directory=True, allow_missing_leaf=True)
+        authority.authorize_path(command[5], regular=True)
         return command
     raise _refused()
 
@@ -315,6 +472,7 @@ _SPAWN_LOCK = threading.RLock()
 _SPAWN_USERS = 0
 _ORIGINAL_POPEN = subprocess.Popen
 _SPAWN_BUDGET = threading.local()
+_SPAWN_AUTHORITY = threading.local()
 _ORIGINAL_OS_READ = os.read
 _CHARGED_PIPES: dict[int, tuple[int, int, _Budget]] = {}
 
@@ -337,12 +495,16 @@ def _charged_os_read(descriptor: int, size: int) -> bytes:
 
 
 @contextmanager
-def guarded_subprocesses(budget: _Budget | None = None) -> Iterator[None]:
+def guarded_subprocesses(
+    budget: _Budget | None = None, authority: "_OwnedRoot | None" = None,
+) -> Iterator[None]:
     global _SPAWN_USERS
     with _SPAWN_LOCK:
         if _SPAWN_USERS == 0:
             def guarded(arguments, *args, **kwargs):
-                command = _validate_local_command(arguments)
+                command = _validate_local_command(
+                    arguments, getattr(_SPAWN_AUTHORITY, "value", None),
+                )
                 active_budget = getattr(_SPAWN_BUDGET, "value", None)
                 if active_budget is not None:
                     active_budget.command()
@@ -359,12 +521,15 @@ def guarded_subprocesses(budget: _Budget | None = None) -> Iterator[None]:
             os.read = _charged_os_read  # type: ignore[assignment]
         _SPAWN_USERS += 1
         previous_budget = getattr(_SPAWN_BUDGET, "value", None)
+        previous_authority = getattr(_SPAWN_AUTHORITY, "value", None)
         _SPAWN_BUDGET.value = budget
+        _SPAWN_AUTHORITY.value = authority
     try:
         yield
     finally:
         with _SPAWN_LOCK:
             _SPAWN_BUDGET.value = previous_budget
+            _SPAWN_AUTHORITY.value = previous_authority
             _SPAWN_USERS -= 1
             if _SPAWN_USERS == 0:
                 subprocess.Popen = _ORIGINAL_POPEN  # type: ignore[assignment]
@@ -396,7 +561,9 @@ def _stream_process(
     environment: dict[str, str] | None = None, *, validate: bool = False,
 ) -> bytes:
     if validate:
-        arguments = _validate_local_command(arguments)
+        arguments = _validate_local_command(
+            arguments, getattr(_SPAWN_AUTHORITY, "value", None),
+        )
     if getattr(_SPAWN_BUDGET, "value", None) is budget:
         budget.check()
         timeout = max(0.1, budget.deadline - time.monotonic())
@@ -519,7 +686,12 @@ def _directory_identity(info: os.stat_result) -> tuple[int, int, int]:
     return (info.st_dev, info.st_ino, info.st_uid)
 
 
-def _cleanup_entry(parent_fd: int, name: str) -> None:
+def _cleanup_entry(parent_fd: int, name: str, counter: list[int] | None = None) -> None:
+    if counter is None:
+        counter = [0]
+    counter[0] += 1
+    if counter[0] > _MAX_ENTRIES:
+        raise SmokeCleanupRequired("publication qualification cleanup required")
     info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     if stat.S_ISDIR(info.st_mode):
         child_fd = os.open(
@@ -530,12 +702,18 @@ def _cleanup_entry(parent_fd: int, name: str) -> None:
             if _directory_identity(os.fstat(child_fd)) != _directory_identity(info):
                 raise SmokeCleanupRequired("publication qualification cleanup required")
             os.fchmod(child_fd, 0o700)
-            with os.scandir(child_fd) as entries:
-                names = [entry.name for entry in entries]
-            if len(names) > _MAX_ENTRIES:
-                raise SmokeCleanupRequired("publication qualification cleanup required")
-            for child_name in names:
-                _cleanup_entry(child_fd, child_name)
+            while True:
+                with os.scandir(child_fd) as entries:
+                    entry = next(entries, None)
+                    if entry is None:
+                        break
+                    counter[0] += 1
+                    if counter[0] > _MAX_ENTRIES:
+                        raise SmokeCleanupRequired("publication qualification cleanup required")
+                    child_name = entry.name
+                # The entry is charged before its name is retained or inspected.
+                counter[0] -= 1
+                _cleanup_entry(child_fd, child_name, counter)
             os.fsync(child_fd)
         finally:
             os.close(child_fd)
@@ -663,6 +841,148 @@ class _OwnedRoot:
             finally:
                 os.close(named_fd)
 
+    def authorize_path(
+        self, value: str, *, directory: bool = False, regular: bool = False,
+        allow_missing_leaf: bool = False,
+    ) -> None:
+        """Descriptor-check one command path against this retained authority."""
+        self.revalidate()
+        if type(value) is not str or not value or "\0" in value or (directory and regular):
+            raise _refused()
+        proc_match = re.fullmatch(r"/proc/self/fd/([0-9]+)(?:/(.+))?", value)
+        if proc_match is not None:
+            base_descriptor = int(proc_match.group(1))
+            try:
+                target = os.fstat(base_descriptor)
+            except OSError as exc:
+                raise _refused(exc)
+            suffix = proc_match.group(2)
+            if not self._contains_identity(
+                (target.st_dev, target.st_ino),
+                suffix is not None or directory,
+                suffix is None and regular,
+            ):
+                raise _refused()
+            if suffix is None:
+                if (
+                    (directory and not stat.S_ISDIR(target.st_mode))
+                    or (regular and not (stat.S_ISREG(target.st_mode) and target.st_nlink == 1))
+                ):
+                    raise _refused()
+                return
+            descriptor = os.dup(base_descriptor)
+            try:
+                parts = Path(suffix).parts
+                if any(part in ("", ".", "..") for part in parts):
+                    raise _refused()
+                info = None
+                for index, part in enumerate(parts):
+                    final = index == len(parts) - 1
+                    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+                    if not final or directory:
+                        flags |= os.O_DIRECTORY
+                    try:
+                        child = os.open(part, flags, dir_fd=descriptor)
+                    except FileNotFoundError:
+                        if final and allow_missing_leaf:
+                            return
+                        raise
+                    os.close(descriptor)
+                    descriptor = child
+                    info = os.fstat(descriptor)
+                assert info is not None
+                if _mount_identity(descriptor) != self.root_mount:
+                    raise _refused()
+                if directory and not stat.S_ISDIR(info.st_mode):
+                    raise _refused()
+                if regular and not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+                    raise _refused()
+                return
+            except SmokeError:
+                raise
+            except OSError as exc:
+                raise _refused(exc)
+            finally:
+                os.close(descriptor)
+        path = Path(value)
+        if not path.is_absolute() or Path(os.path.abspath(path)) != path:
+            raise _refused()
+        try:
+            relative = path.relative_to(self.root)
+        except ValueError as exc:
+            raise _refused(exc)
+        descriptor = os.dup(self.root_fd)
+        try:
+            parts = relative.parts
+            if not parts:
+                info = os.fstat(descriptor)
+            else:
+                info = None
+                for index, part in enumerate(parts):
+                    final = index == len(parts) - 1
+                    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+                    if not final or directory:
+                        flags |= os.O_DIRECTORY
+                    try:
+                        child = os.open(part, flags, dir_fd=descriptor)
+                    except FileNotFoundError:
+                        if final and allow_missing_leaf:
+                            return
+                        raise
+                    os.close(descriptor)
+                    descriptor = child
+                    info = os.fstat(descriptor)
+            assert info is not None
+            if _mount_identity(descriptor) != self.root_mount:
+                raise _refused()
+            if directory and not stat.S_ISDIR(info.st_mode):
+                raise _refused()
+            if regular and not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+                raise _refused()
+        except SmokeError:
+            raise
+        except OSError as exc:
+            raise _refused(exc)
+        finally:
+            os.close(descriptor)
+
+    def _contains_identity(
+        self, identity: tuple[int, int], directory: bool, regular: bool,
+    ) -> bool:
+        observed = 0
+
+        def visit(descriptor: int) -> bool:
+            nonlocal observed
+            info = os.fstat(descriptor)
+            if (info.st_dev, info.st_ino) == identity:
+                return (
+                    (not directory or stat.S_ISDIR(info.st_mode))
+                    and (not regular or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1))
+                )
+            if not stat.S_ISDIR(info.st_mode):
+                return False
+            with os.scandir(descriptor) as entries:
+                for entry in entries:
+                    observed += 1
+                    if observed > _MAX_ENTRIES:
+                        raise _refused()
+                    name = entry.name
+                    try:
+                        child = os.open(
+                            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            dir_fd=descriptor,
+                        )
+                    except OSError as exc:
+                        raise _refused(exc)
+                    try:
+                        if visit(child):
+                            return True
+                    finally:
+                        os.close(child)
+            return False
+
+        return visit(self.root_fd)
+
     def _owned_name(self) -> str:
         matches: list[str] = []
         scanned = 0
@@ -727,27 +1047,27 @@ def _inventory_fd(descriptor: int) -> tuple[int, int]:
     def visit(current: int) -> None:
         nonlocal entries, total
         with os.scandir(current) as iterator:
-            names = [entry.name for entry in iterator]
-        for name in names:
-            info = os.stat(name, dir_fd=current, follow_symlinks=False)
-            entries += 1
-            if entries > _MAX_ENTRIES:
-                raise _refused()
-            if stat.S_ISREG(info.st_mode):
-                total += info.st_size
-                if total > _MAX_BYTES:
+            for entry in iterator:
+                entries += 1
+                if entries > _MAX_ENTRIES:
                     raise _refused()
-            elif stat.S_ISDIR(info.st_mode):
-                child = os.open(
-                    name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                    dir_fd=current,
-                )
-                try:
-                    visit(child)
-                finally:
-                    os.close(child)
-            else:
-                raise _refused()
+                name = entry.name
+                info = os.stat(name, dir_fd=current, follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode):
+                    total += info.st_size
+                    if total > _MAX_BYTES:
+                        raise _refused()
+                elif stat.S_ISDIR(info.st_mode):
+                    child = os.open(
+                        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        dir_fd=current,
+                    )
+                    try:
+                        visit(child)
+                    finally:
+                        os.close(child)
+                else:
+                    raise _refused()
 
     visit(descriptor)
     return entries, total
@@ -800,7 +1120,7 @@ def _write_inventory(root: Path, inventory: object) -> Path:
     return allowlist
 
 
-def _catalog_fixture(root: Path) -> tuple[Path, Path, CatalogProject, object]:
+def _catalog_fixture(root: Path, budget: _Budget) -> tuple[Path, Path, CatalogProject, object]:
     catalog_root = root / ("fixture-catalog-" + os.urandom(8).hex())
     template = catalog_root / "projects" / "render-project"
     shutil.copytree(CHECKOUT / "catalog/fixtures/valid/render-project", template)
@@ -830,7 +1150,10 @@ def _catalog_fixture(root: Path) -> tuple[Path, Path, CatalogProject, object]:
         }],
     }))
     catalog_path.chmod(0o600)
-    rendered = render_catalog_project(entry, RenderBindings(_SERVICE_MANAGED, _HOST), template)
+    rendered = render_catalog_project(
+        entry, RenderBindings(_SERVICE_MANAGED, _HOST), template, private_root=root,
+        operation_budget=budget.production,
+    )
     return catalog_root, catalog_path, entry, rendered
 
 
@@ -893,17 +1216,38 @@ def _custom_source(parent: Path, budget: _Budget) -> tuple[Path, Path]:
     return source, allowlist
 
 
-def _states(repository: Path, catalog_path: Path, known_hosts: Path) -> dict[str, str]:
+def _publication_for(budget: _Budget, **hooks: object) -> Publication:
+    operation = budget.new_operation_budget(PUBLICATION_OPERATION_LIMITS)
+    return Publication(operation_limits=operation.limits, **hooks)
+
+
+def _publish_request(
+    budget: _Budget, request: PublicationRequest, **hooks: object,
+):
+    publication = _publication_for(budget, **hooks)
+    plan = publication.prepare(request)
+    try:
+        return publication.publish(plan)
+    finally:
+        budget.absorb_operation(plan._operation_budget)
+
+
+def _states(
+    repository: Path, catalog_path: Path, known_hosts: Path, budget: _Budget,
+) -> dict[str, str]:
     # Use the approved reporter used by the released CLI, not a parallel state model.
     from catalog import publication as publication_module
 
-    report, _code = publication_module.ownership.build_report(repository, catalog_path, known_hosts, _HOST)
+    report, _code = publication_module.ownership.build_report(
+        repository, catalog_path, known_hosts, _HOST, budget.production,
+    )
     return {record["name"]: record["state"] for record in report["projects"]}
 
 
 def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]:
     def checkpoint() -> None:
         budget.check()
+        budget.scan(root)
         if stage is not None:
             stage()
 
@@ -913,7 +1257,7 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
     (repository / "projects").mkdir(mode=0o700)
     transactions = root / ("transactions-" + os.urandom(8).hex())
     transactions.mkdir(mode=0o700)
-    catalog_root, catalog_path, entry, rendered = _catalog_fixture(root)
+    catalog_root, catalog_path, entry, rendered = _catalog_fixture(root, budget)
     known_hosts = root / ("known-hosts-" + os.urandom(8).hex() + ".json")
     assignments = ("render-project", "custom-app", "pending-app")
     known_hosts.write_bytes(_canonical_json({"schema_version": 1, "hosts": {_HOST: list(assignments)}}))
@@ -947,8 +1291,8 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
         managed_source, managed_allowlist, "render-project", _SERVICE_MANAGED,
         repository, transactions, catalog_path, catalog_root, reference, assignments,
     )
-    managed = Publication().publish(Publication().prepare(managed_request))
-    if managed.state != "managed" or _states(repository, catalog_path, known_hosts)["render-project"] != "managed":
+    managed = _publish_request(budget, managed_request)
+    if managed.state != "managed" or _states(repository, catalog_path, known_hosts, budget)["render-project"] != "managed":
         raise _refused()
     checkpoint()
 
@@ -986,8 +1330,9 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
     dirty_root.chmod(0o700)
     dirty_path = dirty_root / "dirty-candidate.json"
     dirty_path.write_bytes(_canonical_json({"candidate": True}))
-    if _states(repository, catalog_path, known_hosts)["render-project"] != "dirty":
+    if _states(repository, catalog_path, known_hosts, budget)["render-project"] != "dirty":
         raise _refused()
+    checkpoint()
     dirty_path.unlink()
     dirty_root.chmod(0o500)
 
@@ -1007,8 +1352,9 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
     pending_metadata["routes"][0]["hostname"] = "pending-app.wildstone.home.arpa"
     pending_metadata["evidence"]["service_id"] = pending_metadata["service_id"]
     (pending / "project.metadata.json").write_bytes(_canonical_json(pending_metadata))
-    if _states(repository, catalog_path, known_hosts)["pending-app"] != "pending":
+    if _states(repository, catalog_path, known_hosts, budget)["pending-app"] != "pending":
         raise _refused()
+    checkpoint()
     shutil.rmtree(pending)
     checkpoint()
 
@@ -1023,14 +1369,19 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
         custom_source, custom_allowlist, "custom-app", _SERVICE_CUSTOM,
         repository, transactions, catalog_path, catalog_root, None, assignments,
     )
+    refusing_publication = _publication_for(budget)
     try:
-        Publication().prepare(custom_request)
+        refusing_publication.prepare(custom_request)
     except PublicationError:
-        pass
+        usage = refusing_publication.operation_usage
+        if usage is None:
+            raise _refused()
+        budget.absorb_usage(refusing_publication, usage)
     else:
         raise _refused()
     if _git(budget, repository, "rev-parse", "HEAD") != head_before or _git(budget, repository, "write-tree") != index_before:
         raise _refused()
+    checkpoint()
     _git(budget, repository, "reset", "-q", "--", "unrelated-staged")
     (repository / "unrelated-staged").unlink()
     (repository / "unrelated-untracked").unlink()
@@ -1042,15 +1393,15 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
         lost += 1
         raise OSError("response unavailable")
 
-    custom = Publication(after_commit_hook=lost_response).publish(Publication().prepare(custom_request))
-    if custom.state != "custom" or lost != 1 or _states(repository, catalog_path, known_hosts)["custom-app"] != "custom":
+    custom = _publish_request(budget, custom_request, after_commit_hook=lost_response)
+    if custom.state != "custom" or lost != 1 or _states(repository, catalog_path, known_hosts, budget)["custom-app"] != "custom":
         raise _refused()
     if int(_git(budget, repository, "rev-list", "--count", f"{custom.parent_commit}..{custom.commit}")) != 1:
         raise _refused()
     checkpoint()
 
-    modified = Publication().publish(Publication().prepare(modified_request))
-    final_states = _states(repository, catalog_path, known_hosts)
+    modified = _publish_request(budget, modified_request)
+    final_states = _states(repository, catalog_path, known_hosts, budget)
     if modified.state != "modified" or final_states.get("render-project") != "modified" or final_states.get("custom-app") != "custom":
         raise _refused()
 
@@ -1066,20 +1417,24 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
     evidence.parent.mkdir(parents=True, exist_ok=True)
     evidence.write_bytes(_canonical_json(evidence_document))
     evidence.chmod(0o600)
-    validate_backup_evidence(repository, evidence)
+    validate_backup_evidence(repository, evidence, operation_budget=budget.production)
     _git(budget, repository, "add", f"recovery/evidence/{_SERVICE_CUSTOM}.json")
     _git(budget, repository, "commit", "-q", "-m", "record generic restore evidence")
 
-    bundle = root / ("configuration-" + os.urandom(8).hex() + ".bundle")
+    bundle_stage = root / ("bundle-stage-" + os.urandom(8).hex())
+    bundle_stage.mkdir(mode=0o700)
+    bundle = bundle_stage / ("configuration-" + os.urandom(8).hex() + ".bundle")
     runner = RecoveryRunner(timeout_seconds=max(5.0, budget.deadline - time.monotonic()), max_output=_MAX_OUTPUT)
-    snapshot_repository(repository, bundle, runner)
+    snapshot_repository(repository, bundle, runner, operation_budget=budget.production)
     if stat.S_IMODE(bundle.stat().st_mode) != 0o600:
         raise _refused()
     restored = root / ("restore-stage-" + os.urandom(8).hex())
     _command(budget, root, ("/usr/bin/git", "clone", "-q", str(bundle), str(restored)))
     restored_evidence = restored / "recovery/evidence" / evidence.name
     restored_evidence.chmod(0o600)
-    validated = validate_backup_evidence(restored, restored_evidence)
+    validated = validate_backup_evidence(
+        restored, restored_evidence, operation_budget=budget.production,
+    )
     checkpoint()
     if validated.configuration_commit != custom.commit:
         raise _refused()
@@ -1103,7 +1458,6 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
             if len(payload) > _MAX_BYTES or forbidden_payload.search(payload):
                 raise _refused()
 
-    budget.scan(root)
     checkpoint()
     digests = {
         "bundle": hashlib.sha256(bundle.read_bytes()).hexdigest(),
@@ -1195,11 +1549,14 @@ def _worker_main() -> int:
         stage = 3
         _apply_worker_limits()
         namespace_enabled = _enable_network_namespace()
+        temp_stage = root / ("runtime-stage-" + os.urandom(8).hex())
+        temp_stage.mkdir(mode=0o700)
+        tempfile.tempdir = os.fspath(temp_stage)
         budget = _Budget()
         stage = 4
         owned.revalidate()
         stage = 5
-        with denied_network(), guarded_subprocesses(budget), deterministic_environment():
+        with denied_network(), guarded_subprocesses(budget, owned), deterministic_environment():
             record = _qualification(owned.root, budget, owned.revalidate)
         stage = 6
         owned.revalidate()
@@ -1330,7 +1687,7 @@ def run(root: object, *, _qualification_hook=None) -> dict[str, object]:
         if _qualification_hook is None:
             record = _supervised_qualification(owned)
         else:
-            with denied_network(), guarded_subprocesses(budget), deterministic_environment():
+            with denied_network(), guarded_subprocesses(budget, owned), deterministic_environment():
                 record = _qualification_hook(owned.root, budget)
         owned.revalidate()
         _inventory_fd(owned.root_fd)

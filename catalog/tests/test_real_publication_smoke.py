@@ -130,6 +130,103 @@ class RealPublicationSmokeTests(unittest.TestCase):
             with self.assertRaisesRegex(smoke.SmokeError, "^publication qualification refused$"):
                 smoke.subprocess.Popen(rejected[2])
 
+    def test_git_alias_and_docker_foreign_inputs_refuse_before_spawn(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        temporary, root = self._fresh_root()
+        marker = root.parent / (root.name + "-alias-marker")
+        authority = smoke._OwnedRoot.capture(root)
+        try:
+            compose = root / "compose.yaml"
+            compose.write_text("services: {}\n", encoding="utf-8")
+            rejected = (
+                ("/usr/bin/git", "-c", f"alias.status=!touch {marker}", "status"),
+                ("/usr/bin/git", "-c", "core.sshCommand=/bin/true", "status"),
+                ("/usr/bin/git", "-c", "credential.helper=!true", "status"),
+                ("/usr/bin/git", "-c", "filter.clean.clean=!true", "status"),
+                ("/usr/bin/git", "-c", "include.path=/etc/passwd", "status"),
+                ("/usr/bin/git", "-c", "url.file:///tmp/.insteadOf=https://", "status"),
+                ("/usr/bin/git", "--exec-path=/tmp", "status"),
+                ("/usr/bin/docker", "compose", "--project-directory", "/etc",
+                 "-f", "/etc/passwd", "config", "--format", "json"),
+                ("/usr/bin/docker", "compose", "--env-file", str(compose),
+                 "--project-directory", str(root), "-f", str(compose),
+                 "config", "--format", "json"),
+            )
+            with smoke.guarded_subprocesses(authority=authority):
+                for command in rejected:
+                    with self.subTest(command=command), mock.patch.object(
+                        smoke, "_ORIGINAL_POPEN",
+                    ) as spawn:
+                        with self.assertRaisesRegex(
+                            smoke.SmokeError, "^publication qualification refused$"
+                        ):
+                            smoke.subprocess.Popen(command)
+                        spawn.assert_not_called()
+            self.assertFalse(marker.exists())
+        finally:
+            authority.close()
+            temporary.cleanup()
+            marker.unlink(missing_ok=True)
+
+    def test_inventory_streams_and_stops_after_limit_plus_one(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        class Entries:
+            def __init__(self, endless: bool) -> None:
+                self.consumed = 0
+                self.endless = endless
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if not self.endless and self.consumed >= 5000:
+                    raise StopIteration
+                self.consumed += 1
+                return type("Entry", (), {"name": f"entry-{self.consumed}"})()
+
+        for endless in (False, True):
+            entries = Entries(endless)
+            with self.subTest(endless=endless), mock.patch.object(
+                smoke, "_MAX_ENTRIES", 4,
+            ), mock.patch.object(
+                smoke.os, "scandir", return_value=entries,
+            ), mock.patch.object(
+                smoke.os, "stat", return_value=type("Stat", (), {"st_mode": 0o100600, "st_size": 0})(),
+            ), self.assertRaisesRegex(
+                smoke.SmokeError, "^publication qualification refused$"
+            ):
+                smoke._inventory_fd(123)
+            self.assertEqual(entries.consumed, 5)
+
+    def test_nested_operation_usage_is_cumulative_and_first_over_refuses(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        cases = (
+            ("_MAX_ENTRIES", 3, lambda operation: [operation.charge_filesystem_entry() for _ in range(2)]),
+            ("_MAX_BYTES", 3, lambda operation: operation.charge_filesystem_bytes(2)),
+            ("_MAX_OUTPUT", 3, lambda operation: operation.charge_subprocess_output(2)),
+        )
+        for limit_name, limit, charge in cases:
+            with self.subTest(limit=limit_name), mock.patch.object(smoke, limit_name, limit):
+                budget = smoke._Budget()
+                first = budget.new_operation_budget()
+                charge(first)
+                budget.absorb_operation(first)
+                second = budget.new_operation_budget()
+                with self.assertRaisesRegex(
+                    (smoke.SmokeError, smoke.ValidationError), "^(?:publication qualification refused|publication work budget exhausted)$"
+                ):
+                    charge(second)
+                    budget.absorb_operation(second)
+
     def test_retained_root_cleanup_does_not_delete_foreign_replacement(self) -> None:
         from catalog.tests import real_publication_smoke as smoke
 
@@ -297,10 +394,12 @@ class RealPublicationSmokeTests(unittest.TestCase):
         from catalog.tests import real_publication_smoke as smoke
 
         temporary, root = self._fresh_root()
+        original_read = smoke.os.read
         try:
             with mock.patch.object(smoke.subprocess, "Popen", side_effect=AssertionError("parent state")):
                 record = smoke.run(root)
             self.assertEqual(record["result"], "pass")
+            self.assertIs(smoke.os.read, original_read)
             self.assertFalse(root.exists())
         finally:
             temporary.cleanup()

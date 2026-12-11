@@ -120,6 +120,23 @@ class RecoveryTests(unittest.TestCase):
                 runner._run("flood", (sys.executable, str(flood)), budget=budget)
             self.assertGreater(budget.subprocess_output_bytes, 0)
 
+    def test_runner_resolves_default_read_at_call_time(self) -> None:
+        self.assertIsNone(RecoveryRunner._run.__kwdefaults__["read_chunk"])
+        runner = RecoveryRunner(timeout_seconds=2.0, max_output=1024)
+        original = secret_custody_module.os.read
+        calls = []
+
+        def runtime_read(fd: int, size: int) -> bytes:
+            calls.append((fd, size))
+            return original(fd, size)
+
+        with mock.patch.object(secret_custody_module.os, "read", runtime_read):
+            output = runner._run(
+                "runtime read", (sys.executable, "-c", "print('runtime', end='')"),
+            )
+        self.assertEqual(output, b"runtime")
+        self.assertGreater(len(calls), 0)
+
     def test_runner_retires_fast_leader_descendants_on_success_and_baseexception(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

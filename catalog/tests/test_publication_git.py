@@ -1930,6 +1930,31 @@ os.write(1, b'x')
             os.killpg(sentinel.pid, signal.SIGKILL)
             sentinel.wait()
 
+    def test_git_runner_resolves_default_read_at_call_time(self) -> None:
+        self.assertIsNone(
+            publication_tests.publication_module._run_git_process.__kwdefaults__["read_chunk"]
+        )
+        limits = replace(
+            publication_tests.publication_module.PUBLICATION_OPERATION_LIMITS,
+            elapsed_seconds=2.0, subprocess_seconds=1.0,
+            subprocesses=1, subprocess_output_bytes=1024,
+            git_calls=1, git_output_bytes=1024,
+        )
+        budget = publication_tests.publication_module.OperationBudget.start(limits)
+        original = publication_tests.publication_module.os.read
+        calls = []
+
+        def runtime_read(fd: int, size: int) -> bytes:
+            calls.append((fd, size))
+            return original(fd, size)
+
+        with mock.patch.object(publication_tests.publication_module.os, "read", runtime_read):
+            output = publication_tests.publication_module._run_git_process(
+                (sys.executable, "-c", "print('runtime', end='')"), (), {}, budget,
+            )
+        self.assertEqual(output, b"runtime")
+        self.assertGreater(len(calls), 0)
+
     def test_lost_commit_response_is_classified_by_read_back(self) -> None:
         calls = []
 

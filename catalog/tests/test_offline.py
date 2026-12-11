@@ -25,7 +25,11 @@ def allow_bounded_compose(calls):
         if not kwargs.get("start_new_session") or kwargs.get("stdin") is not subprocess.DEVNULL:
             raise AssertionError("unbounded Compose subprocess")
         environment = kwargs.get("env")
-        if environment != {"PATH": os.defpath}:
+        if environment != {
+            "PATH": os.defpath,
+            "STATE_PATH": "/srv/wildstone/apps/render-project/config",
+            "MEDIA_PATH": "/srv/fixture-media",
+        }:
             raise AssertionError("ambient Compose environment leaked")
         calls.append(tuple(command))
         return REAL_POPEN(command, *args, **kwargs)

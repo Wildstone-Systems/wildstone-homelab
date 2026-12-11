@@ -13,6 +13,7 @@ import secrets
 import shutil
 import stat
 import tempfile
+import types
 import unicodedata
 from typing import Any
 
@@ -68,8 +69,12 @@ class RecoveryRunner:
         pass_fds: tuple[int, ...] = (),
         *,
         budget: OperationBudget | None = None,
-        read_chunk: Any = os.read,
+        read_chunk: Any = None,
     ) -> bytes:
+        if read_chunk is None:
+            read_chunk = os.read
+        if type(read_chunk) not in (types.FunctionType, types.BuiltinFunctionType):
+            raise RuntimeError(f"{operation} failed")
         environment = {
             "HOME": "/nonexistent", "LANG": "C", "LC_ALL": "C",
             "PATH": "/usr/local/bin:/usr/bin:/bin", "GIT_NO_REPLACE_OBJECTS": "1",
@@ -1242,7 +1247,10 @@ def _publish_bundle_fd(
             os.close(old_fd)
 
 
-def snapshot_repository(repo: Path, output: Path, runner: RecoveryRunner) -> None:
+def snapshot_repository(
+    repo: Path, output: Path, runner: RecoveryRunner, *,
+    operation_budget: OperationBudget | None = None,
+) -> None:
     repository = _canonical_path_input(repo, _BUNDLE_ERROR)
     destination = _canonical_path_input(output, _BUNDLE_ERROR)
     if not destination.name:
@@ -1252,7 +1260,9 @@ def snapshot_repository(repo: Path, output: Path, runner: RecoveryRunner) -> Non
     output_chain: _RetainedDirectoryChain | None = None
     temporary_name = f".snapshot-create-{secrets.token_hex(12)}"
     held_name = f".snapshot-held-{secrets.token_hex(12)}"
-    separation_budget = _new_bundle_budget(runner)
+    if operation_budget is not None and type(operation_budget) is not OperationBudget:
+        raise _bundle_refused()
+    separation_budget = operation_budget or _new_bundle_budget(runner)
     if runner._active_budget is not None:
         raise _bundle_refused()
     runner._active_budget = separation_budget

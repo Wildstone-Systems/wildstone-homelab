@@ -257,14 +257,28 @@ def _materialize_validate_and_render(
             )
             if fixture is None:
                 raise ValidationError("Compose fixture environment is required")
-            _write_private_file(project, RenderedFile(".env", False, fixture.content))
+            try:
+                fixture_text = fixture.content.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValidationError("Compose fixture environment is invalid") from exc
+            fixture_environment: dict[str, str] = {"PATH": os.defpath}
+            for line in fixture_text.splitlines():
+                if not line or "=" not in line:
+                    raise ValidationError("Compose fixture environment is invalid")
+                key, value = line.split("=", 1)
+                if (
+                    re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) is None
+                    or key in fixture_environment or "\x00" in value
+                ):
+                    raise ValidationError("Compose fixture environment is invalid")
+                fixture_environment[key] = value
             try:
                 model = compose_bind_guard.render(
                     project / "compose.yaml",
                     project,
                     project,
                     raw_paths=False,
-                    environment={"PATH": os.defpath},
+                    environment=fixture_environment,
                     directory_fds=() if private_root_fd is None else (private_root_fd,),
                     operation_budget=operation_budget,
                 )

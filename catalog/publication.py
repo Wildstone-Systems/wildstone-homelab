@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import time
+import types
 import unicodedata
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -35,6 +36,7 @@ from catalog.schema import (
     CatalogReference,
     OperationBudget,
     OperationLimits,
+    OperationUsage,
     ProjectMetadata,
     ValidationError,
     inventory_project_files,
@@ -2233,10 +2235,14 @@ def _retire_process_group(
 def _run_git_process(
     command: tuple[str, ...] | list[str], pass_fds: tuple[int, ...],
     environment: dict[str, str], budget: OperationBudget, *,
-    read_chunk: Callable[[int, int], bytes] = os.read,
+    read_chunk: Callable[[int, int], bytes] | None = None,
     input_bytes: bytes | None = None,
 ) -> bytes:
     """Stream one Git-compatible child under one deadline and output ceiling."""
+    if read_chunk is None:
+        read_chunk = os.read
+    if type(read_chunk) not in (types.FunctionType, types.BuiltinFunctionType):
+        raise PublicationError("publication refused")
     started = False
     process: subprocess.Popen[bytes] | None = None
     process_group: int | None = None
@@ -3650,6 +3656,14 @@ class Publication:
         self._cleanup_after_remove_hook = cleanup_after_remove_hook
         self._operation_limits = operation_limits
         self._clock = clock
+        self._last_operation_budget: OperationBudget | None = None
+
+    @property
+    def operation_usage(self) -> OperationUsage | None:
+        """Read-only actual usage for the most recent prepare attempt."""
+        if self._last_operation_budget is None:
+            return None
+        return self._last_operation_budget.usage_snapshot()
 
     def _fault(self, phase: str, context: object) -> None:
         if self._fault_injector is not None:
@@ -5159,6 +5173,7 @@ class Publication:
         else:
             operation_budget = _operation_budget
             operation_budget.check()
+        self._last_operation_budget = operation_budget
         source_snapshot: _TreeSnapshot | None = None
         candidate_snapshot: _TreeSnapshot | None = None
         destination_snapshot: _TreeSnapshot | None = None

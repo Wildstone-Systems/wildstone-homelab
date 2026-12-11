@@ -423,7 +423,9 @@ def _validate_committed_metadata(
             raise _refused()
 
 
-def validate_backup_evidence(repository: Path, evidence_path: Path) -> BackupEvidence:
+def validate_backup_evidence(
+    repository: Path, evidence_path: Path, *, operation_budget: OperationBudget | None = None,
+) -> BackupEvidence:
     """Validate one canonical mode-0600 evidence file and its exact commit link."""
 
     if (
@@ -437,13 +439,15 @@ def validate_backup_evidence(repository: Path, evidence_path: Path) -> BackupEvi
         raise _refused()
     repository = Path(os.path.abspath(repository))
     evidence_path = Path(os.path.abspath(evidence_path))
-    budget = OperationBudget.start(OperationLimits(
-        elapsed_seconds=30.0, filesystem_entries=8192, filesystem_files=4096,
-        filesystem_bytes=160 * 1024 * 1024, validation_objects=131072,
-        git_calls=4100, git_output_bytes=96 * 1024 * 1024,
-        subprocesses=4100, subprocess_output_bytes=96 * 1024 * 1024,
-        subprocess_seconds=30.0,
-    ))
+    if operation_budget is not None and type(operation_budget) is not OperationBudget:
+        raise _refused()
+    budget = operation_budget or OperationBudget.start(OperationLimits(
+            elapsed_seconds=30.0, filesystem_entries=8192, filesystem_files=4096,
+            filesystem_bytes=160 * 1024 * 1024, validation_objects=131072,
+            git_calls=4100, git_output_bytes=96 * 1024 * 1024,
+            subprocesses=4100, subprocess_output_bytes=96 * 1024 * 1024,
+            subprocess_seconds=30.0,
+        ))
     descriptors: list[int] = []
     evidence_fd = -1
     try:

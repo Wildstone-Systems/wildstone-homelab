@@ -92,6 +92,19 @@ class OperationLimits:
     subprocess_seconds: float = 30.0
 
 
+@dataclass(frozen=True)
+class OperationUsage:
+    filesystem_entries: int
+    filesystem_files: int
+    filesystem_bytes: int
+    validation_objects: int
+    git_calls: int
+    git_output_bytes: int
+    subprocesses: int
+    subprocess_output_bytes: int
+    subprocess_seconds: float
+
+
 @dataclass
 class OperationBudget:
     """One aggregate work budget shared by an entire publication operation."""
@@ -237,6 +250,48 @@ class OperationBudget:
         self.subprocess_output_bytes += size
         if self.subprocess_output_bytes > self.limits.subprocess_output_bytes:
             raise ValidationError("publication work budget exhausted")
+
+    def usage_snapshot(self) -> OperationUsage:
+        """Return immutable actual usage; theoretical limits are never reported."""
+        self.check()
+        if self._active_subprocess_started is not None:
+            raise ValidationError("publication work budget exhausted")
+        return OperationUsage(
+            self.filesystem_entries, self.filesystem_files, self.filesystem_bytes,
+            self.validation_objects, self.git_calls, self.git_output_bytes,
+            self.subprocesses, self.subprocess_output_bytes, self.subprocess_seconds,
+        )
+
+    def absorb_usage(self, usage: OperationUsage) -> None:
+        """Atomically charge one completed nested operation's actual usage."""
+        if type(usage) is not OperationUsage:
+            raise ValidationError("publication work budget exhausted")
+        self.check()
+        values = (
+            self.filesystem_entries + usage.filesystem_entries,
+            self.filesystem_files + usage.filesystem_files,
+            self.filesystem_bytes + usage.filesystem_bytes,
+            self.validation_objects + usage.validation_objects,
+            self.git_calls + usage.git_calls,
+            self.git_output_bytes + usage.git_output_bytes,
+            self.subprocesses + usage.subprocesses,
+            self.subprocess_output_bytes + usage.subprocess_output_bytes,
+            self.subprocess_seconds + usage.subprocess_seconds,
+        )
+        ceilings = (
+            self.limits.filesystem_entries, self.limits.filesystem_files,
+            self.limits.filesystem_bytes, self.limits.validation_objects,
+            self.limits.git_calls, self.limits.git_output_bytes,
+            self.limits.subprocesses, self.limits.subprocess_output_bytes,
+            self.limits.subprocess_seconds,
+        )
+        if any(value > ceiling for value, ceiling in zip(values, ceilings)):
+            raise ValidationError("publication work budget exhausted")
+        (
+            self.filesystem_entries, self.filesystem_files, self.filesystem_bytes,
+            self.validation_objects, self.git_calls, self.git_output_bytes,
+            self.subprocesses, self.subprocess_output_bytes, self.subprocess_seconds,
+        ) = values
 
 
 class ValidationError(ValueError):

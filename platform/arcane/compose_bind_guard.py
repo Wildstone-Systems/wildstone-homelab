@@ -340,11 +340,13 @@ def _render_open_input(
     directory_fds: tuple[int, ...] = (),
     operation_budget: Any = None,
 ) -> dict[str, Any]:
-    command = [
-        "docker", "compose", "--env-file", env_path,
+    command = ["docker", "compose"]
+    if env_fd is not None:
+        command.extend(("--env-file", env_path))
+    command.extend((
         "--project-directory", str(project_directory),
         "-f", f"/proc/self/fd/{compose_fd}", "config",
-    ]
+    ))
     if raw_paths:
         command.append("--no-path-resolution")
     command.extend(("--format", "json"))
