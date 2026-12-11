@@ -9,9 +9,11 @@ import math
 import os
 import re
 import stat
+import sys
+import threading
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
@@ -76,6 +78,7 @@ MAX_OPERATION_OBJECT_WORK = (
 # preserves a conservative CI/host I/O margin while keeping validation finite.
 VALIDATION_DEADLINE_SECONDS = 30.0
 _READ_CHUNK_BYTES = 64 * 1024
+_USAGE_COUNTER_CEILING = sys.maxsize
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,9 @@ class OperationBudget:
     subprocess_output_bytes: int = 0
     subprocess_seconds: float = 0.0
     _active_subprocess_started: float | None = None
+    _lock: threading.RLock = field(
+        default_factory=threading.RLock, repr=False, compare=False,
+    )
 
     @classmethod
     def start(
@@ -142,42 +148,49 @@ class OperationBudget:
         return cls(limits, clock() + limits.elapsed_seconds, clock)
 
     def check(self) -> None:
-        if self.clock() >= self.deadline:
+        with self._lock:
+            self._check_unlocked(self.clock())
+
+    def _check_unlocked(self, now: float) -> None:
+        if now >= self.deadline:
             raise ValidationError("publication work budget exhausted")
 
     def exhausted(self) -> bool:
         """Report whether further charged work can no longer be guaranteed."""
-        return (
-            self.clock() >= self.deadline
-            or self.filesystem_entries >= self.limits.filesystem_entries
-            or self.filesystem_files >= self.limits.filesystem_files
-            or self.filesystem_bytes >= self.limits.filesystem_bytes
-            or self.validation_objects >= self.limits.validation_objects
-            or self.git_calls >= self.limits.git_calls
-            or self.git_output_bytes >= self.limits.git_output_bytes
-            or self.subprocesses >= self.limits.subprocesses
-            or self.subprocess_output_bytes >= self.limits.subprocess_output_bytes
-            or self.subprocess_seconds >= self.limits.subprocess_seconds
-        )
+        with self._lock:
+            now = self.clock()
+            return (
+                now >= self.deadline
+                or self.filesystem_entries >= self.limits.filesystem_entries
+                or self.filesystem_files >= self.limits.filesystem_files
+                or self.filesystem_bytes >= self.limits.filesystem_bytes
+                or self.validation_objects >= self.limits.validation_objects
+                or self.git_calls >= self.limits.git_calls
+                or self.git_output_bytes >= self.limits.git_output_bytes
+                or self.subprocesses >= self.limits.subprocesses
+                or self.subprocess_output_bytes >= self.limits.subprocess_output_bytes
+                or self.subprocess_seconds >= self.limits.subprocess_seconds
+            )
 
     def remaining_seconds(self, local_limit: float) -> float:
-        self.check()
-        remaining = self.deadline - self.clock()
-        if remaining <= 0:
-            raise ValidationError("publication work budget exhausted")
-        return min(local_limit, remaining)
+        with self._lock:
+            now = self.clock()
+            self._check_unlocked(now)
+            return min(local_limit, self.deadline - now)
 
     def charge_validation_object(self) -> None:
-        self.check()
-        self.validation_objects += 1
-        if self.validation_objects > self.limits.validation_objects:
-            raise ValidationError("publication work budget exhausted")
+        with self._lock:
+            self._check_unlocked(self.clock())
+            self.validation_objects += 1
+            if self.validation_objects > self.limits.validation_objects:
+                raise ValidationError("publication work budget exhausted")
 
     def charge_filesystem_entry(self) -> None:
-        self.check()
-        self.filesystem_entries += 1
-        if self.filesystem_entries > self.limits.filesystem_entries:
-            raise ValidationError("publication work budget exhausted")
+        with self._lock:
+            self._check_unlocked(self.clock())
+            self.filesystem_entries += 1
+            if self.filesystem_entries > self.limits.filesystem_entries:
+                raise ValidationError("publication work budget exhausted")
 
     def charge_namespace_entry(self) -> None:
         """Charge one observed, created, removed, or renamed namespace entry."""
@@ -185,14 +198,19 @@ class OperationBudget:
 
     def charge_file_operation(self) -> None:
         """Charge one file read, creation, metadata change, or durability action."""
-        self.check()
-        self.filesystem_files += 1
-        if self.filesystem_files > self.limits.filesystem_files:
-            raise ValidationError("publication work budget exhausted")
+        with self._lock:
+            self._check_unlocked(self.clock())
+            self.filesystem_files += 1
+            if self.filesystem_files > self.limits.filesystem_files:
+                raise ValidationError("publication work budget exhausted")
 
     def ensure_filesystem_bytes(self, size: int) -> None:
         """Refuse before an allocation or I/O whose exact size is already known."""
-        self.check()
+        with self._lock:
+            self._check_unlocked(self.clock())
+            self._ensure_filesystem_bytes_unlocked(size)
+
+    def _ensure_filesystem_bytes_unlocked(self, size: int) -> None:
         if type(size) is not int or size < 0:
             raise ValidationError("publication work budget exhausted")
         if self.filesystem_bytes + size > self.limits.filesystem_bytes:
@@ -200,98 +218,128 @@ class OperationBudget:
 
     def charge_filesystem_bytes(self, size: int) -> None:
         """Charge exact bytes after a successful bounded read or write."""
-        self.ensure_filesystem_bytes(size)
-        self.filesystem_bytes += size
+        with self._lock:
+            self._check_unlocked(self.clock())
+            self._ensure_filesystem_bytes_unlocked(size)
+            self.filesystem_bytes += size
 
     def charge_durable_inspection(self) -> None:
         """Charge one parse, identity check, fsync, chmod, or state classification."""
         self.charge_validation_object()
 
     def charge_file_read(self, size: int) -> None:
-        self.charge_file_operation()
-        self.charge_filesystem_bytes(size)
+        with self._lock:
+            self.charge_file_operation()
+            self.charge_filesystem_bytes(size)
 
     def charge_git(self, output_bytes: int) -> None:
-        self.check()
-        self.git_calls += 1
-        self.git_output_bytes += output_bytes
-        if (
-            self.git_calls > self.limits.git_calls
-            or self.git_output_bytes > self.limits.git_output_bytes
-        ):
-            raise ValidationError("publication work budget exhausted")
+        with self._lock:
+            self._check_unlocked(self.clock())
+            self.git_calls += 1
+            self.git_output_bytes += output_bytes
+            if (
+                self.git_calls > self.limits.git_calls
+                or self.git_output_bytes > self.limits.git_output_bytes
+            ):
+                raise ValidationError("publication work budget exhausted")
 
     def start_subprocess(self, local_limit: float) -> float:
-        self.check()
-        if self._active_subprocess_started is not None:
-            raise ValidationError("publication work budget exhausted")
-        remaining_global = self.remaining_seconds(local_limit)
-        remaining_subprocess = self.limits.subprocess_seconds - self.subprocess_seconds
-        if remaining_subprocess <= 0:
-            raise ValidationError("publication work budget exhausted")
-        self.subprocesses += 1
-        if self.subprocesses > self.limits.subprocesses:
-            raise ValidationError("publication work budget exhausted")
-        self._active_subprocess_started = self.clock()
-        return min(remaining_global, remaining_subprocess)
+        with self._lock:
+            now = self.clock()
+            self._check_unlocked(now)
+            if self._active_subprocess_started is not None:
+                raise ValidationError("publication work budget exhausted")
+            remaining_global = min(local_limit, self.deadline - now)
+            remaining_subprocess = self.limits.subprocess_seconds - self.subprocess_seconds
+            if remaining_subprocess <= 0:
+                raise ValidationError("publication work budget exhausted")
+            self.subprocesses += 1
+            if self.subprocesses > self.limits.subprocesses:
+                raise ValidationError("publication work budget exhausted")
+            self._active_subprocess_started = now
+            return min(remaining_global, remaining_subprocess)
 
     def finish_subprocess(self) -> None:
-        started = self._active_subprocess_started
-        if started is None:
-            raise ValidationError("publication work budget exhausted")
-        self._active_subprocess_started = None
-        self.subprocess_seconds += max(0.0, self.clock() - started)
-        if self.subprocess_seconds > self.limits.subprocess_seconds:
-            raise ValidationError("publication work budget exhausted")
-        self.check()
+        with self._lock:
+            now = self.clock()
+            started = self._active_subprocess_started
+            if started is None:
+                raise ValidationError("publication work budget exhausted")
+            self._active_subprocess_started = None
+            self.subprocess_seconds += max(0.0, now - started)
+            if self.subprocess_seconds > self.limits.subprocess_seconds:
+                raise ValidationError("publication work budget exhausted")
+            self._check_unlocked(now)
 
     def charge_subprocess_output(self, size: int) -> None:
-        self.check()
-        self.subprocess_output_bytes += size
-        if self.subprocess_output_bytes > self.limits.subprocess_output_bytes:
-            raise ValidationError("publication work budget exhausted")
+        with self._lock:
+            self._check_unlocked(self.clock())
+            self.subprocess_output_bytes += size
+            if self.subprocess_output_bytes > self.limits.subprocess_output_bytes:
+                raise ValidationError("publication work budget exhausted")
 
     def usage_snapshot(self) -> OperationUsage:
         """Return immutable actual usage; theoretical limits are never reported."""
-        self.check()
-        if self._active_subprocess_started is not None:
-            raise ValidationError("publication work budget exhausted")
-        return OperationUsage(
-            self.filesystem_entries, self.filesystem_files, self.filesystem_bytes,
-            self.validation_objects, self.git_calls, self.git_output_bytes,
-            self.subprocesses, self.subprocess_output_bytes, self.subprocess_seconds,
-        )
+        with self._lock:
+            self._check_unlocked(self.clock())
+            if self._active_subprocess_started is not None:
+                raise ValidationError("publication work budget exhausted")
+            return OperationUsage(
+                self.filesystem_entries, self.filesystem_files, self.filesystem_bytes,
+                self.validation_objects, self.git_calls, self.git_output_bytes,
+                self.subprocesses, self.subprocess_output_bytes, self.subprocess_seconds,
+            )
 
     def absorb_usage(self, usage: OperationUsage) -> None:
         """Atomically charge one completed nested operation's actual usage."""
         if type(usage) is not OperationUsage:
             raise ValidationError("publication work budget exhausted")
-        self.check()
-        values = (
-            self.filesystem_entries + usage.filesystem_entries,
-            self.filesystem_files + usage.filesystem_files,
-            self.filesystem_bytes + usage.filesystem_bytes,
-            self.validation_objects + usage.validation_objects,
-            self.git_calls + usage.git_calls,
-            self.git_output_bytes + usage.git_output_bytes,
-            self.subprocesses + usage.subprocesses,
-            self.subprocess_output_bytes + usage.subprocess_output_bytes,
-            self.subprocess_seconds + usage.subprocess_seconds,
+        integer_values = (
+            usage.filesystem_entries, usage.filesystem_files, usage.filesystem_bytes,
+            usage.validation_objects, usage.git_calls, usage.git_output_bytes,
+            usage.subprocesses, usage.subprocess_output_bytes,
         )
-        ceilings = (
-            self.limits.filesystem_entries, self.limits.filesystem_files,
-            self.limits.filesystem_bytes, self.limits.validation_objects,
-            self.limits.git_calls, self.limits.git_output_bytes,
-            self.limits.subprocesses, self.limits.subprocess_output_bytes,
-            self.limits.subprocess_seconds,
-        )
-        if any(value > ceiling for value, ceiling in zip(values, ceilings)):
+        if any(
+            type(value) is not int or value < 0 or value > _USAGE_COUNTER_CEILING
+            for value in integer_values
+        ):
             raise ValidationError("publication work budget exhausted")
-        (
-            self.filesystem_entries, self.filesystem_files, self.filesystem_bytes,
-            self.validation_objects, self.git_calls, self.git_output_bytes,
-            self.subprocesses, self.subprocess_output_bytes, self.subprocess_seconds,
-        ) = values
+        seconds = usage.subprocess_seconds
+        if type(seconds) is int:
+            valid_seconds = 0 <= seconds <= _USAGE_COUNTER_CEILING
+        elif type(seconds) is float:
+            valid_seconds = math.isfinite(seconds) and seconds >= 0
+        else:
+            valid_seconds = False
+        if not valid_seconds:
+            raise ValidationError("publication work budget exhausted")
+        with self._lock:
+            self._check_unlocked(self.clock())
+            values = (
+                self.filesystem_entries + usage.filesystem_entries,
+                self.filesystem_files + usage.filesystem_files,
+                self.filesystem_bytes + usage.filesystem_bytes,
+                self.validation_objects + usage.validation_objects,
+                self.git_calls + usage.git_calls,
+                self.git_output_bytes + usage.git_output_bytes,
+                self.subprocesses + usage.subprocesses,
+                self.subprocess_output_bytes + usage.subprocess_output_bytes,
+                self.subprocess_seconds + usage.subprocess_seconds,
+            )
+            ceilings = (
+                self.limits.filesystem_entries, self.limits.filesystem_files,
+                self.limits.filesystem_bytes, self.limits.validation_objects,
+                self.limits.git_calls, self.limits.git_output_bytes,
+                self.limits.subprocesses, self.limits.subprocess_output_bytes,
+                self.limits.subprocess_seconds,
+            )
+            if any(value > ceiling for value, ceiling in zip(values, ceilings)):
+                raise ValidationError("publication work budget exhausted")
+            (
+                self.filesystem_entries, self.filesystem_files, self.filesystem_bytes,
+                self.validation_objects, self.git_calls, self.git_output_bytes,
+                self.subprocesses, self.subprocess_output_bytes, self.subprocess_seconds,
+            ) = values
 
 
 class ValidationError(ValueError):

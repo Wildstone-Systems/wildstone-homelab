@@ -38,7 +38,8 @@ from catalog.publication import (
 )
 from catalog.render import RenderBindings, canonical_project_digest, render_catalog_project
 from catalog.schema import (
-    CatalogProject, CatalogReference, OperationBudget, OperationLimits, ValidationError,
+    CatalogProject, CatalogReference, OperationBudget, OperationLimits, OperationUsage,
+    ValidationError,
 )
 from recovery.backup_evidence import validate_backup_evidence
 from recovery.secret_custody import RecoveryRunner, snapshot_repository
@@ -55,6 +56,7 @@ _NETWORK_ERROR = "network disabled"
 _MAX_COMMANDS = 2048
 _MAX_OUTPUT = 4 * 1024 * 1024
 _MAX_READS = 16384
+_MAX_OPERATION_RECEIPTS = 2048
 _MAX_ENTRIES = 4096
 _MAX_BYTES = 64 * 1024 * 1024
 _DEADLINE_SECONDS = 90.0
@@ -148,7 +150,8 @@ class _Budget:
         self.reads = 0
         self.entries = 0
         self.bytes = 0
-        self._operations: set[int] = set()
+        self._operation_receipts: list[object] = []
+        self._receipt_lock = threading.Lock()
         self.production = OperationBudget.start(OperationLimits(
             elapsed_seconds=_DEADLINE_SECONDS,
             filesystem_entries=_MAX_ENTRIES,
@@ -266,23 +269,31 @@ class _Budget:
             raise _refused(exc)
 
     def absorb_operation(self, operation: OperationBudget) -> None:
-        if type(operation) is not OperationBudget or id(operation) in self._operations:
+        if type(operation) is not OperationBudget:
             raise _refused()
-        try:
-            usage = operation.usage_snapshot()
-            self.production.absorb_usage(usage)
-        except ValidationError as exc:
-            raise _refused(exc)
-        self._operations.add(id(operation))
+        with self._receipt_lock:
+            if any(receipt is operation for receipt in self._operation_receipts):
+                raise _refused()
+            if len(self._operation_receipts) >= _MAX_OPERATION_RECEIPTS:
+                raise _refused()
+            try:
+                usage = operation.usage_snapshot()
+                self.production.absorb_usage(usage)
+            except ValidationError as exc:
+                raise _refused(exc)
+            self._operation_receipts.append(operation)
 
     def absorb_usage(self, token: object, usage: object) -> None:
-        if id(token) in self._operations:
-            raise _refused()
-        try:
-            self.production.absorb_usage(usage)  # type: ignore[arg-type]
-        except ValidationError as exc:
-            raise _refused(exc)
-        self._operations.add(id(token))
+        with self._receipt_lock:
+            if any(receipt is token for receipt in self._operation_receipts):
+                raise _refused()
+            if len(self._operation_receipts) >= _MAX_OPERATION_RECEIPTS:
+                raise _refused()
+            try:
+                self.production.absorb_usage(usage)  # type: ignore[arg-type]
+            except ValidationError as exc:
+                raise _refused(exc)
+            self._operation_receipts.append(token)
 
 
 def _live_group_members(group: int) -> tuple[int, ...]:

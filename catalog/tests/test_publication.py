@@ -5,7 +5,9 @@ import os
 import stat
 import subprocess
 import shutil
+import sys
 import tempfile
+import threading
 import time
 import unittest
 from collections.abc import Mapping
@@ -18,7 +20,7 @@ from catalog.publication import (
     Publication, PublicationError, PublicationRecoveryRequired, PublicationRequest,
 )
 from catalog.schema import (
-    CatalogReference, OperationBudget, OperationLimits, ValidationError,
+    CatalogReference, OperationBudget, OperationLimits, OperationUsage, ValidationError,
 )
 from catalog.render import canonical_project_digest
 
@@ -29,6 +31,107 @@ IMAGE = "docker.io/library/busybox@sha256:" + "1" * 64
 
 
 class PublicationPrepareTests(unittest.TestCase):
+    def test_operation_usage_rejects_hostile_values_before_mutation(self) -> None:
+        class IntSubclass(int):
+            pass
+
+        class FloatSubclass(float):
+            pass
+
+        integer_fields = (
+            "filesystem_entries", "filesystem_files", "filesystem_bytes",
+            "validation_objects", "git_calls", "git_output_bytes", "subprocesses",
+            "subprocess_output_bytes",
+        )
+        base = {field: 0 for field in integer_fields}
+        base["subprocess_seconds"] = 0.0
+        hostile = (-1, True, IntSubclass(1), sys.maxsize + 1)
+        for field in integer_fields:
+            for value in hostile:
+                with self.subTest(field=field, value=repr(value)):
+                    budget = OperationBudget.start(OperationLimits())
+                    before = budget.usage_snapshot()
+                    usage = OperationUsage(**{**base, field: value})
+                    with self.assertRaisesRegex(
+                        ValidationError, "^publication work budget exhausted$",
+                    ):
+                        budget.absorb_usage(usage)
+                    self.assertEqual(budget.usage_snapshot(), before)
+        for value in (
+            -1, True, FloatSubclass(1.0), 10 ** 10000,
+            float("nan"), float("inf"), float("-inf"),
+        ):
+            with self.subTest(field="subprocess_seconds", value_type=type(value).__name__):
+                budget = OperationBudget.start(OperationLimits())
+                before = budget.usage_snapshot()
+                usage = OperationUsage(**{**base, "subprocess_seconds": value})
+                with self.assertRaisesRegex(
+                    ValidationError, "^publication work budget exhausted$",
+                ):
+                    budget.absorb_usage(usage)
+                self.assertEqual(budget.usage_snapshot(), before)
+
+    def test_operation_budget_mixed_concurrent_charges_have_exact_total(self) -> None:
+        limits = OperationLimits(
+            filesystem_entries=40000, filesystem_files=40000,
+            filesystem_bytes=40000, validation_objects=40000,
+            subprocesses=40000, subprocess_output_bytes=40000,
+        )
+        budget = OperationBudget.start(limits)
+        usage = OperationUsage(1, 1, 1, 1, 0, 0, 1, 1, 0.0)
+        barrier = threading.Barrier(32)
+
+        def worker(index: int) -> None:
+            barrier.wait()
+            for _ in range(1000):
+                if index % 2:
+                    budget.absorb_usage(usage)
+                else:
+                    budget.charge_filesystem_entry()
+                    budget.charge_file_operation()
+                    budget.charge_filesystem_bytes(1)
+                    budget.charge_validation_object()
+                    budget.charge_subprocess_output(1)
+
+        threads = [threading.Thread(target=worker, args=(index,)) for index in range(32)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        snapshot = budget.usage_snapshot()
+        self.assertEqual(snapshot.filesystem_entries, 32000)
+        self.assertEqual(snapshot.filesystem_files, 32000)
+        self.assertEqual(snapshot.filesystem_bytes, 32000)
+        self.assertEqual(snapshot.validation_objects, 32000)
+        self.assertEqual(snapshot.subprocesses, 16000)
+        self.assertEqual(snapshot.subprocess_output_bytes, 32000)
+
+    def test_concurrent_absorb_first_over_has_exactly_one_success(self) -> None:
+        budget = OperationBudget.start(OperationLimits(filesystem_entries=1))
+        usage = OperationUsage(1, 0, 0, 0, 0, 0, 0, 0, 0.0)
+        barrier = threading.Barrier(32)
+        outcomes: list[str] = []
+        outcome_lock = threading.Lock()
+
+        def worker() -> None:
+            barrier.wait()
+            try:
+                budget.absorb_usage(usage)
+                outcome = "success"
+            except ValidationError:
+                outcome = "refused"
+            with outcome_lock:
+                outcomes.append(outcome)
+
+        threads = [threading.Thread(target=worker) for _ in range(32)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(outcomes.count("success"), 1)
+        self.assertEqual(outcomes.count("refused"), 31)
+        self.assertEqual(budget.filesystem_entries, 1)
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)

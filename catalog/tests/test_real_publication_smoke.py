@@ -227,6 +227,49 @@ class RealPublicationSmokeTests(unittest.TestCase):
                     charge(second)
                     budget.absorb_operation(second)
 
+    def test_same_receipt_race_charges_once(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        budget = smoke._Budget()
+        token = object()
+        usage = smoke.OperationUsage(1, 0, 0, 0, 0, 0, 0, 0, 0.0)
+        barrier = threading.Barrier(32)
+        outcomes: list[str] = []
+        outcome_lock = threading.Lock()
+
+        def worker() -> None:
+            barrier.wait()
+            try:
+                budget.absorb_usage(token, usage)
+                outcome = "success"
+            except smoke.SmokeError:
+                outcome = "duplicate"
+            with outcome_lock:
+                outcomes.append(outcome)
+
+        threads = [threading.Thread(target=worker) for _ in range(32)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(outcomes.count("success"), 1)
+        self.assertEqual(outcomes.count("duplicate"), 31)
+        self.assertEqual(budget.production.filesystem_entries, 1)
+
+    def test_failed_receipt_is_not_burned_and_ephemeral_tokens_do_not_alias(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        budget = smoke._Budget()
+        token = object()
+        invalid = smoke.OperationUsage(-1, 0, 0, 0, 0, 0, 0, 0, 0.0)
+        valid = smoke.OperationUsage(1, 0, 0, 0, 0, 0, 0, 0, 0.0)
+        with self.assertRaisesRegex(smoke.SmokeError, "^publication qualification refused$"):
+            budget.absorb_usage(token, invalid)
+        budget.absorb_usage(token, valid)
+        for _ in range(512):
+            budget.absorb_usage(object(), valid)
+        self.assertEqual(budget.production.filesystem_entries, 513)
+
     def test_retained_root_cleanup_does_not_delete_foreign_replacement(self) -> None:
         from catalog.tests import real_publication_smoke as smoke
 
