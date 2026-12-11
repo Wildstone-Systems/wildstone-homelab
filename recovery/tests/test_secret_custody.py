@@ -493,6 +493,43 @@ else:
             runner.decrypt_custody.assert_not_called()
             self.assertFalse(hostile.called)
 
+    def test_snapshot_ignores_unrelated_shared_ancestor_namespace_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runner_root = Path(directory)
+            repository = self._repository(runner_root)
+            exports = runner_root / "exports"
+            exports.mkdir()
+            output = exports / "configuration.bundle"
+            unrelated = runner_root / "unrelated-runner-work"
+            original = secret_custody_module._bundle_file_heads
+
+            def mutate_unrelated_sibling(bundle_fd, oid_length, budget):
+                heads = original(bundle_fd, oid_length, budget)
+                unrelated.mkdir()
+                unrelated.rmdir()
+                return heads
+
+            with mock.patch.object(
+                secret_custody_module, "_bundle_file_heads", side_effect=mutate_unrelated_sibling,
+            ):
+                snapshot_repository(repository, output, RecoveryRunner())
+
+            self.assertTrue(output.is_file())
+
+    def test_repository_exact_tracking_starts_at_owned_common_prefix_boundary(self) -> None:
+        cases = (
+            (Path("/runner/root/team/repository"), Path("/runner/root/exports"), 3),
+            (Path("/runner/root/repository"), Path("/runner/root"), 3),
+            (Path("/runner/root"), Path("/runner/root"), 2),
+            (Path("/runner/root/repository"), Path("/runner/root/repository/exports"), 3),
+        )
+        for repository, output_parent, expected in cases:
+            with self.subTest(repository=repository, output_parent=output_parent):
+                self.assertEqual(
+                    secret_custody_module._repository_exact_from(repository, output_parent),
+                    expected,
+                )
+
     def test_snapshot_refuses_output_ancestor_mutate_and_restore(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -413,6 +413,32 @@ class RealPublicationSmokeTests(unittest.TestCase):
         finally:
             temporary.cleanup()
 
+    def test_worker_failure_stage_is_closed_and_public_error_stays_redacted(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        expected = {
+            b"!1": "worker refused at bootstrap",
+            b"!2": "worker refused at retained-root",
+            b"!3": "worker refused at isolation",
+            b"!4": "worker refused at preflight",
+            b"!5": "worker refused at qualification",
+            b"!6": "worker refused at final-validation",
+            b"!7": "worker refused at result-write",
+        }
+        for payload, diagnostic in expected.items():
+            with self.subTest(payload=payload):
+                error = smoke._worker_refusal(payload)
+                self.assertEqual(str(error), "publication qualification refused")
+                self.assertIsNotNone(error.__cause__)
+                self.assertEqual(str(error.__cause__), diagnostic)
+
+        attacker = b"!5:/var/tmp/secret attacker material"
+        error = smoke._worker_refusal(attacker)
+        self.assertEqual(str(error), "publication qualification refused")
+        self.assertEqual(str(error.__cause__), "worker refused")
+        self.assertNotIn("secret", repr(error.__cause__))
+        self.assertNotIn("attacker", repr(error.__cause__))
+
     def test_supervisor_enforces_first_over_wall_process_fs_and_output(self) -> None:
         from catalog.tests import real_publication_smoke as smoke
 

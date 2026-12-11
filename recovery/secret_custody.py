@@ -1247,6 +1247,20 @@ def _publish_bundle_fd(
             os.close(old_fd)
 
 
+def _repository_exact_from(repository: Path, output_parent: Path) -> int:
+    repository_parts = repository.parts
+    output_parts = output_parent.parts
+    common_parts = 0
+    common_bound = min(len(repository_parts), len(output_parts))
+    while common_parts < common_bound:
+        if repository_parts[common_parts] != output_parts[common_parts]:
+            break
+        common_parts += 1
+    repository_final = len(repository_parts) - 1
+    first_repository_only = common_parts
+    return min(max(first_repository_only, 1), repository_final)
+
+
 def snapshot_repository(
     repo: Path, output: Path, runner: RecoveryRunner, *,
     operation_budget: OperationBudget | None = None,
@@ -1346,16 +1360,8 @@ def snapshot_repository(
             or _directory_identity(os.fstat(git_fd)) != git_identity
         ):
             raise _bundle_refused()
-        common_parts = 0
-        for repository_part, output_part in zip(repository.parts, destination.parent.parts):
-            if repository_part != output_part:
-                break
-            common_parts += 1
-        if common_parts > 1:
-            repository_exact_from = output_exact_from = common_parts - 1
-        else:
-            repository_exact_from = max(1, len(repository_chain.descriptors) - 2)
-            output_exact_from = max(1, len(output_chain.descriptors) - 2)
+        repository_exact_from = _repository_exact_from(repository, destination.parent)
+        output_exact_from = len(output_chain.descriptors) - 1
         repository_chain.revalidate(exact_from=repository_exact_from)
         output_chain.revalidate(exact_from=output_exact_from)
         _publish_bundle_fd(

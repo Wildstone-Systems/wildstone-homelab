@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import json
+from pathlib import Path
 import re
+import subprocess
+import tempfile
 import unittest
 
 
@@ -52,10 +54,49 @@ class CatalogCIContracts(unittest.TestCase):
                 self.assertRegex(action, r"^[^@]+@[0-9a-f]{40}$")
         self.assertIn(f"actions/checkout@{CHECKOUT_SHA}", uses)
 
+    def test_worker_safe_home_cannot_discover_a_user_only_compose_plugin(self) -> None:
+        docker = Path("/usr/bin/docker")
+        if not docker.is_file():
+            self.skipTest("Docker CLI is required for the catalog qualification")
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            plugin = home / ".docker/cli-plugins/docker-compose"
+            plugin.parent.mkdir(parents=True)
+            plugin.write_text(
+                "#!/bin/sh\n"
+                "if [ \"${1-}\" = docker-cli-plugin-metadata ]; then\n"
+                "  printf '%s\\n' '{\"SchemaVersion\":\"0.1.0\",\"Vendor\":\"test\",\"Version\":\"1\",\"ShortDescription\":\"test\"}'\n"
+                "else\n"
+                "  echo user-only-compose-plugin\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            plugin.chmod(0o755)
+            ordinary = subprocess.run(
+                (docker, "compose", "version"), env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+                check=False, capture_output=True, text=True,
+            )
+            safe = subprocess.run(
+                (docker, "compose", "version"), env={"HOME": "/nonexistent", "PATH": "/usr/bin:/bin"},
+                check=False, capture_output=True, text=True,
+            )
+            self.assertIn("user-only-compose-plugin", ordinary.stdout)
+            self.assertNotIn("user-only-compose-plugin", safe.stdout + safe.stderr)
+
     def test_catalog_reuses_pinned_compose_and_runs_complete_gates(self) -> None:
         block = self.jobs["catalog"]
+        timeout = re.search(r"(?m)^    timeout-minutes: ([0-9]+)$", block)
+        self.assertIsNotNone(timeout)
+        assert timeout is not None
+        self.assertGreaterEqual(int(timeout.group(1)), 90)
         self.assertIn("v=v2.40.3", block)
         self.assertIn(COMPOSE_SHA256, block)
+        self.assertIn('download="$RUNNER_TEMP/docker-compose"', block)
+        install = 'sudo install -m 0755 "$download" /usr/local/lib/docker/cli-plugins/docker-compose'
+        self.assertIn(install, block)
+        self.assertLess(block.index(COMPOSE_SHA256), block.index(install))
+        self.assertLess(block.index(install), block.index("HOME=/nonexistent docker compose version"))
+        self.assertNotIn('binary="$HOME/.docker/cli-plugins/docker-compose"', block)
         requirements = (ROOT / "platform/homarr/ci-requirements.txt").read_text(encoding="utf-8")
         self.assertIn("PyYAML==6.0.3", requirements)
         self.assertRegex(requirements, r"--hash=sha256:[0-9a-f]{64}")
@@ -86,7 +127,7 @@ class CatalogCIContracts(unittest.TestCase):
         self.assertRegex(
             block,
             r"(?s)- name: Exhaustive publication recovery matrix\n"
-            r"\s+timeout-minutes: (?:[1-9]|[1-9][0-9]+)\n"
+            r"\s+timeout-minutes: 40\n"
             r"\s+run: " + re.escape(exact),
         )
         self.assertNotRegex(block, r"(?s)Exhaustive publication recovery matrix.{0,300}continue-on-error")

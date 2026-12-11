@@ -1496,6 +1496,21 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
 
 _SUPERVISOR_LOCK = threading.Lock()
 _WORKER_ENV = "WILDSTONE_PUBLICATION_WORKER"
+_WORKER_STAGES = {
+    b"!1": "bootstrap",
+    b"!2": "retained-root",
+    b"!3": "isolation",
+    b"!4": "preflight",
+    b"!5": "qualification",
+    b"!6": "final-validation",
+    b"!7": "result-write",
+}
+
+
+def _worker_refusal(payload: bytes) -> SmokeError:
+    stage = _WORKER_STAGES.get(payload)
+    diagnostic = "worker refused" if stage is None else f"worker refused at {stage}"
+    return _refused(RuntimeError(diagnostic))
 
 
 def _worker_main() -> int:
@@ -1675,7 +1690,7 @@ def _supervised_qualification(owned: _OwnedRoot) -> dict[str, object]:
         if failure is not None:
             raise _refused(failure)
         if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
-            raise _refused(RuntimeError("worker refused"))
+            raise _worker_refusal(bytes(payload))
         try:
             record = json.loads(payload)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
