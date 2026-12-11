@@ -53,6 +53,8 @@ MAX_PROJECT_TOTAL_BYTES = 16 * 1024 * 1024
 MAX_OPERATION_PROJECT_FILES = 4096
 MAX_OPERATION_PROJECT_BYTES = 64 * 1024 * 1024
 MAX_PROJECT_DEPTH = 16
+MAX_PROJECT_COMPONENT_BYTES = 255
+MAX_PROJECT_PATH_BYTES = 4096
 MAX_COLLECTION_ITEMS = 256
 MAX_JSON_DEPTH = 32
 MAX_JSON_INTEGER_DIGITS = 128
@@ -528,21 +530,57 @@ def _schema_version(value: Any) -> int:
     return value
 
 
-def _safe_relative_path(value: Any, path: str) -> str:
-    value = _string(value, None, path)
+def validate_project_relative_path(value: object) -> str:
+    """Return one canonical project-relative path or fail closed.
+
+    Ordinary ASCII spaces are allowed inside a component, but never at a
+    component boundary. All other Unicode whitespace and every category-C
+    code point are excluded so accepted inventory paths are journal-safe.
+    """
+
+    if type(value) is not str or not value or len(value) > MAX_PATH_CHARS:
+        raise ValidationError("unsafe project-relative path")
+    try:
+        encoded = value.encode("utf-8", "strict")
+    except UnicodeError as exc:
+        raise ValidationError("unsafe project-relative path") from exc
     if (
-        len(value) > MAX_PATH_CHARS
-        or unicodedata.normalize("NFC", value) != value
-        or "\\" in value
+        len(encoded) > MAX_PROJECT_PATH_BYTES
         or value.startswith("/")
+        or value.endswith("/")
         or "//" in value
-        or any(ord(character) < 32 or ord(character) == 127 for character in value)
+        or "\\" in value
+        or unicodedata.normalize("NFC", value) != value
     ):
-        raise ValidationError(f"unsafe {path}")
-    parts = value.split("/")
-    if any(part in {"", ".", ".."} for part in parts):
-        raise ValidationError(f"unsafe {path}")
+        raise ValidationError("unsafe project-relative path")
+    components = value.split("/")
+    if len(components) > MAX_PROJECT_DEPTH:
+        raise ValidationError("unsafe project-relative path")
+    for component in components:
+        try:
+            component_bytes = component.encode("utf-8", "strict")
+        except UnicodeError as exc:
+            raise ValidationError("unsafe project-relative path") from exc
+        if (
+            component in {"", ".", ".."}
+            or len(component_bytes) > MAX_PROJECT_COMPONENT_BYTES
+            or component[0].isspace()
+            or component[-1].isspace()
+            or any(
+                unicodedata.category(character).startswith("C")
+                or (character.isspace() and character != " ")
+                for character in component
+            )
+        ):
+            raise ValidationError("unsafe project-relative path")
     return value
+
+
+def _safe_relative_path(value: Any, path: str) -> str:
+    try:
+        return validate_project_relative_path(value)
+    except ValidationError as exc:
+        raise ValidationError(f"unsafe {path}") from exc
 
 
 def _safe_absolute_path(value: Any, path: str) -> str:
@@ -1043,7 +1081,12 @@ def _contains_structured_json_plaintext(content: bytes, deadline: float) -> bool
 
 
 def _validate_project_entry_name(relative: str) -> None:
-    _safe_relative_path(relative, "project inventory path")
+    try:
+        validate_project_relative_path(relative)
+    except ValidationError as exc:
+        if type(relative) is str and len(relative.split("/")) > MAX_PROJECT_DEPTH:
+            raise ValidationError("project inventory exceeds v1 bounds") from exc
+        raise ValidationError("unsafe project inventory path") from exc
     parts = {part.casefold() for part in Path(relative).parts}
     basename = Path(relative).name.casefold()
     forbidden = {".git", ".env", "data", "database", "databases", "log", "logs", "runtime", "socket", "sockets", "volume", "volumes", "backup", "backups"}

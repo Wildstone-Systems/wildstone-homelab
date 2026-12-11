@@ -7,7 +7,6 @@ import stat
 import subprocess
 import sys
 import unittest
-from argparse import Namespace
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -45,7 +44,7 @@ class SourceCustodyTests(unittest.TestCase):
         self.module._TEST_FAULT_INJECTOR = None
         self.fixture.tearDown()
 
-    def _args(self, **overrides: Path | str) -> Namespace:
+    def _args(self, **overrides: Path | str):
         values: dict[str, Path | str] = {
             "source": self.live_source,
             "arcane_root": self.arcane_root,
@@ -54,7 +53,7 @@ class SourceCustodyTests(unittest.TestCase):
             "session_id": self.session_id,
         }
         values.update({key.replace("-", "_"): value for key, value in overrides.items()})
-        return Namespace(**{key: str(value) for key, value in values.items()})
+        return self.module._Arguments(**{key: str(value) for key, value in values.items()})
 
     def _command(self, **overrides: Path | str) -> list[str]:
         values: dict[str, Path | str] = {
@@ -497,6 +496,37 @@ class SourceCustodyTests(unittest.TestCase):
                 )
                 self.assertEqual(2, result.returncode)
                 self.assertTrue(self.live_source.is_dir())
+
+    def test_execution_boundary_requires_exact_arguments_before_any_behavior(self) -> None:
+        calls = []
+
+        class HostileArguments(self.module._Arguments):
+            def __getattribute__(self, name):
+                calls.append(("arguments", name))
+                raise AssertionError("hostile arguments behavior executed")
+
+        class HostileObject:
+            @property
+            def source(self):
+                calls.append(("object", "source"))
+                raise AssertionError("hostile property executed")
+
+            def __str__(self):
+                calls.append(("object", "str"))
+                raise AssertionError("hostile formatting executed")
+
+        valid = self._args()
+        hostile = HostileArguments(*(
+            object.__getattribute__(valid, name)
+            for name in ("source", "arcane_root", "custody_root", "transaction_root", "session_id")
+        ))
+        for value in (hostile, HostileObject(), vars(valid)):
+            with self.subTest(kind=type(value).__name__), self.assertRaisesRegex(
+                self.module.CustodyError, "^$"
+            ):
+                self.module.relocate(value)
+        self.assertEqual([], calls)
+        self.assertTrue(self.live_source.is_dir())
 
 
 if __name__ == "__main__":

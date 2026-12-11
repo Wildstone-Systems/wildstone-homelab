@@ -3,6 +3,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -349,7 +350,7 @@ class DeterministicRenderTests(unittest.TestCase):
             changed_entry,
             RenderBindings(SERVICE_ID, HOST_ID),
             FIXTURE_ROOT,
-            source_loader=lambda _root, _entry: reversed(changed),
+            source_loader=lambda _root, _entry: tuple(reversed(changed)),
         )
         baseline = render_catalog_project(catalog_entry(), RenderBindings(SERVICE_ID, HOST_ID), FIXTURE_ROOT)
 
@@ -491,6 +492,109 @@ class DeterministicRenderTests(unittest.TestCase):
         for bindings in cases:
             with self.subTest(bindings=bindings), self.assertRaisesRegex(ValidationError, "unsafe render bindings"):
                 render_catalog_project(entry, bindings, FIXTURE_ROOT)
+
+    def test_public_render_boundary_rejects_hostile_subclasses_before_behavior(self):
+        calls = []
+
+        class HostileEntry(CatalogProject):
+            def __getattribute__(self, name):
+                calls.append(("entry", name))
+                raise AssertionError("hostile CatalogProject behavior executed")
+
+        class HostileBindings(RenderBindings):
+            def __getattribute__(self, name):
+                calls.append(("bindings", name))
+                raise AssertionError("hostile RenderBindings behavior executed")
+
+        class HostileDict(dict):
+            def __iter__(self):
+                calls.append(("dict", "iter"))
+                raise AssertionError("hostile dict behavior executed")
+
+            def items(self):
+                calls.append(("dict", "items"))
+                raise AssertionError("hostile dict behavior executed")
+
+        class HostilePath(type(Path())):
+            def __fspath__(self):
+                calls.append(("path", "fspath"))
+                raise AssertionError("hostile path behavior executed")
+
+        class HostileMapping(Mapping):
+            def __iter__(self):
+                calls.append(("mapping", "iter"))
+                raise AssertionError("hostile mapping behavior executed")
+
+            def __len__(self):
+                calls.append(("mapping", "len"))
+                raise AssertionError("hostile mapping behavior executed")
+
+            def __getitem__(self, key):
+                calls.append(("mapping", "getitem"))
+                raise AssertionError("hostile mapping behavior executed")
+
+        cases = (
+            (HostileEntry(*vars(catalog_entry()).values()), RenderBindings(SERVICE_ID, HOST_ID), FIXTURE_ROOT),
+            (catalog_entry(), HostileBindings(SERVICE_ID, HOST_ID), FIXTURE_ROOT),
+            (catalog_entry(), HostileDict(service_id=SERVICE_ID, designated_host=HOST_ID), FIXTURE_ROOT),
+            (catalog_entry(), HostileMapping(), FIXTURE_ROOT),
+            (catalog_entry(), RenderBindings(SERVICE_ID, HOST_ID), HostilePath(FIXTURE_ROOT)),
+        )
+        for entry, bindings, root in cases:
+            with self.subTest(kind=type(entry).__name__ + type(bindings).__name__ + type(root).__name__):
+                with self.assertRaisesRegex(ValidationError, "invalid catalog project entry|unsafe render bindings|canonical absolute path"):
+                    render_catalog_project(entry, bindings, root)
+        self.assertEqual([], calls)
+
+    def test_injected_inventory_rejects_hostile_outer_and_file_subclasses_without_behavior(self):
+        calls = []
+
+        class HostileIterable:
+            def __iter__(self):
+                calls.append("iter")
+                raise AssertionError("hostile iterable executed")
+
+        class HostileFile(RenderedFile):
+            def __getattribute__(self, name):
+                calls.append("file-" + name)
+                raise AssertionError("hostile RenderedFile executed")
+
+        class HostileList(list):
+            def __iter__(self):
+                calls.append("list-iter")
+                raise AssertionError("hostile list executed")
+
+        for loaded in (
+            HostileIterable(), HostileList(source_inventory()),
+            (HostileFile("compose.yaml", False, b"safe\n"),),
+        ):
+            with self.subTest(kind=type(loaded).__name__), self.assertRaisesRegex(
+                ValidationError, "^invalid catalog source inventory$"
+            ):
+                render_catalog_project(
+                    catalog_entry(), RenderBindings(SERVICE_ID, HOST_ID), FIXTURE_ROOT,
+                    source_loader=lambda _root, _entry, value=loaded: value,
+                )
+        self.assertEqual([], calls)
+
+    def test_rendered_project_file_lookup_rejects_str_subclass_before_equality(self):
+        rendered = render_catalog_project(
+            catalog_entry(), RenderBindings(SERVICE_ID, HOST_ID), FIXTURE_ROOT
+        )
+        calls = []
+
+        class HostileString(str):
+            def __eq__(self, other):
+                calls.append("eq")
+                raise AssertionError("hostile equality executed")
+
+            def __str__(self):
+                calls.append("str")
+                raise AssertionError("hostile string conversion executed")
+
+        with self.assertRaisesRegex(ValidationError, "^unsafe rendered project path$"):
+            rendered.file_bytes(HostileString("compose.yaml"))
+        self.assertEqual([], calls)
 
 
 if __name__ == "__main__":

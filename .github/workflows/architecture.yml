@@ -248,6 +248,9 @@ jobs:
           python3 -c "import yaml; assert yaml.__version__ == '6.0.3'"
       - name: Full catalog unit suite
         run: python3 -m unittest discover -s catalog/tests -p 'test_*.py' -v
+      - name: Exhaustive publication recovery matrix
+        timeout-minutes: 40
+        run: WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS=1 python3 -m unittest catalog.tests.test_publication_recovery -v
       - name: Isolated real publication lifecycle
         env:
           WILDSTONE_CATALOG_EVIDENCE: ${{ runner.temp }}/catalog-evidence

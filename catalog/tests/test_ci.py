@@ -76,6 +76,21 @@ class CatalogCIContracts(unittest.TestCase):
                 self.assertIn(command, block)
         self.assertRegex(block, r"WILDSTONE_CATALOG_EVIDENCE:\s*\$\{\{ runner\.temp \}\}/catalog-evidence")
 
+    def test_catalog_runs_exhaustive_recovery_as_an_explicit_unskippable_step(self) -> None:
+        block = self.jobs["catalog"]
+        exact = (
+            "WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS=1 "
+            "python3 -m unittest catalog.tests.test_publication_recovery -v"
+        )
+        self.assertIn(exact, block)
+        self.assertRegex(
+            block,
+            r"(?s)- name: Exhaustive publication recovery matrix\n"
+            r"\s+timeout-minutes: (?:[1-9]|[1-9][0-9]+)\n"
+            r"\s+run: " + re.escape(exact),
+        )
+        self.assertNotRegex(block, r"(?s)Exhaustive publication recovery matrix.{0,300}continue-on-error")
+
     def test_production_catalog_stays_empty_and_homarr_stays_platform_only(self) -> None:
         catalog = json.loads((ROOT / "catalog/bundled/catalog-v1.json").read_text(encoding="utf-8"))
         self.assertEqual(catalog["projects"], [])

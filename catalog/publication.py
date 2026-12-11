@@ -41,6 +41,7 @@ from catalog.schema import (
     ValidationError,
     inventory_project_files,
     load_bounded_json,
+    validate_project_relative_path,
 )
 
 
@@ -97,8 +98,7 @@ _JOURNAL_KEYS = {
     "session_identity",
 }
 _MAX_JOURNAL_BYTES = 128 * 1024
-_MAX_PROJECT_COMPONENT_BYTES = 255
-_MAX_PROJECT_PATH_BYTES = 4096
+
 
 
 class PublicationError(RuntimeError):
@@ -362,6 +362,18 @@ def _journal_document(plan: "PublicationPlan", phase: str) -> dict[str, object]:
 
 
 def _encode_journal(document: Mapping[str, object]) -> bytes:
+    if type(document) is not dict:
+        raise ValueError
+    paths = document.get("expected_paths")
+    if type(paths) is not list:
+        raise ValueError
+    for record in paths:
+        if type(record) is not dict or type(record.get("path")) is not str:
+            raise ValueError
+        try:
+            validate_project_relative_path(record["path"])
+        except ValidationError as exc:
+            raise ValueError from exc
     return (
         json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         + "\n"
@@ -512,17 +524,12 @@ def _decode_journal(raw: bytes) -> dict[str, object]:
         path, digest, mode = record["path"], record["hash"], record["mode"]
         if type(path) is not str:
             raise ValueError
-        components = path.split("/")
+        try:
+            validate_project_relative_path(path)
+        except ValidationError as exc:
+            raise ValueError from exc
         if (
-            not path or path.startswith("/") or path.endswith("/") or "\\" in path
-            or any(component in {"", ".", ".."} for component in components)
-            or len(components) > MAX_PROJECT_DEPTH
-            or unicodedata.normalize("NFC", path) != path
-            or len(path.encode("utf-8")) > _MAX_PROJECT_PATH_BYTES
-            or any(len(component.encode("utf-8")) > _MAX_PROJECT_COMPONENT_BYTES for component in components)
-            or any(component != component.strip() for component in components)
-            or any(unicodedata.category(character).startswith("C") for character in path)
-            or path.casefold() in seen or type(digest) is not str
+            path.casefold() in seen or type(digest) is not str
             or re.fullmatch(r"[0-9a-f]{64}", digest) is None
             or type(mode) is not str or mode not in {"100644", "100755"}
         ):
@@ -3352,20 +3359,10 @@ def _validate_private_diff_document(raw: bytes) -> dict[str, object]:
             }:
                 raise ValueError
             path = change["path"]
-            if (
-                type(path) is not str or not path or path.startswith("/")
-                or PurePosixPath(path).as_posix() != path
-                or any(part in {"", ".", ".."} for part in path.split("/"))
-                or len(path.split("/")) > MAX_PROJECT_DEPTH
-                or len(path.encode("utf-8")) > _MAX_PROJECT_PATH_BYTES
-                or any(
-                    len(part.encode("utf-8")) > _MAX_PROJECT_COMPONENT_BYTES
-                    for part in path.split("/")
-                )
-                or unicodedata.normalize("NFC", path) != path
-                or any(unicodedata.category(char).startswith("C") for char in path)
-            ):
-                raise ValueError
+            try:
+                validate_project_relative_path(path)
+            except ValidationError as exc:
+                raise ValueError from exc
             sides = []
             for prefix in ("old", "new"):
                 mode = change[prefix + "_mode"]

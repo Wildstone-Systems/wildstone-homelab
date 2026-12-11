@@ -77,7 +77,7 @@ class OfflineRenderTests(unittest.TestCase):
 
         def injected_loader(root, selected):
             loader_calls.append((root, selected))
-            return reversed(vendored)
+            return tuple(reversed(vendored))
 
         denied = AssertionError("network or unexpected subprocess access attempted")
         compose_calls = []

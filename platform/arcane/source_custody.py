@@ -518,6 +518,14 @@ class _Arguments:
 
 
 def relocate(args: object) -> dict[str, str]:
+    if type(args) is not _Arguments:
+        raise CustodyError
+    values = tuple(object.__getattribute__(args, name) for name in (
+        "source", "arcane_root", "custody_root", "transaction_root", "session_id",
+    ))
+    if any(type(value) is not str for value in values):
+        raise CustodyError
+    args = _Arguments(*values)
     source_components = _canonical_absolute(args.source)
     arcane_components = _canonical_absolute(args.arcane_root)
     custody_components = _canonical_absolute(args.custody_root)

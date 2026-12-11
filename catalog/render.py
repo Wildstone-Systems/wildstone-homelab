@@ -15,8 +15,6 @@ from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable, Mapping
 
 from catalog.schema import (
-    MAX_PATH_CHARS,
-    MAX_PROJECT_DEPTH,
     MAX_PROJECT_FILE_BYTES,
     MAX_PROJECT_FILES,
     MAX_PROJECT_OBJECTS,
@@ -27,6 +25,7 @@ from catalog.schema import (
     ValidationError,
     inventory_project_files,
     load_bounded_json,
+    validate_project_relative_path,
 )
 
 
@@ -105,9 +104,20 @@ class RenderedProject:
     desired_configuration_sha256: str
 
     def file_bytes(self, path: str) -> bytes:
-        for item in self.inventory:
-            if item.path == path:
-                return item.content
+        if type(self) is not RenderedProject or type(path) is not str:
+            raise ValidationError("unsafe rendered project path")
+        inventory = object.__getattribute__(self, "inventory")
+        if type(inventory) is not tuple:
+            raise ValidationError("invalid rendered project")
+        for item in inventory:
+            if type(item) is not RenderedFile:
+                raise ValidationError("invalid rendered project")
+            item_path = object.__getattribute__(item, "path")
+            content = object.__getattribute__(item, "content")
+            if type(item_path) is not str or type(content) is not bytes:
+                raise ValidationError("invalid rendered project")
+            if item_path == path:
+                return content
         raise KeyError(path)
 
 
@@ -115,6 +125,8 @@ SourceLoader = Callable[[Path, CatalogProject], Iterable[RenderedFile]]
 
 
 def _canonical_root(value: str | Path) -> Path:
+    if type(value) not in (str, type(Path())):
+        raise ValidationError("catalog source root must be a canonical absolute path")
     try:
         spelling = os.fspath(value)
     except TypeError as exc:
@@ -133,22 +145,10 @@ def _canonical_root(value: str | Path) -> Path:
 
 
 def _canonical_relative_path(value: str) -> str:
-    if (
-        not isinstance(value, str)
-        or not value
-        or len(value) > MAX_PATH_CHARS
-        or value.startswith("/")
-        or value.endswith("/")
-        or "//" in value
-        or "\\" in value
-        or unicodedata.normalize("NFC", value) != value
-        or any(ord(character) < 32 or ord(character) == 127 for character in value)
-    ):
+    try:
+        return validate_project_relative_path(value)
+    except ValidationError as exc:
         raise ValidationError("unsafe rendered project path")
-    path = PurePosixPath(value)
-    if len(path.parts) > MAX_PROJECT_DEPTH or any(part in {"", ".", ".."} for part in path.parts):
-        raise ValidationError("unsafe rendered project path")
-    return path.as_posix()
 
 
 def _lf_bytes(content: bytes) -> bytes:
@@ -184,9 +184,14 @@ def _validated_inventory(
                 raise ValidationError("catalog source inventory exceeded work budget")
             if len(result) >= MAX_PROJECT_FILES:
                 raise ValidationError("catalog source inventory exceeds v1 bounds")
-            if not isinstance(item, RenderedFile) or type(item.executable) is not bool or not isinstance(item.content, bytes):
+            if type(item) is not RenderedFile:
                 raise ValidationError("invalid catalog source inventory")
-            path = _canonical_relative_path(item.path)
+            item_path = object.__getattribute__(item, "path")
+            executable = object.__getattribute__(item, "executable")
+            content = object.__getattribute__(item, "content")
+            if type(item_path) is not str or type(executable) is not bool or type(content) is not bytes:
+                raise ValidationError("invalid catalog source inventory")
+            path = _canonical_relative_path(item_path)
             parts = PurePosixPath(path).parts
             directories.update(parts[:depth] for depth in range(1, len(parts)))
             if len(result) + 1 + len(directories) > MAX_PROJECT_OBJECTS:
@@ -194,13 +199,13 @@ def _validated_inventory(
             folded = path.casefold()
             if folded in seen:
                 raise ValidationError("duplicate catalog source path")
-            if len(item.content) > MAX_PROJECT_FILE_BYTES:
+            if len(content) > MAX_PROJECT_FILE_BYTES:
                 raise ValidationError("catalog source inventory exceeds v1 bounds")
-            total_bytes += len(item.content)
+            total_bytes += len(content)
             if total_bytes > MAX_PROJECT_TOTAL_BYTES:
                 raise ValidationError("catalog source inventory exceeds v1 bounds")
             seen.add(folded)
-            result.append(RenderedFile(path, item.executable, _lf_bytes(item.content)))
+            result.append(RenderedFile(path, executable, _lf_bytes(content)))
     except ValidationError:
         raise
     except Exception as exc:
@@ -476,20 +481,44 @@ def render_catalog_project(
     prove rendering from an already-vendored inventory without any network API.
     """
 
-    if not isinstance(entry, CatalogProject):
+    if type(entry) is not CatalogProject:
         raise ValidationError("invalid catalog project entry")
-    if isinstance(bindings, Mapping):
+    entry_values = tuple(object.__getattribute__(entry, name) for name in (
+        "catalog_project_id", "catalog_project_version", "catalog_project_digest",
+        "template_root", "metadata_template",
+    ))
+    if any(type(value) is not str for value in entry_values):
+        raise ValidationError("invalid catalog project entry")
+    entry = CatalogProject(*entry_values)
+    if (
+        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?", entry.catalog_project_id) is None
+        or re.fullmatch(r"[1-9][0-9]{0,9}", entry.catalog_project_version) is None
+        or re.fullmatch(r"[0-9a-f]{64}", entry.catalog_project_digest) is None
+        or _canonical_relative_path(entry.template_root) != f"projects/{entry.catalog_project_id}"
+        or _canonical_relative_path(entry.metadata_template) != "project.metadata.json"
+    ):
+        raise ValidationError("invalid catalog project entry")
+    if type(bindings) is dict:
         if set(bindings) != {"service_id", "designated_host"}:
             raise ValidationError("unsafe render bindings")
         bindings = RenderBindings(bindings["service_id"], bindings["designated_host"])
     if (
-        not isinstance(bindings, RenderBindings)
-        or not isinstance(bindings.service_id, str)
-        or not isinstance(bindings.designated_host, str)
-        or _SERVICE_ID.fullmatch(bindings.service_id) is None
-        or _HOST_ID.fullmatch(bindings.designated_host) is None
+        type(bindings) is not RenderBindings
     ):
         raise ValidationError("unsafe render bindings")
+    service_id = object.__getattribute__(bindings, "service_id")
+    designated_host = object.__getattribute__(bindings, "designated_host")
+    if (
+        type(service_id) is not str or type(designated_host) is not str
+        or _SERVICE_ID.fullmatch(service_id) is None
+        or _HOST_ID.fullmatch(designated_host) is None
+    ):
+        raise ValidationError("unsafe render bindings")
+    bindings = RenderBindings(service_id, designated_host)
+    if operation_budget is not None and type(operation_budget) is not OperationBudget:
+        raise ValidationError("invalid catalog render budget")
+    if private_root_fd is not None and type(private_root_fd) is not int:
+        raise ValidationError("invalid catalog private root descriptor")
     root = _canonical_root(source_root)
     private = None if private_root is None else _canonical_root(private_root)
     try:
@@ -509,6 +538,8 @@ def render_catalog_project(
         raise
     except Exception as exc:
         raise ValidationError("invalid catalog source inventory") from exc
+    if type(loaded) not in (tuple, list):
+        raise ValidationError("invalid catalog source inventory")
     source = _validated_inventory(loaded, operation_budget)
     catalog_digest = _digest(source)
     if catalog_digest != entry.catalog_project_digest:
