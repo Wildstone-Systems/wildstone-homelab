@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ from catalog import publication as publication_module
 
 
 _ERROR = "catalog command refused"
+_SOURCE_RECOVERY_ERROR = "catalog source preparation recovery required"
 _COMMON = {"--repo", "--catalog", "--known-hosts", "--host"}
 _PREPARE_SOURCE = {
     "--repo", "--source", "--allowlist", "--metadata-contract", "--project",
@@ -88,7 +90,318 @@ def _known_hosts(path: Path) -> dict[str, tuple[str, ...]]:
     return publication_module.ownership._known_hosts(raw)
 
 
-def _prepare_source(values: dict[str, str]) -> int:
+SOURCE_PREPARATION_FAULT_BOUNDARIES = tuple(
+    f"{artifact}_{boundary}"
+    for artifact in ("rendered", "metadata", "allowlist")
+    for boundary in ("temp_write", "temp_fsync", "install", "dir_fsync")
+)
+
+
+class SourcePreparationRecoveryRequired(RuntimeError):
+    """Source evidence was retained because safe cleanup/durability is ambiguous."""
+
+
+_OPEN_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+_OPEN_REGULAR = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+
+
+def _open_absolute_directory(path: Path) -> int:
+    absolute = Path(os.path.abspath(path))
+    if not absolute.is_absolute():
+        raise ValueError
+    descriptor = os.open("/", _OPEN_DIRECTORY)
+    try:
+        for component in absolute.parts[1:]:
+            if component in {"", ".", ".."}:
+                raise ValueError
+            child = os.open(component, _OPEN_DIRECTORY, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _open_child_directory(parent_fd: int, name: str) -> int:
+    if not name or name in {".", ".."} or "/" in name or "\x00" in name:
+        raise ValueError
+    return os.open(name, _OPEN_DIRECTORY, dir_fd=parent_fd)
+
+
+def _revalidate_child_directory(parent_fd: int, name: str, descriptor: int) -> None:
+    named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    retained = os.fstat(descriptor)
+    if (
+        not stat.S_ISDIR(named.st_mode)
+        or _identity(named) != _identity(retained)
+    ):
+        raise SourcePreparationRecoveryRequired
+
+
+def _bounded_entry_names(directory_fd: int, maximum: int) -> tuple[str, ...]:
+    names: list[str] = []
+    with os.scandir(directory_fd) as entries:
+        for entry in entries:
+            if len(names) >= maximum:
+                raise ValueError
+            if type(entry.name) is not str or not entry.name:
+                raise ValueError
+            names.append(entry.name)
+    return tuple(names)
+
+
+def _write_all(descriptor: int, content: bytes) -> None:
+    view = memoryview(content)
+    offset = 0
+    while offset < len(view):
+        written = os.write(descriptor, view[offset:])
+        if written <= 0:
+            raise OSError("short source-preparation write")
+        offset += written
+
+
+def _fsync_file(descriptor: int) -> None:
+    os.fsync(descriptor)
+
+
+def _fsync_directory(descriptor: int) -> None:
+    os.fsync(descriptor)
+
+
+def _identity(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+        info.st_uid, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+def _read_exact_descriptor(descriptor: int, maximum: int) -> bytes:
+    info_before = os.fstat(descriptor)
+    if info_before.st_size > maximum:
+        raise ValueError
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    chunks: list[bytes] = []
+    remaining = maximum + 1
+    while remaining:
+        chunk = os.read(descriptor, min(65536, remaining))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    content = b"".join(chunks)
+    if len(content) > maximum or _identity(os.fstat(descriptor)) != _identity(info_before):
+        raise SourcePreparationRecoveryRequired
+    return content
+
+
+def _read_bounded_regular_path(path: Path, maximum: int) -> bytes:
+    parent_fd = _open_absolute_directory(path.parent)
+    descriptor = -1
+    try:
+        descriptor = os.open(path.name, _OPEN_REGULAR, dir_fd=parent_fd)
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600
+        ):
+            raise ValueError
+        retained = _identity(info)
+        content = _read_exact_descriptor(descriptor, maximum)
+        named = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        if _identity(named) != retained or _identity(os.fstat(descriptor)) != retained:
+            raise SourcePreparationRecoveryRequired
+        return content
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        os.close(parent_fd)
+
+
+def _verify_regular_descriptor(descriptor: int, expected: bytes) -> tuple[int, ...]:
+    info = os.fstat(descriptor)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or stat.S_IMODE(info.st_mode) != 0o600
+        or info.st_uid != os.geteuid()
+        or info.st_size != len(expected)
+        or _read_exact_descriptor(descriptor, len(expected)) != expected
+    ):
+        raise ValueError
+    return _identity(os.fstat(descriptor))
+
+
+def _open_verified_final(directory_fd: int, name: str, expected: bytes) -> bool:
+    try:
+        descriptor = os.open(name, _OPEN_REGULAR, dir_fd=directory_fd)
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        if error.errno in {errno.ELOOP, errno.ENXIO}:
+            raise ValueError from error
+        raise
+    try:
+        _verify_regular_descriptor(descriptor, expected)
+        observed = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if _identity(observed) != _identity(os.fstat(descriptor)):
+            raise SourcePreparationRecoveryRequired
+        return True
+    finally:
+        os.close(descriptor)
+
+
+def _cleanup_owned_temp(
+    directory_fd: int, name: str, descriptor: int,
+    retained_identity: tuple[int, ...], *, exact: bytes | None,
+) -> None:
+    try:
+        current = os.fstat(descriptor)
+        named = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if (
+            _identity(current) != retained_identity
+            or _identity(named) != retained_identity
+            or (exact is not None and _read_exact_descriptor(descriptor, len(exact)) != exact)
+        ):
+            raise SourcePreparationRecoveryRequired
+        os.unlink(name, dir_fd=directory_fd)
+        try:
+            _fsync_directory(directory_fd)
+        except BaseException as error:
+            raise SourcePreparationRecoveryRequired from error
+    except FileNotFoundError:
+        raise SourcePreparationRecoveryRequired
+
+
+def _artifact_temp_name(final_name: str, content: bytes, label: str) -> str:
+    digest = hashlib.sha256(content).hexdigest()
+    if label == "allowlist":
+        return f".{final_name}.{digest[:24]}.tmp"
+    return f".wildstone-prepare-source.{final_name}.{digest[:24]}.tmp"
+
+
+def _install_source_artifact(
+    directory_fd: int, final_name: str, content: bytes, label: str,
+    fault_injector=None,
+) -> None:
+    if len(content) > MAX_PROJECT_FILE_BYTES:
+        raise ValueError
+    temp_name = _artifact_temp_name(final_name, content, label)
+
+    if _open_verified_final(directory_fd, final_name, content):
+        try:
+            temporary = os.open(temp_name, _OPEN_REGULAR, dir_fd=directory_fd)
+        except FileNotFoundError:
+            temporary = -1
+        if temporary >= 0:
+            try:
+                temporary_identity = _verify_regular_descriptor(temporary, content)
+                _cleanup_owned_temp(
+                    directory_fd, temp_name, temporary, temporary_identity, exact=content,
+                )
+            finally:
+                os.close(temporary)
+        try:
+            _fsync_directory(directory_fd)
+        except BaseException as error:
+            raise SourcePreparationRecoveryRequired from error
+        if fault_injector is not None:
+            fault_injector(f"{label}_dir_fsync", {"directory_fd": directory_fd})
+        return
+
+    created = False
+    exposed = False
+    descriptor = -1
+    retained_identity = None
+    try:
+        try:
+            descriptor = os.open(
+                temp_name,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600, dir_fd=directory_fd,
+            )
+            created = True
+            retained_identity = _identity(os.fstat(descriptor))
+            _write_all(descriptor, content)
+            retained_identity = _identity(os.fstat(descriptor))
+            if fault_injector is not None:
+                exposed = True
+                fault_injector(f"{label}_temp_write", {
+                    "directory_fd": directory_fd, "descriptor": descriptor,
+                    "temp_name": temp_name,
+                })
+            _fsync_file(descriptor)
+            retained_identity = _identity(os.fstat(descriptor))
+            if fault_injector is not None:
+                exposed = True
+                fault_injector(f"{label}_temp_fsync", {
+                    "directory_fd": directory_fd, "descriptor": descriptor,
+                    "temp_name": temp_name,
+                })
+        except FileExistsError:
+            descriptor = os.open(temp_name, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory_fd)
+            retained_identity = _verify_regular_descriptor(descriptor, content)
+            _fsync_file(descriptor)
+            if _verify_regular_descriptor(descriptor, content) != retained_identity:
+                raise SourcePreparationRecoveryRequired
+        if retained_identity is None:
+            raise SourcePreparationRecoveryRequired
+        if _verify_regular_descriptor(descriptor, content) != retained_identity:
+            raise SourcePreparationRecoveryRequired
+        named = os.stat(temp_name, dir_fd=directory_fd, follow_symlinks=False)
+        if _identity(named) != retained_identity:
+            raise SourcePreparationRecoveryRequired
+        os.close(descriptor)
+        descriptor = -1
+        try:
+            publication_module._renameat2(
+                directory_fd, temp_name, directory_fd, final_name,
+                publication_module._RENAME_NOREPLACE,
+            )
+        except OSError as error:
+            if error.errno not in {errno.EEXIST, errno.ENOENT}:
+                raise
+            if not _open_verified_final(directory_fd, final_name, content):
+                raise SourcePreparationRecoveryRequired
+            try:
+                descriptor = os.open(temp_name, _OPEN_REGULAR, dir_fd=directory_fd)
+            except FileNotFoundError:
+                descriptor = -1
+            if descriptor >= 0:
+                retained_identity = _verify_regular_descriptor(descriptor, content)
+                _cleanup_owned_temp(
+                    directory_fd, temp_name, descriptor, retained_identity, exact=content,
+                )
+                os.close(descriptor)
+                descriptor = -1
+        if not _open_verified_final(directory_fd, final_name, content):
+            raise SourcePreparationRecoveryRequired
+        if fault_injector is not None:
+            fault_injector(f"{label}_install", {"directory_fd": directory_fd})
+        try:
+            _fsync_directory(directory_fd)
+        except BaseException as error:
+            raise SourcePreparationRecoveryRequired from error
+        if fault_injector is not None:
+            fault_injector(f"{label}_dir_fsync", {"directory_fd": directory_fd})
+    except Exception:
+        if descriptor >= 0 and retained_identity is not None and created:
+            try:
+                _cleanup_owned_temp(
+                    directory_fd, temp_name, descriptor, retained_identity,
+                    exact=content if exposed else None,
+                )
+            except BaseException as cleanup_error:
+                raise SourcePreparationRecoveryRequired from cleanup_error
+        raise
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+def _prepare_source(values: dict[str, str], *, _fault_injector=None) -> int:
     source = Path(values["--source"])
     repository = Path(values["--repo"])
     allowlist = Path(values["--allowlist"])
@@ -96,96 +409,151 @@ def _prepare_source(values: dict[str, str]) -> int:
     project = values["--project"]
     service_id = values["--service-id"]
     host = values["--host"]
-    if not all(path.is_absolute() for path in (source, repository, allowlist, contract_path)):
-        raise ValueError
-    inventory = publication_module.inventory_project_files(source)
-    if len(inventory) != 1 or inventory[0].path != "compose.yaml" or inventory[0].executable:
-        raise ValueError
-    compose = inventory[0].content
-    budget = publication_module.OperationBudget.start(publication_module.OperationLimits())
-    rendered = publication_module._canonical_compose_model(
-        source, repository / "projects" / project, operation_budget=budget,
+    raw_paths = (
+        values["--source"], values["--repo"], values["--allowlist"],
+        values["--metadata-contract"],
     )
-    desired = publication_module.canonical_project_digest((
-        ("compose.rendered.json", False, rendered),
-        ("compose.yaml", False, compose),
-    ))
-    raw_contract = publication_module.ownership._read_bounded_file(
-        contract_path, MAX_PROJECT_FILE_BYTES,
-        "invalid custom metadata contract",
-    )
-    contract = publication_module.load_bounded_json(raw_contract)
-    if type(contract) is not dict:
-        raise ValueError
-    evidence = contract.get("evidence")
     if (
-        contract.get("project_name") != project
-        or contract.get("service_id") != service_id
-        or contract.get("designated_host") != host
-        or contract.get("desired_configuration_sha256") != "$DESIRED_CONFIGURATION_SHA256"
-        or contract.get("catalog") is not None
-        or type(evidence) is not dict
-        or evidence.get("service_id") != service_id
+        not all(path.is_absolute() for path in (source, repository, allowlist, contract_path))
+        or any(value != os.path.abspath(value) or value.startswith("//") for value in raw_paths)
     ):
         raise ValueError
-    contract["desired_configuration_sha256"] = desired
-    metadata = (
-        json.dumps(contract, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        + "\n"
-    ).encode("utf-8")
-    with tempfile.TemporaryDirectory(prefix="wildstone-custom-source-") as temporary:
-        validation_root = Path(temporary) / "projects" / project
-        validation_root.mkdir(parents=True, mode=0o700)
-        (validation_root / "compose.yaml").write_bytes(compose)
-        (validation_root / "compose.rendered.json").write_bytes(rendered)
-        (validation_root / "project.metadata.json").write_bytes(metadata)
-        parsed = publication_module.ProjectMetadata.from_json(
-            metadata, validation_root, {host: (project,)}, operation_budget=budget,
-        )
-    if (
-        parsed.project_name != project or parsed.service_id != service_id
-        or parsed.designated_host != host or parsed.catalog is not None
-        or parsed.desired_configuration_sha256 != desired
-    ):
-        raise ValueError
-    outputs = (
-        (source / "compose.rendered.json", rendered),
-        (source / "project.metadata.json", metadata),
-    )
-    created: list[Path] = []
-    allowlist_fd = os.open(allowlist, os.O_WRONLY | os.O_NOFOLLOW)
+    source_parent_fd = _open_absolute_directory(source.parent)
     try:
-        allowlist_info = os.fstat(allowlist_fd)
-        if (
-            not stat.S_ISREG(allowlist_info.st_mode)
-            or allowlist_info.st_nlink != 1
-            or stat.S_IMODE(allowlist_info.st_mode) != 0o600
-            or allowlist_info.st_uid != os.geteuid()
-            or allowlist_info.st_size != 0
+        source_fd = _open_child_directory(source_parent_fd, source.name)
+    except BaseException:
+        os.close(source_parent_fd)
+        raise
+    try:
+        allowlist_parent_fd = _open_absolute_directory(allowlist.parent)
+    except BaseException:
+        os.close(source_fd)
+        os.close(source_parent_fd)
+        raise
+    try:
+        entries = set(_bounded_entry_names(source_fd, 16))
+        allowed_entries = {
+            "compose.yaml", "compose.rendered.json", "project.metadata.json",
+        }
+        if allowlist.parent == source:
+            allowed_entries.add(allowlist.name)
+        allowed_temp_prefixes = (
+            ".wildstone-prepare-source.compose.rendered.json.",
+            ".wildstone-prepare-source.project.metadata.json.",
+            f".{allowlist.name}.",
+        )
+        if any(
+            entry not in allowed_entries
+            and not any(entry.startswith(prefix) and entry.endswith(".tmp") for prefix in allowed_temp_prefixes)
+            for entry in entries
         ):
             raise ValueError
-        for path, content in outputs:
-            descriptor = os.open(
-                path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+        compose_fd = os.open("compose.yaml", _OPEN_REGULAR, dir_fd=source_fd)
+        try:
+            compose_info = os.fstat(compose_fd)
+            if (
+                not stat.S_ISREG(compose_info.st_mode)
+                or compose_info.st_nlink != 1
+                or compose_info.st_uid != os.geteuid()
+            ):
+                raise ValueError
+            compose_identity = _identity(compose_info)
+            compose = _read_exact_descriptor(compose_fd, MAX_PROJECT_FILE_BYTES)
+        finally:
+            os.close(compose_fd)
+        budget = publication_module.OperationBudget.start(publication_module.OperationLimits())
+        rendered = publication_module._canonical_compose_model(
+            source, repository / "projects" / project, operation_budget=budget,
+        )
+        compose_fd = os.open("compose.yaml", _OPEN_REGULAR, dir_fd=source_fd)
+        try:
+            if (
+                _identity(os.fstat(compose_fd)) != compose_identity
+                or _read_exact_descriptor(compose_fd, MAX_PROJECT_FILE_BYTES) != compose
+            ):
+                raise SourcePreparationRecoveryRequired
+        finally:
+            os.close(compose_fd)
+        desired = publication_module.canonical_project_digest((
+            ("compose.rendered.json", False, rendered),
+            ("compose.yaml", False, compose),
+        ))
+        raw_contract = _read_bounded_regular_path(
+            contract_path, MAX_PROJECT_FILE_BYTES,
+        )
+        contract = publication_module.load_bounded_json(raw_contract)
+        if type(contract) is not dict:
+            raise ValueError
+        evidence = contract.get("evidence")
+        if (
+            contract.get("project_name") != project
+            or contract.get("service_id") != service_id
+            or contract.get("designated_host") != host
+            or contract.get("desired_configuration_sha256") != "$DESIRED_CONFIGURATION_SHA256"
+            or contract.get("catalog") is not None
+            or type(evidence) is not dict
+            or evidence.get("service_id") != service_id
+        ):
+            raise ValueError
+        contract["desired_configuration_sha256"] = desired
+        metadata = (
+            json.dumps(contract, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            + "\n"
+        ).encode("utf-8")
+        with tempfile.TemporaryDirectory(prefix="wildstone-custom-source-") as temporary:
+            validation_root = Path(temporary) / "projects" / project
+            validation_root.mkdir(parents=True, mode=0o700)
+            (validation_root / "compose.yaml").write_bytes(compose)
+            (validation_root / "compose.rendered.json").write_bytes(rendered)
+            (validation_root / "project.metadata.json").write_bytes(metadata)
+            parsed = publication_module.ProjectMetadata.from_json(
+                metadata, validation_root, {host: (project,)}, operation_budget=budget,
             )
-            try:
-                if os.write(descriptor, content) != len(content):
-                    raise OSError
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-            created.append(path)
+        if (
+            parsed.project_name != project or parsed.service_id != service_id
+            or parsed.designated_host != host or parsed.catalog is not None
+            or parsed.desired_configuration_sha256 != desired
+        ):
+            raise ValueError
         allowlist_raw = b"compose.rendered.json\ncompose.yaml\nproject.metadata.json\n"
-        os.ftruncate(allowlist_fd, 0)
-        if os.write(allowlist_fd, allowlist_raw) != len(allowlist_raw):
-            raise OSError
-        os.fsync(allowlist_fd)
-    except BaseException:
-        for path in reversed(created):
-            path.unlink(missing_ok=True)
-        raise
+        expected_source_entries = {
+            "compose.yaml", "compose.rendered.json", "project.metadata.json",
+            _artifact_temp_name("compose.rendered.json", rendered, "rendered"),
+            _artifact_temp_name("project.metadata.json", metadata, "metadata"),
+        }
+        if allowlist.parent == source:
+            expected_source_entries.update({
+                allowlist.name,
+                _artifact_temp_name(allowlist.name, allowlist_raw, "allowlist"),
+            })
+        if not set(_bounded_entry_names(source_fd, 16)).issubset(expected_source_entries):
+            raise ValueError
+        expected_allowlist_temp = _artifact_temp_name(
+            allowlist.name, allowlist_raw, "allowlist",
+        )
+        if any(
+            entry.startswith(f".{allowlist.name}.") and entry.endswith(".tmp")
+            and entry != expected_allowlist_temp
+            for entry in _bounded_entry_names(allowlist_parent_fd, 4096)
+        ):
+            raise ValueError
+        _revalidate_child_directory(source_parent_fd, source.name, source_fd)
+        _install_source_artifact(
+            source_fd, "compose.rendered.json", rendered, "rendered", _fault_injector,
+        )
+        _revalidate_child_directory(source_parent_fd, source.name, source_fd)
+        _install_source_artifact(
+            source_fd, "project.metadata.json", metadata, "metadata", _fault_injector,
+        )
+        _revalidate_child_directory(source_parent_fd, source.name, source_fd)
+        _install_source_artifact(
+            allowlist_parent_fd, allowlist.name, allowlist_raw, "allowlist", _fault_injector,
+        )
+        _revalidate_child_directory(source_parent_fd, source.name, source_fd)
     finally:
-        os.close(allowlist_fd)
+        os.close(allowlist_parent_fd)
+        os.close(source_fd)
+        os.close(source_parent_fd)
     _json({
         "desired_configuration_sha256": desired,
         "files": ["compose.rendered.json", "compose.yaml", "project.metadata.json"],
@@ -433,7 +801,12 @@ def main(argv: list[str] | None = None) -> int:
                 plan.cleanup()
             except BaseException:
                 pass
-        print(_ERROR, file=sys.stderr)
+        print(
+            _SOURCE_RECOVERY_ERROR
+            if isinstance(error, SourcePreparationRecoveryRequired)
+            else _ERROR,
+            file=sys.stderr,
+        )
         return 2
 
 

@@ -3617,13 +3617,21 @@ def _validated_target_classification(
     report: object, exit_code: object, *, project_name: str, service_id: str,
     relative_path: str, designated_host: str, expected_state: str,
 ) -> str:
-    """Validate global authority and select one exact target record."""
+    """Validate every authority record and select one exact target record."""
+    report_fields = {"schema_version", "result", "projects"}
+    record_fields = {
+        "catalog", "changes", "designated_host", "desired_configuration_sha256",
+        "name", "observed_sha256", "ownership", "relative_path", "service_id", "state",
+    }
+    valid_states = {"managed", "modified", "custom"}
+    digest_pattern = re.compile(r"[0-9a-f]{64}\Z")
     if (
         any(type(value) is not str for value in (
             project_name, service_id, relative_path, designated_host, expected_state,
         ))
-        or expected_state not in {"managed", "modified", "custom"}
+        or expected_state not in valid_states
         or type(report) is not dict
+        or set(report) != report_fields
         or type(exit_code) is not int
         or report.get("schema_version") != 1
         or (report.get("result"), exit_code) not in {("clean", 0), ("modified", 1)}
@@ -3632,25 +3640,69 @@ def _validated_target_classification(
         raise PublicationRecoveryRequired(project_name)
     projects = report["projects"]
     related = []
+    names: set[str] = set()
+    paths: set[str] = set()
+    services: set[str] = set()
+    observed_modified = False
     for record in projects:
-        if type(record) is not dict:
+        if type(record) is not dict or set(record) != record_fields:
             raise PublicationRecoveryRequired(project_name)
+        catalog = record["catalog"]
+        changes = record["changes"]
+        strings = (
+            record["name"], record["service_id"], record["relative_path"],
+            record["designated_host"], record["state"], record["ownership"],
+            record["desired_configuration_sha256"], record["observed_sha256"],
+        )
         if (
-            record.get("name") == project_name
-            or record.get("service_id") == service_id
-            or record.get("relative_path") == relative_path
+            any(type(value) is not str for value in strings)
+            or record["state"] not in valid_states
+            or record["ownership"] not in {"catalog-project", "custom-project"}
+            or type(changes) is not list
+            or any(type(change) is not str for change in changes)
+            or len(changes) != len(set(changes))
+            or digest_pattern.fullmatch(record["desired_configuration_sha256"]) is None
+            or digest_pattern.fullmatch(record["observed_sha256"]) is None
+            or not record["name"] or not record["service_id"]
+            or record["relative_path"] != f"projects/{record['name']}"
+            or not record["designated_host"]
+            or (record["ownership"] == "custom-project" and catalog is not None)
+            or (
+                record["ownership"] == "catalog-project"
+                and (
+                    type(catalog) is not dict
+                    or set(catalog) != {"id", "version", "digest"}
+                    or any(type(catalog.get(field)) is not str for field in ("id", "version", "digest"))
+                    or digest_pattern.fullmatch(catalog["digest"]) is None
+                )
+            )
+            or record["name"] in names
+            or record["relative_path"] in paths
+            or record["service_id"] in services
+        ):
+            raise PublicationRecoveryRequired(project_name)
+        names.add(record["name"])
+        paths.add(record["relative_path"])
+        services.add(record["service_id"])
+        observed_modified = observed_modified or record["state"] == "modified"
+        if (
+            record["name"] == project_name
+            or record["service_id"] == service_id
+            or record["relative_path"] == relative_path
         ):
             related.append(record)
-    if len(related) != 1:
+    if (
+        (report["result"] == "modified") != observed_modified
+        or len(related) != 1
+    ):
         raise PublicationRecoveryRequired(project_name)
     target = related[0]
     if (
-        target.get("name") != project_name
-        or target.get("service_id") != service_id
-        or target.get("relative_path") != relative_path
-        or target.get("designated_host") != designated_host
-        or target.get("state") != expected_state
-        or target.get("state") in {"invalid", "dirty", "pending"}
+        target["name"] != project_name
+        or target["service_id"] != service_id
+        or target["relative_path"] != relative_path
+        or target["designated_host"] != designated_host
+        or target["state"] != expected_state
     ):
         raise PublicationRecoveryRequired(project_name)
     return expected_state

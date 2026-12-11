@@ -388,18 +388,103 @@ class PublicationGitTests(unittest.TestCase):
         self.assertEqual(count, self.fixture._git("rev-list", "--count", "HEAD").strip())
         self.assertEqual([], list(self.fixture.transactions.iterdir()))
 
+    def _unsafe_unrelated_report(self, state: str):
+        original = publication_module.ownership.build_report
+
+        def unsafe(*args, **kwargs):
+            report, exit_code = original(*args, **kwargs)
+            report = json.loads(json.dumps(report))
+            unrelated = next(row for row in report["projects"] if row["name"] == "render-project")
+            unrelated["state"] = state
+            report["result"] = "modified"
+            return report, 1
+
+        return unsafe
+
+    def _custom_target_with_unrelated_modified(self):
+        managed, custom_source, custom_allowlist = self._seed_unrelated_modified_project()
+        shutil.rmtree(self.fixture.source)
+        shutil.copytree(custom_source, self.fixture.source)
+        self.fixture.allowlist.write_bytes(custom_allowlist)
+        self.fixture.allowlist.chmod(0o600)
+        request = self.fixture._request(
+            known_hosts={publication_tests.HOST_ID: ("custom-app", "render-project")},
+            catalog_path=managed.catalog_path,
+            catalog_source_root=managed.catalog_source_root,
+        )
+        return request
+
+    def _assert_unsafe_unrelated_publication_retains_journal(self, state: str) -> None:
+        request = self._custom_target_with_unrelated_modified()
+        plan = Publication().prepare(request)
+        with mock.patch.object(
+            publication_module.ownership, "build_report",
+            side_effect=self._unsafe_unrelated_report(state),
+        ), self.assertRaises(PublicationRecoveryRequired):
+            Publication().publish(plan)
+        self.assertNotEqual([], list(self.fixture.transactions.iterdir()))
+        self.assertEqual(
+            "recovered-postcommit",
+            Publication().recover(self._recovery_request(request)).outcome,
+        )
+
+    def _assert_unsafe_unrelated_recovery_retains_journal(self, state: str) -> None:
+        request = self._custom_target_with_unrelated_modified()
+        plan = Publication().prepare(request)
+
+        def lose_response(phase, _plan) -> None:
+            if phase == "before_phase_commit-verified":
+                raise KeyboardInterrupt()
+
+        with self.assertRaises(PublicationRecoveryRequired):
+            Publication(_fault_injector=lose_response).publish(plan)
+        with mock.patch.object(
+            publication_module.ownership, "build_report",
+            side_effect=self._unsafe_unrelated_report(state),
+        ):
+            self.assertEqual(
+                "manual-recovery-required",
+                Publication().recover(self._recovery_request(request)).outcome,
+            )
+        self.assertNotEqual([], list(self.fixture.transactions.iterdir()))
+        self.assertEqual(
+            "recovered-postcommit",
+            Publication().recover(self._recovery_request(request)).outcome,
+        )
+
+    def test_unrelated_dirty_refuses_publication_classification_and_retains_journal(self) -> None:
+        self._assert_unsafe_unrelated_publication_retains_journal("dirty")
+
+    def test_unrelated_pending_refuses_publication_classification_and_retains_journal(self) -> None:
+        self._assert_unsafe_unrelated_publication_retains_journal("pending")
+
+    def test_unrelated_dirty_refuses_postcommit_recovery_and_retains_journal(self) -> None:
+        self._assert_unsafe_unrelated_recovery_retains_journal("dirty")
+
+    def test_unrelated_pending_refuses_postcommit_recovery_and_retains_journal(self) -> None:
+        self._assert_unsafe_unrelated_recovery_retains_journal("pending")
+
     def test_exact_catalog_publication_becomes_managed(self) -> None:
         result = Publication().publish(Publication().prepare(self._managed_request()))
         self.assertEqual(result.state, "managed")
 
-    def test_target_classification_rejects_global_invalid_and_ambiguous_target(self) -> None:
+    def test_target_classification_rejects_every_unsafe_or_ambiguous_global_record(self) -> None:
+        digest = "a" * 64
         target = {
-            "name": "custom-app", "service_id": publication_tests.SERVICE_ID,
+            "catalog": None, "changes": [],
+            "designated_host": publication_tests.HOST_ID,
+            "desired_configuration_sha256": digest,
+            "name": "custom-app", "observed_sha256": digest,
+            "ownership": "custom-project",
             "relative_path": "projects/custom-app",
-            "designated_host": publication_tests.HOST_ID, "state": "custom",
+            "service_id": publication_tests.SERVICE_ID, "state": "custom",
         }
+        other = dict(
+            target, name="other", relative_path="projects/other",
+            service_id="svc_11111111111111111111111111111111", state="modified",
+        )
         selected = publication_module._validated_target_classification(
-            {"schema_version": 1, "result": "modified", "projects": [target]}, 1,
+            {"schema_version": 1, "result": "modified", "projects": [other, target]}, 1,
             project_name="custom-app", service_id=publication_tests.SERVICE_ID,
             relative_path="projects/custom-app", designated_host=publication_tests.HOST_ID,
             expected_state="custom",
@@ -407,9 +492,16 @@ class PublicationGitTests(unittest.TestCase):
         self.assertEqual("custom", selected)
         refused = (
             ({"schema_version": 1, "result": "invalid", "projects": [target]}, 2),
-            ({"schema_version": 1, "result": "modified", "projects": [dict(target, state="dirty")]}, 1),
-            ({"schema_version": 1, "result": "modified", "projects": [dict(target, state="pending")]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, state="dirty"), target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, state="pending"), target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, state="unknown"), target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, extra=True), target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, changes="none"), target]}, 1),
             ({"schema_version": 1, "result": "modified", "projects": [target, dict(target)]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, name=target["name"]), target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, relative_path=target["relative_path"]), target]}, 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, service_id=target["service_id"]), target]}, 1),
+            ({"schema_version": 1, "result": "clean", "projects": [other, target]}, 0),
             ({"schema_version": 1, "result": "modified", "projects": [dict(target, service_id="svc_33333333333333333333333333333333")]}, 1),
         )
         for report, code in refused:

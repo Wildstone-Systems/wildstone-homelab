@@ -7,9 +7,12 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -183,10 +186,10 @@ class CatalogCliTests(unittest.TestCase):
             json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n",
             encoding="utf-8",
         )
+        contract.chmod(0o600)
         (source / "compose.rendered.json").unlink()
         (source / "project.metadata.json").unlink()
-        self.fixture.allowlist.write_text("", encoding="utf-8")
-        self.fixture.allowlist.chmod(0o600)
+        self.fixture.allowlist.unlink()
         arguments = [
             sys.executable, "-m", "catalog", "prepare-source",
             "--repo", str(self.fixture.repo), "--source", str(source),
@@ -231,6 +234,159 @@ class CatalogCliTests(unittest.TestCase):
         self.assert_refused(self._run([
             *self._request_arguments("prepare"), "--action", "publish",
         ]))
+
+    def _authoring_case(self, name: str) -> tuple[dict[str, str], Path, Path]:
+        source = self.fixture.root / f"source-{name}"
+        source.mkdir(mode=0o700)
+        shutil.copyfile(self.fixture.source / "compose.yaml", source / "compose.yaml")
+        (source / "compose.yaml").chmod(0o640)
+        metadata = json.loads(
+            (self.fixture.source / "project.metadata.json").read_text(encoding="utf-8")
+        )
+        metadata["desired_configuration_sha256"] = "$DESIRED_CONFIGURATION_SHA256"
+        contract = self.fixture.root / f"contract-{name}.json"
+        contract.write_text(
+            json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        contract.chmod(0o600)
+        allowlist = self.fixture.root / f"allowlist-{name}.txt"
+        return ({
+            "--repo": str(self.fixture.repo), "--source": str(source),
+            "--allowlist": str(allowlist), "--metadata-contract": str(contract),
+            "--project": "custom-app", "--service-id": publication_tests.SERVICE_ID,
+            "--host": HOST_ID,
+        }, source, allowlist)
+
+    def _assert_complete_authored_source(self, source: Path, allowlist: Path) -> None:
+        self.assertEqual(
+            ["compose.rendered.json", "compose.yaml", "project.metadata.json"],
+            allowlist.read_text(encoding="utf-8").splitlines(),
+        )
+        self.assertGreater((source / "compose.rendered.json").stat().st_size, 0)
+        self.assertGreater((source / "project.metadata.json").stat().st_size, 0)
+        self.assertEqual([], list(source.glob(".wildstone-prepare-source.*.tmp")))
+        self.assertEqual([], list(allowlist.parent.glob(f".{allowlist.name}.*.tmp")))
+
+    def test_prepare_source_fault_boundaries_restart_to_one_exact_complete_set(self) -> None:
+        from catalog import __main__ as cli
+
+        class ProcessDeath(BaseException):
+            pass
+
+        expected = {
+            f"{artifact}_{boundary}"
+            for artifact in ("rendered", "metadata", "allowlist")
+            for boundary in ("temp_write", "temp_fsync", "install", "dir_fsync")
+        }
+        self.assertEqual(expected, set(cli.SOURCE_PREPARATION_FAULT_BOUNDARIES))
+        for index, phase in enumerate(sorted(expected)):
+            with self.subTest(phase=phase):
+                values, source, allowlist = self._authoring_case(str(index))
+
+                def die(boundary: str, _context: object) -> None:
+                    if boundary == phase:
+                        raise ProcessDeath
+
+                with self.assertRaises(ProcessDeath):
+                    cli._prepare_source(values, _fault_injector=die)
+                self.assertEqual(0, cli._prepare_source(values))
+                self.assertEqual(0, cli._prepare_source(values))
+                self._assert_complete_authored_source(source, allowlist)
+
+    def test_prepare_source_io_failure_cleans_only_owned_temps_and_retry_converges(self) -> None:
+        from catalog import __main__ as cli
+
+        for index, primitive in enumerate(("_write_all", "_fsync_file", "_fsync_directory")):
+            with self.subTest(primitive=primitive):
+                values, source, allowlist = self._authoring_case(f"io-{index}")
+                with mock.patch.object(cli, primitive, side_effect=OSError("injected")):
+                    with self.assertRaises((OSError, cli.SourcePreparationRecoveryRequired)):
+                        cli._prepare_source(values)
+                self.assertEqual([], list(source.glob(".wildstone-prepare-source.*.tmp")))
+                self.assertEqual(0, cli._prepare_source(values))
+                self._assert_complete_authored_source(source, allowlist)
+
+    def test_prepare_source_foreign_replacement_and_same_inode_mutation_are_retained(self) -> None:
+        from catalog import __main__ as cli
+
+        for mutation in ("replace", "same-inode"):
+            with self.subTest(mutation=mutation):
+                values, source, _allowlist = self._authoring_case(f"foreign-{mutation}")
+                evidence: dict[str, object] = {}
+
+                def mutate(phase: str, context: object) -> None:
+                    if phase != "rendered_temp_fsync":
+                        return
+                    details = context
+                    directory_fd = details["directory_fd"]
+                    name = details["temp_name"]
+                    if mutation == "replace":
+                        os.unlink(name, dir_fd=directory_fd)
+                        descriptor = os.open(
+                            name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+                            dir_fd=directory_fd,
+                        )
+                    else:
+                        descriptor = os.dup(details["descriptor"])
+                        os.lseek(descriptor, 0, os.SEEK_SET)
+                    os.write(descriptor, b"foreign")
+                    os.ftruncate(descriptor, 7)
+                    os.fsync(descriptor)
+                    evidence["identity"] = os.fstat(descriptor).st_ino
+                    os.close(descriptor)
+
+                with self.assertRaises(cli.SourcePreparationRecoveryRequired):
+                    cli._prepare_source(values, _fault_injector=mutate)
+                retained = list(source.glob(".wildstone-prepare-source.*.tmp"))
+                self.assertEqual(1, len(retained))
+                self.assertEqual(evidence["identity"], retained[0].stat().st_ino)
+                self.assertEqual(b"foreign", retained[0].read_bytes())
+
+    def test_prepare_source_refuses_foreign_final_entries_without_deletion(self) -> None:
+        from catalog import __main__ as cli
+
+        for kind in ("mismatch", "symlink", "hardlink", "fifo"):
+            with self.subTest(kind=kind):
+                values, source, _allowlist = self._authoring_case(f"entry-{kind}")
+                final = source / "compose.rendered.json"
+                foreign = self.fixture.root / f"foreign-{kind}"
+                foreign.write_bytes(b"foreign")
+                foreign.chmod(0o600)
+                if kind == "mismatch":
+                    final.write_bytes(b"foreign")
+                    final.chmod(0o600)
+                elif kind == "symlink":
+                    final.symlink_to(foreign)
+                elif kind == "hardlink":
+                    os.link(foreign, final)
+                else:
+                    os.mkfifo(final, 0o600)
+                with self.assertRaises((ValueError, cli.SourcePreparationRecoveryRequired)):
+                    cli._prepare_source(values)
+                self.assertTrue(final.exists() or final.is_symlink())
+                self.assertEqual(b"foreign", foreign.read_bytes())
+
+    def test_prepare_source_concurrent_writers_never_mix_artifacts(self) -> None:
+        from catalog import __main__ as cli
+
+        values, source, allowlist = self._authoring_case("concurrent")
+        barrier = threading.Barrier(2)
+
+        def run() -> object:
+            barrier.wait()
+            try:
+                return cli._prepare_source(values)
+            except (ValueError, cli.SourcePreparationRecoveryRequired) as exc:
+                return exc
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes = list(executor.map(lambda _index: run(), range(2)))
+        self.assertTrue(all(outcome == 0 or isinstance(
+            outcome, (ValueError, cli.SourcePreparationRecoveryRequired),
+        ) for outcome in outcomes))
+        self.assertIn(0, outcomes)
+        self._assert_complete_authored_source(source, allowlist)
 
     def test_documented_publish_command_transforms_to_closed_adoption_prepare(self) -> None:
         from catalog import __main__ as cli

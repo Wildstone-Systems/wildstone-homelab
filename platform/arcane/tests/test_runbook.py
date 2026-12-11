@@ -800,38 +800,51 @@ class UnifiedCatalogCustodyDocumentationContracts(unittest.TestCase):
         validators = re.findall(r"python3 -c '([^']+)'", script)
         validator = next(code for code in validators if "aggregate_exit" in code)
 
-        def verify(payload: dict, state: str, exit_code: int) -> subprocess.CompletedProcess[str]:
+        def verify(payload: dict, state: str, exit_code: int, host: str = "host_0123456789abcdef0123456789abcdef") -> subprocess.CompletedProcess[str]:
             return subprocess.run(
                 [sys.executable, "-c", validator, "sample-app",
-                 "svc_0123456789abcdef0123456789abcdef", state, str(exit_code)],
+                 "svc_0123456789abcdef0123456789abcdef", state, str(exit_code), host],
                 input=json.dumps(payload), text=True, capture_output=True,
             )
 
+        digest = "a" * 64
         target = {
+            "catalog": None, "changes": [],
             "name": "sample-app", "relative_path": "projects/sample-app",
             "service_id": "svc_0123456789abcdef0123456789abcdef",
             "designated_host": "host_0123456789abcdef0123456789abcdef",
+            "desired_configuration_sha256": digest, "observed_sha256": digest,
+            "ownership": "custom-project",
         }
+        other = dict(
+            target, name="other", relative_path="projects/other",
+            service_id="svc_11111111111111111111111111111111", state="modified",
+        )
         for state, result, exit_code in (
             ("modified", "modified", 1),
             ("managed", "clean", 0),
             ("custom", "modified", 1),
         ):
             with self.subTest(state=state):
+                projects = [dict(target, state=state)]
+                if result == "modified" and state != "modified":
+                    projects.insert(0, other)
                 payload = {
-                    "schema_version": 1, "result": result,
-                    "projects": [dict(target, state=state), {
-                        "name": "other", "relative_path": "projects/other",
-                        "service_id": "svc_11111111111111111111111111111111",
-                        "designated_host": target["designated_host"], "state": "modified",
-                    }],
+                    "schema_version": 1, "result": result, "projects": projects,
                 }
                 self.assertEqual(0, verify(payload, state, exit_code).returncode)
+        wrong_host = dict(target, state="managed", designated_host="host_11111111111111111111111111111111")
         refused = [
             ({"schema_version": 1, "result": "invalid", "projects": [dict(target, state="modified")]}, "modified", 2),
             ({"schema_version": 1, "result": "clean", "projects": [dict(target, state="custom")]}, "managed", 0),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, state="dirty"), dict(target, state="custom")]}, "custom", 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, state="pending"), dict(target, state="custom")]}, "custom", 1),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(other, state="unknown"), dict(target, state="custom")]}, "custom", 1),
             ({"schema_version": 1, "result": "modified", "projects": [dict(target, state="dirty")]}, "dirty", 1),
             ({"schema_version": 1, "result": "modified", "projects": [dict(target, state="modified"), dict(target, state="modified")]}, "modified", 1),
+            ({"schema_version": 1, "result": "clean", "projects": [wrong_host]}, "managed", 0),
+            ({"schema_version": 1, "result": "modified", "projects": [dict(wrong_host, state="modified")]}, "modified", 1),
+            ({"schema_version": 1, "result": "clean", "projects": [dict(target, state="managed", designated_host=None)]}, "managed", 0),
         ]
         for payload, state, exit_code in refused:
             with self.subTest(payload=payload):
