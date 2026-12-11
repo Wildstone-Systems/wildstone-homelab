@@ -56,7 +56,12 @@ class CatalogCIContracts(unittest.TestCase):
         block = self.jobs["catalog"]
         self.assertIn("v=v2.40.3", block)
         self.assertIn(COMPOSE_SHA256, block)
-        self.assertIn("PyYAML==6.0.3", block)
+        requirements = (ROOT / "platform/homarr/ci-requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("PyYAML==6.0.3", requirements)
+        self.assertRegex(requirements, r"--hash=sha256:[0-9a-f]{64}")
+        self.assertIn("--require-hashes --only-binary=:all: --no-deps -r platform/homarr/ci-requirements.txt", block)
+        for command in re.findall(r"(?m)^\s*(python3 -m pip install .*)$", block):
+            self.assertIn("--require-hashes", command)
         required = (
             "python3 -m unittest discover -s catalog/tests -p 'test_*.py' -v",
             "python3 catalog/tests/real_publication_smoke.py",

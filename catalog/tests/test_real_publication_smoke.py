@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -61,7 +63,7 @@ class RealPublicationSmokeTests(unittest.TestCase):
 
         temporary, root = self._fresh_root()
         try:
-            with mock.patch.object(os.path, "ismount", return_value=True):
+            with mock.patch.object(smoke, "_mount_identity", side_effect=(1, 2)):
                 with self.assertRaisesRegex(smoke.SmokeError, "^publication qualification refused$"):
                     smoke.run(root)
         finally:
@@ -81,6 +83,228 @@ class RealPublicationSmokeTests(unittest.TestCase):
             with self.assertRaisesRegex(smoke.SmokeError, "^network disabled$"):
                 urllib.request.urlopen("https://invalid.example")
 
+    def test_overlapping_network_denial_restores_only_after_last_context(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        original = smoke.socket.socket
+        entered = threading.Barrier(3)
+        release = threading.Event()
+        failures: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                with smoke.denied_network():
+                    entered.wait(timeout=2)
+                    release.wait(timeout=2)
+                    self.assertIs(smoke.socket.socket, smoke._deny_network)
+            except BaseException as exc:
+                failures.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        entered.wait(timeout=2)
+        self.assertIs(smoke.socket.socket, smoke._deny_network)
+        release.set()
+        for thread in threads:
+            thread.join(timeout=2)
+        self.assertEqual(failures, [])
+        self.assertIs(smoke.socket.socket, original)
+
+    def test_subprocess_grammar_refuses_network_and_unknown_executables(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        rejected = (
+            ("/usr/bin/git", "clone", "https://invalid.example/repo"),
+            ("/usr/bin/git", "fetch", "origin"),
+            ("/usr/bin/git", "config", "core.sshCommand", "/bin/false"),
+            ("/usr/bin/python3", "-c", "import socket;socket.create_connection(('127.0.0.1',9))"),
+            ("/bin/sh", "-c", "true"),
+        )
+        for command in rejected:
+            with self.subTest(command=command), self.assertRaisesRegex(
+                smoke.SmokeError, "^publication qualification refused$"
+            ):
+                smoke._validate_local_command(command)
+        with smoke.guarded_subprocesses():
+            with self.assertRaisesRegex(smoke.SmokeError, "^publication qualification refused$"):
+                smoke.subprocess.Popen(rejected[2])
+
+    def test_retained_root_cleanup_does_not_delete_foreign_replacement(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        temporary, root = self._fresh_root()
+        retained = smoke._OwnedRoot.capture(root)
+        moved = root.with_name(root.name + "-moved")
+        try:
+            (root / "owned").write_text("owned\n", encoding="utf-8")
+            root.rename(moved)
+            root.mkdir()
+            sentinel = root / "foreign"
+            sentinel.write_text("foreign\n", encoding="utf-8")
+            retained.cleanup()
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "foreign\n")
+            self.assertFalse(moved.exists())
+        finally:
+            retained.close()
+            temporary.cleanup()
+            if moved.exists():
+                smoke._test_remove_tree(moved)
+
+    def test_cleanup_failure_is_fixed_and_chains_original_baseexception(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        temporary, root = self._fresh_root()
+        original = KeyboardInterrupt("original")
+        try:
+            with mock.patch.object(smoke, "_cleanup_entry", side_effect=OSError("injected")):
+                with self.assertRaisesRegex(
+                    smoke.SmokeCleanupRequired, "^publication qualification cleanup required$"
+                ) as raised:
+                    smoke.run(root, _qualification_hook=mock.Mock(side_effect=original))
+            self.assertIs(raised.exception.__cause__, original)
+            self.assertTrue(root.exists())
+        finally:
+            temporary.cleanup()
+
+    def test_path_rmtree_failure_cannot_affect_descriptor_cleanup(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        temporary, root = self._fresh_root()
+        try:
+            with mock.patch.object(smoke.shutil, "rmtree", side_effect=OSError("injected")):
+                result = smoke.run(
+                    root,
+                    _qualification_hook=lambda candidate, _budget:
+                        (candidate / "owned").write_text("owned\n", encoding="utf-8"),
+                )
+            self.assertGreater(result, 0)
+            self.assertFalse(root.exists())
+        finally:
+            temporary.cleanup()
+
+    def test_cleanup_unlink_and_fsync_failures_are_recovery_required(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        for target in ("unlink", "fsync"):
+            temporary, root = self._fresh_root()
+            try:
+                original = getattr(os, target)
+
+                def fail(*_args, **_kwargs):
+                    raise OSError("injected")
+
+                with mock.patch.object(os, target, side_effect=fail):
+                    with self.assertRaisesRegex(
+                        smoke.SmokeCleanupRequired,
+                        "^publication qualification cleanup required$",
+                    ):
+                        smoke.run(
+                            root,
+                            _qualification_hook=lambda candidate, _budget:
+                                (candidate / "owned").write_text("owned\n", encoding="utf-8"),
+                        )
+                self.assertTrue(root.exists())
+                self.assertEqual((root / "owned").exists(), target == "unlink")
+                self.assertIsNotNone(original)
+            finally:
+                temporary.cleanup()
+
+    def test_parent_fsync_failure_reports_cleanup_required_after_exact_removal(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        temporary, root = self._fresh_root()
+        try:
+            with mock.patch.object(os, "fsync", side_effect=(None, OSError("injected"))):
+                with self.assertRaisesRegex(
+                    smoke.SmokeCleanupRequired,
+                    "^publication qualification cleanup required$",
+                ):
+                    smoke.run(
+                        root,
+                        _qualification_hook=lambda candidate, _budget:
+                            (candidate / "owned").write_text("owned\n", encoding="utf-8"),
+                    )
+            self.assertFalse(root.exists())
+        finally:
+            temporary.cleanup()
+
+    def test_stream_runner_retires_descendants_on_every_exit(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        temporary, root = self._fresh_root()
+        script = (
+            "import os,signal,subprocess,sys,time;"
+            "p=subprocess.Popen([sys.executable,'-c',"
+            "'import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(30)'],"
+            "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True);"
+            "open(sys.argv[2],'w').write(str(p.pid));"
+            "m=sys.argv[1];"
+            "sys.stdout.write('x'*5000000) if m in ('overflow','baseexception') else None;"
+            "time.sleep(30) if m=='timeout' else None;"
+            "sys.exit(3 if m=='failure' else 0)"
+        )
+        try:
+            fd_before = len(list(Path("/proc/self/fd").iterdir()))
+            for mode in ("success", "failure", "timeout", "overflow", "baseexception"):
+                pid_file = root / (mode + ".pid")
+                budget = smoke._Budget()
+                if mode == "timeout":
+                    budget.deadline = time.monotonic() + 0.1
+                if mode == "overflow":
+                    budget.output = smoke._MAX_OUTPUT - 1
+                command = (os.sys.executable, "-c", script, mode, str(pid_file))
+                if mode == "success":
+                    smoke._stream_process(budget, root, command)
+                elif mode == "baseexception":
+                    with mock.patch.object(budget, "charge_output", side_effect=KeyboardInterrupt):
+                        with self.assertRaises(KeyboardInterrupt):
+                            smoke._stream_process(budget, root, command)
+                else:
+                    with self.assertRaises(smoke.SmokeError):
+                        smoke._stream_process(budget, root, command)
+                child_pid = int(pid_file.read_text(encoding="ascii"))
+                stat_path = Path("/proc") / str(child_pid) / "stat"
+                if stat_path.exists():
+                    state = stat_path.read_text(encoding="ascii").split(") ", 1)[1][0]
+                    self.assertEqual(state, "Z")
+                self.assertEqual(smoke._owned_processes(), ())
+            self.assertEqual(len(list(Path("/proc/self/fd").iterdir())), fd_before)
+        finally:
+            temporary.cleanup()
+
+    def test_supervisor_enforces_first_over_wall_process_fs_and_output(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        cases = (
+            ("_SUPERVISOR_SECONDS", 0.001),
+            ("_MAX_COMMANDS", 0),
+            ("_RLIMIT_FSIZE", 1),
+            ("_MAX_OUTPUT", 1),
+        )
+        for name, value in cases:
+            temporary, root = self._fresh_root()
+            try:
+                with mock.patch.object(smoke, name, value):
+                    with self.assertRaisesRegex(smoke.SmokeError, "^publication qualification refused$"):
+                        smoke.run(root)
+                self.assertFalse(root.exists())
+                self.assertEqual(smoke._owned_processes(), ())
+            finally:
+                temporary.cleanup()
+
+    def test_supervised_worker_exec_isolates_parent_monkeypatch_state(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        temporary, root = self._fresh_root()
+        try:
+            with mock.patch.object(smoke.subprocess, "Popen", side_effect=AssertionError("parent state")):
+                record = smoke.run(root)
+            self.assertEqual(record["result"], "pass")
+            self.assertFalse(root.exists())
+        finally:
+            temporary.cleanup()
+
     def test_real_lifecycle_is_deterministic_secret_free_and_cleans_exactly(self) -> None:
         from catalog.tests import real_publication_smoke as smoke
 
@@ -97,7 +321,7 @@ class RealPublicationSmokeTests(unittest.TestCase):
                 self.assertNotIn(root_name, serialized)
                 self.assertEqual(
                     set(record),
-                    {"bundle", "cleanup", "commits", "digests", "result", "schema_version", "skipped_capabilities", "states"},
+                    {"bundle", "cleanup", "commits", "digests", "limits", "result", "schema_version", "skipped_capabilities", "states"},
                 )
                 self.assertEqual(record["result"], "pass")
                 self.assertEqual(record["cleanup"], {"paths": 0, "processes": 0, "repositories": 0, "worktrees": 0})
@@ -107,21 +331,15 @@ class RealPublicationSmokeTests(unittest.TestCase):
                 self.assertRegex(str(record["digests"]), r"^[^/]*$")
             finally:
                 temporary.cleanup()
-        normalized = []
-        for record in records:
-            copy = dict(record)
-            copy["digests"] = {key: "<digest>" for key in copy["digests"]}  # type: ignore[index]
-            normalized.append(copy)
-        self.assertEqual(normalized[0], normalized[1])
+        self.assertEqual(records[0], records[1])
 
     def test_baseexception_cleanup_removes_owned_tree_and_processes(self) -> None:
         from catalog.tests import real_publication_smoke as smoke
 
         temporary, root = self._fresh_root()
         try:
-            with mock.patch.object(smoke, "_qualification", side_effect=KeyboardInterrupt):
-                with self.assertRaises(KeyboardInterrupt):
-                    smoke.run(root)
+            with self.assertRaises(KeyboardInterrupt):
+                smoke.run(root, _qualification_hook=mock.Mock(side_effect=KeyboardInterrupt))
             self.assertFalse(root.exists())
             self.assertEqual(smoke._owned_processes(), ())
         finally:
