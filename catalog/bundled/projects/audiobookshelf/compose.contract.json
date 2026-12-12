@@ -1,0 +1,12 @@
+{
+  "persistence": [
+    {"service": "audiobookshelf", "target": "/config"},
+    {"service": "audiobookshelf", "target": "/metadata"}
+  ],
+  "secrets": [],
+  "media": [
+    {"service": "audiobookshelf", "target": "/audiobooks"},
+    {"service": "audiobookshelf", "target": "/podcasts"}
+  ],
+  "published_ports": []
+}

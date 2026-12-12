@@ -247,7 +247,7 @@ class PublicationPrepareTests(unittest.TestCase):
             "observing_host": HOST_ID,
             "catalog_ref": None,
             "catalog_path": Path(__file__).resolve().parents[1] / "bundled" / "catalog-v1.json",
-            "catalog_source_root": Path(__file__).resolve().parents[2],
+            "catalog_source_root": Path(__file__).resolve().parents[1] / "bundled",
             "allowlist": self.allowlist,
             "repository_root": self.repo,
             "transaction_root": self.transactions,
@@ -872,13 +872,13 @@ class PublicationPrepareTests(unittest.TestCase):
     def test_preparation_and_publication_share_one_cumulative_entry_budget(self) -> None:
         limits = replace(
             publication_module.PUBLICATION_OPERATION_LIMITS,
-            filesystem_entries=170,
+            filesystem_entries=192,
         )
         plan = Publication(operation_limits=limits).prepare(self._request())
-        self.assertLessEqual(plan._operation_budget.filesystem_entries, 170)
+        self.assertLessEqual(plan._operation_budget.filesystem_entries, 192)
         with self.assertRaisesRegex(PublicationError, r"^publication refused$"):
             Publication().publish(plan)
-        self.assertEqual(171, plan._operation_budget.filesystem_entries)
+        self.assertEqual(193, plan._operation_budget.filesystem_entries)
         self.assertFalse(plan.destination.exists())
         plan.cleanup()
         self.assertEqual([], list(self.transactions.iterdir()))
