@@ -31,7 +31,7 @@ def catalog_entry(source_root=FIXTURE_ROOT):
     return CatalogProject(
         "render-project",
         "1",
-        "6e517e1257ec5f93d45de9eb7fedce9a9623e4620422305490b4857347a9273b",
+        "1d27f073599c73036583259321497c5e72c075739305cbc60aa1a5e45cd2d325",
         "projects/render-project",
         "project.metadata.json",
     )

@@ -1010,7 +1010,7 @@ class HostileValidationTests(unittest.TestCase):
                 model["services"]["app"]["volumes"][1].update(mutation)
                 model_path.write_text(json.dumps(model), encoding="utf-8")
                 with self.subTest(mutation=tuple(mutation)), self.assertRaisesRegex(
-                    ValidationError, "invalid normalized Compose volume"
+                    ValidationError, "catalog bind must use exact source and target"
                 ):
                     ProjectMetadata.from_json(
                         fixture_text("project-managed.json"), project, {HOST: {"example-app"}}

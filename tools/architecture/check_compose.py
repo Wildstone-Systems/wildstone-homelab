@@ -7,6 +7,7 @@ Exit status: 0 clean, 1 violations found, 2 usage error.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -39,6 +40,20 @@ DSN_PASSWORD = re.compile(
     r"(?:^|\s)password\s*=\s*(?:'[^']+'|\"[^\"]+\"|\S+)",
     re.IGNORECASE,
 )
+
+
+def _load_compose_guard():
+    path = Path(__file__).resolve().parents[2] / "platform/arcane/compose_bind_guard.py"
+    spec = importlib.util.spec_from_file_location("wildstone_check_compose_guard", path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load Compose source validator")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+compose_guard = _load_compose_guard()
 
 
 @dataclass(frozen=True)
@@ -104,6 +119,13 @@ def render_project(project: Path) -> tuple[dict | None, str | None]:
         rendered = json.loads(result.stdout)
     except json.JSONDecodeError as error:
         return None, f"docker compose config returned invalid JSON: {error}"
+    try:
+        source = compose_guard._validate_compose_source(
+            (project / COMPOSE_FILE).read_bytes()
+        )
+        rendered = compose_guard.preserve_bind_create_host_path(source, rendered)
+    except (OSError, compose_guard.GuardError):
+        return None, "Compose source bind policy is invalid"
     return rendered, None
 
 
@@ -173,20 +195,29 @@ def validate_model(relative: str, model: dict, contract: dict) -> list[Violation
                     )
                 )
     services = model.get("services", {})
-    for requirement in contract.get("persistence", []):
-        service_name = requirement["service"]
-        target = requirement["target"]
-        volumes = services.get(service_name, {}).get("volumes", [])
-        if not any(
-            volume.get("target") == target and volume.get("type") in {"bind", "volume"}
-            for volume in volumes
-        ):
-            found.append(
-                Violation(
-                    relative,
-                    f"service {service_name!r} required persistence target {target} must use a bind or volume mount",
-                )
+    for section, read_only in (("persistence", False), ("media", True)):
+        for requirement in contract.get(section, []):
+            service_name = requirement["service"]
+            source = requirement["source"]
+            target = requirement["target"]
+            service = services.get(service_name)
+            volumes = service.get("volumes", []) if isinstance(service, dict) else []
+            matches = [
+                volume for volume in volumes
+                if isinstance(volume, dict) and volume.get("target") == target
+            ] if isinstance(volumes, list) else []
+            valid = (
+                len(matches) == 1
+                and matches[0].get("type") == "bind"
+                and matches[0].get("source") == source
+                and matches[0].get("read_only", False) is read_only
+                and matches[0].get("bind") == {"create_host_path": False}
             )
+            if not valid:
+                found.append(Violation(
+                    relative,
+                    f"service {service_name!r} contract {section} target {target} requires one exact fail-closed bind from {source} with bind.create_host_path=false",
+                ))
     declared_secrets = model.get("secrets", {})
     for secret_name, declaration in sorted(declared_secrets.items()):
         if declaration.get("file") != "/dev/null":
@@ -207,32 +238,6 @@ def validate_model(relative: str, model: dict, contract: dict) -> list[Violation
                 Violation(
                     relative,
                     f"service {service_name!r} must reference required secret {secret_name} backed by a file",
-                )
-            )
-    for requirement in contract.get("media", []):
-        service_name = requirement["service"]
-        target = requirement["target"]
-        volumes = services.get(service_name, {}).get("volumes", [])
-        mount = next((volume for volume in volumes if volume.get("target") == target), None)
-        if mount is None or mount.get("type") != "bind":
-            found.append(
-                Violation(
-                    relative,
-                    f"service {service_name!r} catalog media target {target} must be a bind mount",
-                )
-            )
-        elif not mount.get("read_only", False):
-            found.append(
-                Violation(
-                    relative,
-                    f"service {service_name!r} catalog media target {target} must be read-only",
-                )
-            )
-        elif "bind" not in mount or mount["bind"].get("create_host_path") is True:
-            found.append(
-                Violation(
-                    relative,
-                    f"service {service_name!r} catalog media target {target} must set bind.create_host_path=false",
                 )
             )
     return found
@@ -277,9 +282,9 @@ def load_contract(path: Path) -> tuple[dict | None, str | None]:
     if not isinstance(contract, dict):
         return None, f"invalid {CONTRACT_FILE}: top level must be an object"
     expected_fields = {
-        "persistence": {"service", "target"},
+        "persistence": {"service", "source", "target"},
         "secrets": {"service", "name"},
-        "media": {"service", "target"},
+        "media": {"service", "source", "target"},
         "published_ports": {"service", "target", "protocol"},
     }
     for section, fields in expected_fields.items():

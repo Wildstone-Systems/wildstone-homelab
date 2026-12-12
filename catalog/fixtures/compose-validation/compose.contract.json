@@ -2,6 +2,7 @@
   "persistence": [
     {
       "service": "fixture",
+      "source": "/tmp/wildstone-fixture/state",
       "target": "/var/lib/fixture"
     }
   ],
@@ -14,6 +15,7 @@
   "media": [
     {
       "service": "fixture",
+      "source": "/tmp/wildstone-fixture/media",
       "target": "/media"
     }
   ],

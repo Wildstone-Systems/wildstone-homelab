@@ -178,6 +178,8 @@ class PublicationPrepareTests(unittest.TestCase):
             "      - type: bind\n"
             f"        source: {source}\n"
             "        target: /config\n"
+            "        bind:\n"
+            "          create_host_path: false\n"
         )
         (self.source / "compose.yaml").write_text(compose, encoding="utf-8")
         rendered = subprocess.run(
@@ -186,6 +188,7 @@ class PublicationPrepareTests(unittest.TestCase):
             check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         ).stdout
         model = json.loads(rendered)
+        model["services"]["app"]["volumes"][0]["bind"] = {"create_host_path": False}
         canonical_model = (json.dumps(model, sort_keys=True, separators=(",", ":")) + "\n").encode()
         (self.source / "compose.rendered.json").write_bytes(canonical_model)
         definitions = (

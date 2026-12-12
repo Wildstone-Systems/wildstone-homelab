@@ -5,10 +5,17 @@ import tempfile
 import unittest
 import urllib.request
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from catalog.render import RenderBindings, render_catalog_project
+from catalog.render import (
+    RenderBindings,
+    RenderedFile,
+    canonical_project_digest,
+    compose_bind_guard,
+    render_catalog_project,
+)
 from catalog.schema import BundledCatalog, ProjectMetadata, ValidationError
 from catalog.state import CatalogProvenance, StateInput, StateResult, classify_state
 from tools.architecture.check_compose import validate_model
@@ -37,6 +44,18 @@ def render_project():
     return entry, render_catalog_project(entry, RenderBindings(SERVICE_ID, HOST_ID), PROJECT_ROOT)
 
 
+def source_inventory():
+    return tuple(
+        RenderedFile(path.name, False, path.read_bytes())
+        for path in sorted(PROJECT_ROOT.iterdir())
+        if path.is_file()
+    )
+
+
+def digest_inventory(items):
+    return canonical_project_digest((item.path, item.executable, item.content) for item in items)
+
+
 class AudiobookshelfCatalogTests(unittest.TestCase):
     def test_bundled_catalog_v2_contains_the_complete_project_inventory(self):
         self.assertTrue(PROJECT_ROOT.is_dir(), "Audiobookshelf bundled project is missing")
@@ -54,6 +73,33 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         self.assertEqual(len(catalog.projects), 1)
         self.assertEqual(catalog.projects[0].catalog_project_id, "audiobookshelf")
         self.assertEqual(catalog.projects[0].catalog_project_version, "1")
+
+    def test_authoritative_docs_track_the_exact_nonempty_catalog(self):
+        document = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(document["catalog_version"], "2")
+        self.assertEqual(
+            [project["catalog_project_id"] for project in document["projects"]],
+            ["audiobookshelf"],
+        )
+        docs = (
+            ROOT / "catalog/README.md",
+            ROOT / "docs/design/compose-first-product-and-installer-contract.md",
+        )
+        stale = (
+            "production catalog empty",
+            "empty production catalog",
+            "production catalog contains no application",
+            "keeps the production catalog empty",
+        )
+        for path in docs:
+            text = " ".join(path.read_text(encoding="utf-8").lower().split())
+            with self.subTest(path=path):
+                self.assertIn("catalog version 2", text)
+                self.assertIn("audiobookshelf", text)
+                self.assertIn("homarr remains a platform service", text)
+                self.assertIn("#390", text)
+                for phrase in stale:
+                    self.assertNotIn(phrase, text)
 
     def test_pinned_compose_model_is_exact_and_deterministic(self):
         entry, first = render_project()
@@ -87,8 +133,30 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
             [(mount["source"], mount["target"], mount.get("read_only", False)) for mount in volumes],
             expected,
         )
-        source = (PROJECT_ROOT / "compose.yaml").read_text(encoding="utf-8")
-        self.assertEqual(source.count("create_host_path: false"), 4)
+        source_model = compose_bind_guard._validate_compose_source(
+            (PROJECT_ROOT / "compose.yaml").read_bytes()
+        )
+        source_volumes = source_model["services"]["audiobookshelf"]["volumes"]
+        self.assertEqual(
+            {
+                mount["target"]: (
+                    mount["source"],
+                    mount.get("read_only", "false") == "true",
+                    mount.get("bind", {}).get("create_host_path"),
+                )
+                for mount in source_volumes
+            },
+            {
+                "/config": ("${CONFIG_PATH:?set by compose.fixture.env}", False, "false"),
+                "/metadata": ("${METADATA_PATH:?set by compose.fixture.env}", False, "false"),
+                "/audiobooks": ("${AUDIOBOOKS_PATH:?set by compose.fixture.env}", True, "false"),
+                "/podcasts": ("${PODCASTS_PATH:?set by compose.fixture.env}", True, "false"),
+            },
+        )
+        self.assertTrue(all(
+            mount.get("bind", {}).get("create_host_path") is False
+            for mount in volumes
+        ))
         self.assertEqual(validate_model("audiobookshelf", model, load_contract()), [])
 
         for target in ("/audiobooks", "/podcasts"):
@@ -116,11 +184,116 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
                     for item in rendered.inventory:
                         content = changed_bytes if item.path == "compose.rendered.json" else item.content
                         (project / item.path).write_bytes(content)
-                    with self.assertRaisesRegex(ValidationError, "required mounts must exactly cover"):
+                    with self.assertRaisesRegex(ValidationError, "catalog bind must use exact source and target"):
                         ProjectMetadata.from_json(
                             rendered.file_bytes("project.metadata.json"),
                             project,
                             {HOST_ID: ("audiobookshelf",)},
+                        )
+
+    def test_metadata_schema_refuses_every_noncanonical_bind_shape_with_fixed_error(self):
+        _entry, rendered = render_project()
+        baseline = json.loads(rendered.file_bytes("compose.rendered.json"))
+        mutations = {
+            "wrong-bind-type": lambda volumes, mount: mount.update(bind=[]),
+            "volume": lambda volumes, mount: mount.update(type="volume"),
+            "short-syntax": lambda volumes, mount: volumes.__setitem__(volumes.index(mount), f"{mount['source']}:{mount['target']}"),
+            "duplicate": lambda volumes, mount: volumes.append(deepcopy(mount)),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
+                model = deepcopy(baseline)
+                volumes = model["services"]["audiobookshelf"]["volumes"]
+                mount = next(item for item in volumes if item["target"] == "/config")
+                mutate(volumes, mount)
+                changed_bytes = (
+                    json.dumps(model, sort_keys=True, separators=(",", ":")) + "\n"
+                ).encode()
+                project = Path(temporary) / "projects/audiobookshelf"
+                project.mkdir(parents=True)
+                for item in rendered.inventory:
+                    content = changed_bytes if item.path == "compose.rendered.json" else item.content
+                    (project / item.path).write_bytes(content)
+                with self.assertRaisesRegex(
+                    ValidationError, "catalog bind must use exact source and target",
+                ):
+                    ProjectMetadata.from_json(
+                        rendered.file_bytes("project.metadata.json"),
+                        project,
+                        {HOST_ID: ("audiobookshelf",)},
+                    )
+
+    def test_each_bind_semantic_sabotage_is_refused_without_lexical_bypass(self):
+        entry, _rendered = render_project()
+        inventory = source_inventory()
+        compose = next(item for item in inventory if item.path == "compose.yaml")
+        model_item = next(item for item in inventory if item.path == "compose.rendered.json")
+        targets = ("/config", "/metadata", "/audiobooks", "/podcasts")
+
+        for target in targets:
+            marker = f"        target: {target}\n"
+            for mutation in ("missing", "true"):
+                with self.subTest(layer="source", target=target, mutation=mutation):
+                    text = compose.content.decode("utf-8")
+                    marker_end = text.index(marker) + len(marker)
+                    bind = "        bind:\n          create_host_path: false\n"
+                    mount_end = text.find("      - type:", marker_end)
+                    if mount_end < 0:
+                        mount_end = len(text)
+                    start = text.index(bind, marker_end, mount_end)
+                    replacement = "" if mutation == "missing" else "        bind:\n          create_host_path: true\n"
+                    replacement += "        # create_host_path: false comment padding is not authority\n"
+                    changed_compose = text[:start] + replacement + text[start + len(bind):]
+                    changed = tuple(
+                        RenderedFile(item.path, item.executable, changed_compose.encode())
+                        if item.path == "compose.yaml" else item
+                        for item in inventory
+                    )
+                    changed_entry = replace(entry, catalog_project_digest=digest_inventory(changed))
+                    with self.assertRaisesRegex(
+                        ValidationError,
+                        "catalog bind must use exact source and target",
+                    ):
+                        render_catalog_project(
+                            changed_entry,
+                            RenderBindings(SERVICE_ID, HOST_ID),
+                            PROJECT_ROOT,
+                            source_loader=lambda _root, _entry, items=changed: items,
+                        )
+
+                with self.subTest(layer="normalized", target=target, mutation=mutation):
+                    model = json.loads(model_item.content)
+                    mount = next(
+                        volume
+                        for volume in model["services"]["audiobookshelf"]["volumes"]
+                        if volume["target"] == target
+                    )
+                    if mutation == "missing":
+                        mount.pop("bind", None)
+                    else:
+                        mount["bind"] = {"create_host_path": True}
+                    violations = validate_model("audiobookshelf", model, load_contract())
+                    self.assertEqual(len(violations), 1)
+                    self.assertIn(
+                        f"contract {'media' if target in {'/audiobooks', '/podcasts'} else 'persistence'} target {target} requires one exact fail-closed bind",
+                        violations[0].reason,
+                    )
+                    changed_model = (json.dumps(model, sort_keys=True, separators=(",", ":")) + "\n").encode()
+                    changed = tuple(
+                        RenderedFile(item.path, item.executable, changed_model)
+                        if item.path == "compose.rendered.json" else item
+                        for item in inventory
+                    )
+                    changed_entry = replace(entry, catalog_project_digest=digest_inventory(changed))
+                    with self.assertRaisesRegex(
+                        ValidationError,
+                        "catalog bind must use exact source and target",
+                    ):
+                        render_catalog_project(
+                            changed_entry,
+                            RenderBindings(SERVICE_ID, HOST_ID),
+                            PROJECT_ROOT,
+                            source_loader=lambda _root, _entry, items=changed: items,
                         )
 
     def test_metadata_route_homarr_backup_and_recovery_are_exact(self):

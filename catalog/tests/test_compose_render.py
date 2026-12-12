@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from catalog.render import RenderBindings, render_catalog_project
+from catalog.render import RenderBindings, compose_bind_guard, render_catalog_project
 from catalog.tests.test_render import FIXTURE_ROOT, HOST_ID, SERVICE_ID, catalog_entry
 
 
@@ -65,6 +65,12 @@ class ComposeQualificationTests(unittest.TestCase):
                     timeout=30,
                 )
                 model = json.loads(result.stdout)
+                source_model = compose_bind_guard._validate_compose_source(
+                    (project / "compose.yaml").read_bytes()
+                )
+                model = compose_bind_guard.preserve_bind_create_host_path(
+                    source_model, model
+                )
                 outputs.append(
                     (json.dumps(model, sort_keys=True, separators=(",", ":")) + "\n").encode()
                 )

@@ -10,6 +10,8 @@ services:
       - type: bind
         source: "${STATE_PATH:?set by compose.fixture.env}"
         target: /config
+        bind:
+          create_host_path: false
       - type: bind
         source: "${MEDIA_PATH:?set by compose.fixture.env}"
         target: /media

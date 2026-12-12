@@ -1976,6 +1976,10 @@ class ProjectMetadata:
         storage_ids = [item.id for item in storage]
         if backup.artifacts != tuple(storage_ids) or recovery.restore_order != tuple(storage_ids):
             raise ValidationError("backup artifacts and recovery order must reference every storage id exactly once")
+        bind_contract_error = (
+            "catalog bind must use exact source and target, long bind syntax, "
+            "and bind.create_host_path false"
+        )
         stateful_mounts: dict[str, str] = {}
         readonly_mounts: dict[str, str] = {}
         rendered_sources: list[str] = []
@@ -1996,23 +2000,24 @@ class ProjectMetadata:
                     or not isinstance(volume.get("source"), str)
                     or not isinstance(volume.get("target"), str)
                     or type(volume.get("read_only", False)) is not bool
-                    or ("bind" in volume and volume["bind"] != {})
                 ):
-                    raise ValidationError("invalid normalized Compose volume")
+                    raise ValidationError(bind_contract_error)
+                if volume.get("bind") != {"create_host_path": False}:
+                    raise ValidationError(bind_contract_error)
                 source = _safe_absolute_path(volume["source"], "rendered mount source")
                 target = _safe_absolute_path(volume["target"], "rendered mount target")
                 rendered_sources.append(source)
                 rendered_targets.append(target)
                 collection = readonly_mounts if volume.get("read_only", False) is True else stateful_mounts
                 if target in collection:
-                    raise ValidationError("duplicate Compose mount target")
+                    raise ValidationError(bind_contract_error)
                 collection[target] = source
         if _paths_casefold_overlap(rendered_sources) or _paths_casefold_overlap(rendered_targets):
-            raise ValidationError("case-colliding or overlapping rendered mount paths")
+            raise ValidationError(bind_contract_error)
         if {item.target: item.source for item in storage} != stateful_mounts:
-            raise ValidationError("persistent storage must exactly cover every stateful Compose mount")
+            raise ValidationError(bind_contract_error)
         if {item.target: item.source for item in mounts} != readonly_mounts:
-            raise ValidationError("required mounts must exactly cover read-only Compose mounts")
+            raise ValidationError(bind_contract_error)
 
         duplicate_sets = (
             ("route hostname", [item.hostname.casefold() for item in routes]),

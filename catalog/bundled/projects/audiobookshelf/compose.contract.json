@@ -1,12 +1,12 @@
 {
   "persistence": [
-    {"service": "audiobookshelf", "target": "/config"},
-    {"service": "audiobookshelf", "target": "/metadata"}
+    {"service": "audiobookshelf", "source": "/srv/wildstone/apps/audiobookshelf/config", "target": "/config"},
+    {"service": "audiobookshelf", "source": "/srv/wildstone/apps/audiobookshelf/metadata", "target": "/metadata"}
   ],
   "secrets": [],
   "media": [
-    {"service": "audiobookshelf", "target": "/audiobooks"},
-    {"service": "audiobookshelf", "target": "/podcasts"}
+    {"service": "audiobookshelf", "source": "/srv/wildstone/media/audiobooks", "target": "/audiobooks"},
+    {"service": "audiobookshelf", "source": "/srv/wildstone/media/podcasts", "target": "/podcasts"}
   ],
   "published_ports": []
 }

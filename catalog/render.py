@@ -334,6 +334,19 @@ def _validate_normalized_compose_inner(content: bytes) -> dict[str, str]:
             raise ValidationError("Compose image must use an immutable sha256 digest")
         if service.get("privileged") is True:
             raise ValidationError("privileged Compose services are forbidden")
+        volumes = service.get("volumes", [])
+        if not isinstance(volumes, list):
+            raise ValidationError("invalid normalized Compose service shape")
+        for volume in volumes:
+            if (
+                isinstance(volume, dict)
+                and volume.get("type") == "bind"
+                and volume.get("bind") != {"create_host_path": False}
+            ):
+                raise ValidationError(
+                    "catalog bind must use exact source and target, long bind syntax, "
+                    "and bind.create_host_path false"
+                )
         images[name] = image
     canonical = (json.dumps(model, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
     if content != canonical:

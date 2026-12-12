@@ -40,8 +40,8 @@ def write_project(root, metadata_text=None, model=None, project_name="example-ap
                 "image": PINNED_IMAGE,
                 "expose": [str(port)],
                 "volumes": [
-                    {"type": "bind", "source": f"/srv/wildstone/apps/{project_name}/config", "target": "/config", "read_only": False},
-                    {"type": "bind", "source": "/srv/example-media" if project_name == "example-app" else "/srv/local-media", "target": "/media", "read_only": True},
+                    {"type": "bind", "source": f"/srv/wildstone/apps/{project_name}/config", "target": "/config", "read_only": False, "bind": {"create_host_path": False}},
+                    {"type": "bind", "source": "/srv/example-media" if project_name == "example-app" else "/srv/local-media", "target": "/media", "read_only": True, "bind": {"create_host_path": False}},
                 ],
             }
         }
@@ -936,10 +936,10 @@ class SchemaNegativeTests(unittest.TestCase):
             model_path = project / "compose.rendered.json"
             model = json.loads(model_path.read_text(encoding="utf-8"))
             model["services"]["app"]["volumes"].append(
-                {"type": "bind", "source": "/srv/Example-Media", "target": "/MEDIA", "read_only": True}
+                {"type": "bind", "source": "/srv/Example-Media", "target": "/MEDIA", "read_only": True, "bind": {"create_host_path": False}}
             )
             model_path.write_text(json.dumps(model), encoding="utf-8")
-            with self.assertRaisesRegex(ValidationError, "case-colliding or overlapping rendered mount paths"):
+            with self.assertRaisesRegex(ValidationError, "catalog bind must use exact source and target"):
                 ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
 
     def test_rejects_symlinked_project_root(self):
