@@ -257,18 +257,6 @@ jobs:
         run: python3 catalog/tests/real_publication_smoke.py
       - name: Isolated real Audiobookshelf runtime qualification
         run: python3 catalog/tests/real_audiobookshelf_smoke.py
-      - name: Disposable VM Audiobookshelf reboot qualification
-        timeout-minutes: 30
-        run: |
-          set -euo pipefail
-          required=(qemu-system-x86_64 qemu-img cloud-localds ssh scp ssh-keygen ffmpeg)
-          for tool in "${required[@]}"; do
-            if ! command -v "$tool" >/dev/null; then
-              echo "virtualization prerequisite absent: $tool; reboot smoke skipped"
-              exit 0
-            fi
-          done
-          python3 catalog/tests/real_audiobookshelf_reboot_smoke.py
       - name: Full Arcane suite
         run: python3 -m unittest discover -s platform/arcane/tests -p 'test_*.py' -v
       - name: Architecture checks
@@ -286,3 +274,66 @@ jobs:
           echo "a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
           "$RUNNER_TEMP/gitleaks" dir --redact --no-banner "$RUNNER_TEMP/catalog-evidence"
+
+  audiobookshelf-reboot:
+    name: Audiobookshelf reboot qualification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install signature and manifest-locked QEMU closure
+        run: |
+          set -euo pipefail
+          snapshot=20261212T000000Z
+          sudo rm -f /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources
+          cat >"$RUNNER_TEMP/ubuntu-snapshot.sources" <<EOF
+          Types: deb
+          URIs: https://snapshot.ubuntu.com/ubuntu/$snapshot/
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Check-Valid-Until: no
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo install -m 0644 "$RUNNER_TEMP/ubuntu-snapshot.sources" /etc/apt/sources.list.d/ubuntu-snapshot.sources
+          sudo apt-get update
+          mapfile -t packages < <(grep -Ev '^(#|$)' catalog/tests/qemu-ci-packages.txt)
+          apt-get --simulate --no-install-recommends --allow-downgrades install "${packages[@]}" \
+            | sed -nE 's/^Inst ([^ ]+)( \[[^]]+\])? \(([^ ]+).*/\1=\3/p' | sort -u >"$RUNNER_TEMP/qemu-transaction.txt"
+          while IFS= read -r package; do
+            grep -Fqx "$package" catalog/tests/qemu-ci-packages.txt || {
+              echo "unlocked QEMU dependency refused" >&2
+              exit 1
+            }
+          done <"$RUNNER_TEMP/qemu-transaction.txt"
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --allow-downgrades "${packages[@]}"
+          while IFS='=' read -r package version; do
+            test "$(dpkg-query -W -f='${Version}' "$package")" = "$version"
+          done < <(grep -Ev '^(#|$)' catalog/tests/qemu-ci-packages.txt)
+          qemu-system-x86_64 --version
+          qemu-img --version
+          command -v ssh scp ssh-keygen >/dev/null
+      - name: VM boundary suite
+        run: python3 -m unittest catalog.tests.test_real_audiobookshelf_reboot_smoke -v
+      - name: Required disposable VM Audiobookshelf reboot qualification
+        timeout-minutes: 32
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/reboot-evidence.json"
+          python3 catalog/tests/real_audiobookshelf_reboot_smoke.py | tee "$evidence"
+          python3 - "$evidence" <<'PY'
+          import json, re, sys
+          value = json.load(open(sys.argv[1], encoding="utf-8"))
+          uuid = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+          assert value["result"] == "pass"
+          assert value["virtualization"] == "qemu-tcg"
+          assert value["docker_auto_start"] is True
+          assert value["compose_restart"] == "unless-stopped"
+          assert value["arcane_started"] is False
+          assert value["state"] == {"items": 1, "libraries": 1, "progress": 0.5, "users": 1}
+          assert uuid.fullmatch(value["guest_boot_id_before"])
+          assert uuid.fullmatch(value["guest_boot_id_after"])
+          assert value["guest_boot_id_before"] != value["guest_boot_id_after"]
+          assert value["cleanup"] == "owned QEMU process group/private disk/seed/temp root absent"
+          PY

@@ -37,19 +37,29 @@ class RebootDriverBoundaryTests(unittest.TestCase):
 
     def test_qemu_is_tcg_user_network_only_without_host_passthrough(self):
         smoke = load_driver()
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            command = smoke.qemu_command(root / "overlay.qcow2", root / "seed.iso", 24567)
+        command = smoke.qemu_command(47, 48, 24567)
         joined = " ".join(command)
         self.assertIn("accel=tcg", joined)
         self.assertIn("hostfwd=tcp:127.0.0.1:24567-:22", joined)
-        self.assertNotRegex(joined, r"\b(?:bridge|tap|virtfs|9p|smb)\b")
+        self.assertIn('"filename":"/proc/self/fd/47"', joined)
+        self.assertIn('"dir":"/proc/self/fd/48"', joined)
+        self.assertIn('"label":"cidata"', joined)
+        self.assertNotIn("-drive", command)
+        self.assertNotRegex(joined, r"\b(?:bridge|tap|virtfs|9p|smb|16G)\b")
         self.assertNotIn("/dev/kvm", joined)
-        self.assertIn("snapshot=off", joined)
-        with mock.patch.object(smoke.shutil, "which", return_value="/qualified/tool"), mock.patch.object(
-            smoke.Path, "exists", return_value=True
-        ):
+        self.assertIn("-smp 1", joined)
+        self.assertIn("-m 2048", joined)
+        with mock.patch.object(smoke.shutil, "which", return_value="/qualified/tool"):
             smoke.require_prerequisites()
+
+    def test_hostile_tmpdir_never_enters_qemu_paths(self):
+        smoke = load_driver()
+        for hostile in ("/tmp/hostile,cache=writeback=on", "/tmp/hostile=on", "/tmp/hostile\noption"):
+            with self.subTest(hostile=repr(hostile)), mock.patch.dict(os.environ, {"TMPDIR": hostile}):
+                base = smoke.qualification_run_base()
+                self.assertNotIn("hostile", str(base))
+                self.assertRegex(str(base), r"^/[A-Za-z0-9._/-]+$")
+        self.assertNotRegex(" ".join(smoke.qemu_command(7, 8, 23456)), r"hostile|cache=writeback")
 
     def test_cache_download_rejects_wrong_digest_and_partial_file(self):
         smoke = load_driver()
@@ -60,10 +70,155 @@ class RebootDriverBoundaryTests(unittest.TestCase):
                 read=mock.Mock(side_effect=[b"wrong", b""]),
             )
         ):
-            cache = Path(directory)
+            cache = Path(directory) / "cache"
             with self.assertRaisesRegex(smoke.RebootError, "image checksum refused"):
                 smoke.acquire_image(cache, "https://example.invalid/image", "0" * 64)
             self.assertEqual(list(cache.iterdir()), [])
+
+    def test_cache_root_and_image_refuse_symlink_hardlink_and_replacement(self):
+        smoke = load_driver()
+        payload = b"verified-image"
+        digest = smoke.hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            bad_cache = parent / "bad-cache"
+            bad_cache.mkdir(mode=0o700)
+            bad_digest = "0" * 64
+            (bad_cache / (bad_digest + ".img")).write_bytes(b"not-the-digest")
+            os.chmod(bad_cache / (bad_digest + ".img"), 0o600)
+            before_fds = len(list(Path("/proc/self/fd").iterdir()))
+            for _ in range(3):
+                with self.assertRaisesRegex(smoke.RebootError, "image checksum refused"):
+                    smoke.acquire_image(bad_cache, "https://example.invalid/image", bad_digest)
+            self.assertEqual(len(list(Path("/proc/self/fd").iterdir())), before_fds)
+
+            real = parent / "real"
+            real.mkdir(mode=0o700)
+            symlink = parent / "cache"
+            symlink.symlink_to(real, target_is_directory=True)
+            with self.assertRaisesRegex(smoke.RebootError, "cache root refused"):
+                smoke.acquire_image(symlink, "https://example.invalid/image", digest)
+            symlink.unlink()
+            cache = parent / "cache"
+            cache.mkdir(mode=0o700)
+            image_path = cache / f"{digest}.img"
+            image_path.write_bytes(payload)
+            os.chmod(image_path, 0o600)
+            hardlink = cache / "alias"
+            os.link(image_path, hardlink)
+            with self.assertRaisesRegex(smoke.RebootError, "image checksum refused"):
+                smoke.acquire_image(cache, "https://example.invalid/image", digest)
+            hardlink.unlink()
+            image = smoke.acquire_image(cache, "https://example.invalid/image", digest)
+            os.chmod(cache, 0o755)
+            with self.assertRaisesRegex(smoke.RebootError, "cache image changed"):
+                image.validate_visible()
+            os.chmod(cache, 0o700)
+            original = cache / "original"
+            image_path.rename(original)
+            image_path.write_bytes(b"replacement")
+            os.chmod(image_path, 0o600)
+            os.lseek(image.fd, 0, os.SEEK_SET)
+            self.assertEqual(os.read(image.fd, len(payload)), payload)
+            with self.assertRaisesRegex(smoke.RebootError, "cache image changed"):
+                image.validate_visible()
+            image.close()
+            image_path.unlink(); original.rename(image_path)
+            image = smoke.acquire_image(cache, "https://example.invalid/image", digest)
+            moved_cache = parent / "moved-cache"
+            cache.rename(moved_cache)
+            cache.mkdir(mode=0o700)
+            with self.assertRaises(smoke.RebootError):
+                image.validate_visible()
+            image.close()
+            cache.rmdir(); moved_cache.rename(cache)
+
+    def test_operation_deadline_and_qemu_resource_limits_are_aggregate(self):
+        smoke = load_driver()
+        budget = smoke.OperationBudget(total_seconds=0.05, cleanup_seconds=0.01)
+        with self.assertRaisesRegex(smoke.RebootError, "operation deadline exceeded"):
+            smoke.run((sys.executable, "-c", "import time; time.sleep(30)"), timeout=30, budget=budget)
+        limits = smoke.qemu_resource_limits()
+        self.assertEqual(limits[smoke.resource.RLIMIT_CPU], (1750, 1750))
+        self.assertEqual(limits[smoke.resource.RLIMIT_AS], (6 * 1024**3, 6 * 1024**3))
+        self.assertEqual(limits[smoke.resource.RLIMIT_FSIZE], (8 * 1024**3, 8 * 1024**3))
+        self.assertEqual(limits[smoke.resource.RLIMIT_CORE], (0, 0))
+
+    def test_private_disk_is_fd_backed_bounded_and_replacement_detected(self):
+        smoke = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            cache = parent / "cache"
+            cache.mkdir(mode=0o700)
+            source = cache / "source"
+            smoke.run(("qemu-img", "create", "-q", "-f", "qcow2", str(source), "64M"), timeout=10)
+            payload = source.read_bytes()
+            digest = smoke.hashlib.sha256(payload).hexdigest()
+            image_path = cache / f"{digest}.img"
+            source.rename(image_path)
+            os.chmod(image_path, 0o600)
+            image = smoke.acquire_image(cache, "https://example.invalid/image", digest)
+            root = parent / "run"
+            root.mkdir(mode=0o700)
+            lease = smoke.RootLease.open(root)
+            disk_fd = smoke.prepare_vm_disk(lease, image, smoke.OperationBudget(total_seconds=30, cleanup_seconds=2))
+            info = smoke._qemu_image_info(disk_fd, smoke.OperationBudget(total_seconds=10, cleanup_seconds=1))
+            self.assertEqual(info["virtual-size"], 8 * 1024**3)
+            saved = root / "saved"
+            (root / "vm.qcow2").rename(saved)
+            (root / "vm.qcow2").write_bytes(b"replacement")
+            with self.assertRaisesRegex(smoke.RebootError, "qualification artifact changed"):
+                lease.validate_file("vm.qcow2", disk_fd)
+            (root / "vm.qcow2").unlink()
+            saved.rename(root / "vm.qcow2")
+            os.close(disk_fd)
+            image.close()
+            lease.remove({"vm.qcow2"})
+
+    def test_cache_replacement_during_conversion_is_refused_after_fd_copy(self):
+        smoke = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            cache = parent / "cache"
+            cache.mkdir(mode=0o700)
+            source = cache / "source"
+            smoke.run(("qemu-img", "create", "-q", "-f", "qcow2", str(source), "64M"), timeout=10)
+            digest = smoke.hashlib.sha256(source.read_bytes()).hexdigest()
+            image_path = cache / f"{digest}.img"
+            source.rename(image_path); os.chmod(image_path, 0o600)
+            image = smoke.acquire_image(cache, "https://example.invalid/image", digest)
+            root = parent / "run"; root.mkdir(mode=0o700); lease = smoke.RootLease.open(root)
+            original_run = smoke.run
+            saved = cache / "saved"
+            def sabotaged(argv, **kwargs):
+                if len(argv) > 1 and argv[1] == "convert":
+                    image_path.rename(saved)
+                    image_path.write_bytes(b"replacement"); os.chmod(image_path, 0o600)
+                return original_run(argv, **kwargs)
+            with mock.patch.object(smoke, "run", side_effect=sabotaged):
+                with self.assertRaisesRegex(smoke.RebootError, "cache image changed"):
+                    smoke.prepare_vm_disk(lease, image, smoke.OperationBudget(total_seconds=30, cleanup_seconds=2))
+            image_path.unlink(); saved.rename(image_path)
+            image.close()
+            lease.remove({"vm.qcow2"})
+
+    def test_workflow_requires_and_validates_reboot_evidence_without_skip(self):
+        workflow = (DRIVER.parents[2] / ".github/workflows/architecture.yml").read_text(encoding="utf-8")
+        self.assertIn("Audiobookshelf reboot qualification", workflow)
+        self.assertIn("qemu-system-x86_64", workflow)
+        self.assertIn("qemu-img", workflow)
+        self.assertIn("qemu-ci-packages.txt", workflow)
+        self.assertIn("reboot-evidence.json", workflow)
+        reboot_job = workflow.split("  audiobookshelf-reboot:\n", 1)[1]
+        self.assertIn("snapshot.ubuntu.com/ubuntu/$snapshot/", reboot_job)
+        self.assertIn("Components: main universe", reboot_job)
+        self.assertIn("Check-Valid-Until: no", reboot_job)
+        self.assertNotRegex(reboot_job, r"reboot smoke skipped|virtualization prerequisite absent|exit 0|cloud-localds")
+        manifest = DRIVER.with_name("qemu-ci-packages.txt").read_text(encoding="utf-8").splitlines()
+        packages = [line for line in manifest if line and not line.startswith("#")]
+        self.assertGreaterEqual(len(packages), 80)
+        self.assertTrue(all(re.fullmatch(r"[a-z0-9.+-]+=[^ =]+", line) for line in packages))
+        self.assertEqual(len(packages), len(set(line.split("=", 1)[0] for line in packages)))
 
     def test_cleanup_targets_only_owned_qemu_group_and_root(self):
         smoke = load_driver()
