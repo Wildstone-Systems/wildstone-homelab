@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
 PROJECT = Path(__file__).resolve().parents[1]
 MODULE_PATH = PROJECT / "ownership.py"
 SOURCE_FIXTURE = ROOT / "catalog/fixtures/valid/render-project"
+OWNERSHIP_FIXTURE = PROJECT / "ownership.fixture.json"
 SERVICE_ID = "svc_0123456789abcdef0123456789abcdef"
 HOST_ID = "host_0123456789abcdef0123456789abcdef"
 OTHER_HOST = "host_fedcba9876543210fedcba9876543210"
@@ -30,15 +31,21 @@ ownership = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = ownership
 spec.loader.exec_module(ownership)
 
-from catalog.render import RenderBindings, render_catalog_project
-from catalog.schema import CatalogProject, OperationBudget, OperationLimits, ValidationError
+from catalog.render import RenderBindings, canonical_project_digest, render_catalog_project
+from catalog.schema import (
+    CatalogProject, OperationBudget, OperationLimits, ValidationError,
+    inventory_project_files,
+)
 
 
 def source_entry() -> CatalogProject:
+    inventory = inventory_project_files(SOURCE_FIXTURE)
     return CatalogProject(
         "render-project",
         "1",
-        "6e517e1257ec5f93d45de9eb7fedce9a9623e4620422305490b4857347a9273b",
+        canonical_project_digest(
+            (item.path, item.executable, item.content) for item in inventory
+        ),
         "projects/render-project",
         "project.metadata.json",
     )
@@ -91,6 +98,19 @@ class OwnershipReportTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
+
+    def test_fixture_entry_digest_is_derived_by_production_canonical_digest(self) -> None:
+        inventory = inventory_project_files(SOURCE_FIXTURE)
+        expected = canonical_project_digest(
+            (item.path, item.executable, item.content) for item in inventory
+        )
+        self.assertEqual(
+            expected, source_entry().catalog_project_digest,
+        )
+        fixture = json.loads(OWNERSHIP_FIXTURE.read_text(encoding="utf-8"))
+        self.assertEqual(
+            expected, fixture["expected"]["catalog"]["digest"],
+        )
 
     def git(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(

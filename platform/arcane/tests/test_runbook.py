@@ -882,10 +882,11 @@ class UnifiedCatalogCustodyDocumentationContracts(unittest.TestCase):
         self.assertIn("docker compose -f /srv/wildstone/config/projects/<project>/compose.yaml config", self.catalog)
         self.assertRegex(self.catalog_flat, r"(?is)Arcane.{0,100}Homarr.{0,100}identity.{0,100}Caddy.{0,180}unavailable")
         self.assertRegex(self.catalog_flat, r"(?is)Caddy public root.{0,160}never.{0,80}private key")
-        self.assertIn("Homarr remains platform-only", self.catalog_flat)
-        self.assertRegex(self.catalog_flat, r"(?is)later app issue.{0,200}reviewed links.{0,120}visibility metadata")
+        self.assertRegex(self.catalog_flat, r"(?is)Homarr remains a platform service.{0,100}rather than a catalog application")
+        self.assertRegex(self.catalog_flat, r"(?is)catalog version 2.{0,100}Audiobookshelf.{0,120}first reviewed application")
+        self.assertRegex(self.catalog_flat, r"(?is)Audiobookshelf link.{0,120}visibility metadata")
         self.assertRegex(self.catalog_flat, r"(?is)conflict-preserving manual onboarding")
-        self.assertRegex(self.catalog_flat, r"(?is)empty production catalog.{0,160}no application")
+        self.assertRegex(self.catalog_flat, r"(?is)Catalog browsing.{0,100}installation UI.{0,80}#390")
         self.assertRegex(self.docs_flat, r"(?is)do(?:es)? not authorize.{0,100}live deployment")
 
 

@@ -191,6 +191,43 @@ class DriverBoundaryTests(unittest.TestCase):
         self.assertIn(str(isolation.arcane_container), override)
         self.assertIn(str(isolation.caddy_container), override)
 
+    def test_catalog_fixture_render_preserves_fail_closed_bind_policy(self) -> None:
+        smoke = load_driver()
+        from catalog.render import ValidationError, _validate_normalized_compose
+
+        isolation = smoke.Isolation("wildstone-arcane-smoke-0123456789abcdef")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            smoke.prepare_layout(isolation, root)
+            rendered_path = (
+                root / "catalog" / "bundled" / "projects" /
+                "catalog-fixture" / "compose.rendered.json"
+            )
+            model = json.loads(rendered_path.read_text(encoding="utf-8"))
+
+        volumes = model["services"]["app"]["volumes"]
+        self.assertEqual({"/state", "/www"}, {item["target"] for item in volumes})
+        for volume in volumes:
+            with self.subTest(target=volume["target"]):
+                self.assertEqual({"create_host_path": False}, volume.get("bind"))
+                for value in (None, True):
+                    sabotaged = json.loads(json.dumps(model))
+                    candidate = next(
+                        item for item in sabotaged["services"]["app"]["volumes"]
+                        if item["target"] == volume["target"]
+                    )
+                    if value is None:
+                        candidate.pop("bind", None)
+                    else:
+                        candidate["bind"] = {"create_host_path": value}
+                    with self.assertRaisesRegex(
+                        ValidationError,
+                        "^catalog bind must use exact source and target, long bind syntax, and bind.create_host_path false$",
+                    ):
+                        _validate_normalized_compose(
+                            json.dumps(sabotaged, sort_keys=True, separators=(",", ":")).encode()
+                        )
+
     def test_cleanup_attempts_exact_resources_after_baseexception(self) -> None:
         smoke = load_driver()
         isolation = smoke.Isolation("wildstone-arcane-smoke-fedcba9876543210")
