@@ -18,6 +18,7 @@ import secrets
 import selectors
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -36,7 +37,6 @@ MAX_BODY = 1024 * 1024
 SAFE_ENV = {
     "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     "HOME": "/nonexistent",
-    "DOCKER_CONFIG": os.environ.get("DOCKER_CONFIG", str(Path.home() / ".docker")),
     "LANG": "C.UTF-8",
     "LC_ALL": "C.UTF-8",
 }
@@ -51,6 +51,94 @@ class CommandResult:
     returncode: int
     stdout: bytes
     stderr: bytes
+
+
+DOCKER_ENDPOINT = None
+_DOCKER_ENV_KEYS = frozenset({"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_CONFIG"})
+
+
+def _path_identity_nofollow(path: Path) -> PathIdentity:
+    info = path.stat(follow_symlinks=False)
+    return PathIdentity(info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode))
+
+
+class DockerEndpoint:
+    def __init__(self, config: Path, socket_path: Path, socket_fd: int, socket_identity: PathIdentity):
+        self.config = config
+        self.socket_path = socket_path
+        self.socket_fd = socket_fd
+        self.socket_identity = socket_identity
+
+    @classmethod
+    def open(cls, root: Path, *, socket_path: Path = Path("/var/run/docker.sock")) -> "DockerEndpoint":
+        if any(name in os.environ for name in _DOCKER_ENV_KEYS):
+            raise SmokeError("Docker endpoint refused")
+        config = root / "docker-config"
+        descriptor = -1
+        try:
+            config.mkdir(mode=0o700)
+            if stat.S_IMODE(config.stat(follow_symlinks=False).st_mode) != 0o700:
+                raise OSError
+            config_file = config / "config.json"
+            file_fd = os.open(config_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                if os.write(file_fd, b"{}\n") != 3:
+                    raise OSError
+                os.fsync(file_fd)
+            finally:
+                os.close(file_fd)
+            descriptor = os.open(socket_path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+            identity = _path_identity_nofollow(socket_path)
+            if identity.file_type != stat.S_IFSOCK or _fd_identity(descriptor) != identity:
+                raise OSError
+            endpoint = cls(config, socket_path, descriptor, identity)
+            endpoint.validate()
+            endpoint.ping()
+            endpoint.validate()
+            return endpoint
+        except (OSError, SmokeError):
+            if descriptor >= 0:
+                os.close(descriptor)
+            raise SmokeError("Docker endpoint refused") from None
+
+    def environment(self) -> dict[str, str]:
+        return {**SAFE_ENV, "DOCKER_CONFIG": str(self.config)}
+
+    def command(self, argv: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+        return ("docker", "--config", str(self.config), "--host", f"unix:///proc/self/fd/{self.socket_fd}", *tuple(argv[1:]))
+
+    def validate(self) -> None:
+        try:
+            if self.socket_fd < 0 or _fd_identity(self.socket_fd) != self.socket_identity:
+                raise OSError
+            if _path_identity_nofollow(self.socket_path) != self.socket_identity:
+                raise OSError
+        except OSError:
+            raise SmokeError("Docker endpoint changed") from None
+
+    def ping(self) -> None:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(5)
+        try:
+            client.connect(f"/proc/self/fd/{self.socket_fd}")
+            client.sendall(b"GET /_ping HTTP/1.0\r\nHost: docker\r\n\r\n")
+            response = bytearray()
+            while len(response) <= 4096:
+                chunk = client.recv(4096 - len(response))
+                if not chunk:
+                    break
+                response.extend(chunk)
+            if b" 200 OK\r\n" not in response[:128] or not response.endswith(b"OK"):
+                raise OSError
+        except OSError:
+            raise SmokeError("Docker endpoint refused") from None
+        finally:
+            client.close()
+
+    def close(self) -> None:
+        if self.socket_fd >= 0:
+            os.close(self.socket_fd)
+            self.socket_fd = -1
 
 
 class Isolation:
@@ -110,9 +198,20 @@ def run(argv: tuple[str, ...] | list[str], *, timeout: float = 120, allowed: tup
         raise SmokeError("subprocess request refused")
     if type(timeout) not in (int, float) or timeout <= 0:
         raise SmokeError("subprocess request refused")
+    docker_endpoint = None
+    command = tuple(argv)
+    environment = SAFE_ENV
+    if argv[0] == "docker":
+        docker_endpoint = DOCKER_ENDPOINT
+        if not isinstance(docker_endpoint, DockerEndpoint) and not hasattr(docker_endpoint, "command"):
+            raise SmokeError("Docker endpoint refused")
+        docker_endpoint.validate()
+        command = docker_endpoint.command(argv)
+        environment = docker_endpoint.environment()
     process = subprocess.Popen(
-        list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env=SAFE_ENV, close_fds=True, start_new_session=True, bufsize=0,
+        list(command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=environment, close_fds=True, pass_fds=(() if docker_endpoint is None else (docker_endpoint.socket_fd,)),
+        start_new_session=True, bufsize=0,
     )
     selector = selectors.DefaultSelector()
     output = {"stdout": bytearray(), "stderr": bytearray()}
@@ -152,6 +251,8 @@ def run(argv: tuple[str, ...] | list[str], *, timeout: float = 120, allowed: tup
             if stream is not None and not stream.closed:
                 stream.close()
         _retire(process)
+        if docker_endpoint is not None:
+            docker_endpoint.validate()
     if failure:
         raise SmokeError(failure)
     result = CommandResult(process.returncode, bytes(output["stdout"]), bytes(output["stderr"]))
@@ -1188,9 +1289,11 @@ def compose_idempotent_up(root: Path, isolation: Isolation, cleanup: Cleanup, bo
 
 
 def execute() -> dict:
+    global DOCKER_ENDPOINT
     isolation = Isolation.create()
     root = Path(tempfile.mkdtemp(prefix=isolation.token + "-", dir="/dev/shm"))
     cleanup = Cleanup(isolation)
+    endpoint: DockerEndpoint | None = None
     password = secrets.token_urlsafe(32)
     username = "qualification-root"
     peaks: list[int] = []
@@ -1199,6 +1302,11 @@ def execute() -> dict:
     alias_guards: list[MediaGuard] = []
     aliases_created = False
     try:
+        endpoint = DockerEndpoint.open(root)
+        DOCKER_ENDPOINT = endpoint
+        context = run(("docker", "context", "inspect", "default", "--format", "{{.Endpoints.docker.Host}}"), timeout=15)
+        if context.stdout.decode("ascii", "strict").strip() != f"unix:///proc/self/fd/{endpoint.socket_fd}":
+            raise SmokeError("Docker endpoint refused")
         for name in ("config", "metadata"):
             (root / name).mkdir(mode=0o700)
         make_fixture(root)
@@ -1341,12 +1449,16 @@ def execute() -> dict:
             except BaseException as error:
                 cleanup_error = cleanup_error or error
                 state_safe = False
-        if alias_safe:
+        if alias_safe and endpoint is not None:
             try:
                 cleanup.close()
             except BaseException as error:
                 cleanup_error = cleanup_error or error
         try:
+            if endpoint is not None:
+                endpoint.validate()
+                endpoint.close()
+                DOCKER_ENDPOINT = None
             if state_safe and alias_safe and cleanup_error is None and root.exists():
                 shutil.rmtree(root)
         except BaseException as error:

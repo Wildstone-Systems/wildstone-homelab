@@ -257,6 +257,18 @@ jobs:
         run: python3 catalog/tests/real_publication_smoke.py
       - name: Isolated real Audiobookshelf runtime qualification
         run: python3 catalog/tests/real_audiobookshelf_smoke.py
+      - name: Disposable VM Audiobookshelf reboot qualification
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          required=(qemu-system-x86_64 qemu-img cloud-localds ssh scp ssh-keygen ffmpeg)
+          for tool in "${required[@]}"; do
+            if ! command -v "$tool" >/dev/null; then
+              echo "virtualization prerequisite absent: $tool; reboot smoke skipped"
+              exit 0
+            fi
+          done
+          python3 catalog/tests/real_audiobookshelf_reboot_smoke.py
       - name: Full Arcane suite
         run: python3 -m unittest discover -s platform/arcane/tests -p 'test_*.py' -v
       - name: Architecture checks

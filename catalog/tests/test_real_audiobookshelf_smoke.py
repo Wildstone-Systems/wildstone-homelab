@@ -32,6 +32,68 @@ class DriverBoundaryTests(unittest.TestCase):
             "target": str(path), "id": mount_id,
         }]}
 
+    def test_docker_endpoint_rejects_host_context_tls_and_config_before_docker(self):
+        smoke = load_driver()
+        hostile = ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_CONFIG")
+        for name in hostile:
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: "hostile"}, clear=True), mock.patch.object(
+                smoke.subprocess, "Popen"
+            ) as popen, tempfile.TemporaryDirectory(dir="/dev/shm") as directory:
+                with self.assertRaisesRegex(smoke.SmokeError, "^Docker endpoint refused$"):
+                    smoke.DockerEndpoint.open(Path(directory))
+                popen.assert_not_called()
+
+    def test_docker_endpoint_uses_private_config_and_exact_local_socket(self):
+        smoke = load_driver()
+        endpoint = mock.Mock()
+        endpoint.socket_fd = os.open("/var/run/docker.sock", os.O_PATH | os.O_NOFOLLOW)
+        endpoint.command.side_effect = lambda argv: ("docker", "--config", "/private", "--host", f"unix:///proc/self/fd/{endpoint.socket_fd}", *argv[1:])
+        endpoint.environment.return_value = {"PATH": "/usr/bin", "HOME": "/nonexistent", "DOCKER_CONFIG": "/private", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
+        endpoint.validate.return_value = None
+        original_popen = smoke.subprocess.Popen
+        try:
+            with mock.patch.object(smoke, "DOCKER_ENDPOINT", endpoint), mock.patch.object(
+                smoke.subprocess, "Popen", wraps=original_popen
+            ) as popen:
+                smoke.run(("docker", "ps"))
+        finally:
+            os.close(endpoint.socket_fd)
+        command = popen.call_args.args[0]
+        self.assertEqual(command[:4], ["docker", "--config", "/private", "--host"])
+        self.assertEqual(command[4], f"unix:///proc/self/fd/{endpoint.socket_fd}")
+        self.assertEqual(popen.call_args.kwargs["pass_fds"], (endpoint.socket_fd,))
+        self.assertEqual(popen.call_args.kwargs["env"], endpoint.environment.return_value)
+        self.assertNotIn("DOCKER_CONTEXT", popen.call_args.kwargs["env"])
+        self.assertEqual(endpoint.validate.call_count, 2)
+
+    def test_docker_endpoint_refuses_non_socket_and_replacement(self):
+        smoke = load_driver()
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as directory:
+            root = Path(directory)
+            fake = root / "docker.sock"
+            fake.write_text("not a socket", encoding="utf-8")
+            with self.assertRaisesRegex(smoke.SmokeError, "^Docker endpoint refused$"):
+                smoke.DockerEndpoint.open(root, socket_path=fake)
+
+            endpoint = object.__new__(smoke.DockerEndpoint)
+            endpoint.socket_path = Path("/var/run/docker.sock")
+            endpoint.socket_identity = smoke.PathIdentity(1, 2, smoke.stat.S_IFSOCK)
+            endpoint.socket_fd = -1
+            endpoint.config = root
+            with mock.patch.object(smoke, "_path_identity_nofollow", return_value=smoke.PathIdentity(1, 3, smoke.stat.S_IFSOCK)):
+                with self.assertRaisesRegex(smoke.SmokeError, "^Docker endpoint changed$"):
+                    endpoint.validate()
+
+    def test_docker_ping_uses_retained_socket_descriptor(self):
+        smoke = load_driver()
+        endpoint = object.__new__(smoke.DockerEndpoint)
+        endpoint.socket_fd = 47
+        client = mock.MagicMock()
+        client.recv.side_effect = [b"HTTP/1.0 200 OK\r\n\r\nOK", b""]
+        with mock.patch.object(smoke.socket, "socket", return_value=client):
+            endpoint.ping()
+        client.connect.assert_called_once_with("/proc/self/fd/47")
+
     def test_observe_mount_requires_one_exact_unescaped_mountpoint_row(self):
         smoke = load_driver()
         policy = smoke.MediaPolicy(Path("/canonical media"), "tmpfs source", "tmpfs")
