@@ -49,101 +49,114 @@ def _valid_digest(value: object) -> bool:
     return type(value) is str and _DIGEST_PATTERN.fullmatch(value) is not None
 
 
-def _valid_provenance(value: object) -> bool:
-    if type(value) is not CatalogProvenance:
-        return False
+def _valid_provenance_values(
+    project_id: object, version: object, digest: object,
+) -> bool:
     try:
-        validate_project_name(value.project_id)
+        validate_project_name(project_id)
     except ValidationError:
         return False
     return (
-        type(value.version) is str
-        and _VERSION_PATTERN.fullmatch(value.version) is not None
-        and _valid_digest(value.digest)
+        type(version) is str
+        and _VERSION_PATTERN.fullmatch(version) is not None
+        and _valid_digest(digest)
     )
+
+
+def _snapshot_read(value: object, field: str, _boundary: str) -> object:
+    """Read one exact DTO field; the boundary is a deterministic test seam."""
+
+    return object.__getattribute__(value, field)
 
 
 def classify_state(evidence: StateInput) -> StateResult:
-    """Classify custody evidence without reading Git or the filesystem."""
+    """Classify one immutable snapshot without rereading caller-owned DTOs."""
 
     if type(evidence) is not StateInput:
         return StateResult.INVALID
+
+    head_present = _snapshot_read(evidence, "head_present", "outer.head_present")
+    head_valid = _snapshot_read(evidence, "head_valid", "outer.head_valid")
+    candidate_differs = _snapshot_read(
+        evidence, "candidate_differs", "outer.candidate_differs",
+    )
+    provenance = _snapshot_read(
+        evidence, "catalog_provenance", "outer.catalog_provenance",
+    )
+    catalog_resolves = _snapshot_read(
+        evidence, "catalog_resolves", "outer.catalog_resolves",
+    )
+    metadata_digest = _snapshot_read(
+        evidence, "metadata_digest", "outer.metadata_digest",
+    )
+    head_digest = _snapshot_read(evidence, "head_digest", "outer.head_digest")
+    catalog_desired_digest = _snapshot_read(
+        evidence, "catalog_desired_digest", "outer.catalog_desired_digest",
+    )
+    input_valid = _snapshot_read(evidence, "input_valid", "outer.input_valid")
+
+    provenance_present = provenance is not None
+    provenance_project_id = provenance_version = provenance_digest = None
+    if provenance_present:
+        if type(provenance) is not CatalogProvenance:
+            return StateResult.INVALID
+        provenance_project_id = _snapshot_read(
+            provenance, "project_id", "provenance.project_id",
+        )
+        provenance_version = _snapshot_read(
+            provenance, "version", "provenance.version",
+        )
+        provenance_digest = _snapshot_read(
+            provenance, "digest", "provenance.digest",
+        )
+
     booleans = (
-        evidence.head_present,
-        evidence.head_valid,
-        evidence.candidate_differs,
-        evidence.catalog_resolves,
-        evidence.input_valid,
+        head_present, head_valid, candidate_differs, catalog_resolves, input_valid,
     )
     if not all(_exact_bool(value) for value in booleans):
         return StateResult.INVALID
-    provenance = evidence.catalog_provenance
-    if provenance is not None and not _valid_provenance(provenance):
+    if provenance_present and not _valid_provenance_values(
+        provenance_project_id, provenance_version, provenance_digest,
+    ):
         return StateResult.INVALID
-    digests = (
-        evidence.metadata_digest, evidence.head_digest,
-        evidence.catalog_desired_digest,
-    )
+    digests = (metadata_digest, head_digest, catalog_desired_digest)
     if any(value is not None and type(value) is not str for value in digests):
         return StateResult.INVALID
-    safe_provenance = None if provenance is None else CatalogProvenance(
-        provenance.project_id, provenance.version, provenance.digest,
-    )
-    evidence = StateInput(
-        head_present=evidence.head_present,
-        head_valid=evidence.head_valid,
-        candidate_differs=evidence.candidate_differs,
-        catalog_provenance=safe_provenance,
-        catalog_resolves=evidence.catalog_resolves,
-        metadata_digest=evidence.metadata_digest,
-        head_digest=evidence.head_digest,
-        catalog_desired_digest=evidence.catalog_desired_digest,
-        input_valid=evidence.input_valid,
-    )
-    if not evidence.input_valid:
+    if not input_valid:
         return StateResult.INVALID
 
-    if not evidence.head_present:
+    if not head_present:
         if (
-            evidence.head_valid
-            or not evidence.candidate_differs
-            or evidence.metadata_digest is not None
-            or evidence.head_digest is not None
+            head_valid
+            or not candidate_differs
+            or metadata_digest is not None
+            or head_digest is not None
         ):
             return StateResult.INVALID
-        if evidence.catalog_provenance is None:
-            if evidence.catalog_resolves or evidence.catalog_desired_digest is not None:
+        if not provenance_present:
+            if catalog_resolves or catalog_desired_digest is not None:
                 return StateResult.INVALID
-        elif (
-            not _valid_provenance(evidence.catalog_provenance)
-            or not evidence.catalog_resolves
-            or not _valid_digest(evidence.catalog_desired_digest)
-        ):
+        elif not catalog_resolves or not _valid_digest(catalog_desired_digest):
             return StateResult.INVALID
         return StateResult.PENDING
 
-    if not evidence.head_valid:
+    if not head_valid:
         return StateResult.INVALID
-    if not _valid_digest(evidence.metadata_digest) or not _valid_digest(evidence.head_digest):
+    if not _valid_digest(metadata_digest) or not _valid_digest(head_digest):
         return StateResult.INVALID
-    if evidence.metadata_digest != evidence.head_digest:
+    if metadata_digest != head_digest:
         return StateResult.INVALID
 
-    if evidence.catalog_provenance is None:
-        if evidence.catalog_resolves or evidence.catalog_desired_digest is not None:
+    if not provenance_present:
+        if catalog_resolves or catalog_desired_digest is not None:
             return StateResult.INVALID
-    else:
-        if (
-            not _valid_provenance(evidence.catalog_provenance)
-            or not evidence.catalog_resolves
-            or not _valid_digest(evidence.catalog_desired_digest)
-        ):
-            return StateResult.INVALID
+    elif not catalog_resolves or not _valid_digest(catalog_desired_digest):
+        return StateResult.INVALID
 
-    if evidence.candidate_differs:
+    if candidate_differs:
         return StateResult.DIRTY
-    if evidence.catalog_provenance is None:
+    if not provenance_present:
         return StateResult.CUSTOM
-    if evidence.head_digest == evidence.catalog_desired_digest:
+    if head_digest == catalog_desired_digest:
         return StateResult.MANAGED
     return StateResult.MODIFIED

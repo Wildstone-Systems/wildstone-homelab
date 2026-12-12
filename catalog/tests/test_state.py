@@ -1,5 +1,8 @@
+import threading
 import unittest
+from unittest import mock
 
+from catalog import state as state_module
 from catalog.publication import CustodyAction
 from catalog.state import CatalogProvenance, StateInput, StateResult, classify_state
 
@@ -187,6 +190,148 @@ class StateCheckpointTests(unittest.TestCase):
                     StateResult.INVALID,
                 )
         self.assertEqual(0, calls["string"])
+
+    def test_exact_snapshot_reads_each_outer_and_nested_field_once(self):
+        evidence = valid_input()
+        boundaries = []
+
+        def read_once(value, field, label):
+            boundaries.append(label)
+            return object.__getattribute__(value, field)
+
+        with mock.patch.object(state_module, "_snapshot_read", side_effect=read_once):
+            self.assertIs(classify_state(evidence), StateResult.MANAGED)
+        self.assertEqual([
+            "outer.head_present", "outer.head_valid", "outer.candidate_differs",
+            "outer.catalog_provenance", "outer.catalog_resolves",
+            "outer.metadata_digest", "outer.head_digest",
+            "outer.catalog_desired_digest", "outer.input_valid",
+            "provenance.project_id", "provenance.version", "provenance.digest",
+        ], boundaries)
+
+    def test_outer_fields_are_read_once_into_one_validated_snapshot(self):
+        fields = (
+            "head_present", "head_valid", "candidate_differs",
+            "catalog_provenance", "catalog_resolves", "metadata_digest",
+            "head_digest", "catalog_desired_digest", "input_valid",
+        )
+        invalid = {
+            "head_present": 1, "head_valid": 1, "candidate_differs": 1,
+            "catalog_provenance": (), "catalog_resolves": 1,
+            "metadata_digest": 1, "head_digest": 1,
+            "catalog_desired_digest": 1, "input_valid": 1,
+        }
+        boundaries = tuple(f"outer.{field}" for field in fields) + (
+            "provenance.project_id", "provenance.version", "provenance.digest",
+        )
+        for target_index, target in enumerate(fields):
+            for boundary_index, boundary in enumerate(boundaries):
+                with self.subTest(target=target, boundary=boundary):
+                    evidence = valid_input()
+
+                    def read_once(value, field, label):
+                        captured = object.__getattribute__(value, field)
+                        if label == boundary:
+                            object.__setattr__(evidence, target, invalid[target])
+                        return captured
+
+                    with mock.patch.object(
+                        state_module, "_snapshot_read", side_effect=read_once,
+                        create=True,
+                    ):
+                        result = classify_state(evidence)
+                    expected = (
+                        StateResult.INVALID
+                        if boundary_index < target_index
+                        else StateResult.MANAGED
+                    )
+                    self.assertIs(result, expected)
+
+    def test_nested_provenance_fields_are_read_once_from_captured_reference(self):
+        outer = (
+            "head_present", "head_valid", "candidate_differs",
+            "catalog_provenance", "catalog_resolves", "metadata_digest",
+            "head_digest", "catalog_desired_digest", "input_valid",
+        )
+        nested = ("project_id", "version", "digest")
+        boundaries = tuple(f"outer.{field}" for field in outer) + tuple(
+            f"provenance.{field}" for field in nested
+        )
+        invalid = {"project_id": 1, "version": 1, "digest": 1}
+        for nested_index, target in enumerate(nested, start=len(outer)):
+            for boundary_index, boundary in enumerate(boundaries):
+                with self.subTest(target=target, boundary=boundary):
+                    provenance = CatalogProvenance("example-app", "1", "c" * 64)
+                    evidence = valid_input(catalog_provenance=provenance)
+
+                    def read_once(value, field, label):
+                        captured = object.__getattribute__(value, field)
+                        if label == boundary:
+                            object.__setattr__(provenance, target, invalid[target])
+                        return captured
+
+                    with mock.patch.object(
+                        state_module, "_snapshot_read", side_effect=read_once,
+                        create=True,
+                    ):
+                        result = classify_state(evidence)
+                    expected = (
+                        StateResult.INVALID
+                        if boundary_index < nested_index
+                        else StateResult.MANAGED
+                    )
+                    self.assertIs(result, expected)
+
+    def test_valid_value_swap_classifies_only_the_captured_digest(self):
+        boundaries = (
+            "outer.head_present", "outer.head_valid", "outer.candidate_differs",
+            "outer.catalog_provenance", "outer.catalog_resolves",
+            "outer.metadata_digest", "outer.head_digest",
+            "outer.catalog_desired_digest", "outer.input_valid",
+            "provenance.project_id", "provenance.version", "provenance.digest",
+        )
+        target_index = boundaries.index("outer.catalog_desired_digest")
+        for boundary_index, boundary in enumerate(boundaries):
+            with self.subTest(boundary=boundary):
+                evidence = valid_input()
+
+                def read_once(value, field, label):
+                    captured = object.__getattribute__(value, field)
+                    if label == boundary:
+                        object.__setattr__(evidence, "catalog_desired_digest", DIGEST_B)
+                    return captured
+
+                with mock.patch.object(
+                    state_module, "_snapshot_read", side_effect=read_once,
+                    create=True,
+                ):
+                    result = classify_state(evidence)
+                expected = (
+                    StateResult.MODIFIED
+                    if boundary_index < target_index
+                    else StateResult.MANAGED
+                )
+                self.assertIs(result, expected)
+
+    def test_threaded_frozen_record_mutation_never_promotes_invalid_bool(self):
+        evidence = valid_input()
+        running = threading.Event()
+        running.set()
+
+        def mutate():
+            while running.is_set():
+                object.__setattr__(evidence, "head_present", 1)
+                object.__setattr__(evidence, "head_present", True)
+
+        worker = threading.Thread(target=mutate)
+        worker.start()
+        try:
+            results = {classify_state(evidence) for _index in range(20000)}
+        finally:
+            running.clear()
+            worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(results <= {StateResult.INVALID, StateResult.MANAGED})
 
     def test_malformed_scalar_types_fail_closed(self):
         calls = {"bool": 0}
