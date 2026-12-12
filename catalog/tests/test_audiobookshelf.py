@@ -15,6 +15,7 @@ from catalog.render import (
     canonical_project_digest,
     compose_bind_guard,
     render_catalog_project,
+    _validate_normalized_compose,
 )
 from catalog.schema import BundledCatalog, ProjectMetadata, ValidationError
 from catalog.state import CatalogProvenance, StateInput, StateResult, classify_state
@@ -334,7 +335,7 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
             )
         self.assertEqual(parsed.project_name, "audiobookshelf")
 
-    def test_hardening_is_declared_pending_real_image_qualification(self):
+    def test_hardening_is_runtime_qualified_with_measured_limits(self):
         _, rendered = render_project()
         service = json.loads(rendered.file_bytes("compose.rendered.json"))["services"]["audiobookshelf"]
         self.assertEqual(service["security_opt"], ["no-new-privileges:true"])
@@ -342,12 +343,37 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         self.assertTrue(service["read_only"])
         self.assertEqual(service["tmpfs"], ["/tmp:size=64m,mode=1777"])
         self.assertEqual(service["user"], "1000:1000")
-        self.assertNotIn("mem_limit", service)
-        self.assertNotIn("cpus", service)
+        self.assertEqual(service["mem_limit"], "1073741824")
+        self.assertEqual(service["cpus"], 1)
         self.assertEqual(service["pids_limit"], 512)
         readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("pending real-image qualification", readme)
-        self.assertIn("Real-container smoke is the acceptance gate", readme)
+        self.assertIn("passed the isolated real-container gate", readme)
+        self.assertIn("below 100 MiB", readme)
+        self.assertIn("Physical reboot remains deployment-time evidence", readme)
+
+    def test_normalized_resource_limits_accept_only_exact_bounded_shapes(self):
+        baseline = json.loads((PROJECT_ROOT / "compose.rendered.json").read_bytes())
+        service = baseline["services"]["audiobookshelf"]
+        service["mem_limit"] = "1073741824"
+        service["cpus"] = 1
+        canonical = (json.dumps(baseline, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        self.assertEqual(_validate_normalized_compose(canonical)["audiobookshelf"], IMAGE)
+
+        hostile = {
+            "memory-over-budget": ("mem_limit", "2g"),
+            "memory-numeric": ("mem_limit", 1073741824),
+            "memory-command": ("mem_limit", "${LIMIT}"),
+            "cpu-over-budget": ("cpus", 2),
+            "cpu-string": ("cpus", "1.0"),
+            "cpu-boolean": ("cpus", True),
+        }
+        for name, (field, value) in hostile.items():
+            with self.subTest(name=name):
+                changed = deepcopy(baseline)
+                changed["services"]["audiobookshelf"][field] = value
+                changed_bytes = (json.dumps(changed, sort_keys=True, separators=(",", ":")) + "\n").encode()
+                with self.assertRaisesRegex(ValidationError, "^invalid normalized Compose resource limits$"):
+                    _validate_normalized_compose(changed_bytes)
 
     def test_render_is_offline_and_provenance_classifies_managed(self):
         denied = AssertionError("network or ambient subprocess access attempted")

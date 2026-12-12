@@ -255,6 +255,8 @@ jobs:
         env:
           WILDSTONE_CATALOG_EVIDENCE: ${{ runner.temp }}/catalog-evidence
         run: python3 catalog/tests/real_publication_smoke.py
+      - name: Isolated real Audiobookshelf runtime qualification
+        run: python3 catalog/tests/real_audiobookshelf_smoke.py
       - name: Full Arcane suite
         run: python3 -m unittest discover -s platform/arcane/tests -p 'test_*.py' -v
       - name: Architecture checks

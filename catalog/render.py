@@ -64,13 +64,13 @@ _COMPOSE_SERVICE = re.compile(r"[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?")
 _IMMUTABLE_IMAGE = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
 _NORMALIZED_TOP_LEVEL_KEYS = frozenset({"name", "services", "networks", "volumes", "secrets", "configs"})
 _NORMALIZED_SERVICE_KEYS = frozenset({
-    "annotations", "attach", "blkio_config", "build", "cap_add", "cap_drop",
+    "annotations", "attach", "blkio_config", "build", "cap_add", "cap_drop", "cpus",
     "cgroup", "cgroup_parent", "command", "configs", "container_name",
     "credential_spec", "depends_on", "deploy", "develop", "device_cgroup_rules",
     "devices", "dns", "dns_opt", "dns_search", "domainname", "entrypoint", "env_file",
     "environment", "expose", "extends", "external_links", "extra_hosts", "group_add",
     "healthcheck", "hostname", "image", "init", "ipc", "isolation", "labels", "links",
-    "logging", "mac_address", "mem_swappiness", "memswap_limit", "network_mode", "networks",
+    "logging", "mac_address", "mem_limit", "mem_swappiness", "memswap_limit", "network_mode", "networks",
     "oom_kill_disable", "oom_score_adj", "pid", "pids_limit", "platform", "ports",
     "post_start", "pre_stop", "privileged", "profiles", "pull_policy", "read_only", "restart",
     "runtime", "scale", "secrets", "security_opt", "shm_size", "stdin_open", "stop_grace_period",
@@ -334,6 +334,11 @@ def _validate_normalized_compose_inner(content: bytes) -> dict[str, str]:
             raise ValidationError("Compose image must use an immutable sha256 digest")
         if service.get("privileged") is True:
             raise ValidationError("privileged Compose services are forbidden")
+        if (
+            ("mem_limit" in service and service["mem_limit"] != "1073741824")
+            or ("cpus" in service and (type(service["cpus"]) is not int or service["cpus"] != 1))
+        ):
+            raise ValidationError("invalid normalized Compose resource limits")
         volumes = service.get("volumes", [])
         if not isinstance(volumes, list):
             raise ValidationError("invalid normalized Compose service shape")

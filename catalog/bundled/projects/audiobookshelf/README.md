@@ -18,9 +18,11 @@ Stop Audiobookshelf before backing up `config` and then `metadata`. Encrypt ever
 
 `latest_restore_evidence` remains `null`; issue #376 owns real encrypted off-host restore evidence.
 
-## Hardening qualification
+## Runtime qualification
 
-The hardening candidates are numeric `1000:1000`, `no-new-privileges`, all capabilities dropped, read-only root, a bounded 64 MiB `/tmp` tmpfs, 1 GiB memory, 1 CPU, and 512 PIDs. The Compose definition carries every candidate the existing normalized-model validator supports; the memory and CPU limits remain documented but omitted because that validator does not currently permit the normalized `mem_limit` or `cpus` fields. These controls are **pending real-image qualification** against the pinned image. Real-container smoke is the acceptance gate for startup, `/healthcheck`, writable state, read-only media, persistence, and all candidate hardening; this static slice does not claim runtime acceptance.
+The pinned v2.38.0 amd64 image passed the isolated real-container gate with numeric `1000:1000`, `no-new-privileges`, all capabilities dropped, read-only root, a bounded 64 MiB `/tmp` tmpfs, 1 GiB memory, 1 CPU, and 512 PIDs. Repeated qualification measured the cgroup peak below 100 MiB across startup, fixture scan, playback, backup, upgrade, and recreation. The normalized-model validator permits only the exact reviewed `mem_limit: 1g` and `cpus: 1.0` source shapes (normalized as `1073741824` and `1`) and rejects alternate, hostile, or over-budget forms.
+
+The gate initialized one root through `/init`, created one library through the supported API, scanned one generated audio fixture, exercised playback, wrote and read known 50% progress, created an in-app metadata backup, and proved exact state across direct-Compose rerun and force recreation while Arcane was absent. A v2.37.2 fixture upgraded to v2.38.0 with user, library, item, and progress intact; a qualified direct downgrade also preserved that state before the final return to v2.38.0. Physical reboot remains deployment-time evidence, and encrypted off-host restore remains issue #376 scope.
 
 ## Upgrade coupling
 
