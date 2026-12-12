@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -29,6 +30,7 @@ PREVIOUS_IMAGE = "ghcr.io/advplyr/audiobookshelf@sha256:b897c33f05972fb1bf484f74
 PLATFORM = "linux/amd64"
 OWNER_LABEL = "wildstone.audiobookshelf.smoke"
 PROJECT_SOURCE = Path(__file__).resolve().parents[1] / "bundled/projects/audiobookshelf/compose.yaml"
+CREATE_ACTIONS = frozenset({"initial-create", "upgrade", "rerun", "recreate", "downgrade", "final-upgrade"})
 MAX_OUTPUT = 1024 * 1024
 MAX_BODY = 1024 * 1024
 SAFE_ENV = {
@@ -52,7 +54,7 @@ class CommandResult:
 
 
 class Isolation:
-    __slots__ = ("token", "project", "network", "container", "helper")
+    __slots__ = ("token", "project", "network", "container", "helper", "mount_helper")
 
     def __init__(self, token: str):
         if not re.fullmatch(r"wildstone-abs-smoke-[0-9a-f]{16}", token):
@@ -62,6 +64,7 @@ class Isolation:
         self.network = token + "-routing"
         self.container = token + "-audiobookshelf"
         self.helper = token + "-state-prep"
+        self.mount_helper = token + "-mount-helper"
 
     @property
     def owner_label(self) -> str:
@@ -173,53 +176,196 @@ class MediaPolicy:
     expected_source: str
     expected_filesystem: str
     read_only: bool = True
+    expected_host_access: str = "rw"
 
 
 @dataclass(frozen=True)
 class MountObservation:
+    target: str
     source: str
     filesystem: str
-    read_only: bool
-    mounted: bool
+    options: tuple[str, ...]
+    mount_id: int
+
+    @property
+    def host_access(self) -> str:
+        return "ro" if "ro" in self.options else "rw"
 
 
-def _path_identity(path: Path) -> tuple[int, int]:
-    info = path.stat(follow_symlinks=False)
-    if not stat.S_ISDIR(info.st_mode):
-        raise SmokeError("media preflight refused")
-    return info.st_dev, info.st_ino
+@dataclass(frozen=True)
+class PathIdentity:
+    device: int
+    inode: int
+    file_type: int
+
+
+def _strict_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    value: dict[str, object] = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate key")
+        value[key] = item
+    return value
+
+
+_FINDMNT_ESCAPE = re.compile(r"\\(040|011|012|134)")
+
+
+def _decode_findmnt(value: str) -> str:
+    decoded = _FINDMNT_ESCAPE.sub(lambda match: {"040": " ", "011": "\t", "012": "\n", "134": "\\"}[match.group(1)], value)
+    if "\\" in decoded or "\0" in decoded or any(ord(character) < 32 for character in decoded):
+        raise ValueError("unsafe findmnt value")
+    return decoded
 
 
 def observe_mount(policy: MediaPolicy) -> MountObservation:
-    result = run(("findmnt", "--json", "--target", str(policy.path), "--output", "SOURCE,FSTYPE,OPTIONS,TARGET"), timeout=10)
+    result = run(("findmnt", "--json", "--target", str(policy.path), "--output", "SOURCE,FSTYPE,OPTIONS,TARGET,ID"), timeout=10)
     try:
-        row = json.loads(result.stdout)["filesystems"][0]
-        options = row["options"].split(",")
-        source = row["source"]
+        document = json.loads(result.stdout, object_pairs_hook=_strict_object)
+        if type(document) is not dict or set(document) != {"filesystems"}:
+            raise ValueError
+        rows = document["filesystems"]
+        if type(rows) is not list or len(rows) != 1 or type(rows[0]) is not dict:
+            raise ValueError
+        row = rows[0]
+        if set(row) != {"source", "fstype", "options", "target", "id"}:
+            raise ValueError
+        if any(type(row[key]) is not str or not row[key] for key in ("source", "fstype", "options", "target")):
+            raise ValueError
+        if type(row["id"]) is not int or row["id"] <= 0:
+            raise ValueError
+        target = _decode_findmnt(row["target"])
+        source = _decode_findmnt(row["source"])
         filesystem = row["fstype"]
-    except (KeyError, IndexError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
+        options = tuple(row["options"].split(","))
+        if (
+            target != str(policy.path)
+            or source != policy.expected_source
+            or filesystem != policy.expected_filesystem
+            or not options
+            or len(options) != len(set(options))
+            or any(not option or option != option.strip() or any(character.isspace() for character in option) for option in options)
+            or (("ro" in options) + ("rw" in options)) != 1
+            or ("ro" if "ro" in options else "rw") != policy.expected_host_access
+        ):
+            raise ValueError
+    except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
         raise SmokeError("media preflight refused") from None
-    # The host filesystem may be writable for an external media manager; the
-    # policy itself must require the application bind to be read-only.
-    return MountObservation(source, filesystem, policy.read_only, bool(row.get("target")) and "rw" in options or "ro" in options)
+    return MountObservation(target, source, filesystem, options, row["id"])
+
+
+def _fd_identity(fd: int) -> PathIdentity:
+    info = os.fstat(fd)
+    return PathIdentity(info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode))
+
+
+def _open_ancestry(path: Path) -> tuple[tuple[int, ...], tuple[PathIdentity, ...]]:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    if hasattr(os, "O_PATH"):
+        flags |= os.O_PATH
+    descriptors: list[int] = []
+    try:
+        current = os.open("/", flags)
+        descriptors.append(current)
+        for component in path.parts[1:]:
+            if component in ("", ".", ".."):
+                raise OSError("unsafe path component")
+            current = os.open(component, flags, dir_fd=current)
+            descriptors.append(current)
+        identities = tuple(_fd_identity(fd) for fd in descriptors)
+        if any(identity.file_type != stat.S_IFDIR for identity in identities):
+            raise OSError("non-directory path")
+        return tuple(descriptors), identities
+    except BaseException:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
+        raise
+
+
+class MediaGuard:
+    def __init__(self, policy: MediaPolicy, descriptors: tuple[int, ...], identities: tuple[PathIdentity, ...], mount: MountObservation):
+        self.policy = policy
+        self.descriptors = descriptors
+        self.identities = identities
+        self.mount = mount
+        self.closed = False
+
+    @classmethod
+    def open(cls, policy: MediaPolicy) -> "MediaGuard":
+        if (
+            type(policy) is not MediaPolicy
+            or type(policy.path) is not type(Path())
+            or not policy.path.is_absolute()
+            or type(policy.expected_source) is not str
+            or not policy.expected_source
+            or type(policy.expected_filesystem) is not str
+            or not policy.expected_filesystem
+            or type(policy.read_only) is not bool
+            or policy.read_only is not True
+            or policy.expected_host_access not in {"ro", "rw"}
+            or policy.path.as_posix() != os.path.realpath(policy.path)
+        ):
+            raise SmokeError("media preflight refused")
+        descriptors: tuple[int, ...] = ()
+        try:
+            descriptors, identities = _open_ancestry(policy.path)
+            mount = observe_mount(policy)
+            guard = cls(policy, descriptors, identities, mount)
+            guard.validate(initial=True)
+            return guard
+        except (OSError, SmokeError):
+            for descriptor in reversed(descriptors):
+                os.close(descriptor)
+            raise SmokeError("media preflight refused") from None
+
+    def validate(self, *, initial: bool = False) -> None:
+        fresh: tuple[int, ...] = ()
+        try:
+            if self.closed or tuple(_fd_identity(fd) for fd in self.descriptors) != self.identities:
+                raise SmokeError("media transaction changed")
+            fresh, identities = _open_ancestry(self.policy.path)
+            if identities != self.identities or observe_mount(self.policy) != self.mount:
+                raise SmokeError("media transaction changed")
+        except (OSError, SmokeError):
+            if initial:
+                raise SmokeError("media preflight refused") from None
+            raise SmokeError("media transaction changed") from None
+        finally:
+            for descriptor in reversed(fresh):
+                os.close(descriptor)
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        for descriptor in reversed(self.descriptors):
+            os.close(descriptor)
+
+
+class CreateBoundary:
+    def __init__(self, guards: tuple[MediaGuard, ...], hook=None):
+        if not guards:
+            raise SmokeError("media preflight refused")
+        self.guards = guards
+        self.hook = hook
+
+    def check(self, action: str, phase: str) -> None:
+        if phase not in {"before", "after", "before-start", "after-start"} or action not in CREATE_ACTIONS:
+            raise SmokeError("media transaction changed")
+        if self.hook is not None:
+            self.hook(action, phase)
+        for guard in self.guards:
+            guard.validate()
 
 
 def preflight_media(policy: MediaPolicy) -> MountObservation:
-    if type(policy) is not MediaPolicy or type(policy.path) is not type(Path()) or not policy.path.is_absolute():
-        raise SmokeError("media preflight refused")
-    if policy.path.as_posix() != os.path.realpath(policy.path) or not policy.read_only:
-        raise SmokeError("media preflight refused")
+    guard: MediaGuard | None = None
     try:
-        before = _path_identity(policy.path)
-        observation = observe_mount(policy)
-        after = _path_identity(policy.path)
-    except (OSError, SmokeError):
-        raise SmokeError("media preflight refused") from None
-    if before != after or observation != MountObservation(
-        policy.expected_source, policy.expected_filesystem, True, True
-    ):
-        raise SmokeError("media preflight refused")
-    return observation
+        guard = MediaGuard.open(policy)
+        return guard.mount
+    finally:
+        if guard is not None:
+            guard.close()
 
 
 def owned_resources(isolation: Isolation, kind: str) -> tuple[tuple[str, str], ...]:
@@ -340,10 +486,10 @@ def compose_command(root: Path, isolation: Isolation, *arguments: str) -> tuple[
     return ("docker", "compose", "-p", isolation.project, "--env-file", str(root / "runtime.env"), "-f", str(PROJECT_SOURCE), "-f", str(root / "override.yaml"), *arguments)
 
 
-def write_runtime_files(root: Path, isolation: Isolation, image: str) -> None:
+def write_runtime_files(root: Path, isolation: Isolation, image: str, audiobook_guard: MediaGuard, podcast_guard: MediaGuard) -> None:
     (root / "runtime.env").write_text(
         f"CONFIG_PATH={root / 'config'}\nMETADATA_PATH={root / 'metadata'}\n"
-        f"AUDIOBOOKS_PATH={root / 'audiobooks'}\nPODCASTS_PATH={root / 'podcasts'}\n",
+        f"AUDIOBOOKS_PATH={audiobook_guard.policy.path}\nPODCASTS_PATH={podcast_guard.policy.path}\n",
         encoding="utf-8",
     )
     (root / "override.yaml").write_text(
@@ -422,6 +568,31 @@ def login(port: int, username: str, password: str) -> tuple[str, dict]:
     return user["token"], document
 
 
+def validate_progress(value: object) -> float:
+    if type(value) not in (int, float):
+        raise SmokeError("persisted progress read-back refused")
+    numeric = float(value)
+    if not math.isfinite(numeric) or not 0.0 <= numeric <= 1.0 or not math.isclose(numeric, 0.5, rel_tol=0.0, abs_tol=0.02):
+        raise SmokeError("persisted progress read-back refused")
+    return numeric
+
+
+def observe_user_evidence(port: int, token: str) -> dict[str, object]:
+    status, body = http_request(port, "GET", "/api/users", token=token, allowed=(200, 404))
+    if status == 404:
+        return {"authentication_verified": True}
+    try:
+        document = json.loads(body, object_pairs_hook=_strict_object)
+        if type(document) is not dict or set(document) != {"users"}:
+            raise ValueError
+        users = document["users"]
+        if type(users) is not list or len(users) != 1 or any(type(user) is not dict or type(user.get("id")) is not str or not user["id"] for user in users):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        raise SmokeError("supported user inventory refused") from None
+    return {"users": len(users), "authentication_verified": True}
+
+
 def wait_for_item(port: int, token: str, library_id: str) -> dict:
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
@@ -433,7 +604,7 @@ def wait_for_item(port: int, token: str, library_id: str) -> dict:
     raise SmokeError("library scan did not discover exact fixture")
 
 
-def seed_and_verify(port: int, username: str, password: str, *, create: bool) -> tuple[str, str, float, dict]:
+def seed_and_verify(port: int, username: str, password: str, *, create: bool, library_folder: str) -> tuple[str, str, float, dict]:
     status = json_request(port, "GET", "/status")
     if create:
         if status.get("isInit") is not False:
@@ -446,7 +617,7 @@ def seed_and_verify(port: int, username: str, password: str, *, create: bool) ->
         if libraries != []:
             raise SmokeError("fresh library inventory refused")
         library = json_request(port, "POST", "/api/libraries", token=token, payload={
-            "name": "Qualification Audiobooks", "folders": [{"fullPath": "/audiobooks"}],
+            "name": "Qualification Audiobooks", "folders": [{"fullPath": library_folder}],
             "icon": "audiobookshelf", "mediaType": "book", "provider": "audible",
             "settings": {"disableWatcher": True, "autoScanCronExpression": None},
         })
@@ -471,9 +642,13 @@ def seed_and_verify(port: int, username: str, password: str, *, create: bool) ->
             "duration": duration, "progress": 0.5, "currentTime": duration / 2, "isFinished": False,
         })
     progress = json_request(port, "GET", f"/api/me/progress/{quote(item_id)}", token=token)
-    if progress.get("libraryItemId") != item_id or abs(float(progress.get("progress", -1)) - 0.5) > 0.02:
+    if progress.get("libraryItemId") != item_id:
         raise SmokeError("persisted progress read-back refused")
-    return library["id"], item_id, duration, {"server_version": server_version, "progress": progress}
+    observed_progress = validate_progress(progress.get("progress"))
+    user_evidence = observe_user_evidence(port, token)
+    return library["id"], item_id, duration, {
+        "server_version": server_version, "progress": observed_progress, "user_evidence": user_evidence,
+    }
 
 
 def make_fixture(root: Path) -> None:
@@ -548,6 +723,333 @@ def prepare_state(root: Path, isolation: Isolation, cleanup: Cleanup) -> None:
             raise SmokeError("state preparation refused")
 
 
+def _validate_smoke_root(root: Path, isolation: Isolation) -> None:
+    if (
+        type(root) is not type(Path())
+        or root.parent != Path("/dev/shm")
+        or not root.name.startswith(isolation.token + "-")
+        or root.as_posix() != os.path.realpath(root)
+    ):
+        raise SmokeError("media alias refused")
+
+
+def _mount_record_path(alias: Path) -> Path:
+    return alias.with_name(alias.name + ".mount-id")
+
+
+def _mount_intent(alias: Path, isolation: Isolation) -> bytes:
+    return f"pending {isolation.token} {alias.name}\n".encode("ascii")
+
+
+def _write_mount_intent(alias: Path, isolation: Isolation) -> None:
+    record = _mount_record_path(alias)
+    descriptor = os.open(record, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        value = _mount_intent(alias, isolation)
+        if os.write(descriptor, value) != len(value):
+            raise SmokeError("media alias ownership record refused")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _record_is_pending(alias: Path, isolation: Isolation) -> bool:
+    return _read_mount_record_bytes(alias) == _mount_intent(alias, isolation)
+
+
+def _read_mount_record_bytes(alias: Path) -> bytes | None:
+    record = _mount_record_path(alias)
+    try:
+        descriptor = os.open(record, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    try:
+        info = os.fstat(descriptor)
+        value = os.read(descriptor, 64)
+        if not stat.S_ISREG(info.st_mode) or info.st_size != len(value) or len(value) >= 64:
+            raise SmokeError("media alias ownership record refused")
+        return value
+    finally:
+        os.close(descriptor)
+
+
+def _read_mount_record(alias: Path) -> int | None:
+    value = _read_mount_record_bytes(alias)
+    if value is None:
+        return None
+    try:
+        if re.fullmatch(rb"pending wildstone-abs-smoke-[0-9a-f]{16} [a-z-]+\n", value):
+            return None
+        if not re.fullmatch(rb"[1-9][0-9]*\n", value):
+            raise SmokeError("media alias ownership record refused")
+        mount_id = int(value)
+        if mount_id <= 0:
+            raise SmokeError("media alias ownership record refused")
+        return mount_id
+    except (TypeError, ValueError) as error:
+        raise SmokeError("media alias ownership record refused") from error
+
+
+def _unmount_retained_mount(isolation: Isolation, cleanup: Cleanup, guard: MediaGuard) -> None:
+    retained = next((identity for kind, name, identity in cleanup.retained if kind == "container" and name == isolation.mount_helper), None)
+    if retained is None or resource_identity("container", isolation.mount_helper) != (retained, isolation.token):
+        raise SmokeError("media alias cleanup identity refused")
+
+    recorded_id = _read_mount_record(guard.policy.path)
+    if recorded_id is None or recorded_id != guard.mount.mount_id:
+        raise SmokeError("media alias cleanup identity refused")
+    observation = run((
+        "findmnt", "--json", "--target", str(guard.policy.path), "--output", "TARGET,ID",
+    ), timeout=10)
+    try:
+        document = json.loads(observation.stdout, object_pairs_hook=_strict_object)
+        rows = document["filesystems"]
+        if (
+            type(rows) is not list or len(rows) != 1 or type(rows[0]) is not dict
+            or set(rows[0]) != {"target", "id"}
+            or rows[0]["target"] != str(guard.policy.path)
+            or type(rows[0]["id"]) is not int or rows[0]["id"] != guard.mount.mount_id
+        ):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        raise SmokeError("media alias cleanup identity refused") from None
+    # There is no atomic Linux unmount-by-ID API. Revalidation is immediately
+    # adjacent to the exact-path umount; this does not claim to eliminate a
+    # privileged host actor racing those two operations.
+    unmount_error: BaseException | None = None
+    try:
+        run((
+            "docker", "exec", isolation.mount_helper, "nsenter", "-t", "1", "-m", "-r/proc/1/root", "--",
+            "umount", str(guard.policy.path),
+        ), timeout=30)
+    except BaseException as error:
+        unmount_error = error
+    if unmount_error is not None:
+        # Destroy the exact helper that accepted the uncertain exec before any
+        # absence decision or retry. Its differently named replacement cannot
+        # run the old request against a later foreign mount.
+        _stop_mount_exec(isolation, cleanup)
+        if _exact_mount_target(guard.policy.path):
+            current = observe_mount(guard.policy)
+            if current.mount_id != recorded_id:
+                raise SmokeError("media alias cleanup identity refused") from unmount_error
+            # The owned mount is still present. Do not issue another uncertain
+            # umount; preserve it and fail closed rather than risk a late retry.
+            raise SmokeError("media alias cleanup refused") from unmount_error
+        # If the exact target disappeared, the first umount succeeded and only
+        # its bounded client response was lost.
+    record = _mount_record_path(guard.policy.path)
+    info = record.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise SmokeError("media alias cleanup identity refused")
+    record.unlink()
+
+
+def _exact_mount_target(path: Path) -> bool:
+    result = run(("findmnt", "--json", "--target", str(path), "--output", "TARGET"), timeout=10)
+    try:
+        document = json.loads(result.stdout, object_pairs_hook=_strict_object)
+        rows = document["filesystems"]
+        if (
+            type(document) is not dict or set(document) != {"filesystems"}
+            or type(rows) is not list or len(rows) != 1 or type(rows[0]) is not dict
+            or set(rows[0]) != {"target"} or type(rows[0]["target"]) is not str or not rows[0]["target"]
+        ):
+            raise ValueError
+        observed_target = _decode_findmnt(rows[0]["target"])
+        covering = Path(observed_target)
+        if not covering.is_absolute() or observed_target != os.path.realpath(covering):
+            raise ValueError
+        try:
+            path.relative_to(covering)
+        except ValueError:
+            raise ValueError("unrelated mount target") from None
+        return covering == path
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        raise SmokeError("media alias recovery refused") from None
+
+
+def _recover_alias_guard(alias: Path, expected_source: str) -> MediaGuard | None:
+    for access in ("ro", "rw"):
+        try:
+            return MediaGuard.open(MediaPolicy(alias, expected_source, "tmpfs", expected_host_access=access))
+        except SmokeError:
+            pass
+    return None
+
+
+def _stop_mount_exec(isolation: Isolation, cleanup: Cleanup) -> None:
+    old_name = isolation.mount_helper
+    retained = next((identity for kind, name, identity in cleanup.retained if kind == "container" and name == old_name), None)
+    if retained is None or resource_identity("container", old_name) != (retained, isolation.token):
+        raise SmokeError("media alias helper identity refused")
+    # Removing the exact helper identity is the only proof that an accepted but
+    # not-yet-started docker exec can never mount later. A differently named
+    # replacement is created only after the old ID and name are both absent.
+    remove_resource("container", retained)
+    if resource_identity("container", retained) is not None or resource_identity("container", old_name) is not None:
+        raise SmokeError("media alias helper stop refused")
+    cleanup.retained = [entry for entry in cleanup.retained if not (entry[0] == "container" and entry[1] == old_name)]
+    replacement_name = isolation.token + "-mount-recovery"
+    isolation.mount_helper = replacement_name
+    since = int(time.time()) - 1
+    result: CommandResult | None = None
+    failure: BaseException | None = None
+    command = (
+        "docker", "create", "--name", replacement_name, "--label", isolation.owner_label,
+        "--network", "none", "--privileged", "--pid", "host", "--entrypoint", "sleep", IMAGE, "infinity",
+    )
+    try:
+        result = run(command, timeout=60)
+    except BaseException as error:
+        failure = error
+    current = resource_identity("container", replacement_name)
+    returned = result.stdout.decode("ascii", "strict").strip() if result is not None else None
+    events = _created_resource_events(isolation, "container", replacement_name, since) if failure is not None else ()
+    identity = returned if returned is not None else (
+        current[0] if current is not None and current[1] == isolation.token and current[0] in events else None
+    )
+    if identity is None or not re.fullmatch(r"[0-9a-f]{64}", identity) or current != (identity, isolation.token):
+        raise SmokeError("media alias recovery helper refused") from failure
+    cleanup.remember("container", replacement_name, identity)
+    run(("docker", "start", replacement_name), timeout=60)
+    running = run(("docker", "inspect", "--format", "{{.State.Running}}", identity), timeout=15).stdout.decode("ascii", "strict").strip()
+    if running != "true" or resource_identity("container", replacement_name) != (identity, isolation.token):
+        raise SmokeError("media alias recovery helper refused")
+
+
+def _mount_media_alias(source: Path, alias: Path, expected_source: str, isolation: Isolation, cleanup: Cleanup) -> MediaGuard:
+    failure: BaseException | None = None
+    record = _mount_record_path(alias)
+    if record.exists() or record.is_symlink():
+        raise SmokeError("media alias ownership record refused")
+    _write_mount_intent(alias, isolation)
+    intent = _mount_intent(alias, isolation).decode("ascii").rstrip("\n")
+    mount_script = (
+        'test "$(cat "$3")" = "$4"; test -z "$(findmnt -rn -o ID --mountpoint "$2" || true)"; '
+        'mount --bind "$1" "$2"; id="$(findmnt -rn -o ID --mountpoint "$2")"; '
+        'case "$id" in ""|*[!0-9]*) exit 70;; esac; '
+        'next="$3.next"; test ! -e "$next"; (umask 022; set -C; printf "%s\\n" "$id" > "$next"); '
+        'mv -T "$next" "$3"; mount -o remount,bind,ro "$2"'
+    )
+    wrapper = (
+        'file=/run/wildstone-mount.pid; test ! -e "$file"; printf "%s\\n" "$$" > "$file"; '
+        'trap \'rm -f "$file"\' EXIT; nsenter -t 1 -m -r/proc/1/root -- '
+        'sh -ceu "$1" wildstone-inner "$2" "$3" "$4" "$5"'
+    )
+    try:
+        run((
+            "docker", "exec", isolation.mount_helper, "setsid", "sh", "-ceu", wrapper,
+            "wildstone-mount", mount_script, str(source), str(alias), str(record), intent,
+        ), timeout=30)
+    except BaseException as error:
+        failure = error
+        try:
+            _stop_mount_exec(isolation, cleanup)
+        except BaseException as stop_error:
+            raise SmokeError("media alias recovery refused") from stop_error
+    recorded_id = _read_mount_record(alias)
+    if failure is None:
+        try:
+            guard = MediaGuard.open(MediaPolicy(alias, expected_source, "tmpfs", expected_host_access="ro"))
+            if recorded_id is None or guard.mount.mount_id != recorded_id:
+                guard.close()
+                raise SmokeError("media alias ownership record refused")
+            return guard
+        except BaseException as error:
+            failure = error
+    if not _exact_mount_target(alias):
+        if recorded_id is not None or _record_is_pending(alias, isolation):
+            record.unlink()
+        raise failure
+    recovered = _recover_alias_guard(alias, expected_source)
+    if recovered is None or recorded_id is None or recovered.mount.mount_id != recorded_id:
+        if recovered is not None:
+            recovered.close()
+        raise SmokeError("media alias recovery refused") from failure
+    recovered.close()
+    try:
+        _unmount_retained_mount(isolation, cleanup, recovered)
+    except BaseException as cleanup_error:
+        raise SmokeError("media alias cleanup refused") from failure
+    raise failure
+
+
+def create_media_aliases(root: Path, isolation: Isolation, cleanup: Cleanup) -> tuple[MediaGuard, MediaGuard]:
+    _validate_smoke_root(root, isolation)
+    aliases = (root / "audiobooks-mount", root / "podcasts-mount")
+    sources = (root / "audiobooks", root / "podcasts")
+    for alias in aliases:
+        alias.mkdir(mode=0o700)
+    command = (
+        "docker", "create", "--name", isolation.mount_helper, "--label", isolation.owner_label,
+        "--network", "none", "--privileged", "--pid", "host", "--entrypoint", "sleep",
+        IMAGE, "infinity",
+    )
+    since = int(time.time()) - 1
+    failure: BaseException | None = None
+    result: CommandResult | None = None
+    try:
+        result = run(command, timeout=60)
+    except BaseException as error:
+        failure = error
+    current = resource_identity("container", isolation.mount_helper)
+    returned = result.stdout.decode("ascii", "strict").strip() if result is not None else None
+    events = _created_resource_events(isolation, "container", isolation.mount_helper, since) if failure is not None else ()
+    identity = returned if returned is not None else (
+        current[0] if current is not None and current[1] == isolation.token and current[0] in events else None
+    )
+    if identity is not None and re.fullmatch(r"[0-9a-f]{64}", identity) and current == (identity, isolation.token):
+        cleanup.remember("container", isolation.mount_helper, identity)
+    elif failure is None:
+        raise SmokeError("media alias helper identity refused")
+    if failure is not None:
+        raise failure
+    run(("docker", "start", isolation.mount_helper), timeout=60)
+    completed: list[MediaGuard] = []
+    try:
+        for source, alias in zip(sources, aliases, strict=True):
+            expected_source = f"tmpfs[/{root.name}/{source.name}]"
+            completed.append(_mount_media_alias(source, alias, expected_source, isolation, cleanup))
+    except BaseException as primary:
+        cleanup_error: BaseException | None = None
+        for guard in reversed(completed):
+            try:
+                guard.close()
+                _unmount_retained_mount(isolation, cleanup, guard)
+            except BaseException as error:
+                cleanup_error = cleanup_error or error
+        if cleanup_error is not None:
+            raise SmokeError("media alias cleanup refused") from primary
+        raise
+    return completed[0], completed[1]
+
+
+def unmount_media_aliases(root: Path, isolation: Isolation, cleanup: Cleanup, guards: tuple[MediaGuard, MediaGuard]) -> None:
+    _validate_smoke_root(root, isolation)
+    expected_paths = (root / "audiobooks-mount", root / "podcasts-mount")
+    if tuple(guard.policy.path for guard in guards) != expected_paths:
+        raise SmokeError("media alias cleanup identity refused")
+    # Validate every alias before unmounting any. A foreign replacement causes
+    # refusal; teardown never proceeds without its exact retained mount ID.
+    for guard in guards:
+        guard.validate()
+    for guard in guards:
+        guard.close()
+    for guard in reversed(guards):
+        _unmount_retained_mount(isolation, cleanup, guard)
+    for alias in expected_paths:
+        covering = run(("findmnt", "--json", "--target", str(alias), "--output", "TARGET"), timeout=10)
+        rows = json.loads(covering.stdout, object_pairs_hook=_strict_object)["filesystems"]
+        if type(rows) is not list or len(rows) != 1 or type(rows[0]) is not dict or rows[0].get("target") == str(alias):
+            raise SmokeError("media alias cleanup refused")
+
+
+def _media_aliases_absent(root: Path) -> bool:
+    aliases = (root / "audiobooks-mount", root / "podcasts-mount")
+    return all(_read_mount_record(alias) is None and not _exact_mount_target(alias) for alias in aliases)
+
+
 def restore_state_ownership(root: Path, isolation: Isolation, cleanup: Cleanup) -> None:
     retained = next((identity for kind, name, identity in cleanup.retained if kind == "container" and name == isolation.helper), None)
     if retained is None or resource_identity("container", isolation.helper) != (retained, isolation.token):
@@ -559,7 +1061,7 @@ def restore_state_ownership(root: Path, isolation: Isolation, cleanup: Cleanup) 
 def stop_owned_application(isolation: Isolation, cleanup: Cleanup) -> None:
     applications = [
         (name, identity) for kind, name, identity in cleanup.retained
-        if kind == "container" and name != isolation.helper
+        if kind == "container" and name not in {isolation.helper, isolation.mount_helper}
     ]
     for name, retained in applications:
         current = resource_identity("container", name)
@@ -619,11 +1121,13 @@ def _retain_event_containers(isolation: Isolation, cleanup: Cleanup, identities:
             cleanup.remember("container", name, identity)
 
 
-def compose_recreate(root: Path, isolation: Isolation, cleanup: Cleanup) -> None:
+def compose_recreate(root: Path, isolation: Isolation, cleanup: Cleanup, boundary: CreateBoundary, action: str) -> None:
     since = int(time.time()) - 1
     failure: BaseException | None = None
     try:
+        boundary.check(action, "before")
         run(compose_command(root, isolation, "create", "--force-recreate"), timeout=300)
+        boundary.check(action, "after")
     except BaseException as error:
         failure = error
     current = resource_identity("container", isolation.container)
@@ -642,11 +1146,15 @@ def compose_recreate(root: Path, isolation: Isolation, cleanup: Cleanup) -> None
         ]
         cleanup.remember("container", isolation.container, replacement)
     if failure is not None:
-        raise failure
+        if isinstance(failure, SmokeError) and str(failure) == "media transaction changed":
+            raise failure
+        raise SmokeError(f"Compose {action} failed") from failure
+    boundary.check(action, "before-start")
     run(compose_command(root, isolation, "start"), timeout=120)
+    boundary.check(action, "after-start")
 
 
-def compose_idempotent_up(root: Path, isolation: Isolation, cleanup: Cleanup) -> None:
+def compose_idempotent_up(root: Path, isolation: Isolation, cleanup: Cleanup, boundary: CreateBoundary, action: str) -> None:
     retained = next((identity for kind, name, identity in cleanup.retained if kind == "container" and name == isolation.container), None)
     before = resource_identity("container", isolation.container)
     if retained is None or before != (retained, isolation.token):
@@ -654,7 +1162,9 @@ def compose_idempotent_up(root: Path, isolation: Isolation, cleanup: Cleanup) ->
     since = int(time.time()) - 1
     failure: BaseException | None = None
     try:
+        boundary.check(action, "before")
         run(compose_command(root, isolation, "up", "-d"), timeout=120)
+        boundary.check(action, "after")
     except BaseException as error:
         failure = error
     after = resource_identity("container", isolation.container)
@@ -685,25 +1195,36 @@ def execute() -> dict:
     username = "qualification-root"
     peaks: list[int] = []
     rollback = "not-attempted"
+    guards: list[MediaGuard] = []
+    alias_guards: list[MediaGuard] = []
+    aliases_created = False
     try:
         for name in ("config", "metadata"):
             (root / name).mkdir(mode=0o700)
         make_fixture(root)
-        scratch_mount = observe_mount(MediaPolicy(Path("/dev/shm"), "", "tmpfs"))
-        if scratch_mount.filesystem != "tmpfs" or not scratch_mount.mounted:
-            raise SmokeError("media preflight refused")
-        for media in (root / "audiobooks", root / "podcasts"):
-            preflight_media(MediaPolicy(media, scratch_mount.source, "tmpfs"))
+        # Exact built-in mountpoint preflight occurs before the privileged,
+        # ownership-labelled helper exists. The helper may only bind this
+        # mount onto the two randomized qualification aliases.
+        source_guard = MediaGuard.open(MediaPolicy(Path("/dev/shm"), "tmpfs", "tmpfs"))
+        guards.append(source_guard)
         assert_no_owned_resources(isolation)
         assert_arcane_absent()
+        aliases_created = True
+        audiobook_guard, podcast_guard = create_media_aliases(root, isolation, cleanup)
+        alias_guards.extend((audiobook_guard, podcast_guard))
+        guards.extend(alias_guards)
+        boundary = CreateBoundary(tuple(guards))
+        library_folder = "/audiobooks"
         prepare_state(root, isolation, cleanup)
         _create_network(isolation, cleanup)
-        write_runtime_files(root, isolation, PREVIOUS_IMAGE)
-        compose_recreate(root, isolation, cleanup)
+        write_runtime_files(root, isolation, PREVIOUS_IMAGE, audiobook_guard, podcast_guard)
+        compose_recreate(root, isolation, cleanup, boundary, "initial-create")
         port = published_port(isolation.container)
         wait_ready(isolation.container, port, "v2.37.2")
         inspect_runtime(isolation.container, PREVIOUS_IMAGE)
-        library_id, item_id, duration, first = seed_and_verify(port, username, password, create=True)
+        library_id, item_id, duration, first = seed_and_verify(
+            port, username, password, create=True, library_folder=library_folder,
+        )
         token, _login = login(port, username, password)
         backup = json_request(port, "POST", "/api/backups", token=token)
         backups = backup.get("backups")
@@ -713,41 +1234,43 @@ def execute() -> dict:
         if latest.get("backupDirPath") != "/metadata/backups" or "media" in json.dumps(latest).lower():
             raise SmokeError("backup metadata boundary refused")
         peaks.append(measure_memory_peak(isolation.container))
-        write_runtime_files(root, isolation, IMAGE)
-        compose_recreate(root, isolation, cleanup)
+        write_runtime_files(root, isolation, IMAGE, audiobook_guard, podcast_guard)
+        compose_recreate(root, isolation, cleanup, boundary, "upgrade")
         port = published_port(isolation.container)
         wait_ready(isolation.container, port, "v2.38.0")
         inspect_runtime(isolation.container, IMAGE)
-        persisted = seed_and_verify(port, username, password, create=False)
+        persisted = seed_and_verify(port, username, password, create=False, library_folder=library_folder)
         if persisted[:3] != (library_id, item_id, duration):
             raise SmokeError("upgrade persistence identity refused")
         peaks.append(measure_memory_peak(isolation.container))
-        compose_idempotent_up(root, isolation, cleanup)
-        compose_recreate(root, isolation, cleanup)
+        compose_idempotent_up(root, isolation, cleanup, boundary, "rerun")
+        compose_recreate(root, isolation, cleanup, boundary, "recreate")
         port = published_port(isolation.container)
         wait_ready(isolation.container, port, "v2.38.0")
-        recreated = seed_and_verify(port, username, password, create=False)
+        recreated = seed_and_verify(port, username, password, create=False, library_folder=library_folder)
         if recreated[:3] != (library_id, item_id, duration):
             raise SmokeError("force recreation persistence identity refused")
         peaks.append(measure_memory_peak(isolation.container))
-        # Qualified downgrade attempt: never mutate the production pin.  If the
+        # Qualified downgrade attempt: never mutate the production pin. If the
         # prior image rejects newer state, restore of the stopped pre-upgrade
         # backup remains the supported rollback boundary.
-        write_runtime_files(root, isolation, PREVIOUS_IMAGE)
+        write_runtime_files(root, isolation, PREVIOUS_IMAGE, audiobook_guard, podcast_guard)
         try:
-            compose_recreate(root, isolation, cleanup)
+            compose_recreate(root, isolation, cleanup, boundary, "downgrade")
             port = published_port(isolation.container)
             wait_ready(isolation.container, port, "v2.37.2")
-            downgraded = seed_and_verify(port, username, password, create=False)
+            downgraded = seed_and_verify(port, username, password, create=False, library_folder=library_folder)
             rollback = "direct downgrade preserved user/library/item/progress" if downgraded[:3] == (library_id, item_id, duration) else "direct downgrade refused identity"
             peaks.append(measure_memory_peak(isolation.container))
-        except SmokeError:
+        except SmokeError as error:
+            if str(error) == "media transaction changed":
+                raise
             rollback = "direct downgrade unsupported; stopped pre-upgrade backup required"
-        write_runtime_files(root, isolation, IMAGE)
-        compose_recreate(root, isolation, cleanup)
+        write_runtime_files(root, isolation, IMAGE, audiobook_guard, podcast_guard)
+        compose_recreate(root, isolation, cleanup, boundary, "final-upgrade")
         port = published_port(isolation.container)
         wait_ready(isolation.container, port, "v2.38.0")
-        final = seed_and_verify(port, username, password, create=False)
+        final = seed_and_verify(port, username, password, create=False, library_folder=library_folder)
         if final[:3] != (library_id, item_id, duration):
             raise SmokeError("final upgraded persistence refused")
         peaks.append(measure_memory_peak(isolation.container))
@@ -757,7 +1280,10 @@ def execute() -> dict:
         evidence = {
             "result": "pass", "image": IMAGE, "platform": PLATFORM,
             "runtime": {"health": "/healthcheck", "status": "/status", "user": "1000:1000", "arcane_started": False},
-            "state": {"user": 1, "libraries": 1, "items": 1, "progress": 0.5, "backup": "in-app metadata backup"},
+            "state": {
+                **final[3]["user_evidence"], "libraries": 1, "items": 1,
+                "progress": final[3]["progress"], "backup": "in-app metadata backup",
+            },
             "resources": {"memory_limit_bytes": 1024 ** 3, "cpu_limit": 1.0, "memory_peak_bytes": peak},
             "upgrade": {"from": "v2.37.2", "to": "v2.38.0", "rollback": rollback},
             "deferred": {"physical_reboot": "deployment-time evidence pending", "off_host_restore": "issue #376"},
@@ -776,6 +1302,36 @@ def execute() -> dict:
             cleanup_error = error
             application_stopped = False
         state_safe = application_stopped
+        guards_closed = application_stopped
+        if application_stopped:
+            for guard in reversed([guard for guard in guards if guard not in alias_guards]):
+                try:
+                    guard.close()
+                except BaseException as error:
+                    cleanup_error = cleanup_error or error
+                    guards_closed = False
+        alias_safe = not aliases_created
+        if aliases_created and len(alias_guards) == 2 and application_stopped and guards_closed:
+            try:
+                unmount_media_aliases(root, isolation, cleanup, (alias_guards[0], alias_guards[1]))
+                alias_safe = True
+            except BaseException as error:
+                cleanup_error = cleanup_error or error
+                state_safe = False
+        elif aliases_created:
+            try:
+                alias_safe = len(alias_guards) == 0 and _media_aliases_absent(root)
+            except BaseException as error:
+                cleanup_error = cleanup_error or error
+                alias_safe = False
+            if not alias_safe:
+                state_safe = False
+        for guard in reversed(alias_guards):
+            try:
+                guard.close()
+            except BaseException as error:
+                cleanup_error = cleanup_error or error
+                state_safe = False
         if any(kind == "container" and name == isolation.helper for kind, name, _identity in cleanup.retained):
             try:
                 if application_stopped:
@@ -785,12 +1341,13 @@ def execute() -> dict:
             except BaseException as error:
                 cleanup_error = cleanup_error or error
                 state_safe = False
+        if alias_safe:
+            try:
+                cleanup.close()
+            except BaseException as error:
+                cleanup_error = cleanup_error or error
         try:
-            cleanup.close()
-        except BaseException as error:
-            cleanup_error = cleanup_error or error
-        try:
-            if state_safe and cleanup_error is None and root.exists():
+            if state_safe and alias_safe and cleanup_error is None and root.exists():
                 shutil.rmtree(root)
         except BaseException as error:
             cleanup_error = cleanup_error or error
