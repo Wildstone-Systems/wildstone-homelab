@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import unittest
 
+from catalog.schema import OperationBudget, OperationLimits, ValidationError
+
 ROOT = Path(__file__).resolve().parents[3]
 HELPER = ROOT / "platform" / "arcane" / "safe_copy.py"
 
@@ -113,6 +115,23 @@ class SafeCopyTests(unittest.TestCase):
         with self.assertRaises(helper.SafeCopyError):
             helper.copy_allowlisted(self.source, self.destination, self.allowlist, component_hook=hook)
         self.assertTrue(swapped)
+        self.assertFalse((self.destination / "nested/compose.yaml").exists())
+
+    def test_shared_budget_charges_each_traversed_filesystem_entry(self) -> None:
+        helper = load_helper()
+        nested = self.source / "nested"
+        nested.mkdir()
+        (nested / "compose.yaml").write_text("safe\n")
+        (nested / "compose.yaml").chmod(0o640)
+        self.allowlist.write_text("nested/compose.yaml\n")
+        budget = OperationBudget.start(OperationLimits(filesystem_entries=3))
+        with self.assertRaisesRegex(
+            ValidationError, r"^publication work budget exhausted$",
+        ):
+            helper.copy_allowlisted(
+                self.source, self.destination, self.allowlist,
+                operation_budget=budget,
+            )
         self.assertFalse((self.destination / "nested/compose.yaml").exists())
 
 

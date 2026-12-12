@@ -14,27 +14,29 @@ class ArcaneArchitectureContract(unittest.TestCase):
         for value in (
             "platform/arcane",
             "/srv/wildstone/platform/arcane/data",
-            "/srv/wildstone/config/projects/managed",
-            "/srv/wildstone/platform/arcane/projects",
+            "/srv/wildstone/config/projects/<project>",
+            "catalog/README.md",
             "wildstone-routing",
             "wildstone-arcane",
             "direct rootful Docker socket",
             "host-root equivalent",
             "local authentication is enabled",
             "OIDC is disabled",
-            "wildstone-managed",
+            "managed",
             "modified",
-            "arcane-local",
+            "custom",
+            "dirty",
+            "pending",
             "ARCANE_AUTO_UPDATE=false",
             "SSH and direct Compose",
             "platform/arcane/README.md",
         ):
             self.assertIn(value, text)
         self.assertRegex(text, r"Caddy (?:is|remains) the only (?:HTTP|web) publisher")
-        self.assertRegex(text, r"separate\s+local administrator")
+        self.assertRegex(text, r"separate\s+local\s+administrator")
         self.assertRegex(text, r"household Owner[^\n]*(?:does not|never)[^\n]*Arcane")
         self.assertRegex(text, r"(?i)local Git[^\n]*(?:authoritative|authority)")
-        self.assertRegex(text, r"no (?:silent|automatic) reset")
+        self.assertRegex(text, r"no silent or\s+automatic reset")
         self.assertRegex(text, r"no managed Git write-back")
         self.assertRegex(text, r"Arcane (?:stopped|unavailable)")
         self.assertRegex(text, r"no live\s+deployment")

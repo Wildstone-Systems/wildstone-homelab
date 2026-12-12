@@ -1,0 +1,10 @@
+{
+  "persistence": [
+    {"service": "app", "target": "/config"}
+  ],
+  "secrets": [],
+  "media": [
+    {"service": "app", "target": "/media"}
+  ],
+  "published_ports": []
+}

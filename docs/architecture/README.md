@@ -22,35 +22,46 @@ and SOPS/age secret custody.
 The published installer under `scripts/install.sh` installs the legacy
 release. The Compose-first setup ships after validation.
 
-### Arcane administrator boundary
+### Arcane administrator and catalog custody boundary
 
 `platform/arcane` owns the private Docker administration project. Its durable
-state is `/srv/wildstone/platform/arcane/data`; Wildstone-managed definitions
-are under `/srv/wildstone/config/projects/managed`, while experiments owned only
-by Arcane remain disjoint under `/srv/wildstone/platform/arcane/projects`.
-Arcane joins the external `wildstone-routing` network as `wildstone-arcane`.
-Caddy is the only HTTP publisher, and Arcane publishes no host port.
+state is `/srv/wildstone/platform/arcane/data`. Every durable application
+project definition uses the one canonical path
+`/srv/wildstone/config/projects/<project>` under local Git custody. The
+[unified catalog contract](../../catalog/README.md) is authoritative for project
+states, explicit publish/adopt/reset actions, publication, and recovery.
 
-Arcane mounts the direct rootful Docker socket. Arcane administration, direct
-socket access, and host root are host-root equivalent authority classes; Caddy
-and a socket mount flag do not reduce that authority. Arcane uses a separate
-local administrator: local authentication is enabled, OIDC is disabled, and a
+Arcane joins the external `wildstone-routing` network as `wildstone-arcane`.
+Caddy is the only HTTP publisher, and Arcane publishes no host port. Arcane
+mounts the direct rootful Docker socket. Arcane administration, direct socket
+access, and host root are host-root equivalent authority classes; Caddy and a
+socket mount flag do not reduce that authority. Arcane uses a separate local
+administrator: local authentication is enabled, OIDC is disabled, and a
 household Owner does not receive Arcane authority. This issue performs no live
 deployment.
 
-Local Git is the authority for reviewed definitions. A matching committed and
-clean entry is `wildstone-managed`; `modified` is derived divergence that is
-reported without mutation; and an unlisted project in the separate local root
-is `arcane-local`. There is no silent reset, no managed Git write-back, no Git
-Sync, and `ARCANE_AUTO_UPDATE=false`. Managed changes require an explicit human
-keep, diff, adopt, or path-limited reset decision.
+Arcane's canonical project bind is read-only and declares no `.git`, repository,
+Git credential, private key, or repository write bind. That withholds direct
+declared bind authority only, not effective host authority. The writable
+rootful Docker socket is not a containment or security boundary: Arcane can ask
+Docker to mount, read, or write any host path. The model requires operator trust,
+and local Git remains the configuration authority.
+The exact states are `managed`, `modified`, `custom`, `dirty`, and `pending`;
+invalid observations take fail-closed precedence. There is no silent or
+automatic reset, no managed Git write-back, no Git Sync, and
+`ARCANE_AUTO_UPDATE=false`. Keep, bounded private diff, publish/adopt, and exact
+deliberate reset are explicit operator decisions; adoption is never inferred.
 
-Recovery depends on SSH and direct Compose with Arcane stopped or unavailable,
-not Arcane, Caddy, Homarr, Authelia, or shared sign-in. Arcane state, clean local
-Git configuration/ciphertext, and independent age-key escrow have separate
-backup custody. Executable operation, ownership, credential-lifecycle, backup,
-and staged-restore procedures are in
-[`platform/arcane/README.md`](../../platform/arcane/README.md).
+Stopping Arcane and verifying it stopped is the required writer fence before
+custody, reset, or recovery. Recovery depends on SSH and direct Compose from the
+canonical project path with Arcane stopped or unavailable, not Arcane, Caddy,
+Homarr, Authelia, or shared sign-in; SSH and direct Compose recovery remain
+independent. Configuration Git/ciphertext, Arcane state, application data, and
+independent age-key escrow have separate backup custody. Executable Arcane
+credential and state procedures are in
+[`platform/arcane/README.md`](../../platform/arcane/README.md); catalog
+publication and project recovery are in
+[`catalog/README.md`](../../catalog/README.md).
 
 ### Homarr household-hub boundary
 

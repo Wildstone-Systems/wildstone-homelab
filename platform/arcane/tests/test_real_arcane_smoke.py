@@ -28,6 +28,22 @@ def load_driver():
 
 
 class DriverBoundaryTests(unittest.TestCase):
+    def test_driver_uses_only_unified_catalog_custody_terms(self) -> None:
+        source = DRIVER.read_text(encoding="utf-8").lower()
+        obsolete = (
+            "--manifest",
+            "--arcane-local-root",
+            "arcane-local",
+            "wildstone-managed",
+            "projects/managed",
+        )
+        for token in obsolete:
+            with self.subTest(token=token):
+                self.assertNotIn(token, source)
+
+        self.assertNotIn("ARCANE_PROJECTS_DIRECTORIES", source)
+        self.assertNotIn("root / \"local\"", source)
+
     def test_driver_exists_and_randomizes_every_resource(self) -> None:
         smoke = load_driver()
         first, second = smoke.Isolation.create(), smoke.Isolation.create()
@@ -37,7 +53,7 @@ class DriverBoundaryTests(unittest.TestCase):
         self.assertEqual(first.arcane_container, first.project + "-arcane")
         self.assertEqual(first.caddy_container, first.project + "-caddy")
         self.assertEqual(first.managed_container, first.project + "-managed")
-        self.assertEqual(first.local_container, first.project + "-local")
+        self.assertEqual(first.custom_container, first.project + "-local")
 
     def test_images_are_exactly_pinned_and_amd64(self) -> None:
         smoke = load_driver()
@@ -210,14 +226,14 @@ class DriverBoundaryTests(unittest.TestCase):
             self.assertEqual(smoke.main([hostile]), 2)
         self.assertNotIn(hostile, output.getvalue())
         self.assertEqual(set(smoke.SABOTAGE_FLAGS), {
-            "--sabotage-divergence", "--sabotage-separation", "--sabotage-policy",
+            "--sabotage-divergence", "--sabotage-custody", "--sabotage-policy",
             "--sabotage-independence", "--sabotage-persistence",
         })
 
     def test_success_evidence_schema_is_compact_and_secret_free(self) -> None:
         smoke = load_driver()
         required = {
-            "image", "route", "household_denied", "admin", "managed", "local",
+            "image", "route", "household_denied", "admin", "managed", "custom",
             "policy", "divergence", "persistence", "independence", "rediscovery", "cleanup",
         }
         self.assertEqual(set(smoke.EVIDENCE_KEYS), required)
@@ -265,9 +281,11 @@ class DriverBoundaryTests(unittest.TestCase):
         smoke = load_driver(); isolation = smoke.Isolation("wildstone-arcane-smoke-0123456789abcdef")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); smoke.prepare_layout(isolation, root)
-            generated = (root / "override.yaml").read_text() + (root / "projects/managed/managed-fixture/compose.yaml").read_text()
-            with mock.patch.object(smoke, "api_request", return_value=(201, {}, b'{"data":{}}')):
-                generated += smoke.create_local_project(12345, {"headers":{}}, isolation, root)
+            generated = (
+                (root / "override.yaml").read_text()
+                + (root / "projects/catalog-fixture/compose.yaml").read_text()
+                + (root / "projects/custom-fixture/compose.yaml").read_text()
+            )
         self.assertGreaterEqual(generated.count(smoke.OWNER_LABEL + ": " + isolation.project), 6)
         calls = []
         with mock.patch.object(smoke, "run", return_value=b""), mock.patch.object(
@@ -328,40 +346,44 @@ class DriverBoundaryTests(unittest.TestCase):
 
     def test_fixture_http_parser_requires_exact_deterministic_body(self) -> None:
         smoke = load_driver()
-        response = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nlocal-v2\n"
-        with mock.patch.object(smoke, "fixture_body", return_value=b"local-v2\n"):
-            smoke.assert_fixture_response(12345, smoke.LOCAL_HOST, "local-v2\n")
-        with mock.patch.object(smoke, "fixture_body", return_value=b"local-v2\n"):
-            with self.assertRaises(smoke.SmokeError): smoke.assert_fixture_response(12345, smoke.LOCAL_HOST, "local-v1\n")
+        response = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\ncustom-v2\n"
+        with mock.patch.object(smoke, "fixture_body", return_value=b"custom-v2\n"):
+            smoke.assert_fixture_response(12345, smoke.CUSTOM_HOST, "custom-v2\n")
+        with mock.patch.object(smoke, "fixture_body", return_value=b"custom-v2\n"):
+            with self.assertRaises(smoke.SmokeError): smoke.assert_fixture_response(12345, smoke.CUSTOM_HOST, "custom-v1\n")
 
     def test_ownership_requires_exact_exit_path_and_status(self) -> None:
         smoke = load_driver()
-        report = {"result":"modified","projects":[{"name":"managed-fixture","state":"modified","changes":[{"path":"projects/managed/managed-fixture/compose.yaml","status":" M"}]}]}
+        report = {"result":"modified","projects":[{"name":"catalog-fixture","state":"dirty","changes":[{"path":"projects/catalog-fixture/compose.yaml","status":" M"}]}]}
         with mock.patch.object(smoke, "run_result", return_value=(1, json.dumps(report).encode())):
             self.assertEqual(smoke.ownership_status(Path("/safe"))["result"], "modified")
         with mock.patch.object(smoke, "run_result", return_value=(0, json.dumps(report).encode())):
             with self.assertRaises(smoke.SmokeError): smoke.ownership_status(Path("/safe"))
 
-    def test_local_ownership_requires_observed_local_and_clean_managed_records(self) -> None:
+    def test_initial_custody_requires_managed_and_custom_records(self) -> None:
         smoke = load_driver()
-        managed = {"baseline_sha256":"a" * 64,"changes":[],"designated_host":"smoke.example.invalid",
-                   "name":"managed-fixture","observed_sha256":"a" * 64,"ownership":"wildstone-managed",
-                   "relative_path":"managed-fixture","state":"clean"}
-        local = {"baseline_sha256":None,"changes":[],"designated_host":None,"name":"local-fixture",
-                 "observed_sha256":"b" * 64,"ownership":"arcane-local","relative_path":"local-fixture","state":"clean"}
-        report = {"projects":[local, managed],"result":"clean","schema_version":1}
-        self.assertIs(smoke.validate_local_ownership(0, report), local)
+        host = "host_0123456789abcdef0123456789abcdef"
+        managed = {"catalog":{"id":"catalog-fixture","version":"1","digest":"c" * 64},
+                   "changes":[],"designated_host":host,"desired_configuration_sha256":"a" * 64,
+                   "name":"catalog-fixture","observed_sha256":"a" * 64,"ownership":"catalog-project",
+                   "relative_path":"projects/catalog-fixture","state":"managed"}
+        custom = {"catalog":None,"changes":[],"designated_host":host,
+                  "desired_configuration_sha256":"b" * 64,"name":"custom-fixture",
+                  "observed_sha256":"b" * 64,"ownership":"custom-project",
+                  "relative_path":"projects/custom-fixture","state":"custom"}
+        report = {"projects":[custom, managed],"result":"clean","schema_version":1}
+        self.assertEqual(smoke.validate_initial_custody(0, report), (custom, managed))
         for mutation in (
             lambda rows: rows.pop(0),
-            lambda rows: rows[0].update(ownership="wildstone-managed"),
-            lambda rows: rows[0].update(relative_path="projects/managed/local-fixture"),
-            lambda rows: rows[0].update(baseline_sha256="c" * 64),
-            lambda rows: rows[0].update(state="modified", changes=[{"path":"x","status":" M"}]),
+            lambda rows: rows[0].update(ownership="catalog-project"),
+            lambda rows: rows[0].update(relative_path="projects/other"),
+            lambda rows: rows[0].update(desired_configuration_sha256="c" * 64),
+            lambda rows: rows[0].update(state="dirty", changes=[{"path":"x","status":" M"}]),
             lambda rows: rows[1].update(state="modified"),
         ):
             broken = json.loads(json.dumps(report)); mutation(broken["projects"])
-            with self.assertRaisesRegex(smoke.SmokeError, "Arcane-local ownership reporter assertion failed"):
-                smoke.validate_local_ownership(0, broken)
+            with self.assertRaisesRegex(smoke.SmokeError, "custom project ownership reporter assertion failed"):
+                smoke.validate_initial_custody(0, broken)
 
     def test_rediscovery_requires_two_running_runtime_services(self) -> None:
         smoke = load_driver()
@@ -371,8 +393,9 @@ class DriverBoundaryTests(unittest.TestCase):
 
     def test_independence_sabotage_introduces_dependency_without_stopping_app(self) -> None:
         smoke = load_driver(); isolation = smoke.Isolation("wildstone-arcane-smoke-0123456789abcdef")
-        normal = smoke._fixture_compose(isolation.managed_container, "sentinel", "volume", isolation)
-        coupled = smoke._fixture_compose(isolation.managed_container, "sentinel", "volume", isolation, coupled=True)
+        project = Path("/tmp/smoke/projects/catalog-fixture")
+        normal = smoke._fixture_compose(isolation.managed_container, "sentinel", project, isolation)
+        coupled = smoke._fixture_compose(isolation.managed_container, "sentinel", project, isolation, coupled=True)
         self.assertNotIn(isolation.arcane_container, normal)
         self.assertIn(isolation.arcane_container, coupled)
         source = DRIVER.read_text()
@@ -382,18 +405,16 @@ class DriverBoundaryTests(unittest.TestCase):
         smoke = load_driver(); isolation = smoke.Isolation("wildstone-arcane-smoke-0123456789abcdef")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); smoke.prepare_layout(isolation, root)
-            managed = (root / "projects/managed/managed-fixture/compose.yaml").read_text()
-            with mock.patch.object(smoke, "api_request", return_value=(201, {}, b'{"data":{}}')):
-                local = smoke.create_local_project(12345, {"headers":{}}, isolation, root)
+            managed = (root / "projects/catalog-fixture/compose.yaml").read_text()
+            custom = (root / "projects/custom-fixture/compose.yaml").read_text()
             override = (root / "override.yaml").read_text()
-            local_path = root / "local-render.yaml"; local_path.write_text(local)
-            smoke.run(("docker", "compose", "-f", str(root / "projects/managed/managed-fixture/compose.yaml"), "config"), timeout=30)
-            smoke.run(("docker", "compose", "-f", str(local_path), "config"), timeout=30)
+            smoke.run(("docker", "compose", "-f", str(root / "projects/catalog-fixture/compose.yaml"), "config"), timeout=30)
+            smoke.run(("docker", "compose", "-f", str(root / "projects/custom-fixture/compose.yaml"), "config"), timeout=30)
             smoke.run(("docker", "compose", "--env-file", str(root / "compose.env"), "-f", str(smoke.COMPOSE),
                        "-f", str(root / "override.yaml"), "config"), timeout=30)
-        smoke.validate_publication_contract(override, managed, local)
+        smoke.validate_publication_contract(override, managed, custom)
         self.assertNotIn("ports:", managed)
-        self.assertNotIn("ports:", local)
+        self.assertNotIn("ports:", custom)
         self.assertEqual(override.count("ports:"), 1)
         self.assertIn(smoke.MANAGED_HOST, (root / "caddy" / "Caddyfile").read_text() if root.exists() else smoke.caddy_config(isolation))
         connection = mock.Mock(); response = mock.Mock(status=200); response.read.return_value = b"managed-v1\n"

@@ -1,13 +1,20 @@
 {
   "schema_version": 1,
-  "managed_root": "projects/managed",
-  "arcane_local_root": "/srv/wildstone/platform/arcane/projects",
-  "projects": [
-    {
-      "name": "managed-fixture",
-      "relative_path": "managed-fixture",
-      "designated_host": "primary.example.invalid",
-      "baseline_sha256": "ffa340598c6f90123406eddfb70d2ec2b916752200041c75940e9fc29ab6dd6a"
+  "project_metadata": "projects/render-project/project.metadata.json",
+  "catalog": "catalog-v1.json",
+  "known_hosts": {
+    "host_0123456789abcdef0123456789abcdef": [
+      "render-project"
+    ]
+  },
+  "observing_host": "host_0123456789abcdef0123456789abcdef",
+  "expected": {
+    "ownership": "catalog-project",
+    "state": "managed",
+    "catalog": {
+      "id": "render-project",
+      "version": "1",
+      "digest": "6e517e1257ec5f93d45de9eb7fedce9a9623e4620422305490b4857347a9273b"
     }
-  ]
+  }
 }

@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "service_id": "$SERVICE_ID",
+  "project_name": "render-project",
+  "designated_host": "$DESIGNATED_HOST",
+  "desired_configuration_sha256": "$DESIRED_CONFIGURATION_SHA256",
+  "catalog": {
+    "id": "render-project",
+    "version": "1",
+    "digest": "$CATALOG_PROJECT_DIGEST"
+  },
+  "routes": [
+    {
+      "hostname": "render-project.wildstone.home.arpa",
+      "target_service": "app",
+      "target_port": 8080,
+      "visibility": "household",
+      "homarr": {"label": "Render project", "visibility": "household"}
+    }
+  ],
+  "required_mounts": [
+    {"source": "/srv/fixture-media", "target": "/media", "read_only": true, "create_host_path": false}
+  ],
+  "persistent_storage": [
+    {"id": "config", "kind": "bind", "source": "/srv/wildstone/apps/render-project/config", "target": "/config"}
+  ],
+  "secret_references": [],
+  "health_checks": [{"service": "app", "kind": "compose-health"}],
+  "recovery": {
+    "prerequisites": ["configuration", "secret-custody", "application-data"],
+    "restore_order": ["config"],
+    "single_writer": true
+  },
+  "backup": {
+    "consistency": "stop",
+    "encryption": "required",
+    "retention": "operator-policy",
+    "artifacts": ["config"]
+  },
+  "evidence": {
+    "service_id": "$SERVICE_ID",
+    "configuration_commit": "0123456789abcdef0123456789abcdef01234567",
+    "latest_restore_evidence": null
+  }
+}

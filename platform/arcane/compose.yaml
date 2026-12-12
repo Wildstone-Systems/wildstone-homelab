@@ -30,8 +30,7 @@ services:
       ARCANE_UPDATE_CHECK_ENABLED: "false"
       ARCANE_UI_CONFIGURATION_DISABLED: "true"
       ARCANE_TRUSTED_PROXIES: ${ARCANE_TRUSTED_PROXIES:?set the exact routing subnet or Caddy address in CIDR form}
-      ARCANE_PROJECTS_DIRECTORY: /srv/wildstone/platform/arcane/projects
-      ARCANE_PROJECTS_DIRECTORIES: '[{"path":"/srv/wildstone/config/projects/managed","enabled":true}]'
+      ARCANE_PROJECTS_DIRECTORY: /srv/wildstone/config/projects
       PUID: ${PUID:?set the owner of the Arcane data and project paths}
       PGID: ${PGID:?set the group of the Arcane data and project paths}
     secrets:
@@ -49,13 +48,9 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: /srv/wildstone/config/projects/managed
-        target: /srv/wildstone/config/projects/managed
-        bind:
-          create_host_path: false
-      - type: bind
-        source: /srv/wildstone/platform/arcane/projects
-        target: /srv/wildstone/platform/arcane/projects
+        source: /srv/wildstone/config/projects
+        target: /srv/wildstone/config/projects
+        read_only: true
         bind:
           create_host_path: false
     networks:

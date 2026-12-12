@@ -1,0 +1,333 @@
+# Unified catalog project custody
+
+This is the canonical operator contract for catalog projects. The Arcane,
+architecture, product, and recovery runbooks link here instead of defining a
+second ownership model. These procedures are review material; they do not
+authorize a live deployment.
+
+## One project root and one classifier
+
+Every durable project definition has exactly one canonical path:
+`/srv/wildstone/config/projects/<project>`. There is no durable secondary
+project root. The canonical project bind is read-only. Arcane's Compose
+definition declares no `.git`, repository, Git credential, private key, or
+repository write bind; that withholds direct declared bind authority only. It is
+not a containment or security boundary. Arcane's writable rootful Docker socket
+is **host-root-equivalent**: Arcane can ask Docker to mount, read, or write any
+host path, including the configuration repository, `.git`, and credentials.
+This model therefore relies on operator trust, not structural prevention.
+Operator policy permits Arcane to inspect or restart applications, but it must
+not edit reviewed Git intent; the read-only bind expresses that policy without
+containing the Docker socket.
+
+The exact state vocabulary is `managed`, `modified`, `custom`, `dirty`, and `pending`.
+Their meanings are:
+
+- `managed`: committed bytes, metadata, catalog tuple, and desired digest all
+  match the bundled catalog.
+- `modified`: committed catalog provenance remains, but the committed project is
+  an intentional local derivative of that catalog entry.
+- `custom`: the committed project has no catalog provenance.
+- `dirty`: tracked, staged, or untracked bytes differ from the committed project.
+- `pending`: canonical project bytes exist but no completed custody commit owns
+  them yet.
+
+`invalid` is the fail-closed report result, not a project state. Invalid input,
+an unknown or unassigned host, duplicate/colliding custody, unreadable metadata,
+or an ambiguous observation has precedence over every state and fails closed.
+`publish`, `adopt`, and `reset` are deliberate actions, not states.
+
+## Decisions are explicit
+
+**Keep** means preserve the current bytes byte-for-byte and make no custody
+change. Inspect only bounded private diff evidence under
+`/srv/wildstone/private/catalog-diffs`; never put diff content in CI, Git,
+chat, or public evidence. A reviewed change may **publish or adopt** through the
+publisher. A **deliberate reset** requires an exact reviewed commit and an exact
+private diff review. No inferred adoption is permitted: Arcane edits, matching
+bytes, or a successful status read never imply adoption.
+
+Publication never deploys or restarts containers and never mutates application
+data. It changes only canonical project configuration and its one local Git commit. Deployment is a separate approval after classification
+and exact commit read-back.
+
+## Writer fence and current CLI
+
+One root-owned transaction lock, `/run/lock/wildstone-catalog.lock`, covers the
+whole prepare/publish/reset/recover decision. The Arcane writer fence stops
+Arcane and verifies it stopped before source relocation; Arcane remains stopped
+through publication, exact commit read-back, classification, and recovery. The
+private transaction root, private quarantine, private source custody, private
+allowlist, and private diff root are distinct mode-`0700` roots outside Git,
+application data, runtime plaintext, and Arcane's direct declared binds. The
+rootful Docker socket can still reach them, which is why the stopped writer fence
+is mandatory.
+
+Author every custom candidate in transient private source custody, outside the
+protected canonical root. This is not a durable Arcane-owned root: only a
+successful publication recreates reviewed bytes at the canonical path. Replace
+all angle-bracket values before running this root shell.
+
+```bash
+# catalog-source-custody-setup
+set -Eeuo pipefail
+umask 077
+test "$(id -u)" -eq 0
+cd /srv/wildstone
+exec 9>/run/lock/wildstone-catalog.lock
+flock -n 9 || { echo 'catalog transaction already active' >&2; exit 73; }
+export WILDSTONE_HOST_ID='<enrolled-host-id>'
+export REPOSITORY='/srv/wildstone/config'
+export PROJECT='<project>'
+export SERVICE_ID='<service-id>'
+export SESSION_ID='<32-lowercase-hex>'
+install -d -o root -g root -m 0700 \
+  /srv/wildstone/private/catalog-source-custody \
+  /srv/wildstone/private/catalog-publication-transactions \
+  /srv/wildstone/private/catalog-allowlists \
+  /srv/wildstone/private/catalog-source-digests \
+  /srv/wildstone/private/catalog-diffs
+arcane=(docker compose --env-file /srv/wildstone/config/platform/arcane/compose.env -f /srv/wildstone/config/platform/arcane/compose.yaml)
+timeout 120 "${arcane[@]}" stop arcane
+test -z "$("${arcane[@]}" ps --status running -q arcane)"
+test -z "$(docker ps --quiet --filter label=com.docker.compose.project=wildstone-arcane --filter label=com.docker.compose.service=arcane)"
+SESSION_ROOT="/srv/wildstone/private/catalog-source-custody/custody-$SESSION_ID"
+test ! -e "$SESSION_ROOT"
+install -d -o root -g root -m 0700 "$SESSION_ROOT" "$SESSION_ROOT/source"
+export SOURCE="/srv/wildstone/private/catalog-source-custody/custody-$SESSION_ID/source"
+export ALLOWLIST="/srv/wildstone/private/catalog-allowlists/$SESSION_ID"
+export METADATA_CONTRACT="$SESSION_ROOT/project.metadata.contract.json"
+export SOURCE_DIGESTS="/srv/wildstone/private/catalog-source-digests/$SESSION_ID.sha256"
+install -o root -g root -m 0600 /dev/null "$SOURCE/compose.yaml"
+sudoedit "$SOURCE/compose.yaml"
+test -s "$SOURCE/compose.yaml"
+CONFIGURATION_COMMIT="$(git -C /srv/wildstone/config rev-parse --verify HEAD^{commit})"
+cat > "$METADATA_CONTRACT" <<EOF
+{"backup":{"artifacts":["config"],"consistency":"stop","encryption":"required","retention":"operator-policy"},"catalog":null,"designated_host":"$WILDSTONE_HOST_ID","desired_configuration_sha256":"\$DESIRED_CONFIGURATION_SHA256","evidence":{"configuration_commit":"$CONFIGURATION_COMMIT","latest_restore_evidence":null,"service_id":"$SERVICE_ID"},"health_checks":[{"kind":"compose-health","service":"app"}],"persistent_storage":[{"id":"config","kind":"bind","source":"/srv/wildstone/apps/$PROJECT/config","target":"/config"}],"project_name":"$PROJECT","recovery":{"prerequisites":["configuration","secret-custody","application-data"],"restore_order":["config"],"single_writer":true},"required_mounts":[],"routes":[{"homarr":{"label":"$PROJECT","visibility":"household"},"hostname":"$PROJECT.wildstone.home.arpa","target_port":8080,"target_service":"app","visibility":"household"}],"schema_version":1,"secret_references":[],"service_id":"$SERVICE_ID"}
+EOF
+chmod 0600 "$METADATA_CONTRACT"
+test ! -e "$ALLOWLIST"
+```
+
+The metadata contract above is complete: customize its route, storage, mount,
+secret, health, recovery, and backup declarations to match the reviewed Compose
+source. Keep the literal digest sentinel; the bounded command below renders
+Compose with the production renderer, canonicalizes `compose.rendered.json`,
+calculates the exact desired digest over both definition files, substitutes that
+digest, validates the complete metadata contract, and writes the exact allowlist.
+It refuses missing or malformed contracts and does not contact a registry.
+
+```bash
+# catalog-custom-source-authoring
+python3 -m catalog prepare-source \
+  --repo "$REPOSITORY" --source "$SOURCE" --allowlist "$ALLOWLIST" \
+  --metadata-contract "$METADATA_CONTRACT" --project "$PROJECT" \
+  --service-id "$SERVICE_ID" --host "$WILDSTONE_HOST_ID"
+```
+
+Continue source custody only after the generated files validate:
+
+```bash
+find "$SOURCE" -xdev -type f -exec sha256sum -- {} + > "$SOURCE_DIGESTS"
+chmod 0600 "$SOURCE_DIGESTS"
+```
+
+The candidate and root-owned allowlist are absent from Arcane's direct declared
+binds, but the Docker socket can bypass that layout; stopping Arcane and
+verifying it stopped is the required writer fence. Keep the lock descriptor open
+for the following prepare, publish, read-back, and any recovery. Restart Arcane
+only after publication and classification are unambiguous, or after recovery
+proves an unambiguous outcome; otherwise preserve all bytes and keep Arcane
+stopped.
+
+Use the CLI implemented and tested by `catalog/__main__.py`. The allowlist
+contains only reviewed definition files; it excludes secrets, state, databases,
+logs, volumes, sockets, `.git`, and application data.
+
+```bash
+python3 -m catalog prepare \
+  --repo /srv/wildstone/config \
+  --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
+  --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json \
+  --host "$WILDSTONE_HOST_ID" --project "$PROJECT" \
+  --private-root /srv/wildstone/private/catalog-publication-transactions \
+  --source "$SOURCE" --allowlist "$ALLOWLIST" \
+  --service-id "$SERVICE_ID" \
+  --catalog-source-root /srv/wildstone/config/catalog/bundled \
+  --action publish
+python3 -m catalog publish \
+  --repo /srv/wildstone/config \
+  --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
+  --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json \
+  --host "$WILDSTONE_HOST_ID" --project "$PROJECT" \
+  --private-root /srv/wildstone/private/catalog-publication-transactions \
+  --source "$SOURCE" --allowlist "$ALLOWLIST" \
+  --service-id "$SERVICE_ID" \
+  --catalog-source-root /srv/wildstone/config/catalog/bundled \
+  --action publish
+python3 -m catalog status \
+  --repo /srv/wildstone/config \
+  --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
+  --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json \
+  --host "$WILDSTONE_HOST_ID"
+test -z "$(find /srv/wildstone/private/catalog-publication-transactions -mindepth 1 -maxdepth 1 -print -quit)"
+"${arcane[@]}" up -d --wait --wait-timeout 180 arcane
+```
+
+For adoption, preserve the same inputs, replace `--action publish` with
+`--action adopt`, then add exactly
+`--adopt-source <reviewed-source-label>`,
+`--diff-evidence /srv/wildstone/private/catalog-diffs/<reviewed-file>`, and
+`--diff-sha256 <lowercase-sha256>`. The bounded evidence must be reviewed before
+invocation. Do not invent a module-level `catalog.publication` command.
+
+A deliberate reset is a separate two-step action, never `--action reset` on an
+ordinary publication. The supported operator entrypoint is the complete fenced
+procedure below. Direct subcommand invocation outside this procedure is
+unsupported and refused by operator policy. There is no `--fence-confirmed`
+flag: with rootful Docker authority, a caller-supplied token would be stale or
+forgeable rather than a security boundary.
+
+Replace every angle-bracket value. This complete example resets to an exact
+catalog tuple; for a reviewed Git ancestor, replace the three catalog source
+options on both commands with one `--reset-commit <exact-full-ancestor-commit>`.
+The evidence is displayed in the private root shell, and the operator must type
+its exact digest to continue.
+
+```bash
+# catalog-reset-fenced-procedure
+set -Eeuo pipefail
+umask 077
+test "$(id -u)" -eq 0
+cd /srv/wildstone
+exec 9>/run/lock/wildstone-catalog.lock
+flock -n 9 || { echo 'catalog transaction already active' >&2; exit 73; }
+export WILDSTONE_HOST_ID='<enrolled-host-id>'
+export PROJECT='<project>'
+export SERVICE_ID='<service-id>'
+export RESET_CATALOG_ID='<exact-catalog-id>'
+export RESET_CATALOG_VERSION='<exact-catalog-version>'
+export RESET_CATALOG_DIGEST='<exact-lowercase-sha256>'
+TRANSACTIONS=/srv/wildstone/private/catalog-publication-transactions
+DIFF_ROOT=/srv/wildstone/private/catalog-diffs
+install -d -o root -g root -m 0700 "$TRANSACTIONS" "$DIFF_ROOT"
+arcane=(docker compose --env-file /srv/wildstone/config/platform/arcane/compose.env -f /srv/wildstone/config/platform/arcane/compose.yaml)
+timeout 120 "${arcane[@]}" stop arcane
+test -z "$("${arcane[@]}" ps --status running -q arcane)"
+test -z "$(docker ps --quiet --filter label=com.docker.compose.project=wildstone-arcane --filter label=com.docker.compose.service=arcane)"
+preserve_ambiguous() {
+  trap '' EXIT HUP INT TERM
+  printf '%s\n' 'catalog reset ambiguous: preserve lock, journal, evidence, and Arcane stopped; inspect from a separate root shell' >&2
+  while :; do sleep 3600; done
+}
+trap preserve_ambiguous EXIT HUP INT TERM
+RESET_PREVIEW="$(python3 -m catalog reset-prepare \
+  --repo /srv/wildstone/config \
+  --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
+  --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json \
+  --host "$WILDSTONE_HOST_ID" --project "$PROJECT" \
+  --private-root "$TRANSACTIONS" \
+  --service-id "$SERVICE_ID" \
+  --catalog-source-root /srv/wildstone/config/catalog/bundled \
+  --private-diff-root "$DIFF_ROOT" \
+  --catalog-id "$RESET_CATALOG_ID" \
+  --catalog-version "$RESET_CATALOG_VERSION" \
+  --catalog-digest "$RESET_CATALOG_DIGEST")"
+REVIEWED_DIFF="$(printf '%s\n' "$RESET_PREVIEW" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert set(d)=={"diff_evidence","diff_sha256","project","result"} and d["result"]=="reset-prepared"; print(d["diff_evidence"])')"
+REVIEWED_DIFF_SHA256="$(printf '%s\n' "$RESET_PREVIEW" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["diff_sha256"])')"
+test "$(sha256sum -- "$REVIEWED_DIFF" | cut -d ' ' -f 1)" = "$REVIEWED_DIFF_SHA256"
+cat -- "$REVIEWED_DIFF"
+printf 'Type the exact reviewed SHA-256 to authorize reset: ' >&2
+IFS= read -r REVIEW_CONFIRMATION
+test "$REVIEW_CONFIRMATION" = "$REVIEWED_DIFF_SHA256"
+RESET_RESULT="$(python3 -m catalog reset \
+  --repo /srv/wildstone/config \
+  --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
+  --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json \
+  --host "$WILDSTONE_HOST_ID" --project "$PROJECT" \
+  --private-root "$TRANSACTIONS" \
+  --service-id "$SERVICE_ID" \
+  --catalog-source-root /srv/wildstone/config/catalog/bundled \
+  --private-diff-root "$DIFF_ROOT" \
+  --catalog-id "$RESET_CATALOG_ID" \
+  --catalog-version "$RESET_CATALOG_VERSION" \
+  --catalog-digest "$RESET_CATALOG_DIGEST" \
+  --diff-evidence "$REVIEWED_DIFF" \
+  --diff-sha256 "$REVIEWED_DIFF_SHA256")"
+RESET_COMMIT="$(printf '%s\n' "$RESET_RESULT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["result"]=="reset"; print(d["commit"])')"
+RESET_STATE="$(printf '%s\n' "$RESET_RESULT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["state"])')"
+test "$(git -C /srv/wildstone/config rev-parse HEAD)" = "$RESET_COMMIT"
+set +e
+STATUS_RESULT="$(python3 -m catalog status \
+  --repo /srv/wildstone/config \
+  --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
+  --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json \
+  --host "$WILDSTONE_HOST_ID")"
+STATUS_EXIT=$?
+set -e
+printf '%s\n' "$STATUS_RESULT" | python3 -c 'import json,re,sys; from catalog.schema import validate_canonical_project_path,validate_host_id,validate_project_name,validate_service_id; project,service,state,aggregate_exit,host=sys.argv[1:]; d=json.load(sys.stdin); fields={"catalog","changes","designated_host","desired_configuration_sha256","name","observed_sha256","ownership","relative_path","service_id","state"}; rows=d.get("projects") if type(d) is dict else None; assert type(d) is dict and set(d)=={"schema_version","result","projects"} and type(d["schema_version"]) is int and d["schema_version"]==1 and (d["result"],aggregate_exit) in {("clean","0"),("modified","1")} and type(rows) is list; assert all(type(r) is dict and set(r)==fields for r in rows); assert all(all(type(r[k]) is str for k in ("name","service_id","relative_path","designated_host","state","ownership","desired_configuration_sha256","observed_sha256")) and validate_project_name(r["name"])==r["name"] and validate_service_id(r["service_id"])==r["service_id"] and validate_host_id(r["designated_host"])==r["designated_host"] and validate_canonical_project_path(r["relative_path"],r["name"])==r["relative_path"] and r["designated_host"]==host and r["state"] in {"managed","modified","custom"} and r["ownership"] in {"catalog-project","custom-project"} and type(r["changes"]) is list and all(type(v) is str for v in r["changes"]) and len(r["changes"])==len(set(r["changes"])) and all(len(r[k])==64 and all(c in "0123456789abcdef" for c in r[k]) for k in ("desired_configuration_sha256","observed_sha256")) and r["relative_path"]=="projects/"+r["name"] and not r["changes"] and r["observed_sha256"]==r["desired_configuration_sha256"] and (((r["state"]=="custom") and r["ownership"]=="custom-project" and r["catalog"] is None) or (r["state"] in {"managed","modified"} and r["ownership"]=="catalog-project" and type(r["catalog"]) is dict and set(r["catalog"])=={"id","version","digest"} and type(r["catalog"]["id"]) is str and type(r["catalog"]["version"]) is str and type(r["catalog"]["digest"]) is str and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?",r["catalog"]["id"]) is not None and re.fullmatch(r"[1-9][0-9]{0,9}",r["catalog"]["version"]) is not None and len(r["catalog"]["digest"])==64 and all(c in "0123456789abcdef" for c in r["catalog"]["digest"]))) for r in rows); assert len({r["name"] for r in rows})==len(rows) and len({r["relative_path"] for r in rows})==len(rows) and len({r["service_id"] for r in rows})==len(rows) and ((d["result"]=="modified")==any(r["state"]=="modified" for r in rows)); related=[r for r in rows if r["name"]==project or r["service_id"]==service or r["relative_path"]=="projects/"+project]; assert len(related)==1; r=related[0]; assert r["name"]==project and r["service_id"]==service and r["relative_path"]=="projects/"+project and r["designated_host"]==host and r["state"]==state' "$PROJECT" "$SERVICE_ID" "$RESET_STATE" "$STATUS_EXIT" "$WILDSTONE_HOST_ID"
+test -z "$(find "$TRANSACTIONS" -mindepth 1 -maxdepth 1 -print -quit)"
+trap - EXIT HUP INT TERM
+"${arcane[@]}" up -d --wait --wait-timeout 180 arcane
+```
+
+If any step after the stopped-state proof fails or becomes ambiguous, the trap
+keeps the root lock held, preserves the journal and private evidence, and keeps
+Arcane stopped for stable inspection from a separate root shell. Recovery uses
+the same lock and stopped writer fence. The reset API derives mandatory
+forbidden roots and application-data roots from current and candidate metadata;
+the CLI exposes no option to weaken that set.
+
+## Journal and recovery boundary
+
+The journal uses these exact phases: `prepared`, `candidate-verified`,
+`publication-started`, `files-published`, `index-verified`, `commit-attempted`,
+`commit-verified`, and `classification-verified`. Each transition is durable.
+Success requires the exact expected child commit, clean index/worktree, exact
+project tree read-back, authoritative state classification, journal unlink, and
+parent-directory fsync.
+
+Recovery runs while holding the same lock and with Arcane stopped:
+
+```bash
+python3 -m catalog recover \
+  --repo /srv/wildstone/config \
+  --catalog /srv/wildstone/config/catalog/bundled/catalog-v1.json \
+  --known-hosts /srv/wildstone/config/platform/arcane/known-hosts.json \
+  --host "$WILDSTONE_HOST_ID" --project "$PROJECT" \
+  --private-root /srv/wildstone/private/catalog-publication-transactions
+```
+
+A precommit outcome restores the exact prior Git/index/project namespace,
+quarantines partial candidates, and preserves the source without application
+mutation. A postcommit outcome finishes exact commit and classification
+read-back, preserves the old source, and stops before the separate deployment
+approval. If phase, ancestry, bytes, destination, index, or commit outcome is
+ambiguous, preserve the journal and all bytes, keep Arcane stopped, and do not
+delete, move, or retry anything. Use only stable inspection (`git status`,
+`git show --stat`, catalog `status`, descriptor identities, and recorded
+digests), then obtain manual recovery review.
+
+## Break-glass and separation
+
+With Arcane, Homarr, identity, and Caddy unavailable, an operator uses SSH and
+direct Compose from the canonical path:
+
+```bash
+sudo -i
+cd /srv/wildstone
+docker compose -f /srv/wildstone/config/projects/<project>/compose.yaml config
+docker compose -f /srv/wildstone/config/projects/<project>/compose.yaml ps
+```
+
+Starting, stopping, or recreating that application is a separate approved live
+change. The Caddy public root may be referenced where application TLS requires
+it; never copy, mount, publish, or reference the Caddy private key.
+
+Homarr remains platform-only in this branch. A later app issue may publish
+reviewed links and visibility metadata only, through conflict-preserving manual
+onboarding that preserves existing boards and user edits. The empty production
+catalog contains no application; do not add Homarr or a placeholder application.
+Configuration recovery restores reviewed definitions, ciphertext, evidence, and
+age custody. Application-data recovery restores private service payloads under a
+separate single-writer procedure and approval.

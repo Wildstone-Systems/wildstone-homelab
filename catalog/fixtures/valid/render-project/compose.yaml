@@ -1,0 +1,18 @@
+services:
+  app:
+    image: docker.io/library/busybox@sha256:66a6306db78bf2dbf3487f293aa8d6990d8e506fdffab9cc43fe422becf886e4
+    command:
+      - sleep
+      - infinity
+    expose:
+      - "8080"
+    volumes:
+      - type: bind
+        source: "${STATE_PATH:?set by compose.fixture.env}"
+        target: /config
+      - type: bind
+        source: "${MEDIA_PATH:?set by compose.fixture.env}"
+        target: /media
+        read_only: true
+        bind:
+          create_host_path: false

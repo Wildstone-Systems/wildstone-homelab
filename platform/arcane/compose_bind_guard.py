@@ -116,7 +116,10 @@ def _validate_compose_source(data: bytes) -> dict[str, Any]:
     return model
 
 
-def _open_validated_file(root: Path, name: str, maximum: int, *, inspect_compose: bool) -> int:
+def _open_validated_file(
+    root: Path, name: str, maximum: int, *, inspect_compose: bool,
+    operation_budget: Any = None,
+) -> int:
     if not name or name in {".", ".."} or "/" in name or "\x00" in name:
         refuse()
     try:
@@ -124,53 +127,70 @@ def _open_validated_file(root: Path, name: str, maximum: int, *, inspect_compose
     except OSError:
         refuse()
     path_fd = -1
+    read_fd = -1
     try:
         path_fd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root_fd)
         info = os.fstat(path_fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > maximum:
             refuse()
+        if operation_budget is not None:
+            operation_budget.charge_file_operation()
+            operation_budget.ensure_filesystem_bytes(info.st_size)
         read_fd = os.open(f"/proc/self/fd/{path_fd}", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
         read_info = os.fstat(read_fd)
         if (read_info.st_dev, read_info.st_ino, stat.S_IFMT(read_info.st_mode)) != (
             info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode),
         ):
-            os.close(read_fd)
             refuse()
         data = b""
         while len(data) <= maximum:
             chunk = os.read(read_fd, min(65536, maximum + 1 - len(data)))
             if not chunk:
                 break
+            if operation_budget is not None:
+                operation_budget.charge_filesystem_bytes(len(chunk))
             data += chunk
         if len(data) > maximum:
-            os.close(read_fd)
             refuse()
         if inspect_compose:
-            try:
-                _validate_compose_source(data)
-            except GuardError:
-                os.close(read_fd)
-                raise
+            if operation_budget is not None:
+                operation_budget.charge_durable_inspection()
+            _validate_compose_source(data)
         os.lseek(read_fd, 0, os.SEEK_SET)
-        return read_fd
+        result = read_fd
+        read_fd = -1
+        return result
     except OSError:
         refuse()
     finally:
+        if read_fd >= 0:
+            os.close(read_fd)
         if path_fd >= 0:
             os.close(path_fd)
         os.close(root_fd)
 
 
-def _open_compose_input(path: Path, root: Path, expected_name: str = "compose.yaml") -> int:
+def _open_compose_input(
+    path: Path, root: Path, expected_name: str = "compose.yaml",
+    operation_budget: Any = None,
+) -> int:
     root_absolute = root.absolute()
     if path.absolute() != root_absolute / expected_name:
         refuse()
-    return _open_validated_file(root_absolute, expected_name, MAX_COMPOSE_BYTES, inspect_compose=True)
+    return _open_validated_file(
+        root_absolute, expected_name, MAX_COMPOSE_BYTES, inspect_compose=True,
+        operation_budget=operation_budget,
+    )
 
 
-def _open_environment(project_directory: Path) -> tuple[int | None, str]:
+def _open_environment(
+    project_directory: Path, operation_budget: Any = None,
+) -> tuple[int | None, str]:
     try:
-        return_fd = _open_validated_file(project_directory.absolute(), ".env", MAX_ENV_BYTES, inspect_compose=False)
+        return_fd = _open_validated_file(
+            project_directory.absolute(), ".env", MAX_ENV_BYTES,
+            inspect_compose=False, operation_budget=operation_budget,
+        )
         return return_fd, f"/proc/self/fd/{return_fd}"
     except GuardError:
         try:
@@ -212,11 +232,15 @@ def _kill_and_reap(process: subprocess.Popen[bytes]) -> None:
         process.wait()
 
 
-def _run_compose(command: list[str], pass_fds: tuple[int, ...], *, environment: dict[str, str] | None = None) -> bytes:
+def _run_compose_with_deadline(
+    command: list[str], pass_fds: tuple[int, ...], *,
+    environment: dict[str, str] | None, operation_budget: Any,
+    local_deadline: float,
+) -> bytes:
     try:
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-            pass_fds=pass_fds, start_new_session=True,
+            pass_fds=pass_fds, close_fds=True, start_new_session=True,
             env=os.environ.copy() if environment is None else environment,
         )
     except OSError:
@@ -230,7 +254,7 @@ def _run_compose(command: list[str], pass_fds: tuple[int, ...], *, environment: 
         for stream, label in ((process.stdout, "stdout"), (process.stderr, "stderr")):
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ, label)
-        deadline = time.monotonic() + COMPOSE_DEADLINE_SECONDS
+        deadline = time.monotonic() + local_deadline
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -246,6 +270,8 @@ def _run_compose(command: list[str], pass_fds: tuple[int, ...], *, environment: 
                     continue
                 target = stdout if key.data == "stdout" else stderr
                 limit = MAX_STDOUT_BYTES if key.data == "stdout" else MAX_STDERR_BYTES
+                if operation_budget is not None:
+                    operation_budget.charge_subprocess_output(len(chunk))
                 if len(target) + len(chunk) > limit:
                     failed = True
                     break
@@ -278,17 +304,61 @@ def _run_compose(command: list[str], pass_fds: tuple[int, ...], *, environment: 
         process.stderr.close()
 
 
-def _render_open_input(compose_fd: int, project_directory: Path, env_fd: int | None, env_path: str, *, raw_paths: bool) -> dict[str, Any]:
-    command = [
-        "docker", "compose", "--env-file", env_path,
+def _run_compose(
+    command: list[str], pass_fds: tuple[int, ...], *,
+    environment: dict[str, str] | None = None, operation_budget: Any = None,
+) -> bytes:
+    local_deadline = (
+        COMPOSE_DEADLINE_SECONDS if operation_budget is None
+        else operation_budget.start_subprocess(COMPOSE_DEADLINE_SECONDS)
+    )
+    try:
+        result = _run_compose_with_deadline(
+            command, pass_fds, environment=environment,
+            operation_budget=operation_budget, local_deadline=local_deadline,
+        )
+    except BaseException:
+        if operation_budget is not None:
+            try:
+                operation_budget.finish_subprocess()
+            except BaseException:
+                pass
+        raise
+    if operation_budget is not None:
+        operation_budget.finish_subprocess()
+    return result
+
+
+def _render_open_input(
+    compose_fd: int,
+    project_directory: Path,
+    env_fd: int | None,
+    env_path: str,
+    *,
+    raw_paths: bool,
+    environment: dict[str, str] | None = None,
+    directory_fds: tuple[int, ...] = (),
+    operation_budget: Any = None,
+) -> dict[str, Any]:
+    command = ["docker", "compose"]
+    if env_fd is not None:
+        command.extend(("--env-file", env_path))
+    command.extend((
         "--project-directory", str(project_directory),
         "-f", f"/proc/self/fd/{compose_fd}", "config",
-    ]
+    ))
     if raw_paths:
         command.append("--no-path-resolution")
     command.extend(("--format", "json"))
-    descriptors = (compose_fd,) if env_fd is None else (compose_fd, env_fd)
-    output = _run_compose(command, descriptors, environment=_compose_environment())
+    descriptors = (compose_fd, *directory_fds) if env_fd is None else (
+        compose_fd, env_fd, *directory_fds,
+    )
+    output = _run_compose(
+        command,
+        descriptors,
+        environment=_compose_environment() if environment is None else environment,
+        operation_budget=operation_budget,
+    )
     try:
         model = json.loads(output)
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -298,12 +368,32 @@ def _render_open_input(compose_fd: int, project_directory: Path, env_fd: int | N
     return model
 
 
-def render(compose: Path, compose_root: Path, project_directory: Path, *, raw_paths: bool) -> dict[str, Any]:
-    compose_fd = _open_compose_input(compose, compose_root)
+def render(
+    compose: Path,
+    compose_root: Path,
+    project_directory: Path,
+    *,
+    raw_paths: bool,
+    environment: dict[str, str] | None = None,
+    directory_fds: tuple[int, ...] = (),
+    operation_budget: Any = None,
+) -> dict[str, Any]:
+    compose_fd = _open_compose_input(
+        compose, compose_root, operation_budget=operation_budget,
+    )
     env_fd: int | None = None
     try:
-        env_fd, env_path = _open_environment(project_directory)
-        return _render_open_input(compose_fd, project_directory, env_fd, env_path, raw_paths=raw_paths)
+        env_fd, env_path = _open_environment(project_directory, operation_budget)
+        return _render_open_input(
+            compose_fd,
+            project_directory,
+            env_fd,
+            env_path,
+            raw_paths=raw_paths,
+            environment=environment,
+            directory_fds=directory_fds,
+            operation_budget=operation_budget,
+        )
     finally:
         os.close(compose_fd)
         if env_fd is not None:
@@ -385,19 +475,36 @@ def raw_bind_tokens(model: dict[str, Any]) -> list[tuple[str, str, str, dict[str
     return tokens
 
 
-def _write_baseline(path: Path, storage: dict[str, Any]) -> None:
+def _write_baseline(
+    path: Path, storage: dict[str, Any], parent_descriptor: int | None = None,
+    operation_budget: Any = None,
+) -> None:
     payload = (json.dumps({"schema_version": 2, "storage": storage}, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     if len(payload) > MAX_BASELINE_BYTES:
         refuse()
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if operation_budget is not None:
+        operation_budget.charge_file_operation()
+        operation_budget.ensure_filesystem_bytes(len(payload))
+        operation_budget.charge_namespace_entry()
+    if parent_descriptor is None:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     parent_fd = -1
     try:
-        parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parent_fd = (
+            os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            if parent_descriptor is None else os.dup(parent_descriptor)
+        )
         descriptor = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
         with os.fdopen(descriptor, "wb", closefd=True) as stream:
-            stream.write(payload)
+            written = stream.write(payload)
+            if operation_budget is not None:
+                operation_budget.charge_filesystem_bytes(written)
             stream.flush()
+            if operation_budget is not None:
+                operation_budget.charge_durable_inspection()
             os.fsync(stream.fileno())
+        if operation_budget is not None:
+            operation_budget.charge_durable_inspection()
         os.fsync(parent_fd)
     except OSError:
         if parent_fd >= 0:
@@ -411,18 +518,40 @@ def _write_baseline(path: Path, storage: dict[str, Any]) -> None:
             os.close(parent_fd)
 
 
-def _read_baseline(path: Path) -> dict[str, Any]:
+def _read_baseline(
+    path: Path, parent_descriptor: int | None = None,
+    operation_budget: Any = None,
+) -> dict[str, Any]:
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        descriptor = os.open(
+            path if parent_descriptor is None else path.name,
+            os.O_RDONLY | os.O_NOFOLLOW,
+            dir_fd=None if parent_descriptor is None else parent_descriptor,
+        )
         with os.fdopen(descriptor, "rb", closefd=True) as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_BASELINE_BYTES:
                 refuse()
             if stat.S_IMODE(info.st_mode) & 0o077:
                 refuse()
-            data = stream.read(MAX_BASELINE_BYTES + 1)
+            if operation_budget is not None:
+                operation_budget.charge_file_operation()
+                operation_budget.ensure_filesystem_bytes(info.st_size)
+            chunks: list[bytes] = []
+            remaining = info.st_size
+            while remaining:
+                chunk = stream.read(min(65_536, remaining))
+                if not chunk:
+                    refuse()
+                if operation_budget is not None:
+                    operation_budget.charge_filesystem_bytes(len(chunk))
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b"".join(chunks)
         if len(data) > MAX_BASELINE_BYTES:
             refuse()
+        if operation_budget is not None:
+            operation_budget.charge_durable_inspection()
         document = json.loads(data)
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         refuse()
@@ -433,13 +562,24 @@ def _read_baseline(path: Path) -> dict[str, Any]:
     return document["storage"]
 
 
-def preflight(compose: Path, source_directory: Path, destination_directory: Path, baseline: Path) -> None:
-    compose_fd = _open_compose_input(compose, source_directory)
+def preflight(
+    compose: Path, source_directory: Path, destination_directory: Path, baseline: Path,
+    *, baseline_directory_fd: int | None = None, operation_budget: Any = None,
+) -> None:
+    compose_fd = _open_compose_input(
+        compose, source_directory, operation_budget=operation_budget,
+    )
     env_fd: int | None = None
     try:
-        env_fd, env_path = _open_environment(source_directory)
-        resolved_model = _render_open_input(compose_fd, source_directory, env_fd, env_path, raw_paths=False)
-        raw_model = _render_open_input(compose_fd, source_directory, env_fd, env_path, raw_paths=True)
+        env_fd, env_path = _open_environment(source_directory, operation_budget)
+        resolved_model = _render_open_input(
+            compose_fd, source_directory, env_fd, env_path,
+            raw_paths=False, operation_budget=operation_budget,
+        )
+        raw_model = _render_open_input(
+            compose_fd, source_directory, env_fd, env_path,
+            raw_paths=True, operation_budget=operation_budget,
+        )
     finally:
         os.close(compose_fd)
         if env_fd is not None:
@@ -460,12 +600,25 @@ def preflight(compose: Path, source_directory: Path, destination_directory: Path
         relocated = token_path if token_path.is_absolute() else destination_directory / token_path
         if canonical(original) != canonical(relocated) or mount["source"] != canonical(original):
             refuse()
-    _write_baseline(baseline, storage)
+    _write_baseline(
+        baseline, storage, baseline_directory_fd,
+        operation_budget=operation_budget,
+    )
 
 
-def verify(compose: Path, compose_root: Path, project_directory: Path, baseline: Path) -> None:
-    expected = _read_baseline(baseline)
-    observed = storage_snapshot(render(compose, compose_root, project_directory, raw_paths=False))
+def verify(
+    compose: Path, compose_root: Path, project_directory: Path, baseline: Path,
+    *, directory_fds: tuple[int, ...] = (), baseline_directory_fd: int | None = None,
+    operation_budget: Any = None,
+) -> None:
+    expected = _read_baseline(
+        baseline, baseline_directory_fd, operation_budget=operation_budget,
+    )
+    observed = storage_snapshot(render(
+        compose, compose_root, project_directory,
+        raw_paths=False, directory_fds=directory_fds,
+        operation_budget=operation_budget,
+    ))
     if observed != expected:
         refuse()
 

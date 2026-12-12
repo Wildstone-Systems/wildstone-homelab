@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "service_id": "svc_fedcba9876543210fedcba9876543210",
+  "project_name": "local-app",
+  "designated_host": "host_fedcba9876543210fedcba9876543210",
+  "desired_configuration_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "catalog": null,
+  "routes": [
+    {
+      "hostname": "local.wildstone.home.arpa",
+      "target_service": "app",
+      "target_port": 8081,
+      "visibility": "household",
+      "homarr": {"label": "Local", "visibility": "household"}
+    }
+  ],
+  "required_mounts": [
+    {
+      "source": "/srv/local-media",
+      "target": "/media",
+      "read_only": true,
+      "create_host_path": false
+    }
+  ],
+  "persistent_storage": [
+    {
+      "id": "config",
+      "kind": "bind",
+      "source": "/srv/wildstone/apps/local-app/config",
+      "target": "/config"
+    }
+  ],
+  "secret_references": [
+    {
+      "name": "local-token",
+      "runtime_path": "/run/wildstone/secrets/current/local-app/local-token"
+    }
+  ],
+  "health_checks": [{"service": "app", "kind": "compose-health"}],
+  "recovery": {
+    "prerequisites": ["configuration", "secret-custody", "application-data"],
+    "restore_order": ["config"],
+    "single_writer": true
+  },
+  "backup": {
+    "consistency": "stop",
+    "encryption": "required",
+    "retention": "operator-policy",
+    "artifacts": ["config"]
+  },
+  "evidence": {
+    "service_id": "svc_fedcba9876543210fedcba9876543210",
+    "configuration_commit": "fedcba9876543210fedcba9876543210fedcba98",
+    "latest_restore_evidence": null
+  }
+}

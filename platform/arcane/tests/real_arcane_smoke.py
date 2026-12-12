@@ -24,6 +24,12 @@ from urllib import parse
 HERE = Path(__file__).resolve().parent
 ARCANE = HERE.parent
 REPO = ARCANE.parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from catalog.render import RenderBindings, render_catalog_project
+from catalog.schema import CatalogProject
+
 COMPOSE = ARCANE / "compose.yaml"
 OWNERSHIP = ARCANE / "ownership.py"
 ARCANE_IMAGE = (ARCANE / "image.lock").read_text(encoding="utf-8").strip()
@@ -31,8 +37,8 @@ CADDY_IMAGE = "docker.io/library/caddy:2.11.9@sha256:4851e54a46b206517c574821bb5
 FIXTURE_IMAGE = "docker.io/library/busybox@sha256:66a6306db78bf2dbf3487f293aa8d6990d8e506fdffab9cc43fe422becf886e4"
 PLATFORM = "linux/amd64"
 OWNER_LABEL = "wildstone.arcane.smoke"
-MANAGED_HOST = "managed-fixture.smoke.invalid"
-LOCAL_HOST = "local-fixture.smoke.invalid"
+MANAGED_HOST = "catalog-fixture.smoke.invalid"
+CUSTOM_HOST = "custom-fixture.smoke.invalid"
 MAX_BODY = 1024 * 1024
 SAFE_ENV = {
     "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -43,13 +49,13 @@ SAFE_ENV = {
 }
 SABOTAGE_FLAGS = {
     "--sabotage-divergence": "divergence",
-    "--sabotage-separation": "separation",
+    "--sabotage-custody": "custody",
     "--sabotage-policy": "policy",
     "--sabotage-independence": "independence",
     "--sabotage-persistence": "persistence",
 }
 EVIDENCE_KEYS = (
-    "image", "route", "household_denied", "admin", "managed", "local",
+    "image", "route", "household_denied", "admin", "managed", "custom",
     "policy", "divergence", "persistence", "independence", "rediscovery", "cleanup",
 )
 CURRENT_STAGE = "initialization"
@@ -64,7 +70,7 @@ class SmokeError(RuntimeError):
 class Isolation:
     __slots__ = (
         "project", "network", "arcane_container", "caddy_container",
-        "managed_container", "local_container",
+        "managed_container", "custom_container",
     )
 
     def __init__(self, project: str):
@@ -75,14 +81,14 @@ class Isolation:
         self.arcane_container = project + "-arcane"
         self.caddy_container = project + "-caddy"
         self.managed_container = project + "-managed"
-        self.local_container = project + "-local"
+        self.custom_container = project + "-local"
 
 
     @property
     def containers(self):
         return (
             self.arcane_container, self.caddy_container, self.managed_container,
-            self.local_container,
+            self.custom_container,
         )
 
     @classmethod
@@ -303,28 +309,42 @@ def validate_isolation_root(root: Path) -> None:
         raise SmokeError("unsafe isolation root refused") from None
 
 
-def _fixture_compose(container: str, body: str, volume: str, isolation: Isolation,
-                     *, project_name="managed-fixture", response="managed-v1", coupled=False) -> str:
+def _fixture_compose(container: str, body: str, project_root: Path, isolation: Isolation,
+                     *, project_name="catalog-fixture", response="managed-v1", coupled=False) -> str:
     dependency_definition = f'''\n  routing:
     name: {isolation.network}
     external: true'''
     dependency_health = f"; wget -qO- http://{isolation.arcane_container}:3552/api/health >/dev/null" if coupled else ""
-    route_host = MANAGED_HOST if project_name == "managed-fixture" else LOCAL_HOST
+    route_host = MANAGED_HOST if project_name == "catalog-fixture" else CUSTOM_HOST
+    state_root = project_root.parent.parent / "application-data" / project_name
     return f'''name: {project_name}
 services:
   app:
     image: {FIXTURE_IMAGE}
     container_name: {container}
-    command: ["sh","-c","mkdir -p /state; test -f /state/sentinel || printf %s {body!r} > /state/sentinel; printf '%s\\n' {body!r}; sh -c 'while :; do sleep 3600; done' {body!r} & httpd -f -p 8080 -h /www"]
+    command:
+      - sh
+      - -c
+      - test -f /state/sentinel || printf %s {body!r} > /state/sentinel; echo {body!r}; sh -c 'while :; do sleep 3600; done' {body!r} & httpd -f -p 8080 -h /www
+    expose:
+      - "8080"
     labels:
       {OWNER_LABEL}: {isolation.project}
     volumes:
-      - fixture-state:/state
-      - ./www:/www:ro
+      - type: bind
+        source: {state_root}
+        target: /state
+      - type: bind
+        source: {project_root / 'www'}
+        target: /www
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
-      fixture: {{}}
+      fixture:
       routing:
-        aliases: [{route_host}]
+        aliases:
+          - {route_host}
     healthcheck:
       test:
         - CMD-SHELL
@@ -337,11 +357,6 @@ networks:
     name: {container}-network
     labels:
       {OWNER_LABEL}: {isolation.project}{dependency_definition}
-volumes:
-  fixture-state:
-    name: {volume}
-    labels:
-      {OWNER_LABEL}: {isolation.project}
 '''
 
 
@@ -352,8 +367,8 @@ def caddy_config(isolation: Isolation) -> str:
 http://{MANAGED_HOST} {{
   reverse_proxy {MANAGED_HOST}:8080
 }}
-http://{LOCAL_HOST} {{
-  reverse_proxy {LOCAL_HOST}:8080
+http://{CUSTOM_HOST} {{
+  reverse_proxy {CUSTOM_HOST}:8080
 }}
 '''
 
@@ -366,19 +381,138 @@ def validate_publication_contract(override: str, managed: str, local: str):
     return True
 
 
+def _metadata_document(project_name: str, service_id: str, host_id: str,
+                       desired_digest: str, project_root: Path, catalog) -> dict:
+    return {
+        "schema_version": 1,
+        "service_id": service_id,
+        "project_name": project_name,
+        "designated_host": host_id,
+        "desired_configuration_sha256": desired_digest,
+        "catalog": catalog,
+        "routes": [{
+            "hostname": project_name + ".smoke.invalid",
+            "target_service": "app",
+            "target_port": 8080,
+            "visibility": "household",
+            "homarr": {"label": project_name, "visibility": "household"},
+        }],
+        "required_mounts": [{
+            "source": str(project_root / "www"), "target": "/www",
+            "read_only": True, "create_host_path": False,
+        }],
+        "persistent_storage": [{
+            "id": "state", "kind": "bind",
+            "source": str(project_root.parent.parent / "application-data" / project_name),
+            "target": "/state",
+        }],
+        "secret_references": [],
+        "health_checks": [{"service": "app", "kind": "compose-health"}],
+        "recovery": {
+            "prerequisites": ["configuration", "secret-custody", "application-data"],
+            "restore_order": ["state"], "single_writer": True,
+        },
+        "backup": {
+            "consistency": "stop", "encryption": "required",
+            "retention": "operator-policy", "artifacts": ["state"],
+        },
+        "evidence": {
+            "service_id": service_id,
+            "configuration_commit": "0" * 40,
+            "latest_restore_evidence": None,
+        },
+    }
+
+
+def _write_json(path: Path, document: object) -> None:
+    path.write_text(json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+
+
+def _write_rendered_model(project: Path) -> None:
+    raw = run(("docker", "compose", "--env-file", str(project / "compose.fixture.env"),
+               "-f", str(project / "compose.yaml"), "config", "--format", "json"), timeout=30)
+    try:
+        model = json.loads(raw.decode("utf-8", "strict"))
+    except Exception:
+        raise SmokeError("fixture Compose render failed") from None
+    _write_json(project / "compose.rendered.json", model)
+
+
 def prepare_layout(isolation: Isolation, root: Path, sabotage=None):
     validate_isolation_root(root)
-    for path in (root / "data", root / "projects", root / "projects" / "managed", root / "local", root / "secrets", root / "caddy"):
-        path.mkdir(mode=0o700)
-    managed_project = root / "projects" / "managed" / "managed-fixture"
-    managed_project.mkdir(mode=0o700)
-    (managed_project / "www").mkdir(mode=0o700)
-    (managed_project / "www" / "index.html").write_text("managed-v1\n", encoding="utf-8")
-    managed_volume = isolation.project + "-managed-state"
-    (managed_project / "compose.yaml").write_text(
-        _fixture_compose(isolation.managed_container, "managed-sentinel", managed_volume, isolation,
-                         coupled=sabotage == "independence"), encoding="utf-8"
+    for path in (
+        root / "data", root / "projects", root / "application-data",
+        root / "catalog" / "bundled" / "projects", root / "platform" / "arcane",
+        root / "secrets", root / "caddy",
+    ):
+        path.mkdir(parents=True, mode=0o700)
+
+    host_id = "host_0123456789abcdef0123456789abcdef"
+    managed_name, custom_name = "catalog-fixture", "custom-fixture"
+    managed_service = "svc_0123456789abcdef0123456789abcdef"
+    custom_service = "svc_fedcba9876543210fedcba9876543210"
+    managed_project = root / "projects" / managed_name
+    custom_project = root / "projects" / custom_name
+    managed_source = root / "catalog" / "bundled" / "projects" / managed_name
+    for project in (managed_source, custom_project):
+        project.mkdir(mode=0o700)
+        (project / "www").mkdir(mode=0o700)
+    (managed_source / "www" / "index.html").write_text("managed-v1\n", encoding="utf-8")
+    (custom_project / "www" / "index.html").write_text("custom-v1\n", encoding="utf-8")
+    for name in (managed_name, custom_name):
+        (root / "application-data" / name).mkdir(mode=0o700)
+
+    managed_compose = _fixture_compose(
+        isolation.managed_container, "managed-sentinel", managed_project, isolation,
+        coupled=sabotage == "independence",
     )
+    (managed_source / "compose.yaml").write_text(managed_compose, encoding="utf-8")
+    (managed_source / "compose.fixture.env").write_text("SMOKE_FIXTURE=1\n", encoding="utf-8")
+    managed_template = _metadata_document(
+        managed_name, "$SERVICE_ID", "$DESIGNATED_HOST", "$DESIRED_CONFIGURATION_SHA256",
+        managed_project, {"id": managed_name, "version": "1", "digest": "$CATALOG_PROJECT_DIGEST"},
+    )
+    managed_template["evidence"]["service_id"] = "$SERVICE_ID"
+    _write_json(managed_source / "project.metadata.json", managed_template)
+    _write_rendered_model(managed_source)
+    catalog_digest = project_digest(managed_source)
+    entry = CatalogProject(managed_name, "1", catalog_digest,
+                           "projects/" + managed_name, "project.metadata.json")
+    _write_json(root / "catalog" / "bundled" / "catalog-v1.json", {
+        "schema_version": 1, "catalog_id": "smoke-catalog", "catalog_version": "1",
+        "projects": [{
+            "catalog_project_id": managed_name,
+            "catalog_project_version": "1",
+            "catalog_project_digest": catalog_digest,
+            "template_root": "projects/" + managed_name,
+            "metadata_template": "project.metadata.json",
+        }],
+    })
+    rendered = render_catalog_project(entry, RenderBindings(managed_service, host_id), managed_source)
+    managed_project.mkdir(mode=0o700)
+    for item in rendered.inventory:
+        destination = managed_project / item.path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(item.content)
+        destination.chmod(0o700 if item.executable else 0o600)
+
+    custom_compose = _fixture_compose(
+        isolation.custom_container, "custom-sentinel", custom_project, isolation,
+        project_name=custom_name, response="custom-v1", coupled=sabotage == "independence",
+    )
+    (custom_project / "compose.yaml").write_text(custom_compose, encoding="utf-8")
+    (custom_project / "compose.fixture.env").write_text("SMOKE_FIXTURE=1\n", encoding="utf-8")
+    _write_rendered_model(custom_project)
+    custom_digest = project_digest(custom_project)
+    _write_json(custom_project / "project.metadata.json", _metadata_document(
+        custom_name, custom_service, host_id, custom_digest, custom_project, None,
+    ))
+
+    known_hosts = root / "platform" / "arcane" / "known-hosts.json"
+    _write_json(known_hosts, {
+        "schema_version": 1, "hosts": {host_id: [managed_name, custom_name]},
+    })
+
     encryption = root / "secrets" / "encryption"
     password = root / "secrets" / "admin-password"
     write_private(encryption, secrets.token_urlsafe(48))
@@ -396,8 +530,7 @@ def prepare_layout(isolation: Isolation, root: Path, sabotage=None):
     environment:
       ARCANE_APP_URL: http://arcane.wildstone.home.arpa
       ARCANE_TRUSTED_PROXIES: 0.0.0.0/0
-      ARCANE_PROJECTS_DIRECTORY: {root / 'local'}
-      ARCANE_PROJECTS_DIRECTORIES: '[{{"path":"{root / 'projects' / 'managed'}","enabled":true}}]'
+      ARCANE_PROJECTS_DIRECTORY: {root / 'projects'}
       ARCANE_AUTO_UPDATE: {"true" if sabotage == "policy" else "false"}
     volumes: !override
       - type: bind
@@ -407,11 +540,9 @@ def prepare_layout(isolation: Isolation, root: Path, sabotage=None):
         source: /var/run/docker.sock
         target: /var/run/docker.sock
       - type: bind
-        source: {root / 'projects' / 'managed'}
-        target: {root / 'projects' / 'managed'}
-      - type: bind
-        source: {root / 'local'}
-        target: {root / 'local'}
+        source: {root / 'projects'}
+        target: {root / 'projects'}
+        read_only: {"false" if sabotage == "custody" else "true"}
   caddy:
     image: {CADDY_IMAGE}
     platform: {PLATFORM}
@@ -449,23 +580,8 @@ networks:
         "WILDSTONE_ROUTING_NETWORK": isolation.network,
     }
     write_private(root / "compose.env", "".join(f"{key}={value}\n" for key, value in env.items()))
-    baseline = project_digest(managed_project)
-    manifest_dir = root / "platform" / "arcane"
-    manifest_dir.mkdir(parents=True, mode=0o700)
-    manifest = {
-        "schema_version": 1,
-        "managed_root": "projects/managed",
-        "arcane_local_root": str(root / "local"),
-        "projects": [{
-            "name": "managed-fixture", "relative_path": "managed-fixture",
-            "designated_host": "smoke.example.invalid", "baseline_sha256": baseline,
-        }],
-    }
-    (manifest_dir / "ownership.json").write_text(
-        json.dumps(manifest, sort_keys=True, separators=(",", ":")), encoding="utf-8"
-    )
     run(("git", "init", "-q", str(root)), timeout=30)
-    run(("git", "-C", str(root), "add", "projects/managed", "platform/arcane/ownership.json"), timeout=30)
+    run(("git", "-C", str(root), "add", "projects", "catalog", "platform/arcane/known-hosts.json"), timeout=30)
     run(("git", "-C", str(root), "-c", "user.name=Arcane Smoke", "-c",
          "user.email=arcane-smoke@example.invalid", "commit", "-q", "-m", "fixture"), timeout=30)
     return env
@@ -740,8 +856,8 @@ class Cleanup:
         return {
             "container": self.isolation.containers,
             "network": (self.isolation.network, self.isolation.managed_container + "-network",
-                        self.isolation.local_container + "-network"),
-            "volume": (self.isolation.project + "-managed-state", self.isolation.project + "-local-state"),
+                        self.isolation.custom_container + "-network"),
+            "volume": (self.isolation.project + "-managed-state", self.isolation.project + "-custom-state"),
         }
 
     def record_created(self, kind: str, name: str):
@@ -969,78 +1085,6 @@ def project_by_name(port: int, session, name: str, *, timeout=90):
     raise SmokeError("Arcane project discovery deadline exceeded")
 
 
-def multipart_fields(fields: dict[str, object]):
-    boundary = "wildstone-arcane-" + secrets.token_hex(12)
-    chunks = []
-    for name, value in fields.items():
-        payload = value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
-        chunks.extend([
-            f"--{boundary}\r\n".encode(),
-            f'Content-Disposition: form-data; name="{name}"\r\n'.encode(),
-            b"Content-Type: application/json\r\n\r\n", payload.encode(), b"\r\n",
-        ])
-    chunks.append(f"--{boundary}--\r\n".encode())
-    return b"".join(chunks), "multipart/form-data; boundary=" + boundary
-
-
-def create_local_project(port: int, session, isolation: Isolation, root: Path, sabotage=None):
-    dependency_definition = f'''\n  routing:
-    name: {isolation.network}
-    external: true'''
-    dependency_health = f"; wget -qO- http://{isolation.arcane_container}:3552/api/health >/dev/null" if sabotage == "independence" else ""
-    compose_content = f'''name: local-fixture
-services:
-  app:
-    image: {FIXTURE_IMAGE}
-    container_name: {isolation.local_container}
-    command: ["sh","-c","mkdir -p /www /state; test -f /state/sentinel || printf local-sentinel > /state/sentinel; printf 'local-v1\\n' > /www/index.html; printf 'local-process-sentinel\\n'; httpd -f -p 8080 -h /www"]
-    labels:
-      {OWNER_LABEL}: {isolation.project}
-    volumes:
-      - fixture-state:/state
-    networks:
-      fixture: {{}}
-      routing:
-        aliases: [{LOCAL_HOST}]
-    healthcheck:
-      test:
-        - CMD-SHELL
-        - 'test "$(wget -qO- http://127.0.0.1:8080/)" = local-v1{dependency_health}'
-      interval: 2s
-      timeout: 2s
-      retries: 20
-networks:
-  fixture:
-    name: {isolation.local_container}-network
-    labels:
-      {OWNER_LABEL}: {isolation.project}{dependency_definition}
-volumes:
-  fixture-state:
-    name: {isolation.project}-local-state
-    labels:
-      {OWNER_LABEL}: {isolation.project}
-'''
-    validate_publication_contract(
-        (root / "override.yaml").read_text(encoding="utf-8"),
-        (root / "projects" / "managed" / "managed-fixture" / "compose.yaml").read_text(encoding="utf-8"),
-        compose_content,
-    )
-    body, content_type = multipart_fields({
-        "project": {"name": "local-fixture", "composeContent": compose_content,
-                    "directory": str(root / ("projects/managed" if sabotage == "separation" else "local")), "tags": [], "tagColors": {}},
-        "manifest": {"fileChanges": []},
-    })
-    status, _, raw = api_request(port, "POST", "/api/agents/0/projects", data=body,
-                                 headers={**session["headers"], "Content-Type": content_type}, timeout=30)
-    if status not in {200, 201}:
-        raise SmokeError("Arcane local project creation failed")
-    document = _json_object(raw, "project creation")
-    created = _data(document)
-    if not isinstance(created, dict):
-        raise SmokeError("project creation response invalid")
-    return compose_content
-
-
 def project_post(port: int, session, path: str, *, data=None):
     status, _, raw = api_request(port, "POST", path, data={} if data is None else data,
                                  headers=session["headers"], timeout=120)
@@ -1073,7 +1117,7 @@ def validate_capability_outputs(process_raw, log_raw, networks, volumes, process
 
 
 def fixture_body(port: int, host: str) -> bytes:
-    if host not in {MANAGED_HOST, LOCAL_HOST}:
+    if host not in {MANAGED_HOST, CUSTOM_HOST}:
         raise SmokeError("fixture route refused")
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
@@ -1106,56 +1150,58 @@ def validate_runtime_rediscovery(*documents):
 
 def ownership_status(root: Path):
     code, output = run_result((sys.executable, str(OWNERSHIP), "status", "--repo", str(root),
-                               "--manifest", str(root / "platform" / "arcane" / "ownership.json"),
-                               "--arcane-local-root", str(root / "local")), timeout=60)
+                               "--catalog", str(root / "catalog" / "bundled" / "catalog-v1.json"),
+                               "--known-hosts", str(root / "platform" / "arcane" / "known-hosts.json"),
+                               "--host-id", "host_0123456789abcdef0123456789abcdef"), timeout=60)
     report = _json_object(output, "ownership")
     projects = report.get("projects")
-    managed = [row for row in projects if isinstance(row, dict) and row.get("name") == "managed-fixture"] if isinstance(projects, list) else []
+    managed = [row for row in projects if isinstance(row, dict) and row.get("name") == "catalog-fixture"] if isinstance(projects, list) else []
     if code != 1 or report.get("result") != "modified" or len(managed) != 1:
         raise SmokeError("managed divergence evidence failed")
     changes = managed[0].get("changes")
-    if managed[0].get("state") != "modified" or changes != [{"path":"projects/managed/managed-fixture/compose.yaml","status":" M"}]:
+    if managed[0].get("state") != "dirty" or changes != [{"path":"projects/catalog-fixture/compose.yaml","status":" M"}]:
         raise SmokeError("managed divergence evidence failed")
     return report
 
 
 def read_ownership_report(root: Path):
     code, output = run_result((sys.executable, str(OWNERSHIP), "status", "--repo", str(root),
-                               "--manifest", str(root / "platform" / "arcane" / "ownership.json"),
-                               "--arcane-local-root", str(root / "local")), timeout=60)
+                               "--catalog", str(root / "catalog" / "bundled" / "catalog-v1.json"),
+                               "--known-hosts", str(root / "platform" / "arcane" / "known-hosts.json"),
+                               "--host-id", "host_0123456789abcdef0123456789abcdef"), timeout=60)
     return code, _json_object(output, "ownership")
 
 
-def validate_local_ownership(code: int, report):
-    failure = "Arcane-local ownership reporter assertion failed"
+def validate_initial_custody(code: int, report):
+    failure = "custom project ownership reporter assertion failed"
     projects = report.get("projects") if isinstance(report, dict) else None
     if code != 0 or report.get("result") != "clean" or not isinstance(projects, list) or len(projects) != 2:
         raise SmokeError(failure)
-    local = [row for row in projects if isinstance(row, dict) and row.get("name") == "local-fixture"]
-    managed = [row for row in projects if isinstance(row, dict) and row.get("name") == "managed-fixture"]
-    if len(local) != 1 or len(managed) != 1:
+    custom = [row for row in projects if isinstance(row, dict) and row.get("name") == "custom-fixture"]
+    managed = [row for row in projects if isinstance(row, dict) and row.get("name") == "catalog-fixture"]
+    if len(custom) != 1 or len(managed) != 1:
         raise SmokeError(failure)
-    local_row, managed_row = local[0], managed[0]
+    custom_row, managed_row = custom[0], managed[0]
     if not (
-        local_row.get("ownership") == "arcane-local"
-        and local_row.get("relative_path") == "local-fixture"
-        and local_row.get("baseline_sha256") is None
-        and local_row.get("designated_host") is None
-        and local_row.get("state") == "clean"
-        and local_row.get("changes") == []
-        and isinstance(local_row.get("observed_sha256"), str)
-        and re.fullmatch(r"[0-9a-f]{64}", local_row["observed_sha256"])
-        and managed_row.get("ownership") == "wildstone-managed"
-        and managed_row.get("relative_path") == "managed-fixture"
-        and managed_row.get("baseline_sha256") == managed_row.get("observed_sha256")
-        and isinstance(managed_row.get("baseline_sha256"), str)
-        and re.fullmatch(r"[0-9a-f]{64}", managed_row["baseline_sha256"])
-        and managed_row.get("designated_host") == "smoke.example.invalid"
-        and managed_row.get("state") == "clean"
+        custom_row.get("ownership") == "custom-project"
+        and custom_row.get("relative_path") == "projects/custom-fixture"
+        and custom_row.get("catalog") is None
+        and custom_row.get("designated_host") == "host_0123456789abcdef0123456789abcdef"
+        and custom_row.get("state") == "custom"
+        and custom_row.get("changes") == []
+        and custom_row.get("desired_configuration_sha256") == custom_row.get("observed_sha256")
+        and isinstance(custom_row.get("observed_sha256"), str)
+        and re.fullmatch(r"[0-9a-f]{64}", custom_row["observed_sha256"])
+        and managed_row.get("ownership") == "catalog-project"
+        and managed_row.get("relative_path") == "projects/catalog-fixture"
+        and managed_row.get("desired_configuration_sha256") == managed_row.get("observed_sha256")
+        and isinstance(managed_row.get("catalog"), dict)
+        and managed_row.get("designated_host") == "host_0123456789abcdef0123456789abcdef"
+        and managed_row.get("state") == "managed"
         and managed_row.get("changes") == []
     ):
         raise SmokeError(failure)
-    return local_row
+    return custom_row, managed_row
 
 
 class _SocketBuffer:
@@ -1327,6 +1373,13 @@ def execute(sabotage=None):
         port_map = mounts.get("ports")
         if not isinstance(port_map, dict) or any(value not in (None, []) for value in port_map.values()):
             raise SmokeError("Arcane published port refused")
+        mount_rows = _json_object(run(("docker", "inspect", "--format", "{\"mounts\":{{json .Mounts}}}",
+                                       isolation.arcane_container), timeout=30), "Arcane mounts").get("mounts")
+        project_mounts = [row for row in mount_rows or [] if isinstance(row, dict)
+                          and row.get("Source") == str(root / "projects")
+                          and row.get("Destination") == str(root / "projects")]
+        if len(project_mounts) != 1 or project_mounts[0].get("RW") is not False:
+            raise SmokeError("canonical project mount is not read-only")
         image_id, observed_platform = inspect_running_platform(isolation.arcane_container)
         expected_id = run(("docker", "image", "inspect", "--format", "{{.Id}}", ARCANE_IMAGE), timeout=30).decode().strip()
         if image_id != expected_id:
@@ -1354,12 +1407,15 @@ def execute(sabotage=None):
         if not isinstance(paths, dict) or "/agents/{id}/projects" not in paths:
             raise SmokeError("Arcane OpenAPI project surface missing")
         CURRENT_STAGE = "managed project discovery"
-        managed = project_by_name(port, session, "managed-fixture")
+        managed = project_by_name(port, session, "catalog-fixture")
         managed_id = managed["id"]
         CURRENT_STAGE = "managed deploy"
+        managed_volume = isolation.project + "-managed-state"
+        create_with_capture(cleanup, (("volume", managed_volume),), lambda: run(
+            ("docker", "volume", "create", "--label", OWNER_LABEL + "=" + isolation.project,
+             managed_volume), timeout=30))
         managed_resources = (("container", isolation.managed_container),
-                             ("network", isolation.managed_container + "-network"),
-                             ("volume", isolation.project + "-managed-state"))
+                             ("network", isolation.managed_container + "-network"))
         create_with_capture(cleanup, managed_resources, lambda: project_post(
             port, session, f"/api/agents/0/projects/{managed_id}/deploy?action=up"))
         wait_container(isolation.managed_container)
@@ -1394,41 +1450,30 @@ def execute(sabotage=None):
             "logs": True, "process_probe": True, "exec_probe": True,
             "network_named": True, "volume_named": True, "http_v1": True,
         }
-        CURRENT_STAGE = "Arcane-local project creation"
-        local_compose = create_local_project(port, session, isolation, root, sabotage)
-        local = project_by_name(port, session, "local-fixture")
-        local_id = local["id"]
-        local_resources = (("container", isolation.local_container),
-                           ("network", isolation.local_container + "-network"),
-                           ("volume", isolation.project + "-local-state"))
-        create_with_capture(cleanup, local_resources, lambda: project_post(
-            port, session, f"/api/agents/0/projects/{local_id}/deploy?action=up"))
-        wait_container(isolation.local_container)
-        assert_no_published_ports(isolation.local_container)
-        assert_fixture_response(port, LOCAL_HOST, "local-v1\n")
-        edited_local = local_compose.replace("local-v1", "local-v2")
-        if edited_local == local_compose:
-            raise SmokeError("Arcane local edit fixture drifted")
-        status, _, _ = api_request(port, "PATCH", f"/api/agents/0/projects/{local_id}",
-                                   data={"composeContent": edited_local}, headers=session["headers"])
-        if status != 200:
-            raise SmokeError("Arcane local project edit failed")
-        create_with_capture(cleanup, local_resources, lambda: project_post(
-            port, session, f"/api/agents/0/projects/{local_id}/deploy?action=redeploy"))
-        wait_container(isolation.local_container)
-        assert_no_published_ports(isolation.local_container)
-        assert_fixture_response(port, LOCAL_HOST, "local-v2\n")
-        CURRENT_STAGE = "Arcane-local ownership"
-        local_ownership = validate_local_ownership(*read_ownership_report(root))
-        if not (root / "local" / "local-fixture" / "compose.yaml").is_file():
-            raise SmokeError("Arcane-local root separation failed")
-        if (root / "projects" / "managed" / "local-fixture").exists():
-            raise SmokeError("Arcane-local root separation failed")
-        git_status = run(("git", "-C", str(root), "status", "--porcelain", "--", "projects/managed"), timeout=30)
+        CURRENT_STAGE = "custom project discovery"
+        custom = project_by_name(port, session, "custom-fixture")
+        custom_id = custom["id"]
+        custom_volume = isolation.project + "-custom-state"
+        create_with_capture(cleanup, (("volume", custom_volume),), lambda: run(
+            ("docker", "volume", "create", "--label", OWNER_LABEL + "=" + isolation.project,
+             custom_volume), timeout=30))
+        custom_resources = (("container", isolation.custom_container),
+                            ("network", isolation.custom_container + "-network"))
+        create_with_capture(cleanup, custom_resources, lambda: project_post(
+            port, session, f"/api/agents/0/projects/{custom_id}/deploy?action=up"))
+        wait_container(isolation.custom_container)
+        assert_no_published_ports(isolation.custom_container)
+        assert_fixture_response(port, CUSTOM_HOST, "custom-v1\n")
+        CURRENT_STAGE = "unified custody ownership"
+        custom_ownership, managed_ownership = validate_initial_custody(*read_ownership_report(root))
+        if not (root / "projects" / "custom-fixture" / "compose.yaml").is_file():
+            raise SmokeError("canonical custom project missing")
+        git_status = run(("git", "-C", str(root), "status", "--porcelain", "--", "projects"), timeout=30)
         if git_status:
-            raise SmokeError("Arcane-local project changed managed Git")
-        evidence["local"] = {"created": True, "deployed": True, "edited": True, "http_v1": True, "http_v2": True,
-                             "ownership": local_ownership["ownership"], "managed_git_clean": True}
+            raise SmokeError("canonical project Git changed before divergence")
+        evidence["custom"] = {"discovered": True, "deployed": True, "http": True,
+                              "ownership": custom_ownership["ownership"], "state": custom_ownership["state"]}
+        evidence["managed"]["custody_state"] = managed_ownership["state"]
         CURRENT_STAGE = "update and Git Sync policy"
         repositories = _data(read_api(port, "/api/gitops/repositories?limit=100", session))
         syncs = _data(read_api(port, "/api/agents/0/gitops/syncs?limit=100", session))
@@ -1441,34 +1486,31 @@ def execute(sabotage=None):
             raise SmokeError("update and Git Sync policy failed")
         evidence["policy"] = {"auto_update": False, "git_repositories": 0, "git_syncs": 0}
         CURRENT_STAGE = "managed divergence"
-        managed_path = root / "projects" / "managed" / "managed-fixture" / "compose.yaml"
+        managed_path = root / "projects" / "catalog-fixture" / "compose.yaml"
         git_head_before = run(("git", "-C", str(root), "rev-parse", "HEAD"), timeout=30)
         git_index_before = run(("git", "-C", str(root), "write-tree"), timeout=30)
-        if run(("git", "-C", str(root), "status", "--porcelain", "--", "projects/managed"), timeout=30):
+        if run(("git", "-C", str(root), "status", "--porcelain", "--", "projects"), timeout=30):
             raise SmokeError("managed Git precondition failed")
         original_managed = managed_path.read_bytes()
         edited_managed = original_managed.replace(b"interval: 2s", b"interval: 3s", 1)
         if edited_managed == original_managed:
             raise SmokeError("managed edit fixture drifted")
-        status, _, _ = api_request(port, "PATCH", f"/api/agents/0/projects/{managed_id}",
-                                   data={"composeContent": edited_managed.decode()}, headers=session["headers"])
-        if status != 200:
-            raise SmokeError("Arcane managed project edit failed")
-        expected_worktree = b" M projects/managed/managed-fixture/compose.yaml\n"
+        managed_path.write_bytes(edited_managed)
+        expected_worktree = b" M projects/catalog-fixture/compose.yaml\n"
         if (run(("git", "-C", str(root), "rev-parse", "HEAD"), timeout=30) != git_head_before or
                 run(("git", "-C", str(root), "write-tree"), timeout=30) != git_index_before or
-                run(("git", "-C", str(root), "status", "--porcelain", "--", "projects/managed"), timeout=30) != expected_worktree):
+                run(("git", "-C", str(root), "status", "--porcelain", "--", "projects"), timeout=30) != expected_worktree):
             raise SmokeError("managed Git divergence proof failed")
         report = {"result": "clean", "projects": []} if sabotage == "divergence" else ownership_status(root)
         managed_records = [record for record in report.get("projects", [])
-                           if isinstance(record, dict) and record.get("name") == "managed-fixture"]
-        if report.get("result") != "modified" or len(managed_records) != 1 or managed_records[0].get("state") != "modified":
+                           if isinstance(record, dict) and record.get("name") == "catalog-fixture"]
+        if report.get("result") != "modified" or len(managed_records) != 1 or managed_records[0].get("state") != "dirty":
             raise SmokeError("managed divergence evidence failed")
         changes = managed_records[0].get("changes")
         if not isinstance(changes, list) or not changes or any(set(change) != {"path", "status"} for change in changes):
             raise SmokeError("managed divergence evidence failed")
         edited_hash = hashlib.sha256(edited_managed).hexdigest()
-        evidence["divergence"] = {"result": "modified", "changes": len(changes),
+        evidence["divergence"] = {"result": "modified", "state": "dirty", "changes": len(changes),
                                   "compose_sha256": edited_hash, "content_redacted": True}
         CURRENT_STAGE = "Arcane recreation persistence"
         db_files = [path for path in (root / "data").rglob("*") if path.is_file() and path.suffix in {".db", ".sqlite", ".sqlite3"}]
@@ -1484,7 +1526,7 @@ def execute(sabotage=None):
             raise SmokeError("managed divergence lost after recreation")
         if (run(("git", "-C", str(root), "rev-parse", "HEAD"), timeout=30) != git_head_before or
                 run(("git", "-C", str(root), "write-tree"), timeout=30) != git_index_before or
-                run(("git", "-C", str(root), "status", "--porcelain", "--", "projects/managed"), timeout=30) != expected_worktree):
+                run(("git", "-C", str(root), "status", "--porcelain", "--", "projects"), timeout=30) != expected_worktree):
             raise SmokeError("managed Git changed across recreation")
         session = login_ready(port, "arcane-smoke-admin", password)
         if (_data(read_api(port, "/api/gitops/repositories?limit=100", session)) != [] or
@@ -1493,19 +1535,19 @@ def execute(sabotage=None):
         after_db = sorted((path.relative_to(root / "data").as_posix(), path.stat().st_ino) for path in db_files if path.exists())
         if db_identity != after_db:
             raise SmokeError("Arcane data persistence evidence failed")
-        project_by_name(port, session, "managed-fixture")
-        project_by_name(port, session, "local-fixture")
+        project_by_name(port, session, "catalog-fixture")
+        project_by_name(port, session, "custom-fixture")
         evidence["persistence"] = {"login": True, "data_mount": True, "db_identity_stable": True,
                                    "managed_edit_retained": True}
         CURRENT_STAGE = "manager-stop independence"
         managed_sentinel = sentinel_hash(isolation.managed_container)
-        local_sentinel = sentinel_hash(isolation.local_container)
+        custom_sentinel = sentinel_hash(isolation.custom_container)
         run(("docker", "stop", "--time", "10", isolation.arcane_container), timeout=30, capture=False)
         time.sleep(5)
         wait_container(isolation.managed_container)
-        wait_container(isolation.local_container)
+        wait_container(isolation.custom_container)
         assert_fixture_response(port, MANAGED_HOST, "managed-v1\n")
-        assert_fixture_response(port, LOCAL_HOST, "local-v2\n")
+        assert_fixture_response(port, CUSTOM_HOST, "custom-v1\n")
         direct = ("docker", "compose", "-f", str(managed_path))
         run(direct + ("ps",), timeout=30)
         create_with_capture(cleanup, (("container", isolation.managed_container),),
@@ -1513,7 +1555,7 @@ def execute(sabotage=None):
         wait_container(isolation.managed_container)
         assert_no_published_ports(isolation.managed_container)
         assert_fixture_response(port, MANAGED_HOST, "managed-v1\n")
-        if sentinel_hash(isolation.managed_container) != managed_sentinel or sentinel_hash(isolation.local_container) != local_sentinel:
+        if sentinel_hash(isolation.managed_container) != managed_sentinel or sentinel_hash(isolation.custom_container) != custom_sentinel:
             raise SmokeError("fixture state persistence failed")
         evidence["independence"] = {"manager_stopped": True, "apps_healthy": 2, "apps_reachable": 2,
                                     "direct_compose": True, "volume_sentinels": True}
@@ -1521,7 +1563,7 @@ def execute(sabotage=None):
         run(("docker", "start", isolation.arcane_container), timeout=30, capture=False)
         wait_container(isolation.arcane_container)
         session = login_ready(port, "arcane-smoke-admin", password)
-        rediscovered = [project_by_name(port, session, name)["id"] for name in ("managed-fixture", "local-fixture")]
+        rediscovered = [project_by_name(port, session, name)["id"] for name in ("catalog-fixture", "custom-fixture")]
         runtime_documents = [read_api(port, f"/api/agents/0/projects/{project_id}/runtime", session)
                              for project_id in rediscovered]
         validate_runtime_rediscovery(*runtime_documents)

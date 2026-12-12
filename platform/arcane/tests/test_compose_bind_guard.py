@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-import os
 import importlib.util
+import json
+import os
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PROJECT = Path(__file__).resolve().parents[1]
 HELPER = PROJECT / "compose_bind_guard.py"
@@ -327,6 +329,50 @@ volumes:
                 else: os.environ["FAKE_MODE"] = old_mode
                 if old_pid is None: os.environ.pop("PID_FILE", None)
                 else: os.environ["PID_FILE"] = old_pid
+
+    def test_run_compose_inherits_only_explicit_directory_descriptor(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            retained_root = root / "retained"
+            unrelated_root = root / "unrelated"
+            retained_root.mkdir()
+            unrelated_root.mkdir()
+            retained_fd = os.open(retained_root, os.O_RDONLY | os.O_DIRECTORY)
+            unrelated_fd = os.open(unrelated_root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.set_inheritable(unrelated_fd, True)
+                program = (
+                    "import json,os; "
+                    "print(json.dumps({name: os.readlink('/proc/self/fd/'+name) "
+                    "for name in os.listdir('/proc/self/fd') if name not in {'0','1','2'} "
+                    "and os.path.exists('/proc/self/fd/'+name)}))"
+                )
+                observed = json.loads(guard._run_compose(
+                    [sys.executable, "-c", program], (retained_fd,),
+                    environment={"PATH": os.defpath},
+                ))
+                self.assertEqual(str(retained_root), observed[str(retained_fd)])
+                self.assertNotIn(str(unrelated_fd), observed)
+                self.assertNotIn(str(unrelated_root), observed.values())
+            finally:
+                os.close(unrelated_fd)
+                os.close(retained_fd)
+
+    def test_run_compose_preserves_original_baseexception_when_budget_finish_fails(self) -> None:
+        class FinishFailure(BaseException):
+            pass
+
+        class Budget:
+            def start_subprocess(self, _local_limit: float) -> float:
+                return 1.0
+
+            def finish_subprocess(self) -> None:
+                raise FinishFailure
+
+        with mock.patch.object(
+            guard, "_run_compose_with_deadline", side_effect=KeyboardInterrupt,
+        ), self.assertRaises(KeyboardInterrupt):
+            guard._run_compose(["unused"], (), operation_budget=Budget())
 
     def test_candidate_edit_between_preflight_and_final_render_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

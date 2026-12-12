@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 import subprocess
 import unittest
 from pathlib import Path
@@ -42,17 +43,15 @@ def assert_bind_creation_disabled(
 ) -> None:
     for target, source in expected.items():
         with testcase.subTest(target=target, source=source):
-            testcase.assertIn(
-                "\n".join(
-                    (
-                        "      - type: bind",
-                        f"        source: {source}",
-                        f"        target: {target}",
-                        "        bind:",
-                        "          create_host_path: false",
-                    )
-                ),
+            testcase.assertRegex(
                 compose_source,
+                "\n".join((
+                    r"      - type: bind",
+                    rf"        source: {re.escape(source)}",
+                    rf"        target: {re.escape(target)}",
+                    r"(?:        read_only: true\n)?        bind:",
+                    r"          create_host_path: false",
+                )),
             )
 
 
@@ -65,7 +64,7 @@ class ArcaneComposeTests(unittest.TestCase):
         self.assertEqual(IMAGE, model["services"]["arcane"]["image"])
         self.assertEqual("linux/amd64", model["services"]["arcane"]["platform"])
 
-    def test_required_writable_bind_mounts_preserve_absolute_project_paths(self) -> None:
+    def test_canonical_project_bind_is_read_only_and_preserves_absolute_path(self) -> None:
         model = render_compose()
         mounts = {
             mount["target"]: mount
@@ -74,15 +73,16 @@ class ArcaneComposeTests(unittest.TestCase):
         expected = {
             "/app/data": "/tmp/wildstone-arcane-fixture/data",
             "/var/run/docker.sock": "/var/run/docker.sock",
-            "/srv/wildstone/config/projects/managed": "/srv/wildstone/config/projects/managed",
-            "/srv/wildstone/platform/arcane/projects": "/srv/wildstone/platform/arcane/projects",
+            "/srv/wildstone/config/projects": "/srv/wildstone/config/projects",
         }
         self.assertEqual(set(expected), set(mounts))
         for target, source in expected.items():
             with self.subTest(target=target):
                 self.assertEqual("bind", mounts[target]["type"])
                 self.assertEqual(source, mounts[target]["source"])
-                self.assertFalse(mounts[target].get("read_only", False))
+        self.assertFalse(mounts["/app/data"].get("read_only", False))
+        self.assertFalse(mounts["/var/run/docker.sock"].get("read_only", False))
+        self.assertTrue(mounts["/srv/wildstone/config/projects"].get("read_only", False))
 
         self.assertNotIn("DOCKER_HOST", model["services"]["arcane"].get("environment", {}))
 
@@ -93,8 +93,7 @@ class ArcaneComposeTests(unittest.TestCase):
             {
                 "/app/data": "${ARCANE_DATA_PATH:-/srv/wildstone/platform/arcane/data}",
                 "/var/run/docker.sock": "/var/run/docker.sock",
-                "/srv/wildstone/config/projects/managed": "/srv/wildstone/config/projects/managed",
-                "/srv/wildstone/platform/arcane/projects": "/srv/wildstone/platform/arcane/projects",
+                "/srv/wildstone/config/projects": "/srv/wildstone/config/projects",
             },
         )
 
@@ -111,19 +110,17 @@ class ArcaneComposeTests(unittest.TestCase):
             model["x-wildstone-authority"],
         )
 
-    def test_primary_and_additional_project_directories_are_disjoint(self) -> None:
+    def test_single_canonical_project_directory_declares_no_repository_bind(self) -> None:
         environment = render_compose()["services"]["arcane"]["environment"]
-        local_root = "/srv/wildstone/platform/arcane/projects"
-        managed_root = "/srv/wildstone/config/projects/managed"
+        canonical_root = "/srv/wildstone/config/projects"
 
-        self.assertEqual(local_root, environment["ARCANE_PROJECTS_DIRECTORY"])
-        self.assertEqual(
-            [{"path": managed_root, "enabled": True}],
-            json.loads(environment["ARCANE_PROJECTS_DIRECTORIES"]),
-        )
-        self.assertNotEqual(local_root, managed_root)
-        self.assertFalse(local_root.startswith(managed_root + "/"))
-        self.assertFalse(managed_root.startswith(local_root + "/"))
+        self.assertEqual(canonical_root, environment["ARCANE_PROJECTS_DIRECTORY"])
+        self.assertNotIn("ARCANE_PROJECTS_DIRECTORIES", environment)
+        compose_source = COMPOSE.read_text(encoding="utf-8")
+        for obsolete in ("projects/managed", "/srv/wildstone/platform/arcane/projects"):
+            self.assertNotIn(obsolete, compose_source)
+        for forbidden in (".git", "GIT_", "SSH_", "PRIVATE_KEY", "CREDENTIAL"):
+            self.assertNotIn(forbidden, compose_source)
 
     def test_private_publication_uses_only_external_routing_alias(self) -> None:
         model = render_compose()
