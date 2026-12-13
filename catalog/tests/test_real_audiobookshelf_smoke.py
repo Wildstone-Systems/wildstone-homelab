@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 import signal
 import subprocess
@@ -195,6 +196,31 @@ class DriverBoundaryTests(unittest.TestCase):
                 finally:
                     guard.close()
 
+    def test_writable_bulk_mount_requires_uid_gid_and_non_world_writable_mode(self):
+        smoke = load_driver()
+        with tempfile.TemporaryDirectory() as directory:
+            leaf = Path(directory) / "media"
+            leaf.mkdir(mode=0o750)
+            observation = smoke.MountObservation(str(leaf), "tmpfs", "tmpfs", ("rw",), 61)
+            valid = smoke.MediaPolicy(
+                leaf, "tmpfs", "tmpfs", read_only=False, expected_host_access="rw",
+                expected_uid=os.getuid(), expected_gid=os.getgid(),
+            )
+            with mock.patch.object(smoke, "observe_mount", return_value=observation):
+                guard = smoke.MediaGuard.open(valid)
+                guard.close()
+
+            for policy, mode in (
+                (replace(valid, expected_uid=os.getuid() + 1), 0o750),
+                (replace(valid, expected_gid=os.getgid() + 1), 0o750),
+                (valid, 0o757),
+            ):
+                leaf.chmod(mode)
+                with self.subTest(policy=policy, mode=oct(mode)), mock.patch.object(
+                    smoke, "observe_mount", return_value=observation,
+                ), self.assertRaisesRegex(smoke.SmokeError, "^media preflight refused$"):
+                    smoke.MediaGuard.open(policy)
+
     def test_every_compose_create_boundary_revalidates_before_and_after(self):
         smoke = load_driver()
         isolation = smoke.Isolation("wildstone-abs-smoke-0123456789abcdef")
@@ -285,9 +311,9 @@ class DriverBoundaryTests(unittest.TestCase):
 
     def test_user_evidence_is_observed_or_authentication_only(self):
         smoke = load_driver()
-        users = {"users": [{"id": "one"}]}
+        users = {"users": [{"id": "one"}, {"id": "two"}]}
         with mock.patch.object(smoke, "http_request", return_value=(200, json.dumps(users).encode())):
-            self.assertEqual(smoke.observe_user_evidence(1234, "token"), {"users": 1, "authentication_verified": True})
+            self.assertEqual(smoke.observe_user_evidence(1234, "token"), {"users": 2, "authentication_verified": True})
         with mock.patch.object(smoke, "http_request", return_value=(404, b"")):
             self.assertEqual(smoke.observe_user_evidence(1234, "token"), {"authentication_verified": True})
         for hostile in ({"users": "1"}, {"users": [True]}, {"users": [{}, {}]}, []):
@@ -438,22 +464,23 @@ class DriverBoundaryTests(unittest.TestCase):
             return smoke.CommandResult(0, output, b"")
         with tempfile.TemporaryDirectory(prefix=isolation.token + "-", dir="/dev/shm") as directory:
             root = Path(directory)
-            (root / "audiobooks").mkdir()
-            (root / "podcasts").mkdir()
-            opened = (mock.Mock(), mock.Mock())
-            opened[0].mount.mount_id = 71
-            opened[1].mount.mount_id = 72
+            source_names = ("audiobooks", "podcasts", "audiobook-archive", "podcast-archive")
+            for name in source_names:
+                (root / name).mkdir()
+            opened = tuple(mock.Mock() for _ in source_names)
+            for guard, mount_id in zip(opened, (71, 72, 73, 74), strict=True):
+                guard.mount.mount_id = mount_id
             expected_guards = opened
             with mock.patch.object(smoke, "run", side_effect=command), mock.patch.object(
                 smoke, "resource_identity", return_value=(identity, isolation.token)
-            ), mock.patch.object(smoke, "_read_mount_record", side_effect=(71, 72)), mock.patch.object(
+            ), mock.patch.object(smoke, "_read_mount_record", side_effect=(71, 72, 73, 74)), mock.patch.object(
                 smoke.MediaGuard, "open", side_effect=opened
             ):
                 returned = smoke.create_media_aliases(root, isolation, cleanup)
             self.assertEqual(returned, expected_guards)
             binds = [call for call in calls if "wildstone-mount" in call]
             self.assertEqual([call[call.index("wildstone-mount") + 2] for call in binds], [
-                str(root / "audiobooks"), str(root / "podcasts"),
+                *(str(root / name) for name in source_names),
             ])
             self.assertNotIn("/dev/shm", [call[call.index("wildstone-mount") + 2] for call in binds])
 
@@ -465,8 +492,8 @@ class DriverBoundaryTests(unittest.TestCase):
         cleanup.remember("container", isolation.mount_helper, identity)
         with tempfile.TemporaryDirectory(prefix=isolation.token + "-", dir="/dev/shm") as directory:
             root = Path(directory)
-            guards = (mock.Mock(), mock.Mock())
-            for guard, name in zip(guards, ("audiobooks-mount", "podcasts-mount"), strict=True):
+            guards = tuple(mock.Mock() for _ in range(4))
+            for guard, name in zip(guards, ("audiobooks-mount", "podcasts-mount", "audiobook-archive-mount", "podcast-archive-mount"), strict=True):
                 guard.policy.path = root / name
             guards[1].validate.side_effect = smoke.SmokeError("media transaction changed")
             calls = []
@@ -495,6 +522,7 @@ class DriverBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(smoke.SmokeError, "^bounded subprocess timed out$"):
                 smoke._mount_media_alias(
                     Path("/dev/shm/source"), Path("/dev/shm/alias"), "tmpfs[/source]", isolation, cleanup,
+                    read_only=True,
                 )
         guard.close.assert_called_once_with()
         stop.assert_called_once_with(isolation, cleanup)
@@ -516,6 +544,7 @@ class DriverBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(smoke.SmokeError, "^media alias recovery refused$"):
                 smoke._mount_media_alias(
                     Path("/dev/shm/source"), Path("/dev/shm/alias"), "tmpfs[/source]", isolation, cleanup,
+                    read_only=True,
                 )
         stop.assert_called_once_with(isolation, cleanup)
         foreign.close.assert_called_once_with()
@@ -533,6 +562,33 @@ class DriverBoundaryTests(unittest.TestCase):
         self.assertEqual(cleanup.retained, [("container", temporary, temporary)])
 
 
+
+    def test_multipart_upload_is_bounded_and_rejects_unsafe_names(self):
+        smoke = load_driver()
+        response = mock.Mock(status=200)
+        response.read.return_value = b"{}"
+        connection = mock.Mock()
+        connection.getresponse.return_value = response
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory) / "fixture.mp3"
+            fixture.write_bytes(b"audio-fixture")
+            with mock.patch.object(smoke.http.client, "HTTPConnection", return_value=connection):
+                status, body = smoke.multipart_request(
+                    12345, "/api/upload", "opaque-token",
+                    fields=(("title", "Qualification Book"), ("library", "lib_123")),
+                    file_field="0", filename="fixture.mp3", file_path=fixture,
+                )
+            self.assertEqual((status, body), (200, b"{}"))
+            request = connection.request.call_args
+            self.assertEqual(request.args[:2], ("POST", "/api/upload"))
+            self.assertIn(b'name="0"; filename="fixture.mp3"', request.kwargs["body"])
+            self.assertIn(b"audio-fixture", request.kwargs["body"])
+            self.assertEqual(request.kwargs["headers"]["Authorization"], "Bearer opaque-token")
+            with self.assertRaisesRegex(smoke.SmokeError, "^multipart request refused$"):
+                smoke.multipart_request(
+                    12345, "/api/upload", "opaque-token", fields=(), file_field="0",
+                    filename="../fixture.mp3", file_path=fixture,
+                )
 
     def test_streaming_runner_bounds_output_timeout_and_process_group(self):
         smoke = load_driver()

@@ -70,14 +70,14 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         }
         self.assertEqual({path.name for path in PROJECT_ROOT.iterdir() if path.is_file()}, expected)
         catalog = load_catalog()
-        self.assertEqual(catalog.catalog_version, "2")
+        self.assertEqual(catalog.catalog_version, "3")
         self.assertEqual(len(catalog.projects), 1)
         self.assertEqual(catalog.projects[0].catalog_project_id, "audiobookshelf")
-        self.assertEqual(catalog.projects[0].catalog_project_version, "1")
+        self.assertEqual(catalog.projects[0].catalog_project_version, "2")
 
     def test_authoritative_docs_track_the_exact_nonempty_catalog(self):
         document = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(document["catalog_version"], "2")
+        self.assertEqual(document["catalog_version"], "3")
         self.assertEqual(
             [project["catalog_project_id"] for project in document["projects"]],
             ["audiobookshelf"],
@@ -95,7 +95,7 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         for path in docs:
             text = " ".join(path.read_text(encoding="utf-8").lower().split())
             with self.subTest(path=path):
-                self.assertIn("catalog version 2", text)
+                self.assertIn("catalog version 3", text)
                 self.assertIn("audiobookshelf", text)
                 self.assertIn("homarr remains a platform service", text)
                 self.assertIn("#390", text)
@@ -120,15 +120,17 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         self.assertEqual(model["networks"]["wildstone-routing"], {"external": True, "ipam": {}, "name": "wildstone-routing"})
         self.assertEqual(service["healthcheck"]["test"], ["CMD-SHELL", "wget -q --spider http://127.0.0.1/healthcheck || exit 1"])
 
-    def test_four_binds_are_fail_closed_and_media_is_read_only(self):
+    def test_six_binds_are_fail_closed_with_writable_primary_media_and_read_only_archives(self):
         _, rendered = render_project()
         model = json.loads(rendered.file_bytes("compose.rendered.json"))
         volumes = model["services"]["audiobookshelf"]["volumes"]
         expected = [
             ("/srv/wildstone/apps/audiobookshelf/config", "/config", False),
             ("/srv/wildstone/apps/audiobookshelf/metadata", "/metadata", False),
-            ("/srv/wildstone/media/audiobooks", "/audiobooks", True),
-            ("/srv/wildstone/media/podcasts", "/podcasts", True),
+            ("/srv/wildstone/apps/audiobookshelf/media/audiobooks", "/audiobooks", False),
+            ("/srv/wildstone/apps/audiobookshelf/media/podcasts", "/podcasts", False),
+            ("/srv/wildstone/media/audiobooks", "/archives/audiobooks", True),
+            ("/srv/wildstone/media/podcasts", "/archives/podcasts", True),
         ]
         self.assertEqual(
             [(mount["source"], mount["target"], mount.get("read_only", False)) for mount in volumes],
@@ -150,8 +152,10 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
             {
                 "/config": ("${CONFIG_PATH:?set by compose.fixture.env}", False, "false"),
                 "/metadata": ("${METADATA_PATH:?set by compose.fixture.env}", False, "false"),
-                "/audiobooks": ("${AUDIOBOOKS_PATH:?set by compose.fixture.env}", True, "false"),
-                "/podcasts": ("${PODCASTS_PATH:?set by compose.fixture.env}", True, "false"),
+                "/audiobooks": ("${AUDIOBOOKS_PATH:?set by compose.fixture.env}", False, "false"),
+                "/podcasts": ("${PODCASTS_PATH:?set by compose.fixture.env}", False, "false"),
+                "/archives/audiobooks": ("${AUDIOBOOK_ARCHIVE_PATH:?set by compose.fixture.env}", True, "false"),
+                "/archives/podcasts": ("${PODCAST_ARCHIVE_PATH:?set by compose.fixture.env}", True, "false"),
             },
         )
         self.assertTrue(all(
@@ -160,7 +164,7 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         ))
         self.assertEqual(validate_model("audiobookshelf", model, load_contract()), [])
 
-        for target in ("/audiobooks", "/podcasts"):
+        for target in ("/archives/audiobooks", "/archives/podcasts"):
             with self.subTest(target=target, failure="missing"):
                 changed = deepcopy(model)
                 changed["services"]["audiobookshelf"]["volumes"] = [
@@ -229,7 +233,7 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         inventory = source_inventory()
         compose = next(item for item in inventory if item.path == "compose.yaml")
         model_item = next(item for item in inventory if item.path == "compose.rendered.json")
-        targets = ("/config", "/metadata", "/audiobooks", "/podcasts")
+        targets = ("/config", "/metadata", "/audiobooks", "/podcasts", "/archives/audiobooks", "/archives/podcasts")
 
         for target in targets:
             marker = f"        target: {target}\n"
@@ -276,7 +280,7 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
                     violations = validate_model("audiobookshelf", model, load_contract())
                     self.assertEqual(len(violations), 1)
                     self.assertIn(
-                        f"contract {'media' if target in {'/audiobooks', '/podcasts'} else 'persistence'} target {target} requires one exact fail-closed bind",
+                        f"contract {'media' if target.startswith('/archives/') else 'persistence'} target {target} requires one exact fail-closed bind",
                         violations[0].reason,
                     )
                     changed_model = (json.dumps(model, sort_keys=True, separators=(",", ":")) + "\n").encode()
@@ -303,7 +307,8 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         self.assertEqual(metadata["service_id"], SERVICE_ID)
         self.assertEqual(metadata["designated_host"], HOST_ID)
         self.assertEqual(metadata["desired_configuration_sha256"], rendered.desired_configuration_sha256)
-        self.assertEqual(metadata["catalog"], {"id": "audiobookshelf", "version": "1", "digest": entry.catalog_project_digest})
+        self.assertEqual(metadata["schema_version"], 2)
+        self.assertEqual(metadata["catalog"], {"id": "audiobookshelf", "version": "2", "digest": entry.catalog_project_digest})
         self.assertEqual(metadata["routes"], [{
             "hostname": "audiobooks.wildstone.home.arpa",
             "target_service": "audiobookshelf",
@@ -312,17 +317,19 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
             "homarr": {"label": "Audiobooks", "visibility": "household"},
         }])
         self.assertEqual(metadata["persistent_storage"], [
-            {"id": "config", "kind": "bind", "source": "/srv/wildstone/apps/audiobookshelf/config", "target": "/config"},
-            {"id": "metadata", "kind": "bind", "source": "/srv/wildstone/apps/audiobookshelf/metadata", "target": "/metadata"},
+            {"id": "config", "kind": "bind", "role": "application-state", "source": "/srv/wildstone/apps/audiobookshelf/config", "target": "/config", "create_host_path": False, "continuity": "backup-restore"},
+            {"id": "metadata", "kind": "bind", "role": "application-state", "source": "/srv/wildstone/apps/audiobookshelf/metadata", "target": "/metadata", "create_host_path": False, "continuity": "backup-restore"},
+            {"id": "audiobooks", "kind": "bind", "role": "bulk-media", "source": "/srv/wildstone/apps/audiobookshelf/media/audiobooks", "target": "/audiobooks", "create_host_path": False, "continuity": "backup-restore"},
+            {"id": "podcasts", "kind": "bind", "role": "bulk-media", "source": "/srv/wildstone/apps/audiobookshelf/media/podcasts", "target": "/podcasts", "create_host_path": False, "continuity": "backup-restore"},
         ])
         self.assertEqual(metadata["required_mounts"], [
-            {"source": "/srv/wildstone/media/audiobooks", "target": "/audiobooks", "read_only": True, "create_host_path": False},
-            {"source": "/srv/wildstone/media/podcasts", "target": "/podcasts", "read_only": True, "create_host_path": False},
+            {"source": "/srv/wildstone/media/audiobooks", "target": "/archives/audiobooks", "read_only": True, "create_host_path": False},
+            {"source": "/srv/wildstone/media/podcasts", "target": "/archives/podcasts", "read_only": True, "create_host_path": False},
         ])
         self.assertEqual(metadata["secret_references"], [])
         self.assertEqual(metadata["health_checks"], [{"service": "audiobookshelf", "kind": "compose-health"}])
-        self.assertEqual(metadata["backup"], {"consistency": "stop", "encryption": "required", "retention": "operator-policy", "artifacts": ["config", "metadata"]})
-        self.assertEqual(metadata["recovery"], {"prerequisites": ["configuration", "secret-custody", "application-data"], "restore_order": ["config", "metadata"], "single_writer": True})
+        self.assertEqual(metadata["backup"], {"consistency": "stop", "encryption": "required", "retention": "operator-policy"})
+        self.assertEqual(metadata["recovery"], {"prerequisites": ["configuration", "secret-custody", "application-data"], "restore_order": ["audiobooks", "podcasts", "config", "metadata"], "single_writer": True})
         self.assertIsNone(metadata["evidence"]["latest_restore_evidence"])
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -349,7 +356,7 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("passed the isolated real-container gate", readme)
         self.assertIn("below 100 MiB", readme)
-        self.assertIn("Physical reboot remains deployment-time evidence", readme)
+        self.assertIn("A household-host physical reboot remains deployment-time evidence", readme)
 
     def test_normalized_resource_limits_accept_only_exact_bounded_shapes(self):
         baseline = json.loads((PROJECT_ROOT / "compose.rendered.json").read_bytes())
@@ -389,7 +396,7 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
             head_present=True,
             head_valid=True,
             candidate_differs=False,
-            catalog_provenance=CatalogProvenance("audiobookshelf", "1", entry.catalog_project_digest),
+            catalog_provenance=CatalogProvenance("audiobookshelf", "2", entry.catalog_project_digest),
             catalog_resolves=True,
             metadata_digest=digest,
             head_digest=digest,
@@ -404,7 +411,9 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         required = (
             "v2.38.0",
             "1430c9fc642d586ff91c8d4cbed20aab2c47e473",
-            "podcast downloading is intentionally unsupported",
+            "in-app podcast downloading is supported",
+            "in-app backup excludes uploaded audiobooks and downloaded podcasts",
+            "all four writable roots",
             "conflict-preserving manual Homarr onboarding",
             "Do not edit Homarr's database",
             "No Homarr import or reconciler",

@@ -324,7 +324,7 @@ Starting, stopping, or recreating that application is a separate approved live
 change. The Caddy public root may be referenced where application TLS requires
 it; never copy, mount, publish, or reference the Caddy private key.
 
-The production bundled catalog is catalog version 2 and contains Audiobookshelf
+The production bundled catalog is catalog version 3 and contains Audiobookshelf
 as its first reviewed application. Homarr remains a platform service rather
 than a catalog application; reviewed Audiobookshelf link and visibility metadata
 is applied through conflict-preserving manual onboarding that preserves existing

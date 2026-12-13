@@ -35,6 +35,7 @@ DOCKER_PACKAGES = (
     "docker-compose-v2=2.40.3+ds1-0ubuntu1~24.04.1",
 )
 PROJECT_SOURCE = Path(__file__).resolve().parents[1] / "bundled/projects/audiobookshelf/compose.yaml"
+GUEST_SOURCE = Path(__file__).resolve().with_name("audiobookshelf_reboot_guest.py")
 MAX_OUTPUT = 1024 * 1024
 SAFE_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/nonexistent", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
 MAX_IMAGE_BYTES = 2 * 1024**3
@@ -676,82 +677,7 @@ runcmd:
 """
 
 
-GUEST_SCRIPT = r'''#!/usr/bin/env python3
-import http.client,json,math,secrets,sys,time
-from pathlib import Path
-PORT=18080
-CRED=Path('/var/lib/wildstone/qualification.json')
-STAGE=Path('/var/lib/wildstone/api-stage')
-def mark(value): STAGE.write_text(value)
-def req(method,path,payload=None,token=None,allowed=(200,201),raw=False):
- c=http.client.HTTPConnection('127.0.0.1',PORT,timeout=10); body=None; headers={}
- if payload is not None: body=json.dumps(payload,separators=(',',':')); headers['Content-Type']='application/json'
- if token: headers['Authorization']='Bearer '+token
- c.request(method,path,body=body,headers=headers); r=c.getresponse(); data=r.read(1048577); status=r.status; c.close()
- if status not in allowed or len(data)>1048576: raise RuntimeError('api refused')
- if raw: return {}
- if not data or data==b'OK': return {}
- try: return json.loads(data)
- except json.JSONDecodeError:
-  if method in ('POST','PATCH'): return {}
-  raise
-def ready():
- mark('ready')
- end=time.monotonic()+240
- while time.monotonic()<end:
-  try:
-   req('GET','/healthcheck',allowed=(200,)); s=req('GET','/status');
-   if s.get('serverVersion')=='2.38.0': return s
-  except Exception: pass
-  time.sleep(2)
- raise RuntimeError('readiness refused')
-def login(c):
- mark('login')
- d=req('POST','/login',{'username':c['username'],'password':c['password']}); t=d.get('user',{}).get('token')
- if type(t) is not str or not t: raise RuntimeError('login refused')
- return t
-def observe(c,create):
- ready(); t=login(c); mark('libraries'); libs=req('GET','/api/libraries',token=t).get('libraries')
- if create:
-  if libs!=[]: raise RuntimeError('fresh libraries refused')
-  mark('library-create'); lib=req('POST','/api/libraries',{'name':'Qualification Audiobooks','folders':[{'fullPath':'/audiobooks'}],'icon':'audiobookshelf','mediaType':'book','provider':'audible','settings':{'disableWatcher':True,'autoScanCronExpression':None}},t)
-  req('POST','/api/libraries/'+lib['id']+'/scan',token=t,allowed=(200,201))
- else:
-  if type(libs) is not list or len(libs)!=1: raise RuntimeError('library refused')
-  lib=libs[0]
- mark('scan'); end=time.monotonic()+120; item=None
- while time.monotonic()<end:
-  d=req('GET','/api/libraries/'+lib['id']+'/items?limit=10',token=t); items=d.get('results') or d.get('libraryItems')
-  if type(items) is list and len(items)==1: item=items[0]; break
-  time.sleep(2)
- if type(item) is not dict: raise RuntimeError('item refused')
- duration=float(item.get('media',{}).get('duration') or item.get('duration') or 2.0)
- if create:
-  mark('playback');  play=req('POST','/api/items/'+item['id']+'/play',{'deviceInfo':{'clientName':'Wildstone qualification','clientVersion':'1'},'supportedMimeTypes':['audio/mpeg','audio/mp4','audio/wav','audio/x-wav']},t)
-  tracks=play.get('audioTracks');
-  if type(tracks) is not list or not tracks: raise RuntimeError('playback refused')
-  req('GET',tracks[0]['contentUrl'],token=t,allowed=(200,206),raw=True)
-  req('PATCH','/api/me/progress/'+item['id'],{'duration':duration,'progress':0.5,'currentTime':duration/2,'isFinished':False},t,allowed=(200,201))
- mark('progress'); p=req('GET','/api/me/progress/'+item['id'],token=t).get('progress')
- if type(p) not in (int,float) or not math.isfinite(p) or abs(p-.5)>.02: raise RuntimeError('progress refused')
- mark('users'); users=req('GET','/api/users',token=t).get('users')
- if type(users) is not list or len(users)!=1: raise RuntimeError('users refused')
- result={'users':1,'libraries':1,'items':1,'progress':p,'library_id':lib['id'],'item_id':item['id']}
- if not create and (result['library_id']!=c['library_id'] or result['item_id']!=c['item_id']): raise RuntimeError('identity refused')
- return result
-mode=sys.argv[1]
-if mode=='seed':
- mark('initialization')
- s=ready()
- if s.get('isInit') is not False: raise RuntimeError('initialization refused')
- c={'username':'qualification-root','password':secrets.token_urlsafe(32)}
- req('POST','/init',{'newRoot':c},allowed=(200,201)); result=observe(c,True); c.update(result); CRED.write_text(json.dumps(c,separators=(',',':'))); CRED.chmod(0o600)
-elif mode=='verify':
- mark('verify-load')
- c=json.loads(CRED.read_text()); result=observe(c,False)
-else: raise RuntimeError('mode refused')
-print(json.dumps(result,sort_keys=True,separators=(',',':')))
-'''
+
 
 
 def require_prerequisites() -> None:
@@ -785,7 +711,7 @@ def _cleanup_runtime(process, disk_fd: int | None, seed_lease: RootLease | None,
     if safe_to_remove:
         try:
             lease.remove({"id_ed25519", "id_ed25519.pub", "known_hosts", "seed", "vm.qcow2", "fixture.wav",
-                          "override.yaml", "runtime.env", "guest.py"})
+                          "override.yaml", "runtime.env"})
         except BaseException as error:
             failure = failure or error
     else:
@@ -852,30 +778,31 @@ def execute() -> dict:
             write_audio_fixture(fixture)
         override = root / "override.yaml"
         envfile = root / "runtime.env"
-        guest_script = root / "guest.py"
-        with lease.track_creations("override.yaml", "runtime.env", "guest.py"):
-            override.write_text("services:\n  audiobookshelf:\n    ports:\n      - '127.0.0.1:18080:80'\n", encoding="utf-8")
-            envfile.write_text("CONFIG_PATH=/var/lib/wildstone/config\nMETADATA_PATH=/var/lib/wildstone/metadata\nAUDIOBOOKS_PATH=/var/lib/wildstone/audiobooks\nPODCASTS_PATH=/var/lib/wildstone/podcasts\n", encoding="utf-8")
-            guest_script.write_text(GUEST_SCRIPT, encoding="utf-8"); os.chmod(guest_script, 0o700)
-        for source in (PROJECT_SOURCE, override, envfile, fixture, guest_script):
+        with lease.track_creations("override.yaml", "runtime.env"):
+            override.write_text("services:\n  audiobookshelf:\n    environment:\n      SSRF_REQUEST_FILTER_WHITELIST: ${FIXTURE_GATEWAY:?}\n    ports:\n      - '127.0.0.1:18080:80'\n", encoding="utf-8")
+            envfile.write_text("CONFIG_PATH=/var/lib/wildstone/config\nMETADATA_PATH=/var/lib/wildstone/metadata\nAUDIOBOOKS_PATH=/var/lib/wildstone/audiobooks\nPODCASTS_PATH=/var/lib/wildstone/podcasts\nAUDIOBOOK_ARCHIVE_PATH=/var/lib/wildstone/audiobook-archive\nPODCAST_ARCHIVE_PATH=/var/lib/wildstone/podcast-archive\n", encoding="utf-8")
+        for source in (PROJECT_SOURCE, override, envfile, fixture):
             scp(source, "/home/wildstone/" + source.name, key, port, budget)
+        scp(GUEST_SOURCE, "/home/wildstone/guest.py", key, port, budget)
         setup = (
             "set -eu; sudo install -d -m 0700 -o wildstone -g wildstone /var/lib/wildstone/docker-config; "
             "printf '{}\\n' | sudo tee /var/lib/wildstone/docker-config/config.json >/dev/null; "
-            "sudo install -d -m 0750 -o 1000 -g 1000 /var/lib/wildstone/{config,metadata,audiobooks,podcasts}; "
-            "sudo install -d -m 0750 -o 1000 -g 1000 '/var/lib/wildstone/audiobooks/Qualification Book'; "
-            "sudo install -m 0640 -o 1000 -g 1000 /home/wildstone/fixture.wav '/var/lib/wildstone/audiobooks/Qualification Book/fixture.wav'; "
+            "sudo install -d -m 0750 -o 1000 -g 1000 /var/lib/wildstone/{config,metadata,audiobooks,podcasts,audiobook-archive,podcast-archive}; "
+            "sudo install -m 0640 -o 1000 -g 1000 /dev/null /var/lib/wildstone/audiobook-archive/archive-sentinel; "
+            "sudo install -m 0640 -o 1000 -g 1000 /dev/null /var/lib/wildstone/podcast-archive/archive-sentinel; "
             "sudo docker --config /var/lib/wildstone/docker-config --host unix:///var/run/docker.sock network create wildstone-routing >/dev/null; "
+            "gateway=$(sudo docker --config /var/lib/wildstone/docker-config --host unix:///var/run/docker.sock network inspect -f '{{(index .IPAM.Config 0).Gateway}}' wildstone-routing); "
+            "printf 'FIXTURE_GATEWAY=%s\\n' \"$gateway\" >>/home/wildstone/runtime.env; "
             "sudo docker --config /var/lib/wildstone/docker-config --host unix:///var/run/docker.sock compose -p audiobookshelf --env-file /home/wildstone/runtime.env -f /home/wildstone/compose.yaml -f /home/wildstone/override.yaml up -d"
         )
         stage = "Compose startup"
         run((*ssh_base(key, port), setup), timeout=600, budget=budget)
         stage = "API seed"
         try:
-            seeded = json.loads(run((*ssh_base(key, port), "sudo python3 /home/wildstone/guest.py seed"), timeout=360, budget=budget))
+            seeded = json.loads(run((*ssh_base(key, port), "gateway=$(sudo docker --config /var/lib/wildstone/docker-config --host unix:///var/run/docker.sock network inspect -f '{{(index .IPAM.Config 0).Gateway}}' wildstone-routing); sudo WILDSTONE_FIXTURE_GATEWAY=\"$gateway\" python3 /home/wildstone/guest.py seed"), timeout=480, budget=budget))
         except RebootError as error:
             observed_stage = run((*ssh_base(key, port), "sudo cat /var/lib/wildstone/api-stage"), timeout=20, budget=budget).decode("ascii", "strict").strip()
-            if observed_stage not in {"initialization", "ready", "login", "libraries", "library-create", "scan", "playback", "progress", "users"}:
+            if observed_stage not in {"initialization", "ready", "login", "libraries", "upload", "scan-request", "scan-wait", "book-file", "book-detail", "book-expanded", "book-inventory", "book-path", "book-host", "book-stat", "book-identity", "delete-request", "delete-file", "playback", "progress"}:
                 observed_stage = "unknown"
             raise RebootError("API seed " + observed_stage + " refused") from error
         before = run((*ssh_base(key, port), "cat /proc/sys/kernel/random/boot_id"), timeout=20, budget=budget).decode("ascii").strip()

@@ -134,7 +134,7 @@ class CatalogCIContracts(unittest.TestCase):
 
     def test_production_catalog_has_first_app_and_homarr_stays_platform_only(self) -> None:
         catalog = json.loads((ROOT / "catalog/bundled/catalog-v1.json").read_text(encoding="utf-8"))
-        self.assertEqual(catalog["catalog_version"], "2")
+        self.assertEqual(catalog["catalog_version"], "3")
         self.assertEqual(
             [project["catalog_project_id"] for project in catalog["projects"]],
             ["audiobookshelf"],

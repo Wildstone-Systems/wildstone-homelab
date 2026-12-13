@@ -7,12 +7,13 @@ from pathlib import Path
 
 from catalog import schema as runtime_schema
 from catalog.tests.schema_validation import ValidationError, validate
-from catalog.tests.test_schema import HOST, fixture_text, write_project
+from catalog.tests.test_schema import HOST, fixture_text, v2_document, write_project
 
 
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG_SCHEMA_PATH = ROOT / "catalog/schemas/bundled-catalog-v1.schema.json"
 METADATA_SCHEMA_PATH = ROOT / "catalog/schemas/project-metadata-v1.schema.json"
+METADATA_V2_SCHEMA_PATH = ROOT / "catalog/schemas/project-metadata-v2.schema.json"
 PRODUCTION_CATALOG_PATH = ROOT / "catalog/bundled/catalog-v1.json"
 VALID_FIXTURES = ROOT / "catalog/fixtures/valid"
 INVALID_FIXTURES = ROOT / "catalog/fixtures/invalid"
@@ -82,6 +83,7 @@ class ContractCheckpointTests(unittest.TestCase):
     def setUpClass(cls):
         cls.catalog_schema = load_json(CATALOG_SCHEMA_PATH)
         cls.metadata_schema = load_json(METADATA_SCHEMA_PATH)
+        cls.metadata_v2_schema = load_json(METADATA_V2_SCHEMA_PATH)
         cls.production_catalog = load_json(PRODUCTION_CATALOG_PATH)
         cls.catalog_fixture = load_json(VALID_FIXTURES / "catalog-minimal.json")
         cls.managed_fixture = load_json(VALID_FIXTURES / "project-managed.json")
@@ -124,9 +126,38 @@ class ContractCheckpointTests(unittest.TestCase):
                 self.assertEqual(set(nodes[name]["required"]), expected)
 
     def test_every_schema_object_is_closed(self):
-        for schema in (self.catalog_schema, self.metadata_schema):
+        for schema in (self.catalog_schema, self.metadata_schema, self.metadata_v2_schema):
             for node in object_nodes(schema):
                 self.assertIs(node.get("additionalProperties"), False)
+
+    def test_project_metadata_v2_is_closed_and_enforces_storage_meaning(self):
+        schema = self.metadata_v2_schema
+        self.assertEqual(schema["properties"]["schema_version"], {"const": 2})
+        storage = schema["properties"]["persistent_storage"]["items"]
+        self.assertEqual(
+            set(storage["required"]),
+            {"id", "kind", "role", "source", "target", "create_host_path", "continuity"},
+        )
+        self.assertEqual(storage["properties"]["role"]["enum"], ["application-state", "bulk-media"])
+        self.assertEqual(storage["properties"]["continuity"]["enum"], ["backup-restore", "require-existing"])
+        self.assertEqual(storage["properties"]["create_host_path"], {"const": False})
+        self.assertNotIn("artifacts", schema["properties"]["backup"]["properties"])
+
+        document = v2_document()
+        validate(document, schema)
+        for field, value in (
+            ("role", "external-media"),
+            ("continuity", "ignore"),
+            ("create_host_path", True),
+        ):
+            changed = deepcopy(document)
+            changed["persistent_storage"][0][field] = value
+            with self.subTest(field=field), self.assertRaises(ValidationError):
+                validate(changed, schema)
+        changed = deepcopy(document)
+        changed["backup"]["artifacts"] = ["config"]
+        with self.assertRaises(ValidationError):
+            validate(changed, schema)
 
     def test_catalog_provenance_is_nullable_and_all_or_nothing(self):
         catalog = self.metadata_schema["properties"]["catalog"]
@@ -167,14 +198,15 @@ class ContractCheckpointTests(unittest.TestCase):
         ):
             self.assertIsNotNone(re.fullmatch(pattern, valid))
 
-    def test_production_catalog_is_v2_with_audiobookshelf(self):
+    def test_production_catalog_is_v3_with_audiobookshelf_v2(self):
         self.assertEqual(self.production_catalog["schema_version"], 1)
         self.assertEqual(self.production_catalog["catalog_id"], "wildstone-bundled")
-        self.assertEqual(self.production_catalog["catalog_version"], "2")
+        self.assertEqual(self.production_catalog["catalog_version"], "3")
         self.assertEqual(
             [project["catalog_project_id"] for project in self.production_catalog["projects"]],
             ["audiobookshelf"],
         )
+        self.assertEqual(self.production_catalog["projects"][0]["catalog_project_version"], "2")
 
     def test_scrubbed_fixtures_preserve_exact_key_sets(self):
         self.assertEqual(set(self.catalog_fixture), CATALOG_KEYS)

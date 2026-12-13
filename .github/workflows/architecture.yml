@@ -331,7 +331,7 @@ jobs:
           assert value["docker_auto_start"] is True
           assert value["compose_restart"] == "unless-stopped"
           assert value["arcane_started"] is False
-          assert value["state"] == {"items": 1, "libraries": 1, "progress": 0.5, "users": 1}
+          assert value["state"] == {"items": 2, "libraries": 2, "progress": 0.5, "users": 2}
           assert uuid.fullmatch(value["guest_boot_id_before"])
           assert uuid.fullmatch(value["guest_boot_id_after"])
           assert value["guest_boot_id_before"] != value["guest_boot_id_after"]

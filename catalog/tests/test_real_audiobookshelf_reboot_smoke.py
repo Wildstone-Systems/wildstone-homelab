@@ -61,6 +61,16 @@ class RebootDriverBoundaryTests(unittest.TestCase):
                 self.assertRegex(str(base), r"^/[A-Za-z0-9._/-]+$")
         self.assertNotRegex(" ".join(smoke.qemu_command(7, 8, 23456)), r"hostile|cache=writeback")
 
+    def test_reboot_seed_uses_supported_apis_for_writable_media(self):
+        driver = DRIVER.read_text(encoding="utf-8")
+        guest = (DRIVER.parent / "audiobookshelf_reboot_guest.py").read_text(encoding="utf-8")
+        for endpoint in ("/api/upload", "/api/podcasts/feed", "/download-episodes"):
+            self.assertIn(endpoint, guest)
+        self.assertIn('"users": 2, "libraries": 2, "items": 2', guest)
+        self.assertNotIn("'/var/lib/wildstone/audiobooks/Qualification Book/fixture", driver)
+        self.assertIn("SSRF_REQUEST_FILTER_WHITELIST", driver)
+        self.assertNotIn("DISABLE_SSRF_REQUEST_FILTER", driver + guest)
+
     def test_cache_download_rejects_wrong_digest_and_partial_file(self):
         smoke = load_driver()
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(

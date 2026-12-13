@@ -26,12 +26,22 @@ services:
       - type: bind
         source: "${AUDIOBOOKS_PATH:?set by compose.fixture.env}"
         target: /audiobooks
-        read_only: true
         bind:
           create_host_path: false
       - type: bind
         source: "${PODCASTS_PATH:?set by compose.fixture.env}"
         target: /podcasts
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${AUDIOBOOK_ARCHIVE_PATH:?set by compose.fixture.env}"
+        target: /archives/audiobooks
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${PODCAST_ARCHIVE_PATH:?set by compose.fixture.env}"
+        target: /archives/podcasts
         read_only: true
         bind:
           create_host_path: false

@@ -53,7 +53,7 @@ not states, and adoption is never inferred.
 The bundled, versioned catalog supplies reviewed Compose projects, immutable
 image references, host requirements, persistent paths, routing, identity
 integration where supported, health checks, and backup and restore guidance.
-The production bundled catalog is catalog version 2 and contains Audiobookshelf
+The production bundled catalog is catalog version 3 and contains Audiobookshelf
 as its first reviewed application. Homarr remains a platform service rather
 than a catalog application. Catalog browsing and installation UI remains
 separate issue #390.

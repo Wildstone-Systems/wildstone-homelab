@@ -1,12 +1,12 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "service_id": "$SERVICE_ID",
   "project_name": "audiobookshelf",
   "designated_host": "$DESIGNATED_HOST",
   "desired_configuration_sha256": "$DESIRED_CONFIGURATION_SHA256",
   "catalog": {
     "id": "audiobookshelf",
-    "version": "1",
+    "version": "2",
     "digest": "$CATALOG_PROJECT_DIGEST"
   },
   "routes": [
@@ -19,25 +19,26 @@
     }
   ],
   "required_mounts": [
-    {"source": "/srv/wildstone/media/audiobooks", "target": "/audiobooks", "read_only": true, "create_host_path": false},
-    {"source": "/srv/wildstone/media/podcasts", "target": "/podcasts", "read_only": true, "create_host_path": false}
+    {"source": "/srv/wildstone/media/audiobooks", "target": "/archives/audiobooks", "read_only": true, "create_host_path": false},
+    {"source": "/srv/wildstone/media/podcasts", "target": "/archives/podcasts", "read_only": true, "create_host_path": false}
   ],
   "persistent_storage": [
-    {"id": "config", "kind": "bind", "source": "/srv/wildstone/apps/audiobookshelf/config", "target": "/config"},
-    {"id": "metadata", "kind": "bind", "source": "/srv/wildstone/apps/audiobookshelf/metadata", "target": "/metadata"}
+    {"id": "config", "kind": "bind", "role": "application-state", "source": "/srv/wildstone/apps/audiobookshelf/config", "target": "/config", "create_host_path": false, "continuity": "backup-restore"},
+    {"id": "metadata", "kind": "bind", "role": "application-state", "source": "/srv/wildstone/apps/audiobookshelf/metadata", "target": "/metadata", "create_host_path": false, "continuity": "backup-restore"},
+    {"id": "audiobooks", "kind": "bind", "role": "bulk-media", "source": "/srv/wildstone/apps/audiobookshelf/media/audiobooks", "target": "/audiobooks", "create_host_path": false, "continuity": "backup-restore"},
+    {"id": "podcasts", "kind": "bind", "role": "bulk-media", "source": "/srv/wildstone/apps/audiobookshelf/media/podcasts", "target": "/podcasts", "create_host_path": false, "continuity": "backup-restore"}
   ],
   "secret_references": [],
   "health_checks": [{"service": "audiobookshelf", "kind": "compose-health"}],
   "recovery": {
     "prerequisites": ["configuration", "secret-custody", "application-data"],
-    "restore_order": ["config", "metadata"],
+    "restore_order": ["audiobooks", "podcasts", "config", "metadata"],
     "single_writer": true
   },
   "backup": {
     "consistency": "stop",
     "encryption": "required",
-    "retention": "operator-policy",
-    "artifacts": ["config", "metadata"]
+    "retention": "operator-policy"
   },
   "evidence": {
     "service_id": "$SERVICE_ID",

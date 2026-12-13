@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
+from types import SimpleNamespace
 
 import catalog.publication as publication_module
 from catalog.publication import (
@@ -31,6 +32,36 @@ IMAGE = "docker.io/library/busybox@sha256:" + "1" * 64
 
 
 class PublicationPrepareTests(unittest.TestCase):
+    def test_v2_forbidden_application_roots_include_all_writable_continuity_classes_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = root / "state"
+            media = root / "media"
+            archive = root / "archive"
+            for path in (state, media, archive):
+                path.mkdir()
+            metadata = {
+                "schema_version": 2,
+                "persistent_storage": [
+                    {"id": "state", "kind": "bind", "role": "application-state", "source": str(state), "target": "/config", "create_host_path": False, "continuity": "backup-restore"},
+                    {"id": "media", "kind": "bind", "role": "bulk-media", "source": str(media), "target": "/media", "create_host_path": False, "continuity": "require-existing"},
+                ],
+                "backup": {"consistency": "stop", "encryption": "required", "retention": "operator-policy"},
+            }
+            compose = {"services": {"app": {"volumes": [
+                {"type": "bind", "source": str(state), "target": "/config", "read_only": False},
+                {"type": "bind", "source": str(media), "target": "/media", "read_only": False},
+                {"type": "bind", "source": str(archive), "target": "/archive", "read_only": True},
+            ]}}}
+            inventory = (
+                SimpleNamespace(path="project.metadata.json", content=json.dumps(metadata).encode()),
+                SimpleNamespace(path="compose.rendered.json", content=json.dumps(compose).encode()),
+            )
+            self.assertEqual(
+                publication_module._derived_application_roots(inventory, "example"),
+                tuple(sorted((state, media), key=str)),
+            )
+
     def test_operation_usage_rejects_hostile_values_before_mutation(self) -> None:
         class IntSubclass(int):
             pass
