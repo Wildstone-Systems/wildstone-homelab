@@ -6,6 +6,8 @@ services:
     platform: linux/amd64
     user: "1000:1000"
     restart: unless-stopped
+    environment:
+      TZ: "${TZ:-America/Chicago}"
     expose:
       - "80"
     networks:

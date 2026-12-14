@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""Minimal, rerunnable Audiobookshelf installer."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import NamedTuple
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
+from urllib.request import Request, urlopen
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+COMPOSE_FILE = PROJECT_ROOT / "compose.yaml"
+NETWORK = "wildstone-routing"
+APP_DIRECTORIES = ("config", "metadata", "audiobooks", "podcasts")
+MAX_OUTPUT = 16_384
+MAX_HTTP_RESPONSE = 1_048_576
+HOMARR_RECEIPT = ".wildstone-audiobookshelf-homarr.json"
+HOMARR_ICON_URL = "https://audiobookshelf.org/img/Logo.png"
+
+
+class InstallerError(Exception):
+    pass
+
+
+class Result(NamedTuple):
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+def run_checked(argv, *, env=None, timeout=30, allowed=(0,)):
+    try:
+        completed = subprocess.run(
+            argv,
+            cwd=PROJECT_ROOT,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise InstallerError("required command failed or timed out") from None
+    if len(completed.stdout) + len(completed.stderr) > MAX_OUTPUT:
+        raise InstallerError("required command produced too much output")
+    if completed.returncode not in allowed:
+        raise InstallerError("required command failed")
+    return Result(completed.returncode, completed.stdout, completed.stderr)
+
+
+def canonical_path(value: str, label: str) -> Path:
+    if not value or not os.path.isabs(value) or os.path.normpath(value) != value:
+        raise InstallerError(f"{label} must be a canonical absolute path")
+    path = Path(value)
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        current /= part
+        if current.exists() or current.is_symlink():
+            try:
+                info = current.lstat()
+            except OSError:
+                raise InstallerError(f"{label} is unavailable") from None
+            if stat.S_ISLNK(info.st_mode):
+                raise InstallerError(f"{label} must not contain symlinks")
+    return path
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description="Install the bundled Audiobookshelf project")
+    parser.add_argument("--app-root", required=True)
+    parser.add_argument("--audiobook-archive", required=True)
+    parser.add_argument("--podcast-archive", required=True)
+    parser.add_argument("--url", required=True)
+    parser.add_argument("--homarr-url", required=True)
+    parser.add_argument("--homarr-board", required=True)
+    parser.add_argument("--homarr-api-key-file", required=True)
+    parser.add_argument("--timezone", default="America/Chicago")
+    parser.add_argument("--wait-timeout", type=int, default=180)
+    args = parser.parse_args(argv)
+    if not 10 <= args.wait_timeout <= 900:
+        parser.error("--wait-timeout must be between 10 and 900 seconds")
+    parsed = urlsplit(args.url)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+            or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}):
+        parser.error("--url must be an HTTPS origin without credentials, query, or fragment")
+    if not args.timezone or len(args.timezone) > 64 or any(ch.isspace() or ord(ch) < 33 or ord(ch) > 126 for ch in args.timezone):
+        parser.error("--timezone is invalid")
+    try: validate_homarr_url(args.homarr_url)
+    except InstallerError as error: parser.error(str(error))
+    if not args.homarr_board or len(args.homarr_board) > 128 or any(ord(ch) < 32 for ch in args.homarr_board):
+        parser.error("--homarr-board is invalid")
+    return args
+
+
+def _overlap(first: Path, second: Path) -> bool:
+    return first == second or first in second.parents or second in first.parents
+
+
+def validate_paths(args):
+    app_root = canonical_path(args.app_root, "app root")
+    book_archive = canonical_path(args.audiobook_archive, "audiobook archive")
+    podcast_archive = canonical_path(args.podcast_archive, "podcast archive")
+    if not app_root.is_dir():
+        raise InstallerError("app root must already exist as a directory")
+    for label, archive in (("audiobook archive", book_archive), ("podcast archive", podcast_archive)):
+        if not archive.is_dir():
+            raise InstallerError(f"{label} must already exist as a directory")
+    repo_root = PROJECT_ROOT.parents[3]
+    candidates = [app_root, book_archive, podcast_archive]
+    if any(_overlap(left, right) for index, left in enumerate(candidates) for right in candidates[index + 1:]):
+        raise InstallerError("application and archive roots must not overlap")
+    if any(_overlap(path, PROJECT_ROOT) or _overlap(path, repo_root) for path in candidates):
+        raise InstallerError("application and archive roots must be outside the project repository")
+    return app_root, book_archive, podcast_archive
+
+
+def compose_environment(app_root, book_archive, podcast_archive, timezone):
+    env = os.environ.copy()
+    env.update({
+        "CONFIG_PATH": str(app_root / "config"),
+        "METADATA_PATH": str(app_root / "metadata"),
+        "AUDIOBOOKS_PATH": str(app_root / "audiobooks"),
+        "PODCASTS_PATH": str(app_root / "podcasts"),
+        "AUDIOBOOK_ARCHIVE_PATH": str(book_archive),
+        "PODCAST_ARCHIVE_PATH": str(podcast_archive),
+        "TZ": timezone,
+    })
+    return env
+
+
+def prepare_directories(app_root: Path):
+    paths = [app_root / name for name in APP_DIRECTORIES]
+    missing = [path for path in paths if not path.exists() and not path.is_symlink()]
+    if missing and os.geteuid() != 0:
+        raise InstallerError("root is required to create Audiobookshelf directories")
+    for path in paths:
+        if path.is_symlink():
+            raise InstallerError("application directories must not be symlinks")
+        if path.exists():
+            info = path.stat(follow_symlinks=False)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 1000 or info.st_gid != 1000
+                    or stat.S_IMODE(info.st_mode) != 0o750):
+                raise InstallerError("existing application directory has wrong owner or mode")
+            continue
+        path.mkdir(mode=0o750)
+        os.chown(path, 1000, 1000)
+        os.chmod(path, 0o750)
+    return paths
+
+
+def verify_health(env, expected_mounts):
+    base = ["docker", "compose", "-f", str(COMPOSE_FILE)]
+    container = run_checked(base + ["ps", "-q", "audiobookshelf"], env=env).stdout.strip()
+    if not container or "\n" in container:
+        raise InstallerError("Audiobookshelf container identity is unavailable")
+    raw = run_checked(["docker", "inspect", container], env=env).stdout
+    try:
+        records = json.loads(raw)
+        record = records[0]
+        state = record["State"]
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError):
+        raise InstallerError("Audiobookshelf health evidence is invalid") from None
+    if state.get("Status") != "running" or state.get("Health", {}).get("Status") != "healthy":
+        raise InstallerError("Audiobookshelf did not become healthy")
+    observed = {}
+    for mount in record.get("Mounts", []):
+        if (type(mount) is not dict or mount.get("Type") != "bind"
+                or type(mount.get("Source")) is not str or type(mount.get("Destination")) is not str
+                or type(mount.get("RW")) is not bool):
+            raise InstallerError("Audiobookshelf storage evidence is invalid")
+        observed[mount["Destination"]] = (mount["Source"], mount["RW"])
+    if observed != expected_mounts:
+        raise InstallerError("active Audiobookshelf storage does not match requested paths")
+
+
+def validate_homarr_url(value):
+    parsed = urlsplit(value)
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username
+            or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}):
+        raise InstallerError("Homarr URL must be an HTTPS origin")
+    if parsed.scheme == "http":
+        try: loopback = ipaddress.ip_address(parsed.hostname).is_loopback
+        except ValueError: loopback = parsed.hostname == "localhost"
+        if not loopback:
+            raise InstallerError("Homarr URL must use HTTPS except for loopback tests")
+    return value.rstrip("/")
+
+
+def read_api_key(path):
+    path = canonical_path(str(path), "Homarr API key file")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600 or not 20 <= info.st_size <= 2048):
+                raise OSError
+            chunks = []
+            remaining = info.st_size
+            while remaining:
+                chunk = os.read(fd, remaining)
+                if not chunk:
+                    raise OSError
+                chunks.append(chunk); remaining -= len(chunk)
+            if os.read(fd, 1):
+                raise OSError
+            after = os.fstat(fd)
+            raw = b"".join(chunks)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise InstallerError("Homarr API key file is unavailable") from None
+    if ((info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            != (after.st_dev, after.st_ino, after.st_mode, after.st_nlink, after.st_size,
+                after.st_mtime_ns, after.st_ctime_ns)
+            or raw.count(b"\n") != 1 or not raw.endswith(b"\n")):
+        raise InstallerError("Homarr API key file must be a private regular mode 0600 file")
+    try: value = raw[:-1].decode("ascii")
+    except UnicodeDecodeError: raise InstallerError("Homarr API key file is invalid") from None
+    if re.fullmatch(r"[A-Za-z0-9_-]{1,128}\.[A-Za-z0-9_-]{16,1024}", value) is None:
+        raise InstallerError("Homarr API key file is invalid")
+    return value
+
+
+def homarr_app_document(application_url):
+    href = application_url.rstrip("/")
+    return {"name": "Audiobooks", "description": "Audiobookshelf", "iconUrl": HOMARR_ICON_URL,
+            "href": href, "pingUrl": href, "dockerContainer": None}
+
+
+def _homarr_request(base_url, api_key, method, path, body=None):
+    raw = None if body is None else json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    request = Request(base_url + path, data=raw, method=method,
+                      headers={"ApiKey": api_key, "Accept": "application/json",
+                               "Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=15) as response:
+            payload = response.read(MAX_HTTP_RESPONSE + 1)
+            if len(payload) > MAX_HTTP_RESPONSE: raise InstallerError("Homarr response exceeded limit")
+    except HTTPError as error:
+        error.close()
+        raise InstallerError("Homarr request failed") from None
+    except (URLError, OSError, TimeoutError):
+        raise InstallerError("Homarr request failed") from None
+    try: return json.loads(payload)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise InstallerError("Homarr response was invalid") from None
+
+
+def _homarr_list(value, label):
+    if type(value) is list and all(type(item) is dict for item in value): return value
+    if type(value) is dict and type(value.get("data")) is list and all(type(item) is dict for item in value["data"]):
+        return value["data"]
+    raise InstallerError(f"Homarr {label} response was invalid")
+
+
+def _board_items(value):
+    found = []
+    def visit(item):
+        if type(item) is dict:
+            if item.get("kind") == "app" and type(item.get("options")) is dict:
+                found.append(item)
+            for child in item.values(): visit(child)
+        elif type(item) is list:
+            for child in item: visit(child)
+    visit(value)
+    return found
+
+
+def _object_id(value, label):
+    if type(value) is not dict: raise InstallerError(f"Homarr {label} response was invalid")
+    identifier = value.get("id", value.get(label + "Id"))
+    if type(identifier) is not str or not identifier or len(identifier) > 256:
+        raise InstallerError(f"Homarr {label} response was invalid")
+    return identifier
+
+
+def _write_receipt(app_root, value):
+    destination = app_root / HOMARR_RECEIPT
+    if destination.is_symlink(): raise InstallerError("Homarr receipt is invalid")
+    if destination.exists():
+        info = destination.stat(follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o640 or info.st_uid != 1000 or info.st_gid != 1000:
+            raise InstallerError("Homarr receipt is invalid")
+    raw = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    temporary = app_root / (HOMARR_RECEIPT + ".new")
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            if os.write(fd, raw) != len(raw): raise OSError
+            os.fsync(fd); os.fchmod(fd, 0o640); os.fchown(fd, 1000, 1000)
+        finally: os.close(fd)
+        os.replace(temporary, destination)
+        directory_fd = os.open(app_root, os.O_RDONLY | os.O_DIRECTORY)
+        try: os.fsync(directory_fd)
+        finally: os.close(directory_fd)
+    except OSError:
+        try: temporary.unlink()
+        except OSError: pass
+        raise InstallerError("Homarr receipt could not be written") from None
+
+
+def _read_receipt(app_root):
+    path = Path(app_root) / HOMARR_RECEIPT
+    if not path.exists() and not path.is_symlink(): return None
+    try:
+        info = path.lstat(); raw = path.read_bytes(); value = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raise InstallerError("Homarr receipt is invalid") from None
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o640
+            or info.st_uid != 1000 or info.st_gid != 1000 or len(raw) > 4096
+            or type(value) is not dict or set(value) != {"schemaVersion", "homarrUrl", "boardId", "appId", "itemId", "installerInputSha256"}
+            or value["schemaVersion"] != 1
+            or any(type(value[key]) is not str or not value[key] for key in ("homarrUrl", "boardId", "appId", "itemId"))
+            or type(value["installerInputSha256"]) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", value["installerInputSha256"]) is None):
+        raise InstallerError("Homarr receipt is invalid")
+    return value
+
+
+def _receipt_input_digest(inputs):
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _verify_receipt_inputs(app_root, homarr_url, inputs):
+    base_url = validate_homarr_url(homarr_url)
+    digest = _receipt_input_digest(inputs)
+    previous = _read_receipt(app_root)
+    if previous is not None and (previous["homarrUrl"] != base_url
+                                 or previous["installerInputSha256"] != digest):
+        raise InstallerError("Homarr receipt does not match installer inputs")
+    return previous
+
+
+def configure_homarr(app_root, homarr_url, board_name, key_file, inputs):
+    base_url = validate_homarr_url(homarr_url); api_key = read_api_key(key_file)
+    digest = _receipt_input_digest(inputs)
+    previous = _verify_receipt_inputs(app_root, homarr_url, inputs)
+    boards = _homarr_list(_homarr_request(base_url, api_key, "GET", "/api/boards"), "boards")
+    matches = [board for board in boards if board.get("name") == board_name]
+    if len(matches) != 1: raise InstallerError("Homarr board name is missing or ambiguous")
+    board_id = _object_id(matches[0], "board")
+    if previous is not None and previous["boardId"] != board_id:
+        raise InstallerError("Homarr receipt no longer matches the selected board")
+    expected = homarr_app_document(inputs["url"])
+    apps = _homarr_list(_homarr_request(base_url, api_key, "GET", "/api/apps"), "apps")
+    named = [app for app in apps if app.get("name") == "Audiobooks"]
+    if len(named) > 1: raise InstallerError("Homarr Audiobooks app is ambiguous")
+    if named:
+        if any(named[0].get(key) != value for key, value in expected.items()):
+            raise InstallerError("Homarr Audiobooks app does not match reviewed settings")
+        app_id = _object_id(named[0], "app")
+    else:
+        if previous is not None:
+            raise InstallerError("Homarr receipt app is missing")
+        app_id = _object_id(_homarr_request(base_url, api_key, "POST", "/api/apps", expected), "app")
+    if previous is not None and previous["appId"] != app_id:
+        raise InstallerError("Homarr receipt no longer matches the Audiobooks app")
+    query = quote(json.dumps({"json": {"name": board_name}}, separators=(",", ":")), safe="")
+    board = _homarr_request(base_url, api_key, "GET", "/api/trpc/board.getBoardByName?input=" + query)
+    tiles = [item for item in _board_items(board) if item["options"].get("appId") == app_id]
+    if len(tiles) > 1: raise InstallerError("Homarr Audiobooks tile is ambiguous")
+    if tiles:
+        item_id = _object_id(tiles[0], "item")
+    else:
+        if previous is not None:
+            raise InstallerError("Homarr receipt item is missing")
+        item_id = _object_id(_homarr_request(base_url, api_key, "POST", "/api/boards/items", {
+            "boardId": board_id, "kind": "app", "options": {"appId": app_id},
+            "size": {"width": 2, "height": 2}, "integrationIds": [],
+        }), "item")
+    if previous is not None and previous["itemId"] != item_id:
+        raise InstallerError("Homarr receipt no longer matches the board item")
+    receipt = {"schemaVersion": 1, "homarrUrl": base_url, "boardId": board_id,
+               "appId": app_id, "itemId": item_id, "installerInputSha256": digest}
+    if previous is not None:
+        return previous
+    _write_receipt(Path(app_root), receipt)
+    return receipt
+
+
+def install(args):
+    app_root, book_archive, podcast_archive = validate_paths(args)
+    homarr_inputs = {
+        "appRoot": str(app_root), "audiobookArchive": str(book_archive),
+        "podcastArchive": str(podcast_archive), "url": args.url.rstrip("/"),
+        "timezone": args.timezone, "homarrUrl": validate_homarr_url(args.homarr_url),
+        "board": args.homarr_board,
+    }
+    _verify_receipt_inputs(app_root, args.homarr_url, homarr_inputs)
+    env = compose_environment(app_root, book_archive, podcast_archive, args.timezone)
+    base = ["docker", "compose", "-f", str(COMPOSE_FILE)]
+    run_checked(["docker", "version"])
+    run_checked(["docker", "compose", "version"])
+    run_checked(base + ["config"], env=env)
+    paths = prepare_directories(app_root)
+    network = run_checked(["docker", "network", "inspect", NETWORK], allowed=(0, 1))
+    if network.returncode == 1:
+        run_checked(["docker", "network", "create", NETWORK])
+        print(f"Created Docker network: {NETWORK}")
+    run_checked(base + ["up", "-d", "--wait", "--wait-timeout", str(args.wait_timeout)],
+                env=env, timeout=args.wait_timeout + 30)
+    expected_mounts = {
+        "/config": (str(paths[0]), True),
+        "/metadata": (str(paths[1]), True),
+        "/audiobooks": (str(paths[2]), True),
+        "/podcasts": (str(paths[3]), True),
+        "/archives/audiobooks": (str(book_archive), False),
+        "/archives/podcasts": (str(podcast_archive), False),
+    }
+    verify_health(env, expected_mounts)
+    try:
+        configure_homarr(app_root, args.homarr_url, args.homarr_board,
+                         canonical_path(args.homarr_api_key_file, "Homarr API key file"), homarr_inputs)
+    except InstallerError as error:
+        raise InstallerError("Homarr onboarding failed: " + str(error)) from None
+    print(f"Audiobookshelf is healthy: {args.url.rstrip('/')}/")
+    print("Back up these application-owned roots:")
+    for path in paths:
+        print(f"- {path}")
+    print(f"Archives are externally managed and not included: {book_archive}, {podcast_archive}")
+
+
+def main(argv=None):
+    try:
+        args = parse_args(sys.argv[1:] if argv is None else argv)
+        install(args)
+        return 0
+    except InstallerError as error:
+        print(f"audiobookshelf installer: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

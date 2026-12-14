@@ -25,8 +25,8 @@
   "persistent_storage": [
     {"id": "config", "kind": "bind", "role": "application-state", "source": "/srv/wildstone/apps/audiobookshelf/config", "target": "/config", "create_host_path": false, "continuity": "backup-restore"},
     {"id": "metadata", "kind": "bind", "role": "application-state", "source": "/srv/wildstone/apps/audiobookshelf/metadata", "target": "/metadata", "create_host_path": false, "continuity": "backup-restore"},
-    {"id": "audiobooks", "kind": "bind", "role": "bulk-media", "source": "/srv/wildstone/apps/audiobookshelf/media/audiobooks", "target": "/audiobooks", "create_host_path": false, "continuity": "backup-restore"},
-    {"id": "podcasts", "kind": "bind", "role": "bulk-media", "source": "/srv/wildstone/apps/audiobookshelf/media/podcasts", "target": "/podcasts", "create_host_path": false, "continuity": "backup-restore"}
+    {"id": "audiobooks", "kind": "bind", "role": "bulk-media", "source": "/srv/wildstone/apps/audiobookshelf/audiobooks", "target": "/audiobooks", "create_host_path": false, "continuity": "backup-restore"},
+    {"id": "podcasts", "kind": "bind", "role": "bulk-media", "source": "/srv/wildstone/apps/audiobookshelf/podcasts", "target": "/podcasts", "create_host_path": false, "continuity": "backup-restore"}
   ],
   "secret_references": [],
   "health_checks": [{"service": "audiobookshelf", "kind": "compose-health"}],

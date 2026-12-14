@@ -66,6 +66,7 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
             "compose.fixture.env",
             "compose.rendered.json",
             "compose.yaml",
+            "install.py",
             "project.metadata.json",
         }
         self.assertEqual({path.name for path in PROJECT_ROOT.iterdir() if path.is_file()}, expected)
@@ -114,6 +115,7 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         self.assertEqual(service["image"], IMAGE)
         self.assertEqual(service["platform"], "linux/amd64")
         self.assertEqual(service["restart"], "unless-stopped")
+        self.assertEqual(service["environment"], {"TZ": "America/Chicago"})
         self.assertEqual(service["expose"], ["80"])
         self.assertNotIn("ports", service)
         self.assertEqual(service["networks"]["wildstone-routing"]["aliases"], ["audiobookshelf"])
@@ -127,8 +129,8 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         expected = [
             ("/srv/wildstone/apps/audiobookshelf/config", "/config", False),
             ("/srv/wildstone/apps/audiobookshelf/metadata", "/metadata", False),
-            ("/srv/wildstone/apps/audiobookshelf/media/audiobooks", "/audiobooks", False),
-            ("/srv/wildstone/apps/audiobookshelf/media/podcasts", "/podcasts", False),
+            ("/srv/wildstone/apps/audiobookshelf/audiobooks", "/audiobooks", False),
+            ("/srv/wildstone/apps/audiobookshelf/podcasts", "/podcasts", False),
             ("/srv/wildstone/media/audiobooks", "/archives/audiobooks", True),
             ("/srv/wildstone/media/podcasts", "/archives/podcasts", True),
         ]
@@ -319,8 +321,8 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         self.assertEqual(metadata["persistent_storage"], [
             {"id": "config", "kind": "bind", "role": "application-state", "source": "/srv/wildstone/apps/audiobookshelf/config", "target": "/config", "create_host_path": False, "continuity": "backup-restore"},
             {"id": "metadata", "kind": "bind", "role": "application-state", "source": "/srv/wildstone/apps/audiobookshelf/metadata", "target": "/metadata", "create_host_path": False, "continuity": "backup-restore"},
-            {"id": "audiobooks", "kind": "bind", "role": "bulk-media", "source": "/srv/wildstone/apps/audiobookshelf/media/audiobooks", "target": "/audiobooks", "create_host_path": False, "continuity": "backup-restore"},
-            {"id": "podcasts", "kind": "bind", "role": "bulk-media", "source": "/srv/wildstone/apps/audiobookshelf/media/podcasts", "target": "/podcasts", "create_host_path": False, "continuity": "backup-restore"},
+            {"id": "audiobooks", "kind": "bind", "role": "bulk-media", "source": "/srv/wildstone/apps/audiobookshelf/audiobooks", "target": "/audiobooks", "create_host_path": False, "continuity": "backup-restore"},
+            {"id": "podcasts", "kind": "bind", "role": "bulk-media", "source": "/srv/wildstone/apps/audiobookshelf/podcasts", "target": "/podcasts", "create_host_path": False, "continuity": "backup-restore"},
         ])
         self.assertEqual(metadata["required_mounts"], [
             {"source": "/srv/wildstone/media/audiobooks", "target": "/archives/audiobooks", "read_only": True, "create_host_path": False},
@@ -414,9 +416,10 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
             "in-app podcast downloading is supported",
             "in-app backup excludes uploaded audiobooks and downloaded podcasts",
             "all four writable roots",
-            "conflict-preserving manual Homarr onboarding",
-            "Do not edit Homarr's database",
-            "No Homarr import or reconciler",
+            "supported API",
+            "never places it in argv, environment, output, or the receipt",
+            "do not create duplicates",
+            "No Homarr database access or full-board PUT is used",
             "No Caddy reconciler",
             "issue #376",
             "catalog project version, image pin, and project digest",

@@ -255,6 +255,10 @@ jobs:
         env:
           WILDSTONE_CATALOG_EVIDENCE: ${{ runner.temp }}/catalog-evidence
         run: python3 catalog/tests/real_publication_smoke.py
+      - name: Minimal Audiobookshelf installer unit suite
+        run: python3 -B -m unittest catalog.tests.test_audiobookshelf_installer -v
+      - name: Isolated real Audiobookshelf installer qualification
+        run: python3 -B catalog/tests/real_audiobookshelf_installer_smoke.py
       - name: Isolated real Audiobookshelf runtime qualification
         run: python3 catalog/tests/real_audiobookshelf_smoke.py
       - name: Full Arcane suite

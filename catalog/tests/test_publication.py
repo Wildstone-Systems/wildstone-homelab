@@ -906,13 +906,13 @@ class PublicationPrepareTests(unittest.TestCase):
     def test_preparation_and_publication_share_one_cumulative_entry_budget(self) -> None:
         limits = replace(
             publication_module.PUBLICATION_OPERATION_LIMITS,
-            filesystem_entries=192,
+            filesystem_entries=197,
         )
         plan = Publication(operation_limits=limits).prepare(self._request())
-        self.assertLessEqual(plan._operation_budget.filesystem_entries, 192)
+        self.assertLessEqual(plan._operation_budget.filesystem_entries, 197)
         with self.assertRaisesRegex(PublicationError, r"^publication refused$"):
             Publication().publish(plan)
-        self.assertEqual(193, plan._operation_budget.filesystem_entries)
+        self.assertEqual(198, plan._operation_budget.filesystem_entries)
         self.assertFalse(plan.destination.exists())
         plan.cleanup()
         self.assertEqual([], list(self.transactions.iterdir()))

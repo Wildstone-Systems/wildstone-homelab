@@ -2,6 +2,26 @@
 
 This reviewed project packages Audiobookshelf release **v2.38.0**, upstream commit `1430c9fc642d586ff91c8d4cbed20aab2c47e473`, for `linux/amd64`. The image is immutable and Caddy reaches the `audiobookshelf` alias on the external `wildstone-routing` network; the application publishes no host port.
 
+## Install
+
+Run the checked-in installer from this directory. The application root must already exist; the two archive directories must already exist and remain externally managed. The installer creates only `config`, `metadata`, `audiobooks`, and `podcasts` directly below the application root, as `1000:1000` mode `0750`:
+
+```bash
+sudo python3 install.py \
+  --app-root /srv/wildstone/apps/audiobookshelf \
+  --audiobook-archive /srv/wildstone/media/audiobooks \
+  --podcast-archive /srv/wildstone/media/podcasts \
+  --url https://audiobooks.wildstone.home.arpa \
+  --homarr-url https://homarr.wildstone.home.arpa \
+  --homarr-board Home \
+  --homarr-api-key-file /root/.config/wildstone/homarr-audiobooks.key \
+  --timezone America/Chicago
+```
+
+`--wait-timeout` defaults to 180 seconds and accepts 10–900 seconds. Root is needed only when one of the four app-owned directories is missing; an unprivileged rerun is supported when all four already have exact owner `1000:1000` and mode `0750` and the operator can access Docker. The command validates Compose before filesystem mutation, creates the external `wildstone-routing` network only when absent, starts the fixed project with `docker compose up -d --wait`, verifies the one service is healthy with the exact six requested binds, and prints the URL and four backup roots.
+
+Rerunning with the same inputs preserves data and lets Compose retain an unchanged healthy container. Once the Homarr receipt exists, changed storage, URL, timezone, Homarr URL, or board inputs are refused before any Docker command; an intentional migration must be separately reviewed rather than silently reconciled. There is deliberately no uninstall or delete command. The installer does not install systemd units, edit Arcane state or Homarr's database directly, or persist an environment file.
+
 ## Storage and media boundary
 
 `/config` and `/metadata` are writable application state. `/audiobooks` and `/podcasts` are dedicated app-owned writable primary media roots. The external archives remain outside Audiobookshelf deletion authority at read-only `/archives/audiobooks` and `/archives/podcasts`. The base household profile requires both archive mounts; a future catalog version may omit them, but must never turn them writable. Every bind sets `create_host_path: false`; a missing host path must refuse deployment rather than becoming an empty Docker-created directory.
@@ -10,7 +30,9 @@ In-app upload is supported in `/audiobooks`, and in-app podcast downloading is s
 
 ## Routing and Homarr
 
-The reviewed household route is `audiobooks.wildstone.home.arpa` to `audiobookshelf:80`. Add its **Audiobooks** household link using conflict-preserving manual Homarr onboarding through Homarr's supported administration UI. Do not edit Homarr's database. No Homarr import or reconciler is authorized, and household-owned boards or items must not be reset. No Caddy reconciler is introduced; Caddy route installation remains an explicit reviewed platform operation.
+The reviewed household route is `audiobooks.wildstone.home.arpa` to `audiobookshelf:80`. Before installing, create a Homarr v2 API key whose account can modify all applications and the selected board. Store the single `<id>.<token>` line in a root-owned mode `0600` regular file; the installer reads it directly and never places it in argv, environment, output, or the receipt.
+
+After Audiobookshelf is healthy, the installer uses Homarr's supported API to find one exact board, reuse or create the exact **Audiobooks** application, and add its 2×2 app tile at Homarr's first free position. It never replaces board content or modifies/deletes existing apps or items. The reviewed icon is Audiobookshelf's official `https://audiobookshelf.org/img/Logo.png`. A non-secret mode `0640`, owner `1000:1000` receipt at `.wildstone-audiobookshelf-homarr.json` records the Homarr URL, board/app/item IDs, and installer-input digest. Reruns verify the exact app and board item and do not create duplicates; a missing receipt after a partial run is recovered by reading the board through Homarr's supported tRPC query. No Homarr database access or full-board PUT is used. No Caddy reconciler is introduced; Caddy route installation remains an explicit reviewed platform operation.
 
 ## Backup and recovery
 
