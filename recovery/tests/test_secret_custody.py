@@ -239,8 +239,8 @@ else:
                 "image": "docker.io/library/busybox@sha256:" + "d" * 64,
                 "expose": ["8080"],
                 "volumes": [
-                    {"type": "bind", "source": "/srv/wildstone/apps/example-app/config", "target": "/config", "read_only": False},
-                    {"type": "bind", "source": "/srv/example-media", "target": "/media", "read_only": True},
+                    {"type": "bind", "source": "/srv/wildstone/apps/example-app/config", "target": "/config", "read_only": False, "bind": {"create_host_path": False}},
+                    {"type": "bind", "source": "/srv/example-media", "target": "/media", "read_only": True, "bind": {"create_host_path": False}},
                 ],
             }}}
             (project / "compose.rendered.json").write_text(
