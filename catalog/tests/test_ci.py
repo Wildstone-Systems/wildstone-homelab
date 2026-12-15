@@ -19,14 +19,18 @@ REQUIRED_JOBS = {
 CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 COMPOSE_SHA256 = "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372"
 CATALOG_UNIT_COMMAND = (
-    'HOME="$RUNNER_HOME" PYTHONDONTWRITEBYTECODE=1 '
+    'HOME="$RUNNER_HOME" TMPDIR="$UNIT_WORKSPACE/tmp" PYTHONDONTWRITEBYTECODE=1 '
     'PYTHONPATH="$RUNNER_TEMP/catalog-python" python3 -B -m unittest '
     'discover -s catalog/tests -p "test_*.py" -v'
 )
 CATALOG_UNIT_NAMESPACE = (
-    'mount --bind "$UNIT_DOCKER_VOLUMES" /var/lib/docker/volumes',
+    'mount --bind "$UNIT_DOCKER_ROOT" /var/lib/docker',
+    'mount -t tmpfs -o size=1g,mode=0755 tmpfs "$UNIT_WORKSPACE"',
+    'cp -a . "$UNIT_WORKSPACE/repo"',
+    'chown -R "$RUNNER_UID:$RUNNER_GID" "$UNIT_WORKSPACE"',
+    'cd "$UNIT_WORKSPACE/repo"',
     'setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups',
-    'env HOME="$RUNNER_HOME" PYTHONDONTWRITEBYTECODE=1',
+    'env HOME="$RUNNER_HOME" TMPDIR="$UNIT_WORKSPACE/tmp" PYTHONDONTWRITEBYTECODE=1',
 )
 REBOOT_BOUNDARY_COMMAND = (
     "python3 -m unittest catalog.tests.test_real_audiobookshelf_reboot_smoke -v"
@@ -149,8 +153,9 @@ class CatalogCIContracts(unittest.TestCase):
         self.assertEqual(block.count(CATALOG_UNIT_COMMAND), 1)
         for contract in CATALOG_UNIT_NAMESPACE:
             self.assertIn(contract, block)
-        self.assertLess(block.index(CATALOG_UNIT_NAMESPACE[0]), block.index(CATALOG_UNIT_NAMESPACE[1]))
-        self.assertLess(block.index(CATALOG_UNIT_NAMESPACE[1]), block.index(CATALOG_UNIT_COMMAND))
+        positions = [block.index(contract) for contract in CATALOG_UNIT_NAMESPACE]
+        self.assertEqual(positions, sorted(positions))
+        self.assertLess(positions[-1], block.index(CATALOG_UNIT_COMMAND))
         self.assertIn("sudo -n env", block[:block.index(CATALOG_UNIT_COMMAND)])
         self.assertIn("unshare --mount --propagation private --fork", block)
         self.assertNotRegex(block, r"sudo[^\n]*python3[^\n]*unittest[^\n]*catalog\.tests\.")

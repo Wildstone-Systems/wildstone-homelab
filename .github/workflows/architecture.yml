@@ -254,24 +254,31 @@ jobs:
           sudo apt-get install -y --no-install-recommends ffmpeg
           ffmpeg -version
       # Keep complete unit discovery ahead of every stateful Docker smoke. A
-      # private mount namespace replaces only the unit process's view of Docker
-      # storage, then setpriv returns execution to the runner identity. The host
-      # storage permissions and production fail-closed ancestry remain intact.
+      # private tmpfs checkout and TMPDIR make unit ancestry independent of the
+      # runner's overlay backing store; setpriv then returns execution to the
+      # runner identity without changing production fail-closed ancestry.
       - name: Isolated unprivileged full catalog unit suite
         run: |
           set -euo pipefail
-          unit_docker_volumes="$RUNNER_TEMP/catalog-unit-docker-volumes"
-          install -d -m 0755 "$unit_docker_volumes"
+          unit_workspace="$RUNNER_TEMP/catalog-unit-workspace"
+          unit_docker_root="$RUNNER_TEMP/catalog-unit-docker"
+          install -d -m 0755 "$unit_workspace"
+          install -d -m 0755 "$unit_docker_root/volumes"
           runner_uid="$(id -u)"
           runner_gid="$(id -g)"
           sudo -n env \
             RUNNER_UID="$runner_uid" RUNNER_GID="$runner_gid" \
             RUNNER_HOME="$HOME" RUNNER_TEMP="$RUNNER_TEMP" \
-            UNIT_DOCKER_VOLUMES="$unit_docker_volumes" \
+            UNIT_WORKSPACE="$unit_workspace" UNIT_DOCKER_ROOT="$unit_docker_root" \
             unshare --mount --propagation private --fork sh -ceu '
-              mount --bind "$UNIT_DOCKER_VOLUMES" /var/lib/docker/volumes
+              mount --bind "$UNIT_DOCKER_ROOT" /var/lib/docker
+              mount -t tmpfs -o size=1g,mode=0755 tmpfs "$UNIT_WORKSPACE"
+              cp -a . "$UNIT_WORKSPACE/repo"
+              mkdir -m 0755 "$UNIT_WORKSPACE/tmp"
+              chown -R "$RUNNER_UID:$RUNNER_GID" "$UNIT_WORKSPACE"
+              cd "$UNIT_WORKSPACE/repo"
               exec setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups \
-                env HOME="$RUNNER_HOME" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/catalog-python" python3 -B -m unittest discover -s catalog/tests -p "test_*.py" -v
+                env HOME="$RUNNER_HOME" TMPDIR="$UNIT_WORKSPACE/tmp" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/catalog-python" python3 -B -m unittest discover -s catalog/tests -p "test_*.py" -v
             '
       - name: Isolated real Audiobookshelf installer qualification
         run: sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 -B catalog/tests/real_audiobookshelf_installer_smoke.py
