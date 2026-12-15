@@ -379,6 +379,30 @@ def _open_verified_cache_file(cache: Path, directory_fd: int, digest: str,
         raise
 
 
+def _read_transport_chunk(source, size: int, timeout: float) -> bytes:
+    """Read one response chunk under an aggregate-budget alarm."""
+    previous_timer = signal.getitimer(signal.ITIMER_REAL)
+    if previous_timer != (0.0, 0.0):
+        raise RebootError("image transport refused")
+    previous_handler = signal.getsignal(signal.SIGALRM)
+
+    def expired(_signum, _frame):
+        raise TimeoutError
+
+    try:
+        signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(signal.ITIMER_REAL, timeout)
+        try:
+            return source.read(size)
+        except TimeoutError as error:
+            raise RebootError("image transport timed out") from error
+    except (ValueError, OSError) as error:
+        raise RebootError("image transport refused") from error
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+
+
 def acquire_image(cache: Path, url: str = IMAGE_URL, digest: str = IMAGE_SHA256,
                   budget: OperationBudget | None = None) -> CacheImage:
     if not re.fullmatch(r"[0-9a-f]{64}", digest) or not url.startswith("https://"):
@@ -411,12 +435,9 @@ def acquire_image(cache: Path, url: str = IMAGE_URL, digest: str = IMAGE_SHA256,
         with urllib.request.urlopen(url, timeout=request_timeout) as source:
             while True:
                 if budget is not None:
-                    remaining = budget.remaining(60)
-                    try:
-                        source.fp.raw._sock.settimeout(remaining)
-                    except AttributeError as error:
-                        raise RebootError("image transport refused") from error
-                chunk = source.read(1024 * 1024)
+                    chunk = _read_transport_chunk(source, 1024 * 1024, budget.remaining(60))
+                else:
+                    chunk = source.read(1024 * 1024)
                 if not chunk:
                     break
                 total += len(chunk)

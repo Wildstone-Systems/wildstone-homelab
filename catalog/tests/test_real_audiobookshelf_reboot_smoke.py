@@ -85,6 +85,15 @@ class RebootDriverBoundaryTests(unittest.TestCase):
                 smoke.acquire_image(cache, "https://example.invalid/image", "0" * 64)
             self.assertEqual(list(cache.iterdir()), [])
 
+    def test_image_transport_read_is_bounded_without_private_socket_access(self):
+        smoke = load_driver()
+        source = mock.Mock()
+        source.read.side_effect = lambda _size: (time.sleep(1), b"")[1]
+        with self.assertRaisesRegex(smoke.RebootError, "image transport timed out"):
+            smoke._read_transport_chunk(source, 1024, 0.02)
+        source.read = mock.Mock(return_value=b"chunk")
+        self.assertEqual(smoke._read_transport_chunk(source, 1024, 1), b"chunk")
+
     def test_cache_root_and_image_refuse_symlink_hardlink_and_replacement(self):
         smoke = load_driver()
         payload = b"verified-image"
