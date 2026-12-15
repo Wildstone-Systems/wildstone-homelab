@@ -260,16 +260,16 @@ jobs:
       - name: Isolated unprivileged full catalog unit suite
         run: |
           set -euo pipefail
-          unit_docker_root="$RUNNER_TEMP/catalog-unit-docker"
-          install -d -m 0755 "$unit_docker_root/volumes"
+          unit_docker_volumes="$RUNNER_TEMP/catalog-unit-docker-volumes"
+          install -d -m 0755 "$unit_docker_volumes"
           runner_uid="$(id -u)"
           runner_gid="$(id -g)"
           sudo -n env \
             RUNNER_UID="$runner_uid" RUNNER_GID="$runner_gid" \
-            RUNNER_TEMP="$RUNNER_TEMP" UNIT_DOCKER_ROOT="$unit_docker_root" \
+            RUNNER_TEMP="$RUNNER_TEMP" UNIT_DOCKER_VOLUMES="$unit_docker_volumes" \
             unshare --mount --propagation private --fork sh -ceu '
-              mount --bind "$UNIT_DOCKER_ROOT" /var/lib/docker
-              exec setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --clear-groups \
+              mount --bind "$UNIT_DOCKER_VOLUMES" /var/lib/docker/volumes
+              exec setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups \
                 env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/catalog-python" python3 -B -m unittest discover -s catalog/tests -p "test_*.py" -v
             '
       - name: Isolated real Audiobookshelf installer qualification

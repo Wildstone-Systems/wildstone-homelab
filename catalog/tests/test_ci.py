@@ -24,8 +24,8 @@ CATALOG_UNIT_COMMAND = (
     'discover -s catalog/tests -p "test_*.py" -v'
 )
 CATALOG_UNIT_NAMESPACE = (
-    'mount --bind "$UNIT_DOCKER_ROOT" /var/lib/docker',
-    'setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --clear-groups',
+    'mount --bind "$UNIT_DOCKER_VOLUMES" /var/lib/docker/volumes',
+    'setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups',
 )
 REBOOT_BOUNDARY_COMMAND = (
     "python3 -m unittest catalog.tests.test_real_audiobookshelf_reboot_smoke -v"
