@@ -19,13 +19,14 @@ REQUIRED_JOBS = {
 CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 COMPOSE_SHA256 = "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372"
 CATALOG_UNIT_COMMAND = (
-    'PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/catalog-python" '
-    "python3 -B -m unittest "
+    'HOME="$RUNNER_HOME" PYTHONDONTWRITEBYTECODE=1 '
+    'PYTHONPATH="$RUNNER_TEMP/catalog-python" python3 -B -m unittest '
     'discover -s catalog/tests -p "test_*.py" -v'
 )
 CATALOG_UNIT_NAMESPACE = (
     'mount --bind "$UNIT_DOCKER_VOLUMES" /var/lib/docker/volumes',
     'setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups',
+    'env HOME="$RUNNER_HOME" PYTHONDONTWRITEBYTECODE=1',
 )
 REBOOT_BOUNDARY_COMMAND = (
     "python3 -m unittest catalog.tests.test_real_audiobookshelf_reboot_smoke -v"

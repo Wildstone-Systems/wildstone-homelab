@@ -266,11 +266,12 @@ jobs:
           runner_gid="$(id -g)"
           sudo -n env \
             RUNNER_UID="$runner_uid" RUNNER_GID="$runner_gid" \
-            RUNNER_TEMP="$RUNNER_TEMP" UNIT_DOCKER_VOLUMES="$unit_docker_volumes" \
+            RUNNER_HOME="$HOME" RUNNER_TEMP="$RUNNER_TEMP" \
+            UNIT_DOCKER_VOLUMES="$unit_docker_volumes" \
             unshare --mount --propagation private --fork sh -ceu '
               mount --bind "$UNIT_DOCKER_VOLUMES" /var/lib/docker/volumes
               exec setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups \
-                env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/catalog-python" python3 -B -m unittest discover -s catalog/tests -p "test_*.py" -v
+                env HOME="$RUNNER_HOME" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/catalog-python" python3 -B -m unittest discover -s catalog/tests -p "test_*.py" -v
             '
       - name: Isolated real Audiobookshelf installer qualification
         run: sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 -B catalog/tests/real_audiobookshelf_installer_smoke.py
