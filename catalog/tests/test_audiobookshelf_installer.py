@@ -13,6 +13,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 INSTALLER = ROOT / "catalog/bundled/projects/audiobookshelf/install.py"
+REAL_INSTALLER_SMOKE = ROOT / "catalog/tests/real_audiobookshelf_installer_smoke.py"
 
 
 def load_installer(source=INSTALLER):
@@ -21,6 +22,14 @@ def load_installer(source=INSTALLER):
     module.__file__ = str(path)
     module.__package__ = ""
     code = compile(path.read_bytes(), str(path), "exec")
+    exec(code, module.__dict__)
+    return module
+
+
+def load_real_installer_smoke():
+    module = types.ModuleType("real_audiobookshelf_installer_smoke")
+    module.__file__ = str(REAL_INSTALLER_SMOKE)
+    code = compile(REAL_INSTALLER_SMOKE.read_bytes(), str(REAL_INSTALLER_SMOKE), "exec")
     exec(code, module.__dict__)
     return module
 
@@ -39,6 +48,50 @@ def inspect_json(app, archives):
 
 TEST_API_KEY = "fixture." + "x" * 24
 TEST_HOST_ID = "host_0123456789abcdef0123456789abcdef"
+
+
+class OwnershipFixture:
+    """Model successful chown/fchown calls without requiring a matching host UID."""
+
+    def __init__(self):
+        self._owners = {}
+        self.chown_calls = []
+        self.fchown_calls = []
+        self._path_stat = Path.stat
+        self._path_lstat = Path.lstat
+        self._os_stat = os.stat
+        self._os_fstat = os.fstat
+
+    @staticmethod
+    def _identity(info):
+        return info.st_dev, info.st_ino
+
+    def _with_owner(self, info):
+        owner = self._owners.get(self._identity(info))
+        if owner is None:
+            return info
+        values = list(info)
+        values[4], values[5] = owner
+        return os.stat_result(values)
+
+    def stat(self, path, *args, **kwargs):
+        return self._with_owner(self._path_stat(path, *args, **kwargs))
+
+    def lstat(self, path, *args, **kwargs):
+        return self._with_owner(self._path_lstat(path, *args, **kwargs))
+
+    def fstat(self, fd):
+        return self._with_owner(self._os_fstat(fd))
+
+    def chown(self, path, uid, gid, *args, **kwargs):
+        info = self._os_stat(path, follow_symlinks=False)
+        self._owners[self._identity(info)] = (uid, gid)
+        self.chown_calls.append((Path(path), uid, gid))
+
+    def fchown(self, fd, uid, gid):
+        info = self._os_fstat(fd)
+        self._owners[self._identity(info)] = (uid, gid)
+        self.fchown_calls.append((fd, uid, gid))
 
 
 def homarr_cli(key="/private/homarr.key"):
@@ -90,6 +143,19 @@ class HomarrFixture:
 
 
 class AudiobookshelfInstallerTests(unittest.TestCase):
+    def setUp(self):
+        self.ownership = OwnershipFixture()
+        self.ownership_patches = (
+            mock.patch.object(Path, "stat", autospec=True, side_effect=self.ownership.stat),
+            mock.patch.object(Path, "lstat", autospec=True, side_effect=self.ownership.lstat),
+            mock.patch.object(os, "fstat", side_effect=self.ownership.fstat),
+            mock.patch.object(os, "chown", side_effect=self.ownership.chown),
+            mock.patch.object(os, "fchown", side_effect=self.ownership.fchown),
+        )
+        for patcher in self.ownership_patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     @staticmethod
     def make_production_directory(path: Path) -> None:
         path.mkdir(mode=0o750)
@@ -106,6 +172,14 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
 
             self.assertFalse((root / "__pycache__").exists())
             self.assertEqual([], list(root.rglob("*.pyc")))
+
+    def test_real_smoke_requires_root_before_provisioning_fixture_paths(self):
+        smoke = load_real_installer_smoke()
+        with mock.patch.object(smoke.os, "geteuid", return_value=12345), \
+             mock.patch.object(smoke.tempfile, "mkdtemp") as make_root:
+            with self.assertRaisesRegex(smoke.SmokeError, "requires root to provision 1000:1000 ownership"):
+                smoke.execute()
+        make_root.assert_not_called()
 
     def test_fresh_install_creates_only_four_owned_directories_and_runs_compose(self):
         installer = load_installer()
@@ -124,9 +198,7 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
                     return installer.Result(0, inspect_json(app, [books_archive, podcasts_archive]), "")
                 return installer.Result(0, "", "")
 
-            ownership = []
             with mock.patch.object(installer.os, "geteuid", return_value=0), \
-                 mock.patch.object(installer.os, "chown", side_effect=lambda path, uid, gid: ownership.append((Path(path), uid, gid))), \
                  mock.patch.object(installer, "configure_homarr", return_value={}), \
                  mock.patch.object(installer, "run_checked", side_effect=run), \
                  mock.patch("builtins.print") as output:
@@ -141,7 +213,7 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
             created = [app / name for name in ("config", "metadata", "audiobooks", "podcasts")]
             self.assertTrue(all(path.is_dir() for path in created))
             self.assertTrue(all(stat.S_IMODE(path.stat().st_mode) == 0o750 for path in created))
-            self.assertEqual(ownership, [(path, 1000, 1000) for path in created])
+            self.assertEqual(self.ownership.chown_calls, [(path, 1000, 1000) for path in created])
             config = app / "config" / ".wildstone-audiobookshelf.env"
             self.assertFalse((app / installer.INSTALL_CONFIG).exists())
             self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
@@ -209,9 +281,9 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
                 if argv[:2] == ["docker", "inspect"]:
                     return installer.Result(0, inspect_json(app, archives), "")
                 return result
+            ownership_calls = len(self.ownership.chown_calls)
             with mock.patch.object(installer, "run_checked", side_effect=run), \
                  mock.patch.object(installer, "configure_homarr", return_value={}), \
-                 mock.patch.object(installer.os, "chown") as chown, \
                  mock.patch.object(installer.os, "chmod") as chmod:
                 installer.install(args)
                 installer.install(args)
@@ -224,7 +296,8 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
                 with self.assertRaisesRegex(installer.InstallerError, "installer config does not match"):
                     installer.install(changed)
             self.assertEqual(len(calls), before_changed)
-            chown.assert_not_called(); chmod.assert_not_called()
+            self.assertEqual(len(self.ownership.chown_calls), ownership_calls)
+            chmod.assert_not_called()
             self.assertEqual(
                 [(app / name / "sentinel").read_text(encoding="utf-8") for name in installer.APP_DIRECTORIES],
                 list(installer.APP_DIRECTORIES),
@@ -246,16 +319,10 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
             with self.assertRaisesRegex(installer.InstallerError, "must not be symlinks"):
                 installer.prepare_directories(app)
 
-            original = Path.stat
-            def wrong_owner(path, *args, **kwargs):
-                info = original(path, *args, **kwargs)
-                if path == app / "metadata":
-                    values = list(info); values[4] = 123; values[5] = 456
-                    return os.stat_result(values)
-                return info
-            with mock.patch.object(Path, "stat", autospec=True, side_effect=wrong_owner):
-                with self.assertRaisesRegex(installer.InstallerError, "wrong owner or mode"):
-                    installer.prepare_directories(app)
+            metadata = self.ownership._path_stat(app / "metadata", follow_symlinks=False)
+            self.ownership._owners[self.ownership._identity(metadata)] = (123, 456)
+            with self.assertRaisesRegex(installer.InstallerError, "wrong owner or mode"):
+                installer.prepare_directories(app)
 
     def test_missing_archive_overlap_and_repository_paths_are_refused(self):
         installer = load_installer()
@@ -316,7 +383,6 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
                     return installer.Result(0, inspect_json(app, archives), "")
                 return installer.Result(1 if argv[1:3] == ["network", "inspect"] else 0, "", "")
             with mock.patch.object(installer.os, "geteuid", return_value=0), \
-                 mock.patch.object(installer.os, "chown"), \
                  mock.patch.object(installer, "configure_homarr", return_value={}), \
                  mock.patch.object(installer, "run_checked", side_effect=run):
                 installer.install(args)
@@ -350,11 +416,10 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
             root = Path(temporary); (root / "config").mkdir(); key = root / "homarr.key"
             key.write_text(TEST_API_KEY + "\n", encoding="utf-8"); key.chmod(0o600)
             inputs = {"url": "https://audiobooks.example", "homarr_url": homarr.url, "board": "Home"}
-            with mock.patch.object(installer.os, "chown"):
-                first = installer.configure_homarr(root, homarr.url, "Home", key, inputs)
-                receipt = root / "config" / installer.HOMARR_RECEIPT
-                receipt_identity = (receipt.stat().st_dev, receipt.stat().st_ino, receipt.stat().st_mtime_ns)
-                second = installer.configure_homarr(root, homarr.url, "Home", key, inputs)
+            first = installer.configure_homarr(root, homarr.url, "Home", key, inputs)
+            receipt = root / "config" / installer.HOMARR_RECEIPT
+            receipt_identity = (receipt.stat().st_dev, receipt.stat().st_ino, receipt.stat().st_mtime_ns)
+            second = installer.configure_homarr(root, homarr.url, "Home", key, inputs)
             self.assertEqual(receipt_identity, (receipt.stat().st_dev, receipt.stat().st_ino, receipt.stat().st_mtime_ns))
             self.assertEqual(first, second)
             self.assertEqual(first["phase"], "complete")
@@ -426,9 +491,8 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
                 observed.append((value["phase"], value["itemId"]))
             with HomarrFixture(fail_item=True, item_hook=assert_prepared) as homarr:
                 inputs = {"url": "https://audiobooks.example", "homarr_url": homarr.url, "board": "Home"}
-                with mock.patch.object(installer.os, "chown"):
-                    with self.assertRaisesRegex(installer.InstallerError, "request failed"):
-                        installer.configure_homarr(root, homarr.url, "Home", key, inputs)
+                with self.assertRaisesRegex(installer.InstallerError, "request failed"):
+                    installer.configure_homarr(root, homarr.url, "Home", key, inputs)
                 self.assertEqual(observed, [("prepared", None)])
                 before = list(homarr.posts)
                 homarr.fail_item = False

@@ -42,6 +42,8 @@ def run(argv, *, env=None, timeout=300, allowed=(0,), action="bounded command"):
 
 
 def execute():
+    if os.geteuid() != 0:
+        raise SmokeError("real installer qualification requires root to provision 1000:1000 ownership")
     token = "abs-installer-" + secrets.token_hex(6)
     root = Path(tempfile.mkdtemp(prefix=token + "-", dir="/dev/shm"))
     project_name = token
