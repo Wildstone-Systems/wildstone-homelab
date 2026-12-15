@@ -25,7 +25,7 @@ class SmokeError(Exception):
     pass
 
 
-def run(argv, *, env=None, timeout=300, allowed=(0,)):
+def run(argv, *, env=None, timeout=300, allowed=(0,), action="bounded command"):
     try:
         completed = subprocess.run(
             argv, cwd=PROJECT, env=env, stdin=subprocess.DEVNULL,
@@ -33,11 +33,11 @@ def run(argv, *, env=None, timeout=300, allowed=(0,)):
             timeout=timeout, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        raise SmokeError("bounded command failed") from None
+        raise SmokeError(f"{action} failed") from None
     if len(completed.stdout) + len(completed.stderr) > MAX_OUTPUT:
-        raise SmokeError("bounded command output exceeded")
+        raise SmokeError(f"{action} output exceeded")
     if completed.returncode not in allowed:
-        raise SmokeError("bounded command refused")
+        raise SmokeError(f"{action} refused")
     return completed.stdout.strip()
 
 
@@ -82,7 +82,8 @@ def execute():
     homarr_fixture = None
     homarr = None
     try:
-        run(["docker", "network", "create", "--label", f"org.wildstone.qualification={token}", network_name])
+        run(["docker", "network", "create", "--label", f"org.wildstone.qualification={token}", network_name],
+            action="Docker network creation")
         created_network = True
         homarr_fixture = HomarrFixture(); homarr = homarr_fixture.__enter__()
         key = root / "homarr.key"; key.write_text(TEST_API_KEY + "\n", encoding="utf-8"); key.chmod(0o600)
@@ -96,7 +97,7 @@ def execute():
             "--host-id", TEST_HOST_ID, "--homarr-url", homarr.url, "--homarr-board", "Home", "--homarr-api-key-file", str(key),
             "--wait-timeout", "240",
         ]
-        run(command, timeout=300)
+        run(command, timeout=300, action="first installer run")
         first = run(base + ["ps", "-q", "audiobookshelf"], env=env)
         if not first or "\n" in first:
             raise SmokeError("first installer container identity refused")
@@ -109,7 +110,7 @@ def execute():
         run(base + ["config"], env=env)
         sentinel = app / "metadata" / "installer-rerun-sentinel"
         sentinel.write_text("preserve", encoding="utf-8")
-        run(command, timeout=300)
+        run(command, timeout=300, action="installer rerun")
         second = run(base + ["ps", "-q", "audiobookshelf"], env=env)
         second_record = json.loads(run(["docker", "inspect", second]))[0]
         if (second != first or second_record["State"]["StartedAt"] != first_started
@@ -126,7 +127,7 @@ def execute():
         shutil.rmtree(app / "config")
         shutil.copytree(config_backup, app / "config", copy_function=shutil.copy2)
         run(base + ["config"], env=env)
-        run(command, timeout=300)
+        run(command, timeout=300, action="restored installer run")
         restored = run(base + ["ps", "-q", "audiobookshelf"], env=env)
         restored_record = json.loads(run(["docker", "inspect", restored]))[0]
         if (config.read_bytes() != expected_config or receipt.read_bytes() != expected_receipt
