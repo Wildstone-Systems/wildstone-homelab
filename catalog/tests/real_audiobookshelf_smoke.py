@@ -1008,7 +1008,9 @@ def seed_and_verify(
     }
 
 
-def _verify_podcast_file(root: Path, podcast: dict, expected_hash: str | None) -> str:
+def _verify_podcast_file(
+    root: Path, podcast: dict, expected_hash: str | None, *, container: str | None = None,
+) -> str:
     episodes = podcast.get("media", {}).get("episodes")
     if type(episodes) is not list or len(episodes) != 1 or type(episodes[0]) is not dict:
         raise SmokeError("podcast episode inventory refused")
@@ -1016,6 +1018,24 @@ def _verify_podcast_file(root: Path, podcast: dict, expected_hash: str | None) -
     path = audio_file.get("metadata", {}).get("path") if type(audio_file) is dict else None
     if type(path) is not str or not path.startswith("/podcasts/Qualification Podcast/") or ".." in Path(path).parts:
         raise SmokeError("podcast episode location refused")
+    if container is not None:
+        script = """
+const fs=require('fs'),crypto=require('crypto'),target=process.argv[1];
+let fd;
+try {
+  fd=fs.openSync(target,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);
+  const s=fs.fstatSync(fd);
+  if(!s.isFile()||s.nlink!==1||s.uid!==1000||s.gid!==1000||(s.mode&2)!==0||s.size>1048576) process.exit(3);
+  const data=fs.readFileSync(fd);
+  process.stdout.write(crypto.createHash('sha256').update(data).digest('hex'));
+} finally { if(fd!==undefined) fs.closeSync(fd); }
+"""
+        observed_hash = run(("docker", "exec", container, "node", "-e", script, path), timeout=30).stdout.decode("ascii").strip()
+        if len(observed_hash) != 64 or any(character not in "0123456789abcdef" for character in observed_hash):
+            raise SmokeError("podcast episode integrity refused")
+        if expected_hash is not None and observed_hash != expected_hash:
+            raise SmokeError("podcast episode integrity refused type=True owner=True mode=True hash=False")
+        return observed_hash
     hosted = root / "podcasts" / Path(path).relative_to("/podcasts")
     try:
         info = hosted.stat(follow_symlinks=False)
@@ -1031,7 +1051,9 @@ def _verify_podcast_file(root: Path, podcast: dict, expected_hash: str | None) -
     return observed_hash
 
 
-def seed_podcast(port: int, token: str, root: Path, feed_url: str) -> tuple[str, str, str, str]:
+def seed_podcast(
+    port: int, token: str, root: Path, feed_url: str, *, container: str | None = None,
+) -> tuple[str, str, str, str]:
     library = json_request(port, "POST", "/api/libraries", token=token, payload={
         "name": "Qualification Podcasts", "folders": [{"fullPath": "/podcasts"}],
         "icon": "podcast", "mediaType": "podcast", "provider": "itunes",
@@ -1065,7 +1087,7 @@ def seed_podcast(port: int, token: str, root: Path, feed_url: str) -> tuple[str,
     while time.monotonic() < deadline:
         current = json_request(port, "GET", f"/api/items/{quote(podcast_id)}?expanded=1", token=token)
         try:
-            observed_hash = _verify_podcast_file(root, current, None)
+            observed_hash = _verify_podcast_file(root, current, None, container=container)
             return library["id"], podcast_id, observed_hash, source_hash
         except SmokeError as error:
             last_error = str(error)
@@ -1075,14 +1097,17 @@ def seed_podcast(port: int, token: str, root: Path, feed_url: str) -> tuple[str,
     raise SmokeError(f"podcast episode download timed out ({last_error}; queue_failed={failed})")
 
 
-def verify_podcast(port: int, token: str, root: Path, expected: tuple[str, str, str, str]) -> None:
+def verify_podcast(
+    port: int, token: str, root: Path, expected: tuple[str, str, str, str],
+    *, container: str | None = None,
+) -> None:
     library_id, podcast_id, expected_hash, _source_hash = expected
     libraries = json_request(port, "GET", "/api/libraries", token=token).get("libraries")
     podcasts = [candidate for candidate in libraries if isinstance(candidate, dict) and candidate.get("mediaType") == "podcast"] if isinstance(libraries, list) else []
     if len(podcasts) != 1 or podcasts[0].get("id") != library_id:
         raise SmokeError("persisted podcast library refused")
     current = json_request(port, "GET", f"/api/items/{quote(podcast_id)}?expanded=1", token=token)
-    if _verify_podcast_file(root, current, expected_hash) != expected_hash:
+    if _verify_podcast_file(root, current, expected_hash, container=container) != expected_hash:
         raise SmokeError("persisted podcast episode refused")
 
 
@@ -1773,6 +1798,7 @@ def execute() -> dict:
         token, _login = login(port, username, password)
         podcast_state = seed_podcast(
             port, token, root, f"http://{fixture_gateway}:{fixture_server.port}/feed.xml",
+            container=isolation.container,
         )
         backup = json_request(port, "POST", "/api/backups", token=token)
         backups = backup.get("backups")
@@ -1792,7 +1818,7 @@ def execute() -> dict:
             root=root, audiobook_root=media_guards[0].policy.path,
             container=isolation.container,
         )
-        verify_podcast(port, login(port, username, password)[0], root, podcast_state)
+        verify_podcast(port, login(port, username, password)[0], root, podcast_state, container=isolation.container)
         if persisted[:3] != (library_id, item_id, duration):
             raise SmokeError("upgrade persistence identity refused")
         peaks.append(measure_memory_peak(isolation.container))
@@ -1805,7 +1831,7 @@ def execute() -> dict:
             root=root, audiobook_root=media_guards[0].policy.path,
             container=isolation.container,
         )
-        verify_podcast(port, login(port, username, password)[0], root, podcast_state)
+        verify_podcast(port, login(port, username, password)[0], root, podcast_state, container=isolation.container)
         if recreated[:3] != (library_id, item_id, duration):
             raise SmokeError("force recreation persistence identity refused")
         peaks.append(measure_memory_peak(isolation.container))
@@ -1822,7 +1848,7 @@ def execute() -> dict:
                 root=root, audiobook_root=media_guards[0].policy.path,
                 container=isolation.container,
             )
-            verify_podcast(port, login(port, username, password)[0], root, podcast_state)
+            verify_podcast(port, login(port, username, password)[0], root, podcast_state, container=isolation.container)
             rollback = "direct downgrade preserved user/library/item/progress" if downgraded[:3] == (library_id, item_id, duration) else "direct downgrade refused identity"
             peaks.append(measure_memory_peak(isolation.container))
         except SmokeError as error:
@@ -1838,7 +1864,7 @@ def execute() -> dict:
             root=root, audiobook_root=media_guards[0].policy.path,
             container=isolation.container,
         )
-        verify_podcast(port, login(port, username, password)[0], root, podcast_state)
+        verify_podcast(port, login(port, username, password)[0], root, podcast_state, container=isolation.container)
         if final[:3] != (library_id, item_id, duration):
             raise SmokeError("final upgraded persistence refused")
         peaks.append(measure_memory_peak(isolation.container))
@@ -1955,7 +1981,7 @@ def main(argv: list[str] | None = None) -> int:
     except BaseException as error:
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
             raise
-        diagnostic = str(error) if isinstance(error, SmokeError) else "operation failed"
+        diagnostic = str(error) if isinstance(error, SmokeError) else f"operation failed ({type(error).__name__})"
         print(json.dumps({"result": "failed", "error": f"Audiobookshelf qualification failed: {diagnostic} [REDACTED]"}, sort_keys=True), file=sys.stderr)
         return 1
 
