@@ -506,7 +506,6 @@ else:
             def mutate_unrelated_sibling(bundle_fd, oid_length, budget):
                 heads = original(bundle_fd, oid_length, budget)
                 unrelated.mkdir()
-                unrelated.rmdir()
                 return heads
 
             with mock.patch.object(
