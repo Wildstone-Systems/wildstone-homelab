@@ -229,6 +229,15 @@ class RebootDriverBoundaryTests(unittest.TestCase):
         self.assertGreaterEqual(len(packages), 80)
         self.assertTrue(all(re.fullmatch(r"[a-z0-9.+-]+=[^ =]+", line) for line in packages))
         self.assertEqual(len(packages), len(set(line.split("=", 1)[0] for line in packages)))
+        self.assertTrue({
+            "bsdutils=1:2.39.3-9ubuntu6.7",
+            "libc-bin=2.39-0ubuntu8.13",
+            "libsmartcols1=2.39.3-9ubuntu6.7",
+            "libstdc++6=14.2.0-4ubuntu2~24.04.2",
+            "mount=2.39.3-9ubuntu6.7",
+            "util-linux=2.39.3-9ubuntu6.7",
+        }.issubset(packages))
+        self.assertIn('echo "unlocked QEMU dependency refused: $package" >&2', reboot_job)
 
     def test_cleanup_targets_only_owned_qemu_group_and_root(self):
         smoke = load_driver()
