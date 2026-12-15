@@ -44,6 +44,14 @@ class DriverBoundaryTests(unittest.TestCase):
             self.assertEqual(uploaded, returned)
             self.assertEqual(digest, smoke.hashlib.sha256(b"fixture").hexdigest())
             (directory / "foreign").write_bytes(b"foreign")
+            os.chown(directory / "foreign", 1000, 1000)
+            uploaded, _digest = smoke._verify_uploaded_fixture(
+                root, {"path": "/audiobooks/Wildstone Fixture/Qualification Book"},
+            )
+            self.assertEqual(uploaded, returned)
+            duplicate = directory / "duplicate"
+            duplicate.write_bytes(source.read_bytes())
+            os.chown(duplicate, 1000, 1000)
             with self.assertRaisesRegex(smoke.SmokeError, "path entry unavailable"):
                 smoke._verify_uploaded_fixture(
                     root, {"path": "/audiobooks/Wildstone Fixture/Qualification Book"},

@@ -826,15 +826,29 @@ def _verify_uploaded_fixture(root: Path, item: dict) -> tuple[Path, str]:
         raise SmokeError("uploaded fixture path components refused")
     directory = root / "audiobooks" / relative
     source = root / "fixture.mp3"
-    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    source_bytes = source.read_bytes()
+    source_hash = hashlib.sha256(source_bytes).hexdigest()
     try:
         directory_info = directory.stat(follow_symlinks=False)
         entries = list(directory.iterdir())
-        if not stat.S_ISDIR(directory_info.st_mode) or len(entries) != 1:
+        if not stat.S_ISDIR(directory_info.st_mode) or not 1 <= len(entries) <= 16:
             raise OSError
-        uploaded = entries[0]
-        info = uploaded.stat(follow_symlinks=False)
-        uploaded_hash = hashlib.sha256(uploaded.read_bytes()).hexdigest()
+        matches = []
+        for candidate in entries:
+            candidate_info = candidate.stat(follow_symlinks=False)
+            if (
+                not stat.S_ISREG(candidate_info.st_mode) or candidate_info.st_nlink != 1
+                or (candidate_info.st_uid, candidate_info.st_gid) != (1000, 1000)
+                or stat.S_IMODE(candidate_info.st_mode) & 0o002
+            ):
+                raise OSError
+            if candidate_info.st_size == len(source_bytes):
+                candidate_hash = hashlib.sha256(candidate.read_bytes()).hexdigest()
+                if candidate_hash == source_hash:
+                    matches.append((candidate, candidate_info, candidate_hash))
+        if len(matches) != 1:
+            raise OSError
+        uploaded, info, uploaded_hash = matches[0]
     except OSError:
         raise SmokeError("uploaded fixture path entry unavailable") from None
     if (
