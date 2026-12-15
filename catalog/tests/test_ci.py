@@ -12,9 +12,23 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/architecture.yml"
-REQUIRED_JOBS = {"bootstrap", "secret-custody", "boundaries", "compose", "identity", "arcane", "homarr", "catalog"}
+REQUIRED_JOBS = {
+    "bootstrap", "secret-custody", "boundaries", "compose", "identity",
+    "arcane", "homarr", "catalog", "audiobookshelf-reboot",
+}
 CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 COMPOSE_SHA256 = "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372"
+CATALOG_UNIT_COMMAND = (
+    "sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest "
+    "discover -s catalog/tests -p 'test_*.py' -v"
+)
+REBOOT_BOUNDARY_COMMAND = (
+    "python3 -m unittest catalog.tests.test_real_audiobookshelf_reboot_smoke -v"
+)
+INSTALLER_UNIT_COMMAND = (
+    "sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest "
+    "catalog.tests.test_audiobookshelf_installer -v"
+)
 
 
 def job_blocks(text: str) -> dict[str, str]:
@@ -104,7 +118,8 @@ class CatalogCIContracts(unittest.TestCase):
         for command in re.findall(r"(?m)^\s*(python3 -m pip install .*)$", block):
             self.assertIn("--require-hashes", command)
         required = (
-            "PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s catalog/tests -p 'test_*.py' -v",
+            CATALOG_UNIT_COMMAND,
+            INSTALLER_UNIT_COMMAND,
             "python3 catalog/tests/real_publication_smoke.py",
             "python3 -m unittest discover -s platform/arcane/tests -p 'test_*.py' -v",
             "python3 tools/architecture/check_boundaries.py",
@@ -116,6 +131,15 @@ class CatalogCIContracts(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIn(command, block)
         self.assertRegex(block, r"WILDSTONE_CATALOG_EVIDENCE:\s*\$\{\{ runner\.temp \}\}/catalog-evidence")
+
+    def test_dedicated_reboot_job_runs_vm_boundary_suite_after_installing_qemu(self) -> None:
+        block = self.jobs["audiobookshelf-reboot"]
+        self.assertIn("name: Audiobookshelf reboot qualification", block)
+        self.assertIn("sudo DEBIAN_FRONTEND=noninteractive apt-get install", block)
+        self.assertIn("qemu-img --version", block)
+        self.assertIn("- name: VM boundary suite", block)
+        self.assertIn(REBOOT_BOUNDARY_COMMAND, block)
+        self.assertLess(block.index("qemu-img --version"), block.index(REBOOT_BOUNDARY_COMMAND))
 
     def test_catalog_runs_exhaustive_recovery_as_an_explicit_unskippable_step(self) -> None:
         block = self.jobs["catalog"]

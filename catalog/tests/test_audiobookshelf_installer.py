@@ -90,6 +90,12 @@ class HomarrFixture:
 
 
 class AudiobookshelfInstallerTests(unittest.TestCase):
+    @staticmethod
+    def make_production_directory(path: Path) -> None:
+        path.mkdir(mode=0o750)
+        os.chown(path, 1000, 1000)
+        os.chmod(path, 0o750)
+
     def test_loader_never_writes_bytecode_cache(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -187,7 +193,8 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
             archives = [root / "book-archive", root / "podcast-archive"]
             for path in archives: path.mkdir()
             for name in installer.APP_DIRECTORIES:
-                path = app / name; path.mkdir(mode=0o750)
+                path = app / name
+                self.make_production_directory(path)
                 (path / "sentinel").write_text(name, encoding="utf-8")
             args = installer.parse_args([
                 "--app-root", str(app), "--audiobook-archive", str(archives[0]),
@@ -228,7 +235,7 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             app = Path(temporary) / "app"; app.mkdir()
             for name in installer.APP_DIRECTORIES:
-                (app / name).mkdir(mode=0o750)
+                self.make_production_directory(app / name)
             sentinel = app / "config/sentinel"; sentinel.write_text("keep", encoding="utf-8")
             (app / "config").chmod(0o700)
             with self.assertRaisesRegex(installer.InstallerError, "wrong owner or mode"):

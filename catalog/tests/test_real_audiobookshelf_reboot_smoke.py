@@ -5,6 +5,7 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import sys
 import tempfile
@@ -163,6 +164,7 @@ class RebootDriverBoundaryTests(unittest.TestCase):
         self.assertEqual(limits[smoke.resource.RLIMIT_FSIZE], (8 * 1024**3, 8 * 1024**3))
         self.assertEqual(limits[smoke.resource.RLIMIT_CORE], (0, 0))
 
+    @unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is required")
     def test_private_disk_is_fd_backed_bounded_and_replacement_detected(self):
         smoke = load_driver()
         with tempfile.TemporaryDirectory() as directory:
@@ -194,6 +196,7 @@ class RebootDriverBoundaryTests(unittest.TestCase):
             image.close()
             lease.remove({"vm.qcow2"})
 
+    @unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is required")
     def test_cache_replacement_during_conversion_is_refused_after_fd_copy(self):
         smoke = load_driver()
         with tempfile.TemporaryDirectory() as directory:

@@ -65,7 +65,10 @@ def execute():
     app = root / "app"; books = root / "books-archive"; podcasts = root / "podcasts-archive"
     for path in (app, books, podcasts): path.mkdir(mode=0o750)
     for name in ("config", "metadata", "audiobooks", "podcasts"):
-        (app / name).mkdir(mode=0o750)
+        path = app / name
+        path.mkdir(mode=0o750)
+        os.chown(path, 1000, 1000)
+        os.chmod(path, 0o750)
     env = os.environ.copy()
     for key in ("CONFIG_PATH", "METADATA_PATH", "AUDIOBOOKS_PATH", "PODCASTS_PATH",
                 "AUDIOBOOK_ARCHIVE_PATH", "PODCAST_ARCHIVE_PATH", "TZ"):
