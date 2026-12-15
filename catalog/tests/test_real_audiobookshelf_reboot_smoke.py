@@ -226,7 +226,7 @@ class RebootDriverBoundaryTests(unittest.TestCase):
         self.assertNotRegex(reboot_job, r"reboot smoke skipped|virtualization prerequisite absent|exit 0|cloud-localds")
         manifest = DRIVER.with_name("qemu-ci-packages.txt").read_text(encoding="utf-8").splitlines()
         packages = [line for line in manifest if line and not line.startswith("#")]
-        self.assertGreaterEqual(len(packages), 80)
+        self.assertGreaterEqual(len(packages), 130)
         self.assertTrue(all(re.fullmatch(r"[a-z0-9.+-]+=[^ =]+", line) for line in packages))
         self.assertEqual(len(packages), len(set(line.split("=", 1)[0] for line in packages)))
         self.assertTrue({
