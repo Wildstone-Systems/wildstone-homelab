@@ -53,7 +53,7 @@ class CatalogCIContracts(unittest.TestCase):
     def test_existing_job_set_is_preserved_and_catalog_is_unconditional(self) -> None:
         self.assertTrue(REQUIRED_JOBS.issubset(self.jobs), REQUIRED_JOBS - set(self.jobs))
         block = self.jobs["catalog"]
-        self.assertIn("runs-on: ubuntu-latest", block)
+        self.assertIn("runs-on: ubuntu-24.04", block)
         self.assertNotIn("self-hosted", block)
         self.assertNotRegex(block, r"(?m)^\s+if:")
         self.assertNotIn("paths:", self.text)
