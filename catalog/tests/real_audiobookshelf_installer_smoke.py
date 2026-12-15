@@ -126,7 +126,8 @@ def execute():
         shutil.copytree(app / "config", config_backup, copy_function=shutil.copy2)
         shutil.rmtree(app / "config")
         shutil.copytree(config_backup, app / "config", copy_function=shutil.copy2)
-        os.chown(app / "config", 1000, 1000)
+        for restored_path in (app / "config", *(app / "config").rglob("*")):
+            os.chown(restored_path, 1000, 1000)
         os.chmod(app / "config", 0o750)
         run(base + ["config"], env=env)
         run(command, timeout=300, action="restored installer run")
