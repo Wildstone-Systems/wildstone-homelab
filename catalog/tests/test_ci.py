@@ -104,7 +104,7 @@ class CatalogCIContracts(unittest.TestCase):
         for command in re.findall(r"(?m)^\s*(python3 -m pip install .*)$", block):
             self.assertIn("--require-hashes", command)
         required = (
-            "python3 -m unittest discover -s catalog/tests -p 'test_*.py' -v",
+            "PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s catalog/tests -p 'test_*.py' -v",
             "python3 catalog/tests/real_publication_smoke.py",
             "python3 -m unittest discover -s platform/arcane/tests -p 'test_*.py' -v",
             "python3 tools/architecture/check_boundaries.py",

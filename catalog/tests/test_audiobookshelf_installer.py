@@ -1,9 +1,10 @@
-import importlib.util
 import json
 import os
+import shutil
 import stat
 import tempfile
 import threading
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,11 +15,13 @@ ROOT = Path(__file__).resolve().parents[2]
 INSTALLER = ROOT / "catalog/bundled/projects/audiobookshelf/install.py"
 
 
-def load_installer():
-    spec = importlib.util.spec_from_file_location("audiobookshelf_installer", INSTALLER)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
+def load_installer(source=INSTALLER):
+    path = Path(source)
+    module = types.ModuleType("audiobookshelf_installer")
+    module.__file__ = str(path)
+    module.__package__ = ""
+    code = compile(path.read_bytes(), str(path), "exec")
+    exec(code, module.__dict__)
     return module
 
 
@@ -87,6 +90,17 @@ class HomarrFixture:
 
 
 class AudiobookshelfInstallerTests(unittest.TestCase):
+    def test_loader_never_writes_bytecode_cache(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            copied = root / "install.py"
+            shutil.copyfile(INSTALLER, copied)
+
+            load_installer(copied)
+
+            self.assertFalse((root / "__pycache__").exists())
+            self.assertEqual([], list(root.rglob("*.pyc")))
+
     def test_fresh_install_creates_only_four_owned_directories_and_runs_compose(self):
         installer = load_installer()
         with tempfile.TemporaryDirectory() as temporary:
