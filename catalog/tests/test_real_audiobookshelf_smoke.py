@@ -27,6 +27,28 @@ def load_driver():
 
 
 class DriverBoundaryTests(unittest.TestCase):
+    def test_uploaded_fixture_uses_exact_item_directory_and_single_returned_entry(self):
+        smoke = load_driver()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "fixture.mp3"
+            source.write_bytes(b"fixture")
+            directory = root / "audiobooks" / "Wildstone Fixture" / "Qualification Book"
+            directory.mkdir(parents=True)
+            returned = directory / "endpoint-selected-name.mp3"
+            returned.write_bytes(source.read_bytes())
+            os.chown(returned, 1000, 1000)
+            uploaded, digest = smoke._verify_uploaded_fixture(
+                root, {"path": "/audiobooks/Wildstone Fixture/Qualification Book"},
+            )
+            self.assertEqual(uploaded, returned)
+            self.assertEqual(digest, smoke.hashlib.sha256(b"fixture").hexdigest())
+            (directory / "foreign").write_bytes(b"foreign")
+            with self.assertRaisesRegex(smoke.SmokeError, "path entry unavailable"):
+                smoke._verify_uploaded_fixture(
+                    root, {"path": "/audiobooks/Wildstone Fixture/Qualification Book"},
+                )
+
     def mount_row(self, path, *, source="tmpfs", fstype="tmpfs", options="rw,nosuid,nodev", mount_id=32):
         return {"filesystems": [{
             "source": source, "fstype": fstype, "options": options,

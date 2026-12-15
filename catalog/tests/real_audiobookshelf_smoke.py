@@ -824,10 +824,15 @@ def _verify_uploaded_fixture(root: Path, item: dict) -> tuple[Path, str]:
     relative = Path(item_path).relative_to("/audiobooks")
     if relative.parts != ("Wildstone Fixture", "Qualification Book"):
         raise SmokeError("uploaded fixture path components refused")
-    uploaded = root / "audiobooks" / relative / "fixture.mp3"
+    directory = root / "audiobooks" / relative
     source = root / "fixture.mp3"
     source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
     try:
+        directory_info = directory.stat(follow_symlinks=False)
+        entries = list(directory.iterdir())
+        if not stat.S_ISDIR(directory_info.st_mode) or len(entries) != 1:
+            raise OSError
+        uploaded = entries[0]
         info = uploaded.stat(follow_symlinks=False)
         uploaded_hash = hashlib.sha256(uploaded.read_bytes()).hexdigest()
     except OSError:
