@@ -305,12 +305,14 @@ jobs:
           mapfile -t packages < <(grep -Ev '^(#|$)' catalog/tests/qemu-ci-packages.txt)
           apt-get --simulate --no-install-recommends --allow-downgrades install "${packages[@]}" \
             | sed -nE 's/^Inst ([^ ]+)( \[[^]]+\])? \(([^ ]+).*/\1=\3/p' | sort -u >"$RUNNER_TEMP/qemu-transaction.txt"
+          unlocked=()
           while IFS= read -r package; do
-            grep -Fqx "$package" catalog/tests/qemu-ci-packages.txt || {
-              echo "unlocked QEMU dependency refused: $package" >&2
-              exit 1
-            }
+            grep -Fqx "$package" catalog/tests/qemu-ci-packages.txt || unlocked+=("$package")
           done <"$RUNNER_TEMP/qemu-transaction.txt"
+          if (( ${#unlocked[@]} )); then
+            printf 'unlocked QEMU dependency refused: %s\n' "${unlocked[@]}" >&2
+            exit 1
+          fi
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --allow-downgrades "${packages[@]}"
           while IFS='=' read -r package version; do
             test "$(dpkg-query -W -f='${Version}' "$package")" = "$version"

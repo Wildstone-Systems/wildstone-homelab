@@ -24,6 +24,7 @@ libsystemd0=255.4-1ubuntu8.19
 libpam-modules-bin=1.5.3-5ubuntu5.7
 libpam-modules=1.5.3-5ubuntu5.7
 libacl1=2.3.2-1build1.1
+bsdextrautils=2.39.3-9ubuntu6.7
 bsdutils=1:2.39.3-9ubuntu6.7
 libblkid1=2.39.3-9ubuntu6.7
 libbz2-1.0=1.0.8-5.1ubuntu0.1
