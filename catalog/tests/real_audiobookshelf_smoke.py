@@ -820,10 +820,10 @@ def wait_for_item(port: int, token: str, library_id: str) -> dict:
 def _verify_uploaded_fixture(root: Path, item: dict) -> tuple[Path, str]:
     item_path = item.get("path")
     if type(item_path) is not str or not item_path.startswith("/audiobooks/") or ".." in Path(item_path).parts:
-        raise SmokeError("uploaded fixture location refused")
+        raise SmokeError("uploaded fixture path envelope refused")
     relative = Path(item_path).relative_to("/audiobooks")
     if relative.parts != ("Wildstone Fixture", "Qualification Book"):
-        raise SmokeError("uploaded fixture location refused")
+        raise SmokeError("uploaded fixture path components refused")
     uploaded = root / "audiobooks" / relative / "fixture.mp3"
     source = root / "fixture.mp3"
     source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -831,7 +831,7 @@ def _verify_uploaded_fixture(root: Path, item: dict) -> tuple[Path, str]:
         info = uploaded.stat(follow_symlinks=False)
         uploaded_hash = hashlib.sha256(uploaded.read_bytes()).hexdigest()
     except OSError:
-        raise SmokeError("uploaded fixture location refused") from None
+        raise SmokeError("uploaded fixture path entry unavailable") from None
     if (
         not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
         or (info.st_uid, info.st_gid) != (1000, 1000)
