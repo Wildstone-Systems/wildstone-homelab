@@ -817,7 +817,9 @@ def wait_for_item(port: int, token: str, library_id: str) -> dict:
     raise SmokeError("library scan did not discover exact fixture")
 
 
-def _verify_uploaded_fixture(root: Path, audiobook_root: Path, item: dict) -> tuple[Path, str]:
+def _verify_uploaded_fixture(
+    root: Path, audiobook_root: Path, item: dict, *, container: str | None = None,
+) -> tuple[Path, str]:
     item_path = item.get("path")
     if type(item_path) is not str or not item_path.startswith("/audiobooks/") or ".." in Path(item_path).parts:
         raise SmokeError("uploaded fixture path envelope refused")
@@ -828,6 +830,44 @@ def _verify_uploaded_fixture(root: Path, audiobook_root: Path, item: dict) -> tu
     source = root / "fixture.mp3"
     source_bytes = source.read_bytes()
     source_hash = hashlib.sha256(source_bytes).hexdigest()
+    if container is not None:
+        script = """
+const fs=require('fs'),path=require('path'),crypto=require('crypto');
+const dir=process.argv[1], expectedSize=Number(process.argv[2]);
+const names=fs.readdirSync(dir); let regular=0,owned=0,sized=0,matches=0;
+for(const name of names){
+  const target=path.join(dir,name); let fd;
+  try { fd=fs.openSync(target,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW); }
+  catch(e) { continue; }
+  try {
+    const s=fs.fstatSync(fd); if(!s.isFile()||s.nlink!==1) continue; regular++;
+    if(s.uid!==1000||s.gid!==1000||(s.mode&2)!==0) continue; owned++;
+    if(s.size!==expectedSize) continue; sized++;
+    const data=Buffer.alloc(expectedSize); let offset=0,n;
+    while(offset<expectedSize&&(n=fs.readSync(fd,data,offset,expectedSize-offset,offset))>0) offset+=n;
+    if(offset===expectedSize&&crypto.createHash('sha256').update(data).digest('hex')===process.argv[3]) matches++;
+  } finally { fs.closeSync(fd); }
+}
+process.stdout.write(JSON.stringify({entries:names.length,regular,owned,sized,matches}));
+"""
+        result = run((
+            "docker", "exec", container, "node", "-e", script,
+            f"/audiobooks/{relative.as_posix()}", str(len(source_bytes)), source_hash,
+        ), timeout=30)
+        try:
+            observed = json.loads(result.stdout)
+            counts = tuple(observed[key] for key in ("entries", "regular", "owned", "sized", "matches"))
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            raise SmokeError("uploaded fixture container inspection refused") from None
+        entries, regular, owned, sized, matches = counts
+        if any(type(value) is not int or value < 0 for value in counts):
+            raise SmokeError("uploaded fixture container inspection refused")
+        if not 1 <= entries <= 16 or regular != entries or owned != entries or matches != 1:
+            raise SmokeError(
+                "uploaded fixture identity refused: "
+                f"entries={entries} regular={regular} owned={owned} sized={sized} matches={matches}"
+            )
+        return Path(relative.name), source_hash
     try:
         directory_info = directory.stat(follow_symlinks=False)
         entries = list(directory.iterdir())
@@ -856,7 +896,7 @@ def _verify_uploaded_fixture(root: Path, audiobook_root: Path, item: dict) -> tu
                     matches.append((candidate, candidate_info, candidate_hash))
     except OSError:
         raise SmokeError("uploaded fixture path entry changed") from None
-    if len(matches) != 1:
+    if regular != len(entries) or owned != len(entries) or len(matches) != 1:
         raise SmokeError(
             "uploaded fixture identity refused: "
             f"entries={len(entries)} regular={regular} owned={owned} sized={sized} matches={len(matches)}"
@@ -874,7 +914,7 @@ def _verify_uploaded_fixture(root: Path, audiobook_root: Path, item: dict) -> tu
 
 def seed_and_verify(
     port: int, username: str, password: str, *, create: bool, library_folder: str,
-    root: Path, audiobook_root: Path,
+    root: Path, audiobook_root: Path, container: str | None = None,
     uploader_username: str | None = None, uploader_password: str | None = None,
 ) -> tuple[str, str, float, dict]:
     status = json_request(port, "GET", "/status")
@@ -934,10 +974,15 @@ def seed_and_verify(
         library = books[0]
     item = wait_for_item(port, token, library["id"])
     item_id = item["id"]
-    uploaded_path, uploaded_hash = _verify_uploaded_fixture(root, audiobook_root, item)
+    uploaded_path, uploaded_hash = _verify_uploaded_fixture(
+        root, audiobook_root, item, container=container,
+    )
     if create:
         http_request(port, "DELETE", f"/api/items/{quote(item_id)}", token=uploader_token, allowed=(403,))
-        if not uploaded_path.is_file() or hashlib.sha256(uploaded_path.read_bytes()).hexdigest() != uploaded_hash:
+        preserved_path, preserved_hash = _verify_uploaded_fixture(
+            root, audiobook_root, item, container=container,
+        )
+        if preserved_path != uploaded_path or preserved_hash != uploaded_hash:
             raise SmokeError("delete permission file boundary refused")
     duration = float(item.get("media", {}).get("duration") or item.get("duration") or 2.0)
     if create:
@@ -1722,6 +1767,7 @@ def execute() -> dict:
         library_id, item_id, duration, first = seed_and_verify(
             port, username, password, create=True, library_folder=library_folder,
             root=root, audiobook_root=media_guards[0].policy.path,
+            container=isolation.container,
             uploader_username=uploader_username, uploader_password=uploader_password,
         )
         token, _login = login(port, username, password)
@@ -1744,6 +1790,7 @@ def execute() -> dict:
         persisted = seed_and_verify(
             port, username, password, create=False, library_folder=library_folder,
             root=root, audiobook_root=media_guards[0].policy.path,
+            container=isolation.container,
         )
         verify_podcast(port, login(port, username, password)[0], root, podcast_state)
         if persisted[:3] != (library_id, item_id, duration):
@@ -1756,6 +1803,7 @@ def execute() -> dict:
         recreated = seed_and_verify(
             port, username, password, create=False, library_folder=library_folder,
             root=root, audiobook_root=media_guards[0].policy.path,
+            container=isolation.container,
         )
         verify_podcast(port, login(port, username, password)[0], root, podcast_state)
         if recreated[:3] != (library_id, item_id, duration):
@@ -1772,6 +1820,7 @@ def execute() -> dict:
             downgraded = seed_and_verify(
                 port, username, password, create=False, library_folder=library_folder,
                 root=root, audiobook_root=media_guards[0].policy.path,
+                container=isolation.container,
             )
             verify_podcast(port, login(port, username, password)[0], root, podcast_state)
             rollback = "direct downgrade preserved user/library/item/progress" if downgraded[:3] == (library_id, item_id, duration) else "direct downgrade refused identity"
@@ -1787,6 +1836,7 @@ def execute() -> dict:
         final = seed_and_verify(
             port, username, password, create=False, library_folder=library_folder,
             root=root, audiobook_root=media_guards[0].policy.path,
+            container=isolation.container,
         )
         verify_podcast(port, login(port, username, password)[0], root, podcast_state)
         if final[:3] != (library_id, item_id, duration):
