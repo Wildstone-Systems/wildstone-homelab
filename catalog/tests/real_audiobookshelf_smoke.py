@@ -817,14 +817,14 @@ def wait_for_item(port: int, token: str, library_id: str) -> dict:
     raise SmokeError("library scan did not discover exact fixture")
 
 
-def _verify_uploaded_fixture(root: Path, item: dict) -> tuple[Path, str]:
+def _verify_uploaded_fixture(root: Path, audiobook_root: Path, item: dict) -> tuple[Path, str]:
     item_path = item.get("path")
     if type(item_path) is not str or not item_path.startswith("/audiobooks/") or ".." in Path(item_path).parts:
         raise SmokeError("uploaded fixture path envelope refused")
     relative = Path(item_path).relative_to("/audiobooks")
     if relative.parts != ("Wildstone Fixture", "Qualification Book"):
         raise SmokeError("uploaded fixture path components refused")
-    directory = root / "audiobooks" / relative
+    directory = audiobook_root / relative
     source = root / "fixture.mp3"
     source_bytes = source.read_bytes()
     source_hash = hashlib.sha256(source_bytes).hexdigest()
@@ -874,7 +874,8 @@ def _verify_uploaded_fixture(root: Path, item: dict) -> tuple[Path, str]:
 
 def seed_and_verify(
     port: int, username: str, password: str, *, create: bool, library_folder: str,
-    root: Path, uploader_username: str | None = None, uploader_password: str | None = None,
+    root: Path, audiobook_root: Path,
+    uploader_username: str | None = None, uploader_password: str | None = None,
 ) -> tuple[str, str, float, dict]:
     status = json_request(port, "GET", "/status")
     if create:
@@ -933,7 +934,7 @@ def seed_and_verify(
         library = books[0]
     item = wait_for_item(port, token, library["id"])
     item_id = item["id"]
-    uploaded_path, uploaded_hash = _verify_uploaded_fixture(root, item)
+    uploaded_path, uploaded_hash = _verify_uploaded_fixture(root, audiobook_root, item)
     if create:
         http_request(port, "DELETE", f"/api/items/{quote(item_id)}", token=uploader_token, allowed=(403,))
         if not uploaded_path.is_file() or hashlib.sha256(uploaded_path.read_bytes()).hexdigest() != uploaded_hash:
@@ -1720,7 +1721,8 @@ def execute() -> dict:
         inspect_runtime(isolation.container, PREVIOUS_IMAGE)
         library_id, item_id, duration, first = seed_and_verify(
             port, username, password, create=True, library_folder=library_folder,
-            root=root, uploader_username=uploader_username, uploader_password=uploader_password,
+            root=root, audiobook_root=media_guards[0].policy.path,
+            uploader_username=uploader_username, uploader_password=uploader_password,
         )
         token, _login = login(port, username, password)
         podcast_state = seed_podcast(
@@ -1739,7 +1741,10 @@ def execute() -> dict:
         port = published_port(isolation.container)
         wait_ready(isolation.container, port, "v2.38.0")
         inspect_runtime(isolation.container, IMAGE)
-        persisted = seed_and_verify(port, username, password, create=False, library_folder=library_folder, root=root)
+        persisted = seed_and_verify(
+            port, username, password, create=False, library_folder=library_folder,
+            root=root, audiobook_root=media_guards[0].policy.path,
+        )
         verify_podcast(port, login(port, username, password)[0], root, podcast_state)
         if persisted[:3] != (library_id, item_id, duration):
             raise SmokeError("upgrade persistence identity refused")
