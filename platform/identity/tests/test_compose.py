@@ -937,8 +937,16 @@ class IdentityComposeTests(unittest.TestCase):
 
         self.assertEqual(
             [
-                {"service": "lldap", "target": "/data"},
-                {"service": "authelia", "target": "/var/lib/authelia"},
+                {
+                    "service": "lldap",
+                    "source": "/tmp/wildstone-identity-fixture/lldap",
+                    "target": "/data",
+                },
+                {
+                    "service": "authelia",
+                    "source": "/tmp/wildstone-identity-fixture/authelia",
+                    "target": "/var/lib/authelia",
+                },
             ],
             contract["persistence"],
         )
