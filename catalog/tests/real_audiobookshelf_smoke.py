@@ -1753,7 +1753,10 @@ def execute() -> dict:
         compose_recreate(root, isolation, cleanup, boundary, "recreate")
         port = published_port(isolation.container)
         wait_ready(isolation.container, port, "v2.38.0")
-        recreated = seed_and_verify(port, username, password, create=False, library_folder=library_folder, root=root)
+        recreated = seed_and_verify(
+            port, username, password, create=False, library_folder=library_folder,
+            root=root, audiobook_root=media_guards[0].policy.path,
+        )
         verify_podcast(port, login(port, username, password)[0], root, podcast_state)
         if recreated[:3] != (library_id, item_id, duration):
             raise SmokeError("force recreation persistence identity refused")
@@ -1766,7 +1769,10 @@ def execute() -> dict:
             compose_recreate(root, isolation, cleanup, boundary, "downgrade")
             port = published_port(isolation.container)
             wait_ready(isolation.container, port, "v2.37.2")
-            downgraded = seed_and_verify(port, username, password, create=False, library_folder=library_folder, root=root)
+            downgraded = seed_and_verify(
+                port, username, password, create=False, library_folder=library_folder,
+                root=root, audiobook_root=media_guards[0].policy.path,
+            )
             verify_podcast(port, login(port, username, password)[0], root, podcast_state)
             rollback = "direct downgrade preserved user/library/item/progress" if downgraded[:3] == (library_id, item_id, duration) else "direct downgrade refused identity"
             peaks.append(measure_memory_peak(isolation.container))
@@ -1778,7 +1784,10 @@ def execute() -> dict:
         compose_recreate(root, isolation, cleanup, boundary, "final-upgrade")
         port = published_port(isolation.container)
         wait_ready(isolation.container, port, "v2.38.0")
-        final = seed_and_verify(port, username, password, create=False, library_folder=library_folder, root=root)
+        final = seed_and_verify(
+            port, username, password, create=False, library_folder=library_folder,
+            root=root, audiobook_root=media_guards[0].policy.path,
+        )
         verify_podcast(port, login(port, username, password)[0], root, podcast_state)
         if final[:3] != (library_id, item_id, duration):
             raise SmokeError("final upgraded persistence refused")
