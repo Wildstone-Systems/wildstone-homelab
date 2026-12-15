@@ -115,6 +115,8 @@ class CatalogCIContracts(unittest.TestCase):
         self.assertIn("PyYAML==6.0.3", requirements)
         self.assertRegex(requirements, r"--hash=sha256:[0-9a-f]{64}")
         self.assertIn("--require-hashes --only-binary=:all: --no-deps -r platform/homarr/ci-requirements.txt", block)
+        self.assertIn("sudo apt-get install -y --no-install-recommends ffmpeg", block)
+        self.assertIn("ffmpeg -version", block)
         for command in re.findall(r"(?m)^\s*(python3 -m pip install .*)$", block):
             self.assertIn("--require-hashes", command)
         required = (
