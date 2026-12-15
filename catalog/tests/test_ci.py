@@ -21,7 +21,11 @@ COMPOSE_SHA256 = "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd3
 CATALOG_UNIT_COMMAND = (
     'PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/catalog-python" '
     "python3 -B -m unittest "
-    "discover -s catalog/tests -p 'test_*.py' -v"
+    'discover -s catalog/tests -p "test_*.py" -v'
+)
+CATALOG_UNIT_NAMESPACE = (
+    'mount --bind "$UNIT_DOCKER_ROOT" /var/lib/docker',
+    'setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --clear-groups',
 )
 REBOOT_BOUNDARY_COMMAND = (
     "python3 -m unittest catalog.tests.test_real_audiobookshelf_reboot_smoke -v"
@@ -142,7 +146,12 @@ class CatalogCIContracts(unittest.TestCase):
         modules = sorted(path.name for path in (ROOT / "catalog/tests").glob("test_*.py"))
         self.assertTrue(modules)
         self.assertEqual(block.count(CATALOG_UNIT_COMMAND), 1)
-        self.assertNotIn("sudo -n env " + CATALOG_UNIT_COMMAND, block)
+        for contract in CATALOG_UNIT_NAMESPACE:
+            self.assertIn(contract, block)
+        self.assertLess(block.index(CATALOG_UNIT_NAMESPACE[0]), block.index(CATALOG_UNIT_NAMESPACE[1]))
+        self.assertLess(block.index(CATALOG_UNIT_NAMESPACE[1]), block.index(CATALOG_UNIT_COMMAND))
+        self.assertIn("sudo -n env", block[:block.index(CATALOG_UNIT_COMMAND)])
+        self.assertIn("unshare --mount --propagation private --fork", block)
         self.assertNotRegex(block, r"sudo[^\n]*python3[^\n]*unittest[^\n]*catalog\.tests\.")
         unit = block.index(CATALOG_UNIT_COMMAND)
         for command in (

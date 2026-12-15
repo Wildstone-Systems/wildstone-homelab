@@ -253,11 +253,25 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
           ffmpeg -version
-      # Keep the complete unit discovery ahead of every stateful Docker smoke.
-      # The smokes are separate real scripts (not test_*.py modules), so the
-      # privileged installer path and unprivileged unit path never overlap.
-      - name: Full catalog unit suite
-        run: PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/catalog-python" python3 -B -m unittest discover -s catalog/tests -p 'test_*.py' -v
+      # Keep complete unit discovery ahead of every stateful Docker smoke. A
+      # private mount namespace replaces only the unit process's view of Docker
+      # storage, then setpriv returns execution to the runner identity. The host
+      # storage permissions and production fail-closed ancestry remain intact.
+      - name: Isolated unprivileged full catalog unit suite
+        run: |
+          set -euo pipefail
+          unit_docker_root="$RUNNER_TEMP/catalog-unit-docker"
+          install -d -m 0755 "$unit_docker_root/volumes"
+          runner_uid="$(id -u)"
+          runner_gid="$(id -g)"
+          sudo -n env \
+            RUNNER_UID="$runner_uid" RUNNER_GID="$runner_gid" \
+            RUNNER_TEMP="$RUNNER_TEMP" UNIT_DOCKER_ROOT="$unit_docker_root" \
+            unshare --mount --propagation private --fork sh -ceu '
+              mount --bind "$UNIT_DOCKER_ROOT" /var/lib/docker
+              exec setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --clear-groups \
+                env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/catalog-python" python3 -B -m unittest discover -s catalog/tests -p "test_*.py" -v
+            '
       - name: Isolated real Audiobookshelf installer qualification
         run: sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 -B catalog/tests/real_audiobookshelf_installer_smoke.py
       - name: Isolated real Audiobookshelf runtime qualification
