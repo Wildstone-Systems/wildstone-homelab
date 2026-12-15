@@ -63,7 +63,10 @@ def execute():
     compose_text = compose_text.replace("    name: wildstone-routing\n", f"    name: {network_name}\n", 1)
     (fixture_project / "compose.yaml").write_text(compose_text, encoding="utf-8")
     app = root / "app"; books = root / "books-archive"; podcasts = root / "podcasts-archive"
-    for path in (app, books, podcasts): path.mkdir(mode=0o750)
+    for path in (app, books, podcasts):
+        path.mkdir(mode=0o750)
+        os.chown(path, 1000, 1000)
+        os.chmod(path, 0o750)
     for name in ("config", "metadata", "audiobooks", "podcasts"):
         path = app / name
         path.mkdir(mode=0o750)
