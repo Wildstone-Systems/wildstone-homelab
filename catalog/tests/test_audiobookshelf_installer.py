@@ -38,15 +38,15 @@ TEST_API_KEY = "fixture." + "x" * 24
 
 
 def homarr_cli(key="/private/homarr.key"):
-    return ["--homarr-url", "https://homarr.example", "--homarr-board", "Home",
+    return ["--host-id", "host-aio", "--homarr-url", "https://homarr.example", "--homarr-board", "Home",
             "--homarr-api-key-file", key]
 
 
 class HomarrFixture:
-    def __init__(self, *, apps=None, items=None, authorized=True):
+    def __init__(self, *, apps=None, items=None, authorized=True, fail_item=False, item_hook=None):
         self.apps = list(apps or []); self.items = list(items or [])
         self.board_id = "board-1"
-        self.authorized = authorized; self.posts = []
+        self.authorized = authorized; self.fail_item = fail_item; self.item_hook = item_hook; self.posts = []
 
     def __enter__(self):
         fixture = self
@@ -63,8 +63,6 @@ class HomarrFixture:
                 if not self._authorized(): return
                 if self.path == "/api/boards": return self._send(200, [{"id": fixture.board_id, "name": "Home"}])
                 if self.path == "/api/apps": return self._send(200, fixture.apps)
-                if self.path.startswith("/api/trpc/board.getBoardByName?"):
-                    return self._send(200, {"result": {"data": {"json": {"items": fixture.items}}}})
                 self._send(404, {})
             def do_POST(self):
                 if not self._authorized(): return
@@ -73,6 +71,8 @@ class HomarrFixture:
                 if self.path == "/api/apps":
                     app = dict(value); app["id"] = "app-1"; fixture.apps.append(app); return self._send(201, app)
                 if self.path == "/api/boards/items":
+                    if fixture.item_hook is not None: fixture.item_hook()
+                    if fixture.fail_item: return self._send(500, {"error": "failed"})
                     item = {"id": "item-1", "kind": "app", "options": value["options"]}; fixture.items.append(item)
                     return self._send(201, item)
                 self._send(404, {})
@@ -120,8 +120,46 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
             self.assertTrue(all(path.is_dir() for path in created))
             self.assertTrue(all(stat.S_IMODE(path.stat().st_mode) == 0o750 for path in created))
             self.assertEqual(ownership, [(path, 1000, 1000) for path in created])
-            self.assertEqual(calls[2][0:4], ("docker", "compose", "-f", str(installer.COMPOSE_FILE)))
-            self.assertIn("config", calls[2])
+            config = app / ".wildstone-audiobookshelf.env"
+            self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
+            text = config.read_text(encoding="utf-8")
+            self.assertNotIn(TEST_API_KEY, text)
+            self.assertNotIn("API_KEY", text)
+            self.assertRegex(text, r"(?m)^WILDSTONE_INPUT_SHA256=[0-9a-f]{64}$")
+            for line in (
+                "WILDSTONE_SCHEMA_VERSION=1", "HOST_ID=host-aio",
+                f"CONFIG_PATH={app / 'config'}", f"METADATA_PATH={app / 'metadata'}",
+                f"AUDIOBOOKS_PATH={app / 'audiobooks'}", f"PODCASTS_PATH={app / 'podcasts'}",
+                f"AUDIOBOOK_ARCHIVE_PATH={books_archive}", f"PODCAST_ARCHIVE_PATH={podcasts_archive}",
+                "TZ=America/Chicago", "PUBLIC_URL=https://audiobooks.example.test",
+                "HOMARR_URL=https://homarr.example", "HOMARR_BOARD=Home",
+            ):
+                self.assertIn(line + "\n", text)
+            compose_calls = [call for call in calls if "--env-file" in call]
+            self.assertTrue(compose_calls)
+            self.assertTrue(all(call[2:4] == ("--env-file", str(config)) for call in compose_calls))
+            self.assertIn("config", compose_calls[0])
+
+    def test_installer_config_refuses_wrong_mode_and_symlink(self):
+        installer = load_installer()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            inputs = {
+                "appRoot": str(root), "audiobookArchive": str(root / "book-archive"),
+                "podcastArchive": str(root / "podcast-archive"),
+                "url": "https://audiobooks.example.test", "timezone": "America/Chicago",
+                "hostId": "host-aio", "homarrUrl": "https://homarr.example", "board": "Home",
+            }
+            config = installer.ensure_installer_config(root, inputs)
+            config.chmod(0o600)
+            with self.assertRaisesRegex(installer.InstallerError, "does not match requested inputs"):
+                installer.ensure_installer_config(root, inputs)
+            config.unlink()
+            target = root / "foreign"
+            target.write_bytes(installer.installer_config_bytes(inputs))
+            config.symlink_to(target)
+            with self.assertRaisesRegex(installer.InstallerError, "installer config is unavailable"):
+                installer.ensure_installer_config(root, inputs)
 
     def test_rerun_preserves_existing_data_and_does_not_change_directory_metadata(self):
         installer = load_installer()
@@ -137,7 +175,9 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
                 "--podcast-archive", str(archives[1]), "--url", "https://audiobooks.example.test", *homarr_cli(),
             ])
             result = installer.Result(0, "", "")
+            calls = []
             def run(argv, **kwargs):
+                calls.append(tuple(argv))
                 if argv[-3:] == ["ps", "-q", "audiobookshelf"]:
                     return installer.Result(0, "same-container\n", "")
                 if argv[:2] == ["docker", "inspect"]:
@@ -149,6 +189,15 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
                  mock.patch.object(installer.os, "chmod") as chmod:
                 installer.install(args)
                 installer.install(args)
+                before_changed = len(calls)
+                changed = installer.parse_args([
+                    "--app-root", str(app), "--audiobook-archive", str(archives[0]),
+                    "--podcast-archive", str(archives[1]), "--url", "https://audiobooks.example.test",
+                    *homarr_cli(), "--timezone", "UTC",
+                ])
+                with self.assertRaisesRegex(installer.InstallerError, "installer config does not match"):
+                    installer.install(changed)
+            self.assertEqual(len(calls), before_changed)
             chown.assert_not_called(); chmod.assert_not_called()
             self.assertEqual(
                 [(app / name / "sentinel").read_text(encoding="utf-8") for name in installer.APP_DIRECTORIES],
@@ -276,6 +325,8 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
                 second = installer.configure_homarr(root, homarr.url, "Home", key, inputs)
             self.assertEqual(receipt_identity, (receipt.stat().st_dev, receipt.stat().st_ino, receipt.stat().st_mtime_ns))
             self.assertEqual(first, second)
+            self.assertEqual(first["phase"], "complete")
+            self.assertEqual(first["itemId"], "item-1")
             self.assertEqual([path for path, _value in homarr.posts], ["/api/apps", "/api/boards/items"])
             homarr.board_id = "board-replaced"
             with self.assertRaisesRegex(installer.InstallerError, "receipt no longer matches"):
@@ -287,12 +338,6 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
                 installer.configure_homarr(root, homarr.url, "Home", key, inputs)
             self.assertEqual([path for path, _value in homarr.posts], ["/api/apps", "/api/boards/items"])
             homarr.apps[:] = saved_apps
-            saved_items = list(homarr.items)
-            homarr.items.clear()
-            with self.assertRaisesRegex(installer.InstallerError, "receipt item is missing"):
-                installer.configure_homarr(root, homarr.url, "Home", key, inputs)
-            self.assertEqual([path for path, _value in homarr.posts], ["/api/apps", "/api/boards/items"])
-            homarr.items[:] = saved_items
             with self.assertRaisesRegex(installer.InstallerError, "receipt does not match installer inputs"):
                 installer.configure_homarr(root, homarr.url, "Home", key, dict(inputs, timezone="UTC"))
             receipt = root / installer.HOMARR_RECEIPT
@@ -311,33 +356,52 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
                 "board": "Home",
             }
             installer._write_receipt(app, {
-                "schemaVersion": 1, "homarrUrl": "https://homarr.example",
+                "schemaVersion": 2, "phase": "complete", "homarrUrl": "https://homarr.example",
                 "boardId": "board-1", "appId": "app-1", "itemId": "item-1",
                 "installerInputSha256": installer._receipt_input_digest(inputs),
             })
             args = mock.Mock(app_root=str(app), audiobook_archive=str(books),
                              podcast_archive=str(podcasts), url="https://audiobooks.example",
-                             timezone="UTC", homarr_url="https://homarr.example",
+                             timezone="UTC", host_id="host-aio", homarr_url="https://homarr.example",
                              homarr_board="Home", homarr_api_key_file="/unused", wait_timeout=180)
             with mock.patch.object(installer, "run_checked") as run:
                 with self.assertRaisesRegex(installer.InstallerError, "receipt does not match installer inputs"):
                     installer.install(args)
             run.assert_not_called()
 
-    def test_homarr_partial_retry_reuses_exact_app_and_existing_tile_without_receipt(self):
+    def test_homarr_existing_exact_app_without_receipt_refuses_ambiguity(self):
         installer = load_installer()
         app = {"id": "app-1", **installer.homarr_app_document("https://audiobooks.example")}
-        item = {"id": "item-existing", "kind": "app", "options": {"appId": "app-1"}}
-        with tempfile.TemporaryDirectory() as temporary, HomarrFixture(apps=[app], items=[item]) as homarr:
+        with tempfile.TemporaryDirectory() as temporary, HomarrFixture(apps=[app]) as homarr:
             root = Path(temporary); key = root / "homarr.key"
             key.write_text(TEST_API_KEY + "\n"); key.chmod(0o600)
-            with mock.patch.object(installer.os, "chown"):
-                receipt = installer.configure_homarr(
+            with self.assertRaisesRegex(installer.InstallerError, "existing app has no installer receipt"):
+                installer.configure_homarr(
                     root, homarr.url, "Home", key,
                     {"url": "https://audiobooks.example", "homarr_url": homarr.url, "board": "Home"},
                 )
-            self.assertEqual(receipt["itemId"], "item-existing")
             self.assertEqual(homarr.posts, [])
+
+    def test_homarr_prepared_receipt_precedes_item_post_and_refuses_unknown_retry(self):
+        installer = load_installer()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); key = root / "homarr.key"
+            key.write_text(TEST_API_KEY + "\n"); key.chmod(0o600)
+            observed = []
+            def assert_prepared():
+                value = json.loads((root / installer.HOMARR_RECEIPT).read_text(encoding="utf-8"))
+                observed.append((value["phase"], value["itemId"]))
+            with HomarrFixture(fail_item=True, item_hook=assert_prepared) as homarr:
+                inputs = {"url": "https://audiobooks.example", "homarr_url": homarr.url, "board": "Home"}
+                with mock.patch.object(installer.os, "chown"):
+                    with self.assertRaisesRegex(installer.InstallerError, "request failed"):
+                        installer.configure_homarr(root, homarr.url, "Home", key, inputs)
+                self.assertEqual(observed, [("prepared", None)])
+                before = list(homarr.posts)
+                homarr.fail_item = False
+                with self.assertRaisesRegex(installer.InstallerError, "manual recovery required"):
+                    installer.configure_homarr(root, homarr.url, "Home", key, inputs)
+                self.assertEqual(homarr.posts, before)
 
     def test_homarr_ambiguity_mismatch_and_auth_failure_are_bounded(self):
         installer = load_installer(); expected = installer.homarr_app_document("https://audiobooks.example")

@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -26,6 +26,9 @@ APP_DIRECTORIES = ("config", "metadata", "audiobooks", "podcasts")
 MAX_OUTPUT = 16_384
 MAX_HTTP_RESPONSE = 1_048_576
 HOMARR_RECEIPT = ".wildstone-audiobookshelf-homarr.json"
+INSTALL_CONFIG = ".wildstone-audiobookshelf.env"
+COMPOSE_VARIABLES = ("CONFIG_PATH", "METADATA_PATH", "AUDIOBOOKS_PATH", "PODCASTS_PATH",
+                     "AUDIOBOOK_ARCHIVE_PATH", "PODCAST_ARCHIVE_PATH", "TZ")
 HOMARR_ICON_URL = "https://audiobookshelf.org/img/Logo.png"
 
 
@@ -84,6 +87,7 @@ def parse_args(argv):
     parser.add_argument("--audiobook-archive", required=True)
     parser.add_argument("--podcast-archive", required=True)
     parser.add_argument("--url", required=True)
+    parser.add_argument("--host-id", required=True)
     parser.add_argument("--homarr-url", required=True)
     parser.add_argument("--homarr-board", required=True)
     parser.add_argument("--homarr-api-key-file", required=True)
@@ -96,6 +100,8 @@ def parse_args(argv):
     if (parsed.scheme != "https" or not parsed.hostname or parsed.username
             or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}):
         parser.error("--url must be an HTTPS origin without credentials, query, or fragment")
+    if re.fullmatch(r"[a-z][a-z0-9-]{0,63}", args.host_id) is None:
+        parser.error("--host-id is invalid")
     if not args.timezone or len(args.timezone) > 64 or any(ch.isspace() or ord(ch) < 33 or ord(ch) > 126 for ch in args.timezone):
         parser.error("--timezone is invalid")
     try: validate_homarr_url(args.homarr_url)
@@ -127,17 +133,101 @@ def validate_paths(args):
     return app_root, book_archive, podcast_archive
 
 
-def compose_environment(app_root, book_archive, podcast_archive, timezone):
+def installer_inputs(args, app_root, book_archive, podcast_archive):
+    return {
+        "appRoot": str(app_root),
+        "audiobookArchive": str(book_archive),
+        "podcastArchive": str(podcast_archive),
+        "url": args.url.rstrip("/"),
+        "timezone": args.timezone,
+        "hostId": args.host_id,
+        "homarrUrl": validate_homarr_url(args.homarr_url),
+        "board": args.homarr_board,
+    }
+
+
+def _config_value(value, label):
+    if type(value) is not str or re.fullmatch(r"[A-Za-z0-9_./:@+-]+", value) is None:
+        raise InstallerError(f"{label} cannot be represented in installer config")
+    return value
+
+
+def installer_config_bytes(inputs):
+    digest = _receipt_input_digest(inputs)
+    values = (
+        ("WILDSTONE_SCHEMA_VERSION", "1"),
+        ("WILDSTONE_INPUT_SHA256", digest),
+        ("HOST_ID", inputs["hostId"]),
+        ("CONFIG_PATH", str(Path(inputs["appRoot"]) / "config")),
+        ("METADATA_PATH", str(Path(inputs["appRoot"]) / "metadata")),
+        ("AUDIOBOOKS_PATH", str(Path(inputs["appRoot"]) / "audiobooks")),
+        ("PODCASTS_PATH", str(Path(inputs["appRoot"]) / "podcasts")),
+        ("AUDIOBOOK_ARCHIVE_PATH", inputs["audiobookArchive"]),
+        ("PODCAST_ARCHIVE_PATH", inputs["podcastArchive"]),
+        ("TZ", inputs["timezone"]),
+        ("PUBLIC_URL", inputs["url"]),
+        ("HOMARR_URL", inputs["homarrUrl"]),
+        ("HOMARR_BOARD", inputs["board"]),
+    )
+    return "".join(f"{key}={_config_value(value, key)}\n" for key, value in values).encode("ascii")
+
+
+def ensure_installer_config(app_root, inputs):
+    destination = app_root / INSTALL_CONFIG
+    expected = installer_config_bytes(inputs)
+    if destination.exists() or destination.is_symlink():
+        try:
+            fd = os.open(destination, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                info = os.fstat(fd)
+                chunks = []
+                remaining = len(expected) + 1
+                while remaining:
+                    chunk = os.read(fd, remaining)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                observed = b"".join(chunks)
+                stable = os.fstat(fd)
+            finally:
+                os.close(fd)
+            entry = destination.lstat()
+        except OSError:
+            raise InstallerError("installer config is unavailable") from None
+        identity = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size,
+                    info.st_uid, info.st_gid, info.st_mtime_ns, info.st_ctime_ns)
+        if (identity != (stable.st_dev, stable.st_ino, stable.st_mode, stable.st_nlink,
+                         stable.st_size, stable.st_uid, stable.st_gid,
+                         stable.st_mtime_ns, stable.st_ctime_ns)
+                or (entry.st_dev, entry.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o640 or info.st_uid != 1000 or info.st_gid != 1000
+                or observed != expected):
+            raise InstallerError("existing installer config does not match requested inputs")
+        return destination
+    temporary = app_root / (INSTALL_CONFIG + ".new")
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            if os.write(fd, expected) != len(expected): raise OSError
+            os.fsync(fd); os.fchmod(fd, 0o640); os.fchown(fd, 1000, 1000)
+        finally: os.close(fd)
+        os.replace(temporary, destination)
+        directory_fd = os.open(app_root, os.O_RDONLY | os.O_DIRECTORY)
+        try: os.fsync(directory_fd)
+        finally: os.close(directory_fd)
+    except OSError:
+        try: temporary.unlink()
+        except OSError: pass
+        raise InstallerError("installer config could not be written") from None
+    return destination
+
+
+def compose_environment():
     env = os.environ.copy()
-    env.update({
-        "CONFIG_PATH": str(app_root / "config"),
-        "METADATA_PATH": str(app_root / "metadata"),
-        "AUDIOBOOKS_PATH": str(app_root / "audiobooks"),
-        "PODCASTS_PATH": str(app_root / "podcasts"),
-        "AUDIOBOOK_ARCHIVE_PATH": str(book_archive),
-        "PODCAST_ARCHIVE_PATH": str(podcast_archive),
-        "TZ": timezone,
-    })
+    for key in COMPOSE_VARIABLES:
+        env.pop(key, None)
     return env
 
 
@@ -161,8 +251,10 @@ def prepare_directories(app_root: Path):
     return paths
 
 
-def verify_health(env, expected_mounts):
-    base = ["docker", "compose", "-f", str(COMPOSE_FILE)]
+def verify_health(env, expected_mounts, env_file=None):
+    base = ["docker", "compose"]
+    if env_file is not None: base += ["--env-file", str(env_file)]
+    base += ["-f", str(COMPOSE_FILE)]
     container = run_checked(base + ["ps", "-q", "audiobookshelf"], env=env).stdout.strip()
     if not container or "\n" in container:
         raise InstallerError("Audiobookshelf container identity is unavailable")
@@ -241,10 +333,10 @@ def homarr_app_document(application_url):
             "href": href, "pingUrl": href, "dockerContainer": None}
 
 
-def _homarr_request(base_url, api_key, method, path, body=None):
+def _homarr_request(base_url, header_value, method, path, body=None):
     raw = None if body is None else json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
     request = Request(base_url + path, data=raw, method=method,
-                      headers={"ApiKey": api_key, "Accept": "application/json",
+                      headers={"ApiKey": header_value, "Accept": "application/json",
                                "Content-Type": "application/json"})
     try:
         with urlopen(request, timeout=15) as response:
@@ -265,19 +357,6 @@ def _homarr_list(value, label):
     if type(value) is dict and type(value.get("data")) is list and all(type(item) is dict for item in value["data"]):
         return value["data"]
     raise InstallerError(f"Homarr {label} response was invalid")
-
-
-def _board_items(value):
-    found = []
-    def visit(item):
-        if type(item) is dict:
-            if item.get("kind") == "app" and type(item.get("options")) is dict:
-                found.append(item)
-            for child in item.values(): visit(child)
-        elif type(item) is list:
-            for child in item: visit(child)
-    visit(value)
-    return found
 
 
 def _object_id(value, label):
@@ -322,9 +401,12 @@ def _read_receipt(app_root):
         raise InstallerError("Homarr receipt is invalid") from None
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o640
             or info.st_uid != 1000 or info.st_gid != 1000 or len(raw) > 4096
-            or type(value) is not dict or set(value) != {"schemaVersion", "homarrUrl", "boardId", "appId", "itemId", "installerInputSha256"}
-            or value["schemaVersion"] != 1
-            or any(type(value[key]) is not str or not value[key] for key in ("homarrUrl", "boardId", "appId", "itemId"))
+            or type(value) is not dict
+            or set(value) != {"schemaVersion", "phase", "homarrUrl", "boardId", "appId", "itemId", "installerInputSha256"}
+            or value["schemaVersion"] != 2 or value["phase"] not in {"prepared", "complete"}
+            or any(type(value[key]) is not str or not value[key] for key in ("homarrUrl", "boardId", "appId"))
+            or (value["phase"] == "prepared" and value["itemId"] is not None)
+            or (value["phase"] == "complete" and (type(value["itemId"]) is not str or not value["itemId"]))
             or type(value["installerInputSha256"]) is not str
             or re.fullmatch(r"[0-9a-f]{64}", value["installerInputSha256"]) is None):
         raise InstallerError("Homarr receipt is invalid")
@@ -346,63 +428,58 @@ def _verify_receipt_inputs(app_root, homarr_url, inputs):
 
 
 def configure_homarr(app_root, homarr_url, board_name, key_file, inputs):
-    base_url = validate_homarr_url(homarr_url); api_key = read_api_key(key_file)
+    base_url = validate_homarr_url(homarr_url)
     digest = _receipt_input_digest(inputs)
     previous = _verify_receipt_inputs(app_root, homarr_url, inputs)
-    boards = _homarr_list(_homarr_request(base_url, api_key, "GET", "/api/boards"), "boards")
+    if previous is not None and previous["phase"] == "prepared":
+        raise InstallerError("Homarr board item outcome is unknown; manual recovery required")
+    header_value = read_api_key(key_file)
+    boards = _homarr_list(_homarr_request(base_url, header_value, "GET", "/api/boards"), "boards")
     matches = [board for board in boards if board.get("name") == board_name]
     if len(matches) != 1: raise InstallerError("Homarr board name is missing or ambiguous")
     board_id = _object_id(matches[0], "board")
     if previous is not None and previous["boardId"] != board_id:
         raise InstallerError("Homarr receipt no longer matches the selected board")
     expected = homarr_app_document(inputs["url"])
-    apps = _homarr_list(_homarr_request(base_url, api_key, "GET", "/api/apps"), "apps")
+    apps = _homarr_list(_homarr_request(base_url, header_value, "GET", "/api/apps"), "apps")
     named = [app for app in apps if app.get("name") == "Audiobooks"]
     if len(named) > 1: raise InstallerError("Homarr Audiobooks app is ambiguous")
     if named:
         if any(named[0].get(key) != value for key, value in expected.items()):
             raise InstallerError("Homarr Audiobooks app does not match reviewed settings")
+        if previous is None:
+            raise InstallerError("Homarr existing app has no installer receipt; manual recovery required")
         app_id = _object_id(named[0], "app")
     else:
         if previous is not None:
             raise InstallerError("Homarr receipt app is missing")
-        app_id = _object_id(_homarr_request(base_url, api_key, "POST", "/api/apps", expected), "app")
-    if previous is not None and previous["appId"] != app_id:
-        raise InstallerError("Homarr receipt no longer matches the Audiobooks app")
-    query = quote(json.dumps({"json": {"name": board_name}}, separators=(",", ":")), safe="")
-    board = _homarr_request(base_url, api_key, "GET", "/api/trpc/board.getBoardByName?input=" + query)
-    tiles = [item for item in _board_items(board) if item["options"].get("appId") == app_id]
-    if len(tiles) > 1: raise InstallerError("Homarr Audiobooks tile is ambiguous")
-    if tiles:
-        item_id = _object_id(tiles[0], "item")
-    else:
-        if previous is not None:
-            raise InstallerError("Homarr receipt item is missing")
-        item_id = _object_id(_homarr_request(base_url, api_key, "POST", "/api/boards/items", {
-            "boardId": board_id, "kind": "app", "options": {"appId": app_id},
-            "size": {"width": 2, "height": 2}, "integrationIds": [],
-        }), "item")
-    if previous is not None and previous["itemId"] != item_id:
-        raise InstallerError("Homarr receipt no longer matches the board item")
-    receipt = {"schemaVersion": 1, "homarrUrl": base_url, "boardId": board_id,
-               "appId": app_id, "itemId": item_id, "installerInputSha256": digest}
+        app_id = _object_id(_homarr_request(base_url, header_value, "POST", "/api/apps", expected), "app")
     if previous is not None:
+        if previous["appId"] != app_id:
+            raise InstallerError("Homarr receipt no longer matches the Audiobooks app")
         return previous
-    _write_receipt(Path(app_root), receipt)
-    return receipt
+    prepared = {"schemaVersion": 2, "phase": "prepared", "homarrUrl": base_url,
+                "boardId": board_id, "appId": app_id, "itemId": None,
+                "installerInputSha256": digest}
+    _write_receipt(Path(app_root), prepared)
+    item_id = _object_id(_homarr_request(base_url, header_value, "POST", "/api/boards/items", {
+        "boardId": board_id, "kind": "app", "options": {"appId": app_id},
+        "size": {"width": 2, "height": 2}, "integrationIds": [],
+    }), "item")
+    complete = dict(prepared, phase="complete", itemId=item_id)
+    _write_receipt(Path(app_root), complete)
+    return complete
 
 
 def install(args):
     app_root, book_archive, podcast_archive = validate_paths(args)
-    homarr_inputs = {
-        "appRoot": str(app_root), "audiobookArchive": str(book_archive),
-        "podcastArchive": str(podcast_archive), "url": args.url.rstrip("/"),
-        "timezone": args.timezone, "homarrUrl": validate_homarr_url(args.homarr_url),
-        "board": args.homarr_board,
-    }
-    _verify_receipt_inputs(app_root, args.homarr_url, homarr_inputs)
-    env = compose_environment(app_root, book_archive, podcast_archive, args.timezone)
-    base = ["docker", "compose", "-f", str(COMPOSE_FILE)]
+    inputs = installer_inputs(args, app_root, book_archive, podcast_archive)
+    previous = _verify_receipt_inputs(app_root, args.homarr_url, inputs)
+    if previous is not None and previous["phase"] == "prepared":
+        raise InstallerError("Homarr onboarding failed: Homarr board item outcome is unknown; manual recovery required")
+    config = ensure_installer_config(app_root, inputs)
+    env = compose_environment()
+    base = ["docker", "compose", "--env-file", str(config), "-f", str(COMPOSE_FILE)]
     run_checked(["docker", "version"])
     run_checked(["docker", "compose", "version"])
     run_checked(base + ["config"], env=env)
@@ -421,10 +498,10 @@ def install(args):
         "/archives/audiobooks": (str(book_archive), False),
         "/archives/podcasts": (str(podcast_archive), False),
     }
-    verify_health(env, expected_mounts)
+    verify_health(env, expected_mounts, config)
     try:
         configure_homarr(app_root, args.homarr_url, args.homarr_board,
-                         canonical_path(args.homarr_api_key_file, "Homarr API key file"), homarr_inputs)
+                         canonical_path(args.homarr_api_key_file, "Homarr API key file"), inputs)
     except InstallerError as error:
         raise InstallerError("Homarr onboarding failed: " + str(error)) from None
     print(f"Audiobookshelf is healthy: {args.url.rstrip('/')}/")

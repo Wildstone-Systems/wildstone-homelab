@@ -408,7 +408,7 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         self.assertNotIn("http://", (PROJECT_ROOT / "compose.fixture.env").read_text(encoding="utf-8"))
         self.assertEqual(metadata["catalog"]["digest"], rendered.catalog_project_digest)
 
-    def test_readme_preserves_manual_homarr_and_external_podcast_boundaries(self):
+    def test_readme_preserves_direct_compose_homarr_and_external_podcast_boundaries(self):
         readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
         required = (
             "v2.38.0",
@@ -416,10 +416,17 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
             "in-app podcast downloading is supported",
             "in-app backup excludes uploaded audiobooks and downloaded podcasts",
             "all four writable roots",
+            "--host-id host-aio",
+            ".wildstone-audiobookshelf.env",
+            "docker compose --env-file",
+            "neither is optional",
             "supported API",
             "never places it in argv, environment, output, or the receipt",
-            "do not create duplicates",
-            "No Homarr database access or full-board PUT is used",
+            "manual-recovery message",
+            "without any unpublished board-read API",
+            "No Homarr database access, tRPC call, or full-board PUT is used",
+            "v2.15.0",
+            "1.1.0",
             "No Caddy reconciler",
             "issue #376",
             "catalog project version, image pin, and project digest",
@@ -430,6 +437,8 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         all_source = "\n".join(path.read_text(encoding="utf-8") for path in PROJECT_ROOT.iterdir() if path.is_file())
         self.assertNotIn("sqlite3 ", all_source.lower())
         self.assertNotIn("homarr.db", all_source.lower())
+        self.assertNotIn("/api/trpc", all_source)
+        self.assertNotIn('"PUT"', all_source)
 
 
 if __name__ == "__main__":
