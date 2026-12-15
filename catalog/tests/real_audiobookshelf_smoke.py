@@ -1018,7 +1018,7 @@ def make_fixture(root: Path) -> None:
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise SmokeError("ffmpeg fixture generator unavailable")
-    run((ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-metadata", "title=Qualification Book", "-metadata", "artist=Wildstone Fixture", "-codec:a", "libmp3lame", "-b:a", "32k", str(root / "fixture.mp3")), timeout=30)
+    run((ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-metadata", "title=Qualification Book", "-metadata", "artist=Wildstone Fixture", "-codec:a", "libmp3lame", "-id3v2_version", "3", "-b:a", "32k", str(root / "fixture.mp3")), timeout=30)
 
 
 def _create_network(isolation: Isolation, cleanup: Cleanup) -> None:
