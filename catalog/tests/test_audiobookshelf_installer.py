@@ -35,10 +35,11 @@ def inspect_json(app, archives):
 
 
 TEST_API_KEY = "fixture." + "x" * 24
+TEST_HOST_ID = "host_0123456789abcdef0123456789abcdef"
 
 
 def homarr_cli(key="/private/homarr.key"):
-    return ["--host-id", "host-aio", "--homarr-url", "https://homarr.example", "--homarr-board", "Home",
+    return ["--host-id", TEST_HOST_ID, "--homarr-url", "https://homarr.example", "--homarr-board", "Home",
             "--homarr-api-key-file", key]
 
 
@@ -107,7 +108,8 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
             with mock.patch.object(installer.os, "geteuid", return_value=0), \
                  mock.patch.object(installer.os, "chown", side_effect=lambda path, uid, gid: ownership.append((Path(path), uid, gid))), \
                  mock.patch.object(installer, "configure_homarr", return_value={}), \
-                 mock.patch.object(installer, "run_checked", side_effect=run):
+                 mock.patch.object(installer, "run_checked", side_effect=run), \
+                 mock.patch("builtins.print") as output:
                 result = installer.main([
                     "--app-root", str(app),
                     "--audiobook-archive", str(books_archive),
@@ -120,14 +122,15 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
             self.assertTrue(all(path.is_dir() for path in created))
             self.assertTrue(all(stat.S_IMODE(path.stat().st_mode) == 0o750 for path in created))
             self.assertEqual(ownership, [(path, 1000, 1000) for path in created])
-            config = app / ".wildstone-audiobookshelf.env"
+            config = app / "config" / ".wildstone-audiobookshelf.env"
+            self.assertFalse((app / installer.INSTALL_CONFIG).exists())
             self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
             text = config.read_text(encoding="utf-8")
             self.assertNotIn(TEST_API_KEY, text)
             self.assertNotIn("API_KEY", text)
             self.assertRegex(text, r"(?m)^WILDSTONE_INPUT_SHA256=[0-9a-f]{64}$")
             for line in (
-                "WILDSTONE_SCHEMA_VERSION=1", "HOST_ID=host-aio",
+                "WILDSTONE_SCHEMA_VERSION=1", f"HOST_ID={TEST_HOST_ID}",
                 f"CONFIG_PATH={app / 'config'}", f"METADATA_PATH={app / 'metadata'}",
                 f"AUDIOBOOKS_PATH={app / 'audiobooks'}", f"PODCASTS_PATH={app / 'podcasts'}",
                 f"AUDIOBOOK_ARCHIVE_PATH={books_archive}", f"PODCAST_ARCHIVE_PATH={podcasts_archive}",
@@ -139,16 +142,18 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
             self.assertTrue(compose_calls)
             self.assertTrue(all(call[2:4] == ("--env-file", str(config)) for call in compose_calls))
             self.assertIn("config", compose_calls[0])
+            output.assert_any_call(f"Installer state is backed up inside: {app / 'config'}")
 
     def test_installer_config_refuses_wrong_mode_and_symlink(self):
         installer = load_installer()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+            (root / "config").mkdir()
             inputs = {
                 "appRoot": str(root), "audiobookArchive": str(root / "book-archive"),
                 "podcastArchive": str(root / "podcast-archive"),
                 "url": "https://audiobooks.example.test", "timezone": "America/Chicago",
-                "hostId": "host-aio", "homarrUrl": "https://homarr.example", "board": "Home",
+                "hostId": TEST_HOST_ID, "homarrUrl": "https://homarr.example", "board": "Home",
             }
             config = installer.ensure_installer_config(root, inputs)
             config.chmod(0o600)
@@ -234,7 +239,7 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
     def test_missing_archive_overlap_and_repository_paths_are_refused(self):
         installer = load_installer()
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary); app = root / "app"; app.mkdir()
+            root = Path(temporary); app = root / "app"; app.mkdir(); (app / "config").mkdir()
             archive = root / "archive"; archive.mkdir()
             base = ["--app-root", str(app), "--audiobook-archive", str(archive),
                     "--podcast-archive", str(root / "missing"), "--url", "https://a.example", *homarr_cli()]
@@ -254,6 +259,12 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
         installer = load_installer()
         with self.assertRaises(SystemExit):
             installer.parse_args(["--project-name", "foreign"])
+        with self.assertRaises(SystemExit):
+            installer.parse_args([
+                "--app-root", "/srv/app", "--audiobook-archive", "/srv/a",
+                "--podcast-archive", "/srv/p", "--url", "https://a.example",
+                *homarr_cli(), "--host-id", "host-aio",
+            ])
         with self.assertRaises(SystemExit):
             installer.parse_args([
                 "--app-root", "/srv/app", "--audiobook-archive", "/srv/a",
@@ -315,12 +326,12 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
     def test_homarr_create_and_rerun_are_idempotent_with_private_receipt(self):
         installer = load_installer()
         with tempfile.TemporaryDirectory() as temporary, HomarrFixture() as homarr:
-            root = Path(temporary); key = root / "homarr.key"
+            root = Path(temporary); (root / "config").mkdir(); key = root / "homarr.key"
             key.write_text(TEST_API_KEY + "\n", encoding="utf-8"); key.chmod(0o600)
             inputs = {"url": "https://audiobooks.example", "homarr_url": homarr.url, "board": "Home"}
             with mock.patch.object(installer.os, "chown"):
                 first = installer.configure_homarr(root, homarr.url, "Home", key, inputs)
-                receipt = root / installer.HOMARR_RECEIPT
+                receipt = root / "config" / installer.HOMARR_RECEIPT
                 receipt_identity = (receipt.stat().st_dev, receipt.stat().st_ino, receipt.stat().st_mtime_ns)
                 second = installer.configure_homarr(root, homarr.url, "Home", key, inputs)
             self.assertEqual(receipt_identity, (receipt.stat().st_dev, receipt.stat().st_ino, receipt.stat().st_mtime_ns))
@@ -340,14 +351,15 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
             homarr.apps[:] = saved_apps
             with self.assertRaisesRegex(installer.InstallerError, "receipt does not match installer inputs"):
                 installer.configure_homarr(root, homarr.url, "Home", key, dict(inputs, timezone="UTC"))
-            receipt = root / installer.HOMARR_RECEIPT
+            receipt = root / "config" / installer.HOMARR_RECEIPT
             self.assertEqual(stat.S_IMODE(receipt.stat().st_mode), 0o640)
+            self.assertFalse((root / installer.HOMARR_RECEIPT).exists())
             self.assertNotIn(TEST_API_KEY, receipt.read_text(encoding="utf-8"))
 
     def test_changed_receipt_inputs_refuse_before_any_docker_command(self):
         installer = load_installer()
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary); app = root / "app"; app.mkdir()
+            root = Path(temporary); app = root / "app"; app.mkdir(); (app / "config").mkdir()
             books = root / "books"; books.mkdir(); podcasts = root / "podcasts"; podcasts.mkdir()
             inputs = {
                 "appRoot": str(app), "audiobookArchive": str(books),
@@ -362,7 +374,7 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
             })
             args = mock.Mock(app_root=str(app), audiobook_archive=str(books),
                              podcast_archive=str(podcasts), url="https://audiobooks.example",
-                             timezone="UTC", host_id="host-aio", homarr_url="https://homarr.example",
+                             timezone="UTC", host_id=TEST_HOST_ID, homarr_url="https://homarr.example",
                              homarr_board="Home", homarr_api_key_file="/unused", wait_timeout=180)
             with mock.patch.object(installer, "run_checked") as run:
                 with self.assertRaisesRegex(installer.InstallerError, "receipt does not match installer inputs"):
@@ -385,11 +397,11 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
     def test_homarr_prepared_receipt_precedes_item_post_and_refuses_unknown_retry(self):
         installer = load_installer()
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary); key = root / "homarr.key"
+            root = Path(temporary); (root / "config").mkdir(); key = root / "homarr.key"
             key.write_text(TEST_API_KEY + "\n"); key.chmod(0o600)
             observed = []
             def assert_prepared():
-                value = json.loads((root / installer.HOMARR_RECEIPT).read_text(encoding="utf-8"))
+                value = json.loads((root / "config" / installer.HOMARR_RECEIPT).read_text(encoding="utf-8"))
                 observed.append((value["phase"], value["itemId"]))
             with HomarrFixture(fail_item=True, item_hook=assert_prepared) as homarr:
                 inputs = {"url": "https://audiobooks.example", "homarr_url": homarr.url, "board": "Home"}

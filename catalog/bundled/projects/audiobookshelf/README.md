@@ -12,23 +12,23 @@ sudo python3 install.py \
   --audiobook-archive /srv/wildstone/media/audiobooks \
   --podcast-archive /srv/wildstone/media/podcasts \
   --url https://audiobooks.wildstone.home.arpa \
-  --host-id host-aio \
+  --host-id host_0123456789abcdef0123456789abcdef \
   --homarr-url https://homarr.wildstone.home.arpa \
   --homarr-board Home \
   --homarr-api-key-file /root/.config/wildstone/homarr-audiobooks.key \
   --timezone America/Chicago
 ```
 
-`--host-id` is required and records the explicit designated host; it has no implicit default. `--wait-timeout` defaults to 180 seconds and accepts 10–900 seconds. Root is needed when the private installer config or any of the four app-owned directories is missing; an unprivileged rerun is supported once those files and directories exist with their reviewed ownership and modes. The command writes `.wildstone-audiobookshelf.env` as a non-secret `1000:1000` mode `0640` file, validates Compose through that file, creates the external `wildstone-routing` network only when absent, starts the fixed project with `docker compose up -d --wait`, verifies the one service is healthy with the exact six requested binds, and prints the URL and four backup roots.
+`--host-id` is required and must be the canonical designated-host identifier `host_` followed by 32 lowercase hexadecimal characters; it has no implicit default. `--wait-timeout` defaults to 180 seconds and accepts 10–900 seconds. Root is needed when the private installer config or any of the four app-owned directories is missing; an unprivileged rerun is supported once those files and directories exist with their reviewed ownership and modes. The command writes `config/.wildstone-audiobookshelf.env` as a non-secret `1000:1000` mode `0640` file, validates Compose through that file, creates the external `wildstone-routing` network only when absent, starts the fixed project with `docker compose up -d --wait`, verifies the one service is healthy with the exact six requested binds, and prints the URL and four backup roots.
 
 The persisted config contains schema version 1, the installer-input digest, `HOST_ID`, all six canonical bind paths, `TZ`, `PUBLIC_URL`, `HOMARR_URL`, and `HOMARR_BOARD`; it never contains the Homarr API key. Rerunning with the same inputs validates the exact config and preserves data while Compose retains an unchanged healthy container. Any changed config input is refused before Docker is invoked. There is deliberately no uninstall or delete command. The installer does not install systemd units, edit Arcane state or Homarr's database directly, or create a deployment framework.
 
 For break-glass direct Compose operation with Arcane unavailable, run these commands from this project directory. They use the exact persisted installer configuration and require no Homarr credential:
 
 ```bash
-docker compose --env-file /srv/wildstone/apps/audiobookshelf/.wildstone-audiobookshelf.env -f compose.yaml config
-docker compose --env-file /srv/wildstone/apps/audiobookshelf/.wildstone-audiobookshelf.env -f compose.yaml up -d --wait --wait-timeout 180
-docker compose --env-file /srv/wildstone/apps/audiobookshelf/.wildstone-audiobookshelf.env -f compose.yaml ps
+docker compose --env-file /srv/wildstone/apps/audiobookshelf/config/.wildstone-audiobookshelf.env -f compose.yaml config
+docker compose --env-file /srv/wildstone/apps/audiobookshelf/config/.wildstone-audiobookshelf.env -f compose.yaml up -d --wait --wait-timeout 180
+docker compose --env-file /srv/wildstone/apps/audiobookshelf/config/.wildstone-audiobookshelf.env -f compose.yaml ps
 ```
 
 ## Storage and media boundary
@@ -41,13 +41,13 @@ In-app upload is supported in `/audiobooks`, and in-app podcast downloading is s
 
 The reviewed household route is `audiobooks.wildstone.home.arpa` to `audiobookshelf:80`. Before installing, create a Homarr v2 API key whose account can modify all applications and the selected board. Store the single `<id>.<token>` line in a root-owned mode `0600` regular file; the installer reads it directly and never places it in argv, environment, output, or the receipt.
 
-After Audiobookshelf is healthy, the installer uses only Homarr's published REST API to require one exact board, create the exact **Audiobooks** application, and add its 2×2 app tile at Homarr's first free position. It never replaces board content or modifies/deletes existing apps or items. The reviewed icon is Audiobookshelf's official `https://audiobookshelf.org/img/Logo.png`. A non-secret mode `0640`, owner `1000:1000` receipt at `.wildstone-audiobookshelf-homarr.json` records the exact inputs and either `prepared` or `complete` phase. The prepared phase is durable before the board-item POST; a retry after an unknown POST outcome refuses with a manual-recovery message rather than risking a duplicate. An exact pre-existing app without an installer receipt also refuses as ambiguous. A complete receipt plus exact board and app makes normal reruns idempotent without any unpublished board-read API. No Homarr database access, tRPC call, or full-board PUT is used. No Caddy reconciler is introduced; Caddy route installation remains an explicit reviewed platform operation.
+After Audiobookshelf is healthy, the installer uses only Homarr's published REST API to require one exact board, create the exact **Audiobooks** application, and add its 2×2 app tile at Homarr's first free position. It never replaces board content or modifies/deletes existing apps or items. The reviewed icon is Audiobookshelf's official `https://audiobookshelf.org/img/Logo.png`. A non-secret mode `0640`, owner `1000:1000` receipt at `config/.wildstone-audiobookshelf-homarr.json` records the exact inputs and either `prepared` or `complete` phase. The prepared phase is durable before the board-item POST; a retry after an unknown POST outcome refuses with a manual-recovery message rather than risking a duplicate. An exact pre-existing app without an installer receipt also refuses as ambiguous. A complete receipt plus exact board and app makes normal reruns idempotent without any unpublished board-read API. No Homarr database access, tRPC call, or full-board PUT is used. No Caddy reconciler is introduced; Caddy route installation remains an explicit reviewed platform operation.
 
 The supported API path was also qualified against the pinned Homarr **v2.15.0** live fixture exposing OpenAPI version **1.1.0**: the installer created one app and one tile, then reran from the complete receipt without another POST. That evidence does not introduce a Homarr test harness or database fixture.
 
 ## Backup and recovery
 
-Stop Audiobookshelf before backing up all four writable roots. The catalog backup inventory is `audiobooks`, `podcasts`, `config`, and `metadata`; restore bulk roots before state, then validate the two required read-only archives and start exactly one writer through direct Compose. The in-app backup excludes uploaded audiobooks and downloaded podcasts; it is partial state/metadata, not the catalog backup. Encrypt every catalog backup and apply the operator retention policy. Arcane, Homarr, Caddy, and shared sign-in are not recovery dependencies.
+Stop Audiobookshelf before backing up all four writable roots. The catalog backup inventory is `audiobooks`, `podcasts`, `config`, and `metadata`; the `config` root includes both `config/.wildstone-audiobookshelf.env` and `config/.wildstone-audiobookshelf-homarr.json`. Restoring the `config` root preserves direct-Compose inputs and the Homarr ownership receipt, so a post-restore installer rerun remains idempotent. Restore bulk roots before state, then validate the two required read-only archives and start exactly one writer through direct Compose. The in-app backup excludes uploaded audiobooks and downloaded podcasts; it is partial state/metadata, not the catalog backup. Encrypt every catalog backup and apply the operator retention policy. Arcane, Homarr, Caddy, and shared sign-in are not recovery dependencies.
 
 `latest_restore_evidence` remains `null`; issue #376 owns encrypted off-host backup and restore execution. This catalog contract does not claim that backend exists.
 

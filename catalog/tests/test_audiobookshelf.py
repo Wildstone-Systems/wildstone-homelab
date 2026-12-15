@@ -99,6 +99,10 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
                 self.assertIn("catalog version 3", text)
                 self.assertIn("audiobookshelf", text)
                 self.assertIn("homarr remains a platform service", text)
+                self.assertIn("supported authenticated homarr openapi rest", text)
+                self.assertIn("receipt", text)
+                self.assertIn("manual recovery", text)
+                self.assertNotIn("conflict-preserving manual onboarding", text)
                 self.assertIn("#390", text)
                 for phrase in stale:
                     self.assertNotIn(phrase, text)
@@ -416,8 +420,10 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
             "in-app podcast downloading is supported",
             "in-app backup excludes uploaded audiobooks and downloaded podcasts",
             "all four writable roots",
-            "--host-id host-aio",
-            ".wildstone-audiobookshelf.env",
+            "--host-id host_0123456789abcdef0123456789abcdef",
+            "config/.wildstone-audiobookshelf.env",
+            "config/.wildstone-audiobookshelf-homarr.json",
+            "Restoring the `config` root preserves",
             "docker compose --env-file",
             "neither is optional",
             "supported API",

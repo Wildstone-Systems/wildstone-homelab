@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from catalog.tests.test_audiobookshelf_installer import HomarrFixture, TEST_API_KEY
+from catalog.tests.test_audiobookshelf_installer import HomarrFixture, TEST_API_KEY, TEST_HOST_ID
 
 
 PROJECT = ROOT / "catalog/bundled/projects/audiobookshelf"
@@ -70,7 +70,7 @@ def execute():
     for key in ("CONFIG_PATH", "METADATA_PATH", "AUDIOBOOKS_PATH", "PODCASTS_PATH",
                 "AUDIOBOOK_ARCHIVE_PATH", "PODCAST_ARCHIVE_PATH", "TZ"):
         env.pop(key, None)
-    base = ["docker", "compose", "--env-file", str(app / ".wildstone-audiobookshelf.env"),
+    base = ["docker", "compose", "--env-file", str(app / "config" / ".wildstone-audiobookshelf.env"),
             "-f", str(fixture_project / "compose.yaml")]
     created_network = False
     homarr_fixture = None
@@ -87,7 +87,7 @@ def execute():
             sys.executable, "-B", str(installer),
             "--app-root", str(app), "--audiobook-archive", str(books),
             "--podcast-archive", str(podcasts), "--url", "https://audiobooks.example.test",
-            "--host-id", "host-aio", "--homarr-url", homarr.url, "--homarr-board", "Home", "--homarr-api-key-file", str(key),
+            "--host-id", TEST_HOST_ID, "--homarr-url", homarr.url, "--homarr-board", "Home", "--homarr-api-key-file", str(key),
             "--wait-timeout", "240",
         ]
         run(command, timeout=300)
@@ -96,9 +96,9 @@ def execute():
             raise SmokeError("first installer container identity refused")
         first_record = json.loads(run(["docker", "inspect", first]))[0]
         first_started = first_record["State"]["StartedAt"]
-        receipt = app / ".wildstone-audiobookshelf-homarr.json"
+        receipt = app / "config" / ".wildstone-audiobookshelf-homarr.json"
         receipt_identity = (receipt.stat().st_dev, receipt.stat().st_ino, receipt.stat().st_mtime_ns)
-        config = app / ".wildstone-audiobookshelf.env"
+        config = app / "config" / ".wildstone-audiobookshelf.env"
         config_identity = (config.stat().st_dev, config.stat().st_ino, config.stat().st_mtime_ns)
         run(base + ["config"], env=env)
         sentinel = app / "metadata" / "installer-rerun-sentinel"
@@ -113,14 +113,29 @@ def execute():
                 or config_identity != (config.stat().st_dev, config.stat().st_ino, config.stat().st_mtime_ns)
                 or [path for path, _value in homarr.posts] != ["/api/apps", "/api/boards/items"]):
             raise SmokeError("installer rerun was not idempotent")
+        config_backup = root / "config-backup"
+        expected_config = config.read_bytes(); expected_receipt = receipt.read_bytes()
+        run(base + ["down", "--remove-orphans"], env=env, timeout=120)
+        shutil.copytree(app / "config", config_backup, copy_function=shutil.copy2)
+        shutil.rmtree(app / "config")
+        shutil.copytree(config_backup, app / "config", copy_function=shutil.copy2)
+        run(base + ["config"], env=env)
+        run(command, timeout=300)
+        restored = run(base + ["ps", "-q", "audiobookshelf"], env=env)
+        restored_record = json.loads(run(["docker", "inspect", restored]))[0]
+        if (config.read_bytes() != expected_config or receipt.read_bytes() != expected_receipt
+                or restored_record["State"]["Health"]["Status"] != "healthy"
+                or [path for path, _value in homarr.posts] != ["/api/apps", "/api/boards/items"]):
+            raise SmokeError("config backup restore did not preserve installer state")
         return {"result": "pass", "container_id_preserved": True,
                 "start_timestamp_preserved": True, "health": "healthy",
                 "homarr_app_and_tile_idempotent": True, "receipt_identity_preserved": True,
                 "installer_config_identity_preserved": True, "direct_compose_config": True,
+                "config_backup_restore_preserved_installer_state": True,
                 "cleanup": "pending"}
     finally:
         try:
-            if (app / ".wildstone-audiobookshelf.env").is_file():
+            if (app / "config" / ".wildstone-audiobookshelf.env").is_file():
                 run(base + ["down", "--remove-orphans"], env=env, timeout=120, allowed=(0, 1))
         finally:
             if homarr_fixture is not None:

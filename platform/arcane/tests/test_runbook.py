@@ -884,8 +884,10 @@ class UnifiedCatalogCustodyDocumentationContracts(unittest.TestCase):
         self.assertRegex(self.catalog_flat, r"(?is)Caddy public root.{0,160}never.{0,80}private key")
         self.assertRegex(self.catalog_flat, r"(?is)Homarr remains a platform service.{0,100}rather than a catalog application")
         self.assertRegex(self.catalog_flat, r"(?is)catalog version 3.{0,100}Audiobookshelf.{0,120}first reviewed application")
-        self.assertRegex(self.catalog_flat, r"(?is)Audiobookshelf link.{0,120}visibility metadata")
-        self.assertRegex(self.catalog_flat, r"(?is)conflict-preserving manual onboarding")
+        self.assertRegex(self.catalog_flat, r"(?is)Catalog metadata.{0,160}application link.{0,80}visibility")
+        self.assertRegex(self.catalog_flat, r"(?is)supported authenticated Homarr OpenAPI REST")
+        self.assertRegex(self.catalog_flat, r"(?is)receipt.{0,160}manual recovery")
+        self.assertNotRegex(self.catalog_flat, r"(?is)conflict-preserving manual onboarding")
         self.assertRegex(self.catalog_flat, r"(?is)Catalog browsing.{0,100}installation UI.{0,80}#390")
         self.assertRegex(self.docs_flat, r"(?is)do(?:es)? not authorize.{0,100}live deployment")
 

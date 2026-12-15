@@ -69,10 +69,14 @@ reviews bounded private diff evidence and publishes/adopts it, or performs an
 exact deliberate reset. Publication never deploys or restarts containers and
 never mutates application data; deployment requires separate approval.
 
-Audiobookshelf publishes reviewed Homarr link and visibility metadata only.
-Operators apply it with conflict-preserving manual onboarding; existing boards
-and user edits are never reset or overwritten. Homarr remains a platform
-service, and catalog UI work remains deferred to #390.
+Audiobookshelf catalog metadata declares the reviewed Homarr link and visibility
+policy. The minimal application installer uses supported authenticated Homarr
+OpenAPI REST endpoints to create or reuse the exact app and add one tile. It
+never edits the Homarr database or replaces full board content. A durable
+receipt makes normal reruns conflict-preserving and idempotent; after an unknown
+item-POST outcome, the installer preserves prepared evidence and requires manual
+recovery instead of risking a duplicate. Homarr remains a platform service, and
+the future Catalog UI in issue #390 uses the same supported behavior.
 
 ## Configuration authority
 

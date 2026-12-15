@@ -100,7 +100,7 @@ def parse_args(argv):
     if (parsed.scheme != "https" or not parsed.hostname or parsed.username
             or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}):
         parser.error("--url must be an HTTPS origin without credentials, query, or fragment")
-    if re.fullmatch(r"[a-z][a-z0-9-]{0,63}", args.host_id) is None:
+    if re.fullmatch(r"host_[0-9a-f]{32}", args.host_id) is None:
         parser.error("--host-id is invalid")
     if not args.timezone or len(args.timezone) > 64 or any(ch.isspace() or ord(ch) < 33 or ord(ch) > 126 for ch in args.timezone):
         parser.error("--timezone is invalid")
@@ -173,7 +173,8 @@ def installer_config_bytes(inputs):
 
 
 def ensure_installer_config(app_root, inputs):
-    destination = app_root / INSTALL_CONFIG
+    state_root = Path(app_root) / "config"
+    destination = state_root / INSTALL_CONFIG
     expected = installer_config_bytes(inputs)
     if destination.exists() or destination.is_symlink():
         try:
@@ -206,7 +207,7 @@ def ensure_installer_config(app_root, inputs):
                 or observed != expected):
             raise InstallerError("existing installer config does not match requested inputs")
         return destination
-    temporary = app_root / (INSTALL_CONFIG + ".new")
+    temporary = state_root / (INSTALL_CONFIG + ".new")
     try:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
@@ -214,7 +215,7 @@ def ensure_installer_config(app_root, inputs):
             os.fsync(fd); os.fchmod(fd, 0o640); os.fchown(fd, 1000, 1000)
         finally: os.close(fd)
         os.replace(temporary, destination)
-        directory_fd = os.open(app_root, os.O_RDONLY | os.O_DIRECTORY)
+        directory_fd = os.open(state_root, os.O_RDONLY | os.O_DIRECTORY)
         try: os.fsync(directory_fd)
         finally: os.close(directory_fd)
     except OSError:
@@ -368,14 +369,15 @@ def _object_id(value, label):
 
 
 def _write_receipt(app_root, value):
-    destination = app_root / HOMARR_RECEIPT
+    state_root = Path(app_root) / "config"
+    destination = state_root / HOMARR_RECEIPT
     if destination.is_symlink(): raise InstallerError("Homarr receipt is invalid")
     if destination.exists():
         info = destination.stat(follow_symlinks=False)
         if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o640 or info.st_uid != 1000 or info.st_gid != 1000:
             raise InstallerError("Homarr receipt is invalid")
     raw = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
-    temporary = app_root / (HOMARR_RECEIPT + ".new")
+    temporary = state_root / (HOMARR_RECEIPT + ".new")
     try:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
@@ -383,7 +385,7 @@ def _write_receipt(app_root, value):
             os.fsync(fd); os.fchmod(fd, 0o640); os.fchown(fd, 1000, 1000)
         finally: os.close(fd)
         os.replace(temporary, destination)
-        directory_fd = os.open(app_root, os.O_RDONLY | os.O_DIRECTORY)
+        directory_fd = os.open(state_root, os.O_RDONLY | os.O_DIRECTORY)
         try: os.fsync(directory_fd)
         finally: os.close(directory_fd)
     except OSError:
@@ -393,7 +395,7 @@ def _write_receipt(app_root, value):
 
 
 def _read_receipt(app_root):
-    path = Path(app_root) / HOMARR_RECEIPT
+    path = Path(app_root) / "config" / HOMARR_RECEIPT
     if not path.exists() and not path.is_symlink(): return None
     try:
         info = path.lstat(); raw = path.read_bytes(); value = json.loads(raw)
@@ -477,13 +479,13 @@ def install(args):
     previous = _verify_receipt_inputs(app_root, args.homarr_url, inputs)
     if previous is not None and previous["phase"] == "prepared":
         raise InstallerError("Homarr onboarding failed: Homarr board item outcome is unknown; manual recovery required")
+    paths = prepare_directories(app_root)
     config = ensure_installer_config(app_root, inputs)
     env = compose_environment()
     base = ["docker", "compose", "--env-file", str(config), "-f", str(COMPOSE_FILE)]
     run_checked(["docker", "version"])
     run_checked(["docker", "compose", "version"])
     run_checked(base + ["config"], env=env)
-    paths = prepare_directories(app_root)
     network = run_checked(["docker", "network", "inspect", NETWORK], allowed=(0, 1))
     if network.returncode == 1:
         run_checked(["docker", "network", "create", NETWORK])
@@ -508,6 +510,7 @@ def install(args):
     print("Back up these application-owned roots:")
     for path in paths:
         print(f"- {path}")
+    print(f"Installer state is backed up inside: {paths[0]}")
     print(f"Archives are externally managed and not included: {book_archive}, {podcast_archive}")
 
 
