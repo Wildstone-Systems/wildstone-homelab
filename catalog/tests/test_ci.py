@@ -26,9 +26,9 @@ CATALOG_UNIT_COMMAND = (
 REBOOT_BOUNDARY_COMMAND = (
     "python3 -m unittest catalog.tests.test_real_audiobookshelf_reboot_smoke -v"
 )
-INSTALLER_UNIT_COMMAND = (
-    "sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest "
-    "catalog.tests.test_audiobookshelf_installer -v"
+PRIVILEGED_INSTALLER_COMMAND = (
+    "sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 -B "
+    "catalog/tests/real_audiobookshelf_installer_smoke.py"
 )
 
 
@@ -124,7 +124,7 @@ class CatalogCIContracts(unittest.TestCase):
             self.assertIn("--require-hashes", command)
         required = (
             CATALOG_UNIT_COMMAND,
-            INSTALLER_UNIT_COMMAND,
+            PRIVILEGED_INSTALLER_COMMAND,
             "python3 catalog/tests/real_publication_smoke.py",
             "python3 -m unittest discover -s platform/arcane/tests -p 'test_*.py' -v",
             "python3 tools/architecture/check_boundaries.py",
@@ -136,6 +136,35 @@ class CatalogCIContracts(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIn(command, block)
         self.assertRegex(block, r"WILDSTONE_CATALOG_EVIDENCE:\s*\$\{\{ runner\.temp \}\}/catalog-evidence")
+
+    def test_every_catalog_test_module_runs_once_unprivileged_before_stateful_smokes(self) -> None:
+        block = self.jobs["catalog"]
+        modules = sorted(path.name for path in (ROOT / "catalog/tests").glob("test_*.py"))
+        self.assertTrue(modules)
+        self.assertEqual(block.count(CATALOG_UNIT_COMMAND), 1)
+        self.assertNotIn("sudo -n env " + CATALOG_UNIT_COMMAND, block)
+        self.assertNotRegex(block, r"sudo[^\n]*python3[^\n]*unittest[^\n]*catalog\.tests\.")
+        unit = block.index(CATALOG_UNIT_COMMAND)
+        for command in (
+            PRIVILEGED_INSTALLER_COMMAND,
+            "python3 catalog/tests/real_audiobookshelf_smoke.py",
+            "python3 catalog/tests/real_publication_smoke.py",
+        ):
+            with self.subTest(command=command):
+                self.assertGreater(block.index(command), unit)
+        suite = unittest.defaultTestLoader.discover(
+            str(ROOT / "catalog/tests"), pattern="test_*.py", top_level_dir=str(ROOT),
+        )
+
+        def cases(candidate):
+            for item in candidate:
+                if isinstance(item, unittest.TestSuite):
+                    yield from cases(item)
+                else:
+                    yield item
+
+        discovered = sorted({case.__class__.__module__.rsplit(".", 1)[-1] + ".py" for case in cases(suite)})
+        self.assertEqual(modules, discovered)
 
     def test_dedicated_reboot_job_runs_vm_boundary_suite_after_installing_qemu(self) -> None:
         block = self.jobs["audiobookshelf-reboot"]

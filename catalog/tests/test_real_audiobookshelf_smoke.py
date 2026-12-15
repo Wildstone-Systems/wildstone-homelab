@@ -37,28 +37,42 @@ class DriverBoundaryTests(unittest.TestCase):
             directory.mkdir(parents=True)
             returned = directory / "endpoint-selected-name.mp3"
             returned.write_bytes(source.read_bytes())
-            os.chown(returned, 1000, 1000)
-            uploaded, digest = smoke._verify_uploaded_fixture(
-                root, root / "audiobooks",
-                {"path": "/audiobooks/Wildstone Fixture/Qualification Book"},
-            )
-            self.assertEqual(uploaded, returned)
-            self.assertEqual(digest, smoke.hashlib.sha256(b"fixture").hexdigest())
-            (directory / "foreign").write_bytes(b"foreign")
-            os.chown(directory / "foreign", 1000, 1000)
-            uploaded, _digest = smoke._verify_uploaded_fixture(
-                root, root / "audiobooks",
-                {"path": "/audiobooks/Wildstone Fixture/Qualification Book"},
-            )
-            self.assertEqual(uploaded, returned)
-            duplicate = directory / "duplicate"
-            duplicate.write_bytes(source.read_bytes())
-            os.chown(duplicate, 1000, 1000)
-            with self.assertRaisesRegex(smoke.SmokeError, "identity refused"):
-                smoke._verify_uploaded_fixture(
+            owned = {returned}
+            real_stat = Path.stat
+
+            def production_owner(path, *args, **kwargs):
+                info = real_stat(path, *args, **kwargs)
+                if path not in owned:
+                    return info
+                values = list(info)
+                values[4:6] = [1000, 1000]
+                return os.stat_result(values)
+
+            with mock.patch.object(Path, "stat", autospec=True, side_effect=production_owner):
+                uploaded, digest = smoke._verify_uploaded_fixture(
                     root, root / "audiobooks",
                     {"path": "/audiobooks/Wildstone Fixture/Qualification Book"},
                 )
+                self.assertEqual(uploaded, returned)
+                self.assertEqual(digest, smoke.hashlib.sha256(b"fixture").hexdigest())
+
+                foreign = directory / "foreign"
+                foreign.write_bytes(b"foreign")
+                owned.add(foreign)
+                uploaded, _digest = smoke._verify_uploaded_fixture(
+                    root, root / "audiobooks",
+                    {"path": "/audiobooks/Wildstone Fixture/Qualification Book"},
+                )
+                self.assertEqual(uploaded, returned)
+
+                duplicate = directory / "duplicate"
+                duplicate.write_bytes(source.read_bytes())
+                owned.add(duplicate)
+                with self.assertRaisesRegex(smoke.SmokeError, "identity refused"):
+                    smoke._verify_uploaded_fixture(
+                        root, root / "audiobooks",
+                        {"path": "/audiobooks/Wildstone Fixture/Qualification Book"},
+                    )
 
     def mount_row(self, path, *, source="tmpfs", fstype="tmpfs", options="rw,nosuid,nodev", mount_id=32):
         return {"filesystems": [{
