@@ -19,7 +19,8 @@ REQUIRED_JOBS = {
 CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 COMPOSE_SHA256 = "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372"
 CATALOG_UNIT_COMMAND = (
-    "sudo -n env PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest "
+    'sudo -n env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/catalog-python" '
+    "python3 -B -m unittest "
     "discover -s catalog/tests -p 'test_*.py' -v"
 )
 REBOOT_BOUNDARY_COMMAND = (
@@ -114,7 +115,9 @@ class CatalogCIContracts(unittest.TestCase):
         requirements = (ROOT / "platform/homarr/ci-requirements.txt").read_text(encoding="utf-8")
         self.assertIn("PyYAML==6.0.3", requirements)
         self.assertRegex(requirements, r"--hash=sha256:[0-9a-f]{64}")
-        self.assertIn("--require-hashes --only-binary=:all: --no-deps -r platform/homarr/ci-requirements.txt", block)
+        self.assertIn("--require-hashes --only-binary=:all: --no-deps", block)
+        self.assertIn('--target "$RUNNER_TEMP/catalog-python" -r platform/homarr/ci-requirements.txt', block)
+        self.assertIn('PYTHONPATH="$RUNNER_TEMP/catalog-python" python3 -c', block)
         self.assertIn("sudo apt-get install -y --no-install-recommends ffmpeg", block)
         self.assertIn("ffmpeg -version", block)
         for command in re.findall(r"(?m)^\s*(python3 -m pip install .*)$", block):
