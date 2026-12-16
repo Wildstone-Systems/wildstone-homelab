@@ -8,8 +8,9 @@ import json
 import os
 import re
 import stat
+import threading
+import time
 import unicodedata
-from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import TZPATH, ZoneInfo, ZoneInfoNotFoundError
@@ -34,7 +35,40 @@ _MAX_TZPATH_ROOTS = 16
 _MAX_TZ_TAB_BYTES = 1024 * 1024
 _MAX_TZ_TAB_LINES = 4096
 _MAX_CANONICAL_TIMEZONES = 1024
+_MAX_TZ_AUTHORITY_WORK = 4 * _MAX_TZ_TAB_BYTES + _MAX_TZ_TAB_LINES + 256
+_TIMEZONE_AUTHORITY_SECONDS = 1.0
 _TIMEZONE_NAME = re.compile(r"[A-Za-z_+-]+(?:/[A-Za-z0-9_+-]+)+")
+_INVALID_REQUEST = "invalid install request"
+_CONSTRUCTION_TOKEN = object()
+_OPEN_DIRECTORY = (
+    os.O_RDONLY
+    | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+)
+_OPEN_REGULAR = (
+    os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+)
+_clock = time.monotonic
+_timezone_cache_lock = threading.Lock()
+_timezone_cache: frozenset[str] | None = None
+
+
+class _AuthorityMissing(Exception):
+    """A TZPATH candidate does not contain the authority files."""
+
+
+class _AuthorityBudget:
+    __slots__ = ("deadline", "work")
+
+    def __init__(self) -> None:
+        self.deadline = _clock() + _TIMEZONE_AUTHORITY_SECONDS
+        self.work = 0
+
+    def charge(self, amount: int = 1) -> None:
+        self.work += amount
+        if self.work > _MAX_TZ_AUTHORITY_WORK or _clock() >= self.deadline:
+            raise ValidationError(_INVALID_REQUEST)
 
 
 def _closed_object(value: Any, fields: set[str], label: str) -> dict[str, Any]:
@@ -71,6 +105,7 @@ def _origin(value: Any, label: str, *, allow_loopback_http: bool) -> str:
     host = parsed.hostname
     if (
         host is None
+        or "%" in host
         or parsed.username is not None
         or parsed.password is not None
         or parsed.path
@@ -116,85 +151,233 @@ def _origin(value: Any, label: str, *, allow_loopback_http: bool) -> str:
     return value
 
 
-def _read_timezone_authority(path: str) -> bytes | None:
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+def _directory_identity(metadata: os.stat_result) -> tuple[int, int, int]:
+    return (metadata.st_dev, metadata.st_ino, stat.S_IFMT(metadata.st_mode))
+
+
+def _file_identity(metadata: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        stat.S_IFMT(metadata.st_mode),
+        metadata.st_size,
+        metadata.st_mtime_ns,
+    )
+
+
+def _canonical_root(root: Any) -> str:
+    if type(root) is not str:
+        raise ValidationError(_INVALID_REQUEST)
+    components = [] if root == "/" else root[1:].split("/")
+    if (
+        not os.path.isabs(root)
+        or len(root) > MAX_PATH_CHARS
+        or root.startswith("//")
+        or unicodedata.normalize("NFC", root) != root
+        or root != os.path.normpath(root)
+        or any(component in {"", ".", ".."} for component in components)
+    ):
+        raise ValidationError(_INVALID_REQUEST)
+    return root
+
+
+def _open_root_chain(
+    root: str, budget: _AuthorityBudget
+) -> tuple[int, list[tuple[int, str, int, tuple[int, int, int]]], list[int]]:
+    descriptors: list[int] = []
+    links: list[tuple[int, str, int, tuple[int, int, int]]] = []
     try:
-        descriptor = os.open(path, flags)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise ValidationError("canonical timezone authority is unavailable") from exc
+        budget.charge()
+        current = os.open("/", _OPEN_DIRECTORY)
+        descriptors.append(current)
+        root_metadata = os.fstat(current)
+        budget.charge()
+        if not stat.S_ISDIR(root_metadata.st_mode):
+            raise ValidationError(_INVALID_REQUEST)
+        components = () if root == "/" else root[1:].split("/")
+        for component in components:
+            try:
+                budget.charge()
+                child = os.open(component, _OPEN_DIRECTORY, dir_fd=current)
+            except FileNotFoundError as exc:
+                raise _AuthorityMissing from exc
+            descriptors.append(child)
+            metadata = os.fstat(child)
+            budget.charge()
+            if not stat.S_ISDIR(metadata.st_mode):
+                raise ValidationError(_INVALID_REQUEST)
+            links.append((current, component, child, _directory_identity(metadata)))
+            current = child
+        return current, links, descriptors
+    except BaseException:
+        for descriptor in reversed(descriptors):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        raise
+
+
+def _open_authority_file(
+    root_descriptor: int, filename: str, budget: _AuthorityBudget
+) -> tuple[int, tuple[int, int, int, int, int]]:
     try:
-        before = os.fstat(descriptor)
+        budget.charge()
+        descriptor = os.open(filename, _OPEN_REGULAR, dir_fd=root_descriptor)
+    except FileNotFoundError as exc:
+        raise _AuthorityMissing from exc
+    try:
+        metadata = os.fstat(descriptor)
+        budget.charge()
         if (
-            not stat.S_ISREG(before.st_mode)
-            or before.st_size <= 0
-            or before.st_size > _MAX_TZ_TAB_BYTES
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_size <= 0
+            or metadata.st_size > _MAX_TZ_TAB_BYTES
         ):
-            raise ValidationError("canonical timezone authority is unavailable")
-        chunks = []
-        remaining = _MAX_TZ_TAB_BYTES + 1
-        while remaining:
-            chunk = os.read(descriptor, min(64 * 1024, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        content = b"".join(chunks)
-        after = os.fstat(descriptor)
+            raise ValidationError(_INVALID_REQUEST)
+        return descriptor, _file_identity(metadata)
+    except BaseException:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        raise
+
+
+def _read_authority_file(
+    descriptor: int,
+    expected: tuple[int, int, int, int, int],
+    budget: _AuthorityBudget,
+) -> bytes:
+    chunks: list[bytes] = []
+    remaining = _MAX_TZ_TAB_BYTES + 1
+    while remaining:
+        budget.charge()
+        chunk = os.read(descriptor, min(64 * 1024, remaining))
+        if type(chunk) is not bytes:
+            raise ValidationError(_INVALID_REQUEST)
+        if not chunk:
+            break
+        budget.charge(len(chunk))
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    content = b"".join(chunks)
+    metadata = os.fstat(descriptor)
+    budget.charge()
+    if (
+        len(content) > _MAX_TZ_TAB_BYTES
+        or len(content) != expected[3]
+        or _file_identity(metadata) != expected
+    ):
+        raise ValidationError(_INVALID_REQUEST)
+    return content
+
+
+def _revalidate_authority_snapshot(
+    links: list[tuple[int, str, int, tuple[int, int, int]]],
+    root_descriptor: int,
+    files: list[tuple[str, int, tuple[int, int, int, int, int]]],
+    budget: _AuthorityBudget,
+) -> None:
+    for parent, component, child, expected in links:
+        child_metadata = os.fstat(child)
+        entry_metadata = os.stat(component, dir_fd=parent, follow_symlinks=False)
+        budget.charge(2)
         if (
-            len(content) > _MAX_TZ_TAB_BYTES
-            or len(content) != before.st_size
-            or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
-            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+            _directory_identity(child_metadata) != expected
+            or _directory_identity(entry_metadata) != expected
+            or not stat.S_ISDIR(entry_metadata.st_mode)
         ):
-            raise ValidationError("canonical timezone authority changed during validation")
-        return content
+            raise ValidationError(_INVALID_REQUEST)
+    for filename, descriptor, expected in files:
+        descriptor_metadata = os.fstat(descriptor)
+        entry_metadata = os.stat(filename, dir_fd=root_descriptor, follow_symlinks=False)
+        budget.charge(2)
+        if (
+            _file_identity(descriptor_metadata) != expected
+            or _file_identity(entry_metadata) != expected
+            or not stat.S_ISREG(entry_metadata.st_mode)
+        ):
+            raise ValidationError(_INVALID_REQUEST)
+
+
+def _read_authority_root(root: str, budget: _AuthorityBudget) -> tuple[bytes, bytes]:
+    root_descriptor, links, descriptors = _open_root_chain(root, budget)
+    files: list[tuple[str, int, tuple[int, int, int, int, int]]] = []
+    try:
+        for filename in ("zone1970.tab", "zone.tab"):
+            descriptor, identity = _open_authority_file(
+                root_descriptor, filename, budget
+            )
+            files.append((filename, descriptor, identity))
+        contents = tuple(
+            _read_authority_file(descriptor, identity, budget)
+            for _, descriptor, identity in files
+        )
+        _revalidate_authority_snapshot(links, root_descriptor, files, budget)
+        return contents[0], contents[1]
     finally:
-        os.close(descriptor)
+        for _, descriptor, _ in reversed(files):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        for descriptor in reversed(descriptors):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
 
 
-def _canonical_timezones() -> frozenset[str]:
+def _load_canonical_timezones() -> frozenset[str]:
     roots = TZPATH
     if type(roots) is not tuple or not 1 <= len(roots) <= _MAX_TZPATH_ROOTS:
-        raise ValidationError("canonical timezone authority is unavailable")
-    authority: list[bytes] = []
-    for root in roots:
-        if type(root) is not str or not os.path.isabs(root):
-            raise ValidationError("canonical timezone authority is unavailable")
-        root_authority = []
-        for filename in ("zone1970.tab", "zone.tab"):
-            content = _read_timezone_authority(os.path.join(root, filename))
-            if content is not None:
-                root_authority.append(content)
-        if root_authority:
-            authority = root_authority
-            break
-    if not authority:
-        raise ValidationError("canonical timezone authority is unavailable")
+        raise ValidationError(_INVALID_REQUEST)
+    budget = _AuthorityBudget()
+    authority: tuple[bytes, bytes] | None = None
+    for candidate in roots:
+        root = _canonical_root(candidate)
+        try:
+            authority = _read_authority_root(root, budget)
+        except _AuthorityMissing:
+            continue
+        break
+    if authority is None:
+        raise ValidationError(_INVALID_REQUEST)
 
     names = {"UTC"}
     line_count = 0
-    try:
-        for content in authority:
-            for line in content.decode("utf-8", "strict").splitlines():
-                line_count += 1
-                if line_count > _MAX_TZ_TAB_LINES:
-                    raise ValidationError("canonical timezone authority exceeds v1 bounds")
-                if not line or line.startswith("#"):
-                    continue
-                fields = line.split("\t")
-                if len(fields) < 3:
-                    raise ValidationError("canonical timezone authority is invalid")
-                name = fields[2]
-                if _TIMEZONE_NAME.fullmatch(name) is None:
-                    raise ValidationError("canonical timezone authority is invalid")
-                names.add(name)
-                if len(names) > _MAX_CANONICAL_TIMEZONES:
-                    raise ValidationError("canonical timezone authority exceeds v1 bounds")
-    except UnicodeError as exc:
-        raise ValidationError("canonical timezone authority is invalid") from exc
+    for content in authority:
+        text = content.decode("utf-8", "strict")
+        for line in text.splitlines():
+            budget.charge(len(line) + 1)
+            line_count += 1
+            if line_count > _MAX_TZ_TAB_LINES:
+                raise ValidationError(_INVALID_REQUEST)
+            if not line or line.startswith("#"):
+                continue
+            fields = line.split("\t")
+            if len(fields) < 3 or _TIMEZONE_NAME.fullmatch(fields[2]) is None:
+                raise ValidationError(_INVALID_REQUEST)
+            names.add(fields[2])
+            if len(names) > _MAX_CANONICAL_TIMEZONES:
+                raise ValidationError(_INVALID_REQUEST)
     return frozenset(names)
+
+
+def _canonical_timezones() -> frozenset[str]:
+    global _timezone_cache
+    with _timezone_cache_lock:
+        if _timezone_cache is None:
+            _timezone_cache = _load_canonical_timezones()
+        return _timezone_cache
+
+
+def _refresh_timezone_authority_for_tests() -> None:
+    """Clear the one-entry authority cache; intended only for isolated tests."""
+    global _timezone_cache
+    with _timezone_cache_lock:
+        _timezone_cache = None
 
 
 def _timezone(value: Any) -> str:
@@ -225,6 +408,63 @@ def _canonical_absolute_path(value: Any) -> str:
     return value
 
 
+class CatalogSelection(tuple):
+    __slots__ = ()
+
+    def __new__(cls, *args: Any, **kwargs: Any):
+        if (
+            kwargs
+            or len(args) != 2
+            or args[0] is not _CONSTRUCTION_TOKEN
+            or type(args[1]) is not tuple
+            or len(args[1]) != 3
+        ):
+            raise ValidationError(_INVALID_REQUEST)
+        return tuple.__new__(cls, args[1])
+
+    id = property(lambda self: self[0])
+    version = property(lambda self: self[1])
+    digest = property(lambda self: self[2])
+
+
+class BindingSelection(tuple):
+    __slots__ = ()
+
+    def __new__(cls, *args: Any, **kwargs: Any):
+        if (
+            kwargs
+            or len(args) != 2
+            or args[0] is not _CONSTRUCTION_TOKEN
+            or type(args[1]) is not tuple
+            or len(args[1]) != 2
+        ):
+            raise ValidationError(_INVALID_REQUEST)
+        return tuple.__new__(cls, args[1])
+
+    id = property(lambda self: self[0])
+    path = property(lambda self: self[1])
+
+
+class ReviewedOptions(tuple):
+    __slots__ = ()
+
+    def __new__(cls, *args: Any, **kwargs: Any):
+        if (
+            kwargs
+            or len(args) != 2
+            or args[0] is not _CONSTRUCTION_TOKEN
+            or type(args[1]) is not tuple
+            or len(args[1]) != 4
+        ):
+            raise ValidationError(_INVALID_REQUEST)
+        return tuple.__new__(cls, args[1])
+
+    application_origin = property(lambda self: self[0])
+    timezone = property(lambda self: self[1])
+    homarr_origin = property(lambda self: self[2])
+    homarr_board = property(lambda self: self[3])
+
+
 def _bindings_are_unique_and_disjoint(bindings: list[BindingSelection]) -> bool:
     ids = [binding.id for binding in bindings]
     paths = [binding.path.casefold() for binding in bindings]
@@ -237,133 +477,161 @@ def _bindings_are_unique_and_disjoint(bindings: list[BindingSelection]) -> bool:
     )
 
 
-@dataclass(frozen=True)
-class CatalogSelection:
-    id: str
-    version: str
-    digest: str
+def _request_dict(values: tuple[Any, ...]) -> dict[str, Any]:
+    catalog = values[2]
+    bindings = values[6]
+    options = values[7]
+    return {
+        "schema_version": values[0],
+        "request_id": values[1],
+        "catalog": {
+            "id": catalog.id,
+            "version": catalog.version,
+            "digest": catalog.digest,
+        },
+        "project_name": values[3],
+        "service_id": values[4],
+        "designated_host": values[5],
+        "bindings": [
+            {"id": binding.id, "path": binding.path} for binding in bindings
+        ],
+        "options": {
+            "application_origin": options.application_origin,
+            "timezone": options.timezone,
+            "homarr_origin": options.homarr_origin,
+            "homarr_board": options.homarr_board,
+        },
+    }
 
 
-@dataclass(frozen=True)
-class BindingSelection:
-    id: str
-    path: str
+def _parse_request(raw: str | bytes) -> "InstallRequestV1":
+    document = _closed_object(
+        load_bounded_json(raw),
+        {
+            "schema_version",
+            "request_id",
+            "catalog",
+            "project_name",
+            "service_id",
+            "designated_host",
+            "bindings",
+            "options",
+        },
+        "install request",
+    )
+    if type(document["schema_version"]) is not int or document["schema_version"] != 1:
+        raise ValidationError("unsupported schema_version")
+    catalog_value = _closed_object(
+        document["catalog"], {"id", "version", "digest"}, "catalog"
+    )
+    catalog = CatalogSelection(
+        _CONSTRUCTION_TOKEN,
+        (
+            validate_project_name(catalog_value["id"]),
+            _matching_text(catalog_value["version"], _VERSION, "catalog.version"),
+            _matching_text(catalog_value["digest"], _DIGEST, "catalog.digest"),
+        ),
+    )
+    bindings_value = document["bindings"]
+    if (
+        type(bindings_value) is not list
+        or not 1 <= len(bindings_value) <= MAX_COLLECTION_ITEMS
+    ):
+        raise ValidationError("invalid bindings")
+    bindings: list[BindingSelection] = []
+    for value in bindings_value:
+        value = _closed_object(value, {"id", "path"}, "binding")
+        bindings.append(
+            BindingSelection(
+                _CONSTRUCTION_TOKEN,
+                (
+                    validate_project_name(value["id"]),
+                    _canonical_absolute_path(value["path"]),
+                ),
+            )
+        )
+    if not _bindings_are_unique_and_disjoint(bindings):
+        raise ValidationError("duplicate or overlapping bindings")
+    options_value = _closed_object(
+        document["options"],
+        {"application_origin", "timezone", "homarr_origin", "homarr_board"},
+        "options",
+    )
+    options = ReviewedOptions(
+        _CONSTRUCTION_TOKEN,
+        (
+            _origin(
+                options_value["application_origin"],
+                "options.application_origin",
+                allow_loopback_http=False,
+            ),
+            _timezone(options_value["timezone"]),
+            _origin(
+                options_value["homarr_origin"],
+                "options.homarr_origin",
+                allow_loopback_http=True,
+            ),
+            _text(options_value["homarr_board"], "options.homarr_board"),
+        ),
+    )
+    values = (
+        1,
+        _matching_text(document["request_id"], _REQUEST_ID, "request_id"),
+        catalog,
+        validate_project_name(document["project_name"]),
+        validate_service_id(document["service_id"]),
+        validate_host_id(document["designated_host"]),
+        tuple(sorted(bindings, key=lambda item: item.id)),
+        options,
+    )
+    canonical = json.dumps(
+        _request_dict(values), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()
+    return InstallRequestV1(_CONSTRUCTION_TOKEN, values + (canonical, digest))
 
 
-@dataclass(frozen=True)
-class ReviewedOptions:
-    application_origin: str
-    timezone: str
-    homarr_origin: str
-    homarr_board: str
+class InstallRequestV1(tuple):
+    __slots__ = ()
 
+    def __new__(cls, *args: Any, **kwargs: Any):
+        if (
+            kwargs
+            or len(args) != 2
+            or args[0] is not _CONSTRUCTION_TOKEN
+            or type(args[1]) is not tuple
+            or len(args[1]) != 10
+        ):
+            raise ValidationError(_INVALID_REQUEST)
+        return tuple.__new__(cls, args[1])
 
-@dataclass(frozen=True)
-class InstallRequestV1:
-    schema_version: int
-    request_id: str
-    catalog: CatalogSelection
-    project_name: str
-    service_id: str
-    designated_host: str
-    bindings: tuple[BindingSelection, ...]
-    options: ReviewedOptions
+    schema_version = property(lambda self: self[0])
+    request_id = property(lambda self: self[1])
+    catalog = property(lambda self: self[2])
+    project_name = property(lambda self: self[3])
+    service_id = property(lambda self: self[4])
+    designated_host = property(lambda self: self[5])
+    bindings = property(lambda self: self[6])
+    options = property(lambda self: self[7])
+    canonical_json = property(lambda self: self[8])
+    request_sha256 = property(lambda self: self[9])
 
     @classmethod
     def from_json(cls, raw: str | bytes) -> "InstallRequestV1":
-        document = _closed_object(
-            load_bounded_json(raw),
-            {
-                "schema_version",
-                "request_id",
-                "catalog",
-                "project_name",
-                "service_id",
-                "designated_host",
-                "bindings",
-                "options",
-            },
-            "install request",
-        )
-        if type(document["schema_version"]) is not int or document["schema_version"] != 1:
-            raise ValidationError("unsupported schema_version")
-        catalog = _closed_object(document["catalog"], {"id", "version", "digest"}, "catalog")
-        bindings_value = document["bindings"]
-        if type(bindings_value) is not list or not 1 <= len(bindings_value) <= MAX_COLLECTION_ITEMS:
-            raise ValidationError("invalid bindings")
-        bindings = []
-        for value in bindings_value:
-            value = _closed_object(value, {"id", "path"}, "binding")
-            bindings.append(
-                BindingSelection(
-                    validate_project_name(value["id"]),
-                    _canonical_absolute_path(value["path"]),
-                )
-            )
-        if not _bindings_are_unique_and_disjoint(bindings):
-            raise ValidationError("duplicate or overlapping bindings")
-        options = _closed_object(
-            document["options"],
-            {"application_origin", "timezone", "homarr_origin", "homarr_board"},
-            "options",
-        )
-        return cls(
-            1,
-            _matching_text(document["request_id"], _REQUEST_ID, "request_id"),
-            CatalogSelection(
-                validate_project_name(catalog["id"]),
-                _matching_text(catalog["version"], _VERSION, "catalog.version"),
-                _matching_text(catalog["digest"], _DIGEST, "catalog.digest"),
-            ),
-            validate_project_name(document["project_name"]),
-            validate_service_id(document["service_id"]),
-            validate_host_id(document["designated_host"]),
-            tuple(sorted(bindings, key=lambda item: item.id)),
-            ReviewedOptions(
-                _origin(
-                    options["application_origin"],
-                    "options.application_origin",
-                    allow_loopback_http=False,
-                ),
-                _timezone(options["timezone"]),
-                _origin(
-                    options["homarr_origin"],
-                    "options.homarr_origin",
-                    allow_loopback_http=True,
-                ),
-                _text(options["homarr_board"], "options.homarr_board"),
-            ),
-        )
+        if type(raw) not in (str, bytes):
+            raise ValidationError(_INVALID_REQUEST)
+        try:
+            return _parse_request(raw)
+        except (
+            ValidationError,
+            ValueError,
+            TypeError,
+            OSError,
+            UnicodeError,
+            OverflowError,
+            RecursionError,
+        ):
+            raise ValidationError(_INVALID_REQUEST) from None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
-            "schema_version": self.schema_version,
-            "request_id": self.request_id,
-            "catalog": {
-                "id": self.catalog.id,
-                "version": self.catalog.version,
-                "digest": self.catalog.digest,
-            },
-            "project_name": self.project_name,
-            "service_id": self.service_id,
-            "designated_host": self.designated_host,
-            "bindings": [
-                {"id": binding.id, "path": binding.path} for binding in self.bindings
-            ],
-            "options": {
-                "application_origin": self.options.application_origin,
-                "timezone": self.options.timezone,
-                "homarr_origin": self.options.homarr_origin,
-                "homarr_board": self.options.homarr_board,
-            },
-        }
-
-    @property
-    def canonical_json(self) -> bytes:
-        return json.dumps(
-            self.as_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
-
-    @property
-    def request_sha256(self) -> str:
-        return hashlib.sha256(self.canonical_json).hexdigest()
+        return _request_dict(self)
