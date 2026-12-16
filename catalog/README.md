@@ -19,6 +19,83 @@ metadata before repeating the full real-Compose model equality check. Metadata
 v1 and v2 remain supported with their existing path behavior for existing
 non-installation projects.
 
+## Read-only installation storage evidence (issue #391 slice 3)
+
+`catalog.storage_preflight.inspect(reviewed_policy, selections)` returns an exact
+frozen, bounded evidence record. `revalidate(evidence, reviewed_policy, selections)`
+returns `None` only after a new complete observation matches; failures raise a
+fixed redacted `StorageRefusal`. These are internal privileged-backend seams,
+not DTO parsers: the caller must derive the exact `InstallationPolicy` from the
+validated, reviewed v3 catalog metadata, never from client policy. Selections are
+exact `RenderBindings` containing the request's paths. No policy-weakening knobs,
+filesystem-root overrides, injected observation providers, or mutating operations
+are exposed. Full policy syntax uses the same parser as `ProjectMetadata`, and
+complete, unique, canonical ASCII, disjoint path selections use the production
+renderer validator. Returned authority and paths are copied, not caller aliases.
+
+Every component is opened without following links, fingerprinted by device,
+inode, type/mode, UID/GID and nanosecond ctime, and pinned during observation.
+An absent application-owned leaf requires its exact existing parent; required
+external paths never become planned-absent evidence. Existing directories must
+match declared owner/group/mode and the application's UID/GID DAC access, not
+just inspecting-root access. Final-directory aliases are refused. No directory
+contents are recursively scanned. Kernel mountinfo is read through one retained
+read-only descriptor and matched to each final/parent descriptor's kernel mount
+ID and device. Evidence includes the effective mount record (ID, parent ID,
+device, root, exact mountpoint, source, filesystem, mount/optional/super options).
+Exact mountpoint, source and filesystem requirements are enforced when declared.
+`read_only` is application bind policy: an external read-only input may live on
+a writable host filesystem. Application-owned writable paths require host `rw`.
+Free bytes are recorded when required and must still meet the threshold, while
+filesystem identity remains exact; harmless free-byte variation is not drift.
+
+One bounded call comprises forward capture, semantic authority/mount checks,
+reverse observation, then final authority/mount/namespace/component-metadata
+checks. It ends at the last retained-metadata/deadline check, not at deployment.
+This is point-in-time evidence, **not atomic multi-object isolation, a writer
+fence, or post-return immutability**. Unobserved changes that restore all
+kernel-visible evidence are not detectable. Later approved deployment must
+revalidate immediately before its first mutation. No plan, approval, publication,
+adapter, Docker, network, Homarr, or CLI behavior is added by this slice.
+
+All passes share cumulative byte, entry/work, syscall and monotonic-time budgets:
+64 MiB charged bytes, 32 million charged entry/work and syscall units, and ten
+seconds. The inherited renderer/timezone validator is conservatively charged its
+whole authority-work ceiling plus bounded binding-comparison work on each call,
+even with a warm cache. Mountinfo additionally caps each read at 2 MiB and 16,384
+entries. At most 4,096 component descriptors are pinned (plus mountinfo and
+transient traversal/fdinfo descriptors); exhaustion refuses. Unconditional FD
+cleanup is outside the observation deadline/work ceiling and itself bounded by
+the descriptor count. Kernel filesystem calls cannot be preempted by Python;
+an over-deadline syscall refuses when it returns. No hard real-time completion
+claim is made for an unresponsive filesystem.
+
+**Bootstrap reuse assessment:** `bootstrap/preflight.py`'s `_descriptor_path`,
+`_fingerprint`, `_path_unchanged`, `_read_fd`, and `findmnt` probe were inspected.
+They allow a nearest existing ancestor rather than only a missing leaf, lack
+cumulative syscall/deadline accounting, omit mode from the comparable fingerprint,
+and use a general command runner with buffered output. Direct reuse cannot meet
+this contract. Extracting and retrofitting them would change bootstrap's existing
+missing-path/command/diagnostic behavior and broaden this read-only catalog slice.
+Bootstrap is deliberately unchanged; no general storage framework is introduced.
+Only the existing v3 policy parser is extracted within `catalog/schema.py` for
+shared production validation, without changing metadata behavior.
+
+Qualification (isolated temporary fixtures and real local read-only observation;
+no host mounts or application deployment):
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest catalog.tests.test_storage_preflight -v
+```
+
+The suite crosses every captured mutable source with later observation phases,
+including final validation, exercises mutation/restoration and late earlier-parent
+changes, charges exact cumulative budget boundaries, injects every observed read
+I/O call failure, rejects hostile DTO/container/evidence shapes without callbacks,
+and checks descriptor cleanup on success, refusal and interruption. Every case
+runs under process, network and publication-mutation tripwires. The reviewed
+Audiobookshelf policy and future source/filesystem-policy fixture are included.
+
 ## One project root and one classifier
 
 Every durable project definition has exactly one canonical path:

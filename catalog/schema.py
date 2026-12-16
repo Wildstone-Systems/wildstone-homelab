@@ -1686,6 +1686,72 @@ class InstallationPolicy:
     bindings: tuple[InstallationBindingPolicy, ...]
 
 
+def _parse_installation_policy(value: Any) -> InstallationPolicy:
+    installation_value = _object(value, {"bindings"}, "metadata.installation")
+    policies: list[InstallationBindingPolicy] = []
+    policy_keys = {
+        "id", "target", "kind", "read_only", "create_policy", "uid", "gid",
+        "mode", "mountpoint_required", "expected_mount_source",
+        "allowed_filesystems", "minimum_free_bytes",
+    }
+    filesystem_pattern = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
+    for index, item in enumerate(_array(installation_value["bindings"], "installation.bindings")):
+        policy = _object(item, policy_keys, f"installation.binding[{index}]")
+        kind = _string(policy["kind"], None, "installation.kind")
+        create_policy = _string(policy["create_policy"], None, "installation.create_policy")
+        if kind not in {"application-owned", "external"}:
+            raise ValidationError("unsupported installation binding kind")
+        if create_policy not in {"create-leaf", "require-existing"}:
+            raise ValidationError("unsupported installation create policy")
+        mode = _string(policy["mode"], re.compile(r"0[0-7]{3}"), "installation.mode")
+        mountpoint_required = _boolean(
+            policy["mountpoint_required"], "installation.mountpoint_required"
+        )
+        expected_source = policy["expected_mount_source"]
+        if expected_source is not None:
+            expected_source = _safe_v3_absolute_path(
+                expected_source, "installation.expected_mount_source"
+            )
+        filesystems = tuple(
+            _string(value, filesystem_pattern, "installation.allowed_filesystem")
+            for value in _array(
+                policy["allowed_filesystems"], "installation.allowed_filesystems"
+            )
+        )
+        if len(filesystems) != len(set(filesystems)):
+            raise ValidationError("duplicate installation filesystem")
+        minimum_free_bytes = policy["minimum_free_bytes"]
+        if minimum_free_bytes is not None and (
+            type(minimum_free_bytes) is not int
+            or not 0 <= minimum_free_bytes <= 9223372036854775807
+        ):
+            raise ValidationError("invalid installation minimum free bytes")
+        if (
+            (kind == "application-owned")
+            != (create_policy == "create-leaf")
+            or (kind == "application-owned" and policy["read_only"] is not False)
+            or (kind == "application-owned" and mountpoint_required)
+            or (kind == "external" and policy["read_only"] is not True)
+            or (not mountpoint_required and (expected_source is not None or filesystems))
+        ):
+            raise ValidationError("incoherent installation binding policy")
+        policies.append(InstallationBindingPolicy(
+            _string(policy["id"], _ID, "installation.id"),
+            _safe_v3_absolute_path(policy["target"], "installation.target"),
+            kind,
+            _boolean(policy["read_only"], "installation.read_only"),
+            create_policy,
+            _integer(policy["uid"], "installation.uid", 0, 65535),
+            _integer(policy["gid"], "installation.gid", 0, 65535),
+            mode,
+            mountpoint_required,
+            expected_source,
+            filesystems,
+            minimum_free_bytes,
+        ))
+    return InstallationPolicy(tuple(policies))
+
+
 @dataclass(frozen=True)
 class SecretReference:
     name: str
@@ -1895,69 +1961,7 @@ class ProjectMetadata:
 
         installation = None
         if schema_version == 3:
-            installation_value = _object(document["installation"], {"bindings"}, "metadata.installation")
-            policies: list[InstallationBindingPolicy] = []
-            policy_keys = {
-                "id", "target", "kind", "read_only", "create_policy", "uid", "gid",
-                "mode", "mountpoint_required", "expected_mount_source",
-                "allowed_filesystems", "minimum_free_bytes",
-            }
-            filesystem_pattern = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
-            for index, item in enumerate(_array(installation_value["bindings"], "installation.bindings")):
-                policy = _object(item, policy_keys, f"installation.binding[{index}]")
-                kind = _string(policy["kind"], None, "installation.kind")
-                create_policy = _string(policy["create_policy"], None, "installation.create_policy")
-                if kind not in {"application-owned", "external"}:
-                    raise ValidationError("unsupported installation binding kind")
-                if create_policy not in {"create-leaf", "require-existing"}:
-                    raise ValidationError("unsupported installation create policy")
-                mode = _string(policy["mode"], re.compile(r"0[0-7]{3}"), "installation.mode")
-                mountpoint_required = _boolean(
-                    policy["mountpoint_required"], "installation.mountpoint_required"
-                )
-                expected_source = policy["expected_mount_source"]
-                if expected_source is not None:
-                    expected_source = _safe_v3_absolute_path(
-                        expected_source, "installation.expected_mount_source"
-                    )
-                filesystems = tuple(
-                    _string(value, filesystem_pattern, "installation.allowed_filesystem")
-                    for value in _array(
-                        policy["allowed_filesystems"], "installation.allowed_filesystems"
-                    )
-                )
-                if len(filesystems) != len(set(filesystems)):
-                    raise ValidationError("duplicate installation filesystem")
-                minimum_free_bytes = policy["minimum_free_bytes"]
-                if minimum_free_bytes is not None and (
-                    type(minimum_free_bytes) is not int
-                    or not 0 <= minimum_free_bytes <= 9223372036854775807
-                ):
-                    raise ValidationError("invalid installation minimum free bytes")
-                if (
-                    (kind == "application-owned")
-                    != (create_policy == "create-leaf")
-                    or (kind == "application-owned" and policy["read_only"] is not False)
-                    or (kind == "application-owned" and mountpoint_required)
-                    or (kind == "external" and policy["read_only"] is not True)
-                    or (not mountpoint_required and (expected_source is not None or filesystems))
-                ):
-                    raise ValidationError("incoherent installation binding policy")
-                policies.append(InstallationBindingPolicy(
-                    _string(policy["id"], _ID, "installation.id"),
-                    _safe_v3_absolute_path(policy["target"], "installation.target"),
-                    kind,
-                    _boolean(policy["read_only"], "installation.read_only"),
-                    create_policy,
-                    _integer(policy["uid"], "installation.uid", 0, 65535),
-                    _integer(policy["gid"], "installation.gid", 0, 65535),
-                    mode,
-                    mountpoint_required,
-                    expected_source,
-                    filesystems,
-                    minimum_free_bytes,
-                ))
-            installation = InstallationPolicy(tuple(policies))
+            installation = _parse_installation_policy(document["installation"])
 
         secrets = []
         for index, item in enumerate(_array(document["secret_references"], "metadata.secret_references")):
