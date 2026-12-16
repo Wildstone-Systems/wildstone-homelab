@@ -628,7 +628,8 @@ def _read_baseline(
 
 def preflight(
     compose: Path, source_directory: Path, destination_directory: Path, baseline: Path,
-    *, baseline_directory_fd: int | None = None, operation_budget: Any = None,
+    *, baseline_directory_fd: int | None = None,
+    environment: dict[str, str] | None = None, operation_budget: Any = None,
 ) -> None:
     compose_fd = _open_compose_input(
         compose, source_directory, operation_budget=operation_budget,
@@ -638,11 +639,11 @@ def preflight(
         env_fd, env_path = _open_environment(source_directory, operation_budget)
         resolved_model = _render_open_input(
             compose_fd, source_directory, env_fd, env_path,
-            raw_paths=False, operation_budget=operation_budget,
+            raw_paths=False, environment=environment, operation_budget=operation_budget,
         )
         raw_model = _render_open_input(
             compose_fd, source_directory, env_fd, env_path,
-            raw_paths=True, operation_budget=operation_budget,
+            raw_paths=True, environment=environment, operation_budget=operation_budget,
         )
     finally:
         os.close(compose_fd)
@@ -673,6 +674,7 @@ def preflight(
 def verify(
     compose: Path, compose_root: Path, project_directory: Path, baseline: Path,
     *, directory_fds: tuple[int, ...] = (), baseline_directory_fd: int | None = None,
+    environment: dict[str, str] | None = None,
     operation_budget: Any = None,
 ) -> None:
     expected = _read_baseline(
@@ -680,7 +682,7 @@ def verify(
     )
     observed = storage_snapshot(render(
         compose, compose_root, project_directory,
-        raw_paths=False, directory_fds=directory_fds,
+        raw_paths=False, environment=environment, directory_fds=directory_fds,
         operation_budget=operation_budget,
     ))
     if observed != expected:

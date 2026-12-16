@@ -189,6 +189,224 @@ def reviewed_render_bindings_from_inventory(
     return RenderBindings(service_id, designated_host, tuple(selections), timezone)
 
 
+def candidate_render_bindings_from_inventory(
+    service_id: str,
+    designated_host: str,
+    files: Iterable[object],
+) -> RenderBindings:
+    """Derive immutable v3 selections from one retained candidate inventory."""
+
+    if type(files) is not tuple:
+        raise ValidationError("invalid candidate project inventory")
+    retained = files
+    if (
+        not retained
+        or len(retained) > MAX_PROJECT_FILES
+        or any(type(item) not in (RenderedFile, ProjectInventoryFile) for item in retained)
+        or type(service_id) is not str
+        or _SERVICE_ID.fullmatch(service_id) is None
+        or type(designated_host) is not str
+        or _HOST_ID.fullmatch(designated_host) is None
+    ):
+        raise ValidationError("invalid candidate project inventory")
+    paths = [object.__getattribute__(item, "path") for item in retained]
+    if (
+        any(type(path) is not str for path in paths)
+        or len(paths) != len(set(paths))
+        or len({path.casefold() for path in paths}) != len(paths)
+    ):
+        raise ValidationError("invalid candidate project inventory")
+    metadata_files = [item for item in retained if object.__getattribute__(item, "path") == "project.metadata.json"]
+    model_files = [item for item in retained if object.__getattribute__(item, "path") == "compose.rendered.json"]
+    fixture_files = [item for item in retained if object.__getattribute__(item, "path") == "compose.fixture.env"]
+    if len(metadata_files) != 1 or len(fixture_files) > 1:
+        raise ValidationError("invalid candidate project inventory")
+    metadata = load_bounded_json(object.__getattribute__(metadata_files[0], "content"))
+    if not isinstance(metadata, dict) or type(metadata.get("schema_version")) is not int:
+        raise ValidationError("invalid candidate project metadata")
+    if metadata["schema_version"] in {1, 2}:
+        return RenderBindings(service_id, designated_host)
+    if metadata["schema_version"] != 3:
+        raise ValidationError("invalid candidate project metadata")
+    if len(model_files) != 1:
+        raise ValidationError("invalid candidate project inventory")
+    if metadata.get("service_id") != service_id or metadata.get("designated_host") != designated_host:
+        raise ValidationError("candidate identity does not match render bindings")
+
+    installation = metadata.get("installation")
+    policies = installation.get("bindings") if type(installation) is dict and set(installation) == {"bindings"} else None
+    storage = metadata.get("persistent_storage")
+    mounts = metadata.get("required_mounts")
+    policy_keys = {
+        "id", "target", "kind", "read_only", "create_policy", "uid", "gid",
+        "mode", "mountpoint_required", "expected_mount_source",
+        "allowed_filesystems", "minimum_free_bytes",
+    }
+    if not isinstance(policies, list) or not isinstance(storage, list) or not isinstance(mounts, list):
+        raise ValidationError("invalid candidate installation policy")
+    policy_targets: dict[str, str] = {}
+    for policy in policies:
+        if type(policy) is not dict or set(policy) != policy_keys:
+            raise ValidationError("invalid candidate installation policy")
+        identifier = policy.get("id")
+        target = policy.get("target")
+        if (
+            type(identifier) is not str
+            or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?", identifier) is None
+            or type(target) is not str
+            or identifier in policy_targets
+            or any(identifier.casefold() == value.casefold() for value in policy_targets)
+        ):
+            raise ValidationError("invalid candidate installation policy")
+        policy_targets[identifier] = target
+
+    try:
+        from catalog.installation import _canonical_absolute_path, _timezone
+    except Exception as exc:
+        raise ValidationError("candidate binding authority is unavailable") from exc
+    try:
+        canonical_policy_targets = {
+            identifier: _canonical_absolute_path(target)
+            for identifier, target in policy_targets.items()
+        }
+    except ValidationError:
+        raise ValidationError("invalid candidate installation policy") from None
+    if canonical_policy_targets != policy_targets:
+        raise ValidationError("invalid candidate installation policy")
+    selections: dict[str, str] = {}
+    metadata_targets: dict[str, str] = {}
+    storage_keys = {"id", "kind", "role", "source", "target", "create_host_path", "continuity"}
+    mount_keys = {"id", "source", "target", "read_only", "create_host_path"}
+    for item, expected_keys in (
+        *((item, storage_keys) for item in storage),
+        *((item, mount_keys) for item in mounts),
+    ):
+        if type(item) is not dict or set(item) != expected_keys:
+            raise ValidationError("invalid candidate binding metadata")
+        identifier = item.get("id")
+        source = item.get("source")
+        target = item.get("target")
+        if (
+            type(identifier) is not str
+            or identifier in selections
+            or type(source) is not str
+            or type(target) is not str
+        ):
+            raise ValidationError("invalid candidate binding metadata")
+        try:
+            selections[identifier] = _canonical_absolute_path(source)
+            metadata_targets[identifier] = _canonical_absolute_path(target)
+        except ValidationError:
+            raise ValidationError("invalid candidate binding metadata") from None
+    if set(selections) != set(policy_targets) or metadata_targets != policy_targets:
+        raise ValidationError("candidate binding policy coverage is incomplete")
+    folded_sources = [source.casefold() for source in selections.values()]
+    if (
+        len(folded_sources) != len(set(folded_sources))
+        or any(
+            left.startswith(right + "/") or right.startswith(left + "/")
+            for index, left in enumerate(folded_sources)
+            for right in folded_sources[index + 1:]
+        )
+    ):
+        raise ValidationError("candidate binding paths overlap")
+
+    model = load_bounded_json(object.__getattribute__(model_files[0], "content"))
+    services = model.get("services") if isinstance(model, dict) else None
+    if not isinstance(services, dict) or not services:
+        raise ValidationError("invalid candidate normalized Compose model")
+    by_target: dict[str, str] = {}
+    model_timezones: list[str] = []
+    for service in services.values():
+        if not isinstance(service, dict):
+            raise ValidationError("invalid candidate normalized Compose model")
+        volumes = service.get("volumes", [])
+        if not isinstance(volumes, list):
+            raise ValidationError("invalid candidate normalized Compose model")
+        for volume in volumes:
+            if not isinstance(volume, dict) or volume.get("type") != "bind":
+                continue
+            if set(volume) - {"type", "source", "target", "read_only", "bind"}:
+                raise ValidationError("invalid candidate normalized Compose model")
+            source = volume.get("source")
+            target = volume.get("target")
+            if type(source) is not str or type(target) is not str or target in by_target:
+                raise ValidationError("invalid candidate normalized Compose model")
+            try:
+                by_target[_canonical_absolute_path(target)] = _canonical_absolute_path(source)
+            except ValidationError:
+                raise ValidationError("invalid candidate normalized Compose model") from None
+        environment = service.get("environment")
+        if isinstance(environment, dict) and "TZ" in environment:
+            if type(environment["TZ"]) is not str:
+                raise ValidationError("invalid candidate reviewed timezone")
+            model_timezones.append(environment["TZ"])
+    expected_by_target = {
+        policy_targets[identifier]: source for identifier, source in selections.items()
+    }
+    if by_target != expected_by_target or len(model_timezones) != 1:
+        raise ValidationError("candidate metadata and normalized model disagree")
+    timezone = model_timezones[0]
+    try:
+        if _timezone(timezone) != timezone:
+            raise ValidationError("invalid candidate reviewed timezone")
+    except Exception:
+        raise ValidationError("invalid candidate reviewed timezone") from None
+
+    if fixture_files:
+        fixture = compose_fixture_environment_from_inventory(fixture_files)
+        if fixture.get("TZ") != timezone:
+            raise ValidationError("candidate fixture and normalized model disagree")
+        fixture_values = list(fixture.values())
+        if any(fixture_values.count(source) != 1 for source in selections.values()):
+            raise ValidationError("candidate fixture and binding metadata disagree")
+    return RenderBindings(
+        service_id, designated_host, tuple(sorted(selections.items())), timezone,
+    )
+
+
+def compose_fixture_environment_from_inventory(
+    files: Iterable[object],
+) -> dict[str, str]:
+    """Parse one retained Compose fixture environment into exact built-ins."""
+
+    try:
+        retained = tuple(files)
+    except Exception as exc:
+        raise ValidationError("Compose fixture environment is invalid") from exc
+    if (
+        len(retained) != 1
+        or type(retained[0]) not in (RenderedFile, ProjectInventoryFile)
+        or object.__getattribute__(retained[0], "path") != "compose.fixture.env"
+    ):
+        raise ValidationError("Compose fixture environment is invalid")
+    content = object.__getattribute__(retained[0], "content")
+    if type(content) is not bytes or len(content) > MAX_PROJECT_FILE_BYTES:
+        raise ValidationError("Compose fixture environment is invalid")
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValidationError("Compose fixture environment is invalid") from exc
+    runtime_keys = {
+        "PATH", "HOME", "DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT",
+        "XDG_RUNTIME_DIR", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    }
+    environment = compose_bind_guard._compose_environment()
+    environment.setdefault("PATH", os.defpath)
+    for line in text.splitlines():
+        key, separator, value = line.partition("=")
+        if (
+            not separator
+            or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) is None
+            or key in runtime_keys
+            or key in environment
+            or "\x00" in value
+        ):
+            raise ValidationError("Compose fixture environment is invalid")
+        environment[key] = value
+    return environment
+
+
 def _canonical_root(value: str | Path) -> Path:
     if type(value) not in (str, type(Path())):
         raise ValidationError("catalog source root must be a canonical absolute path")

@@ -11,6 +11,8 @@ from jsonschema import Draft202012Validator
 from catalog.installation import _timezone
 from catalog.render import (
     RenderBindings,
+    RenderedFile,
+    candidate_render_bindings_from_inventory,
     render_catalog_project,
     reviewed_render_bindings,
 )
@@ -139,6 +141,42 @@ class InstallationBindingSchemaTests(unittest.TestCase):
 
 
 class BindingAwareRenderTests(unittest.TestCase):
+    def test_candidate_inventory_derives_exact_reviewed_selections(self):
+        rendered = render_catalog_project(entry(), bindings(), PROJECT_ROOT)
+
+        derived = candidate_render_bindings_from_inventory(
+            SERVICE_ID, HOST_ID, rendered.inventory,
+        )
+
+        self.assertEqual(dict(derived.binding_sources), dict(SOURCES))
+        self.assertEqual(derived.timezone, "UTC")
+
+    def test_candidate_inventory_refuses_hostile_items_without_execution(self):
+        rendered = render_catalog_project(entry(), bindings(), PROJECT_ROOT)
+        calls = []
+
+        class HostileFile(RenderedFile):
+            def __getattribute__(self, name):
+                calls.append(name)
+                raise AssertionError("hostile behavior executed")
+
+        hostile = HostileFile("project.metadata.json", False, b"{}")
+        inventory = (hostile, *rendered.inventory[1:])
+        with self.assertRaisesRegex(ValidationError, "invalid candidate project inventory"):
+            candidate_render_bindings_from_inventory(SERVICE_ID, HOST_ID, inventory)
+        self.assertEqual([], calls)
+
+        class HostileInventory(tuple):
+            def __iter__(self):
+                calls.append("iter")
+                raise AssertionError("hostile behavior executed")
+
+        with self.assertRaisesRegex(ValidationError, "invalid candidate project inventory"):
+            candidate_render_bindings_from_inventory(
+                SERVICE_ID, HOST_ID, HostileInventory(rendered.inventory),
+            )
+        self.assertEqual([], calls)
+
     def test_reviewed_default_consumer_builds_complete_v3_bindings(self):
         reviewed = reviewed_render_bindings(SERVICE_ID, HOST_ID, PROJECT_ROOT)
         self.assertEqual(dict(reviewed.binding_sources), {

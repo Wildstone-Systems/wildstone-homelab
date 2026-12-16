@@ -24,9 +24,10 @@ from pathlib import Path, PurePosixPath
 from typing import Callable, Mapping, Protocol
 
 from catalog.render import (
+    candidate_render_bindings_from_inventory,
     canonical_project_digest,
+    compose_fixture_environment_from_inventory,
     render_catalog_project,
-    reviewed_render_bindings_from_inventory,
 )
 from catalog.schema import (
     MAX_COLLECTION_ITEMS,
@@ -573,6 +574,9 @@ class PublicationPlan:
     _operation_budget: OperationBudget = field(repr=False, compare=False)
     _known_hosts: tuple[tuple[str, tuple[str, ...]], ...] = field(repr=False, compare=False)
     _catalog_authority: "ownership.CatalogAuthoritySnapshot" = field(
+        repr=False, compare=False,
+    )
+    _compose_environment: tuple[tuple[str, str], ...] = field(
         repr=False, compare=False,
     )
     _source_snapshot: "_TreeSnapshot" = field(repr=False, compare=False)
@@ -2099,12 +2103,13 @@ def _bounded_existing_projects(
 
 def _canonical_compose_model(
     candidate: Path, destination: Path, *, directory_fds: tuple[int, ...] = (),
+    environment: dict[str, str] | None = None,
     operation_budget: OperationBudget | None = None,
 ) -> bytes:
     try:
         model = compose_bind_guard.render(
             candidate / "compose.yaml", candidate, destination, raw_paths=False,
-            directory_fds=directory_fds,
+            environment=environment, directory_fds=directory_fds,
             operation_budget=operation_budget,
         )
         return (
@@ -4062,10 +4067,10 @@ class Publication:
                 ) == (reference.id, reference.version, reference.digest)]
                 if len(matches) != 1:
                     raise _action_refused()
-                render_bindings = reviewed_render_bindings_from_inventory(
+                render_bindings = candidate_render_bindings_from_inventory(
                     request.service_id,
                     request.observing_host,
-                    authority.source_loader(Path("/"), matches[0]),
+                    old_inventory,
                 )
                 rendered = render_catalog_project(
                     matches[0], render_bindings,
@@ -4986,6 +4991,23 @@ class Publication:
         if type(plan) is not PublicationPlan:
             raise PublicationError("publication refused")
         if (
+            type(plan._compose_environment) is not tuple
+            or len(plan._compose_environment) > MAX_COLLECTION_ITEMS
+            or any(
+                type(item) is not tuple
+                or len(item) != 2
+                or type(item[0]) is not str
+                or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", item[0]) is None
+                or type(item[1]) is not str
+                or "\x00" in item[1]
+                for item in plan._compose_environment
+            )
+            or tuple(sorted(plan._compose_environment)) != plan._compose_environment
+            or len({key for key, _value in plan._compose_environment})
+            != len(plan._compose_environment)
+        ):
+            raise PublicationError("publication refused")
+        if (
             plan._action_intent.action is not CustodyAction.PUBLISH
             and _capability is not _ACTION_PUBLISH_CAPABILITY
         ):
@@ -5031,6 +5053,7 @@ class Publication:
                 plan.storage_baseline,
                 directory_fds=(plan._session.session_fd,),
                 baseline_directory_fd=plan._session.session_fd,
+                environment=dict(plan._compose_environment) or None,
                 operation_budget=budget,
             )
             plan._source_snapshot.revalidate()
@@ -5391,6 +5414,8 @@ class Publication:
             )
             catalog_entry = None
             rendered_catalog = None
+            candidate_bindings = None
+            catalog_environment = None
             if request.catalog_ref is not None:
                 catalog_entry = next(
                     (
@@ -5406,6 +5431,14 @@ class Publication:
             source_snapshot = _TreeSnapshot.capture(
                 source, operation_budget=operation_budget,
             )
+            if catalog_entry is not None:
+                source_inventory = inventory_project_files(
+                    source, operation_budget=operation_budget,
+                )
+                source_snapshot.revalidate()
+                candidate_bindings = candidate_render_bindings_from_inventory(
+                    request.service_id, request.observing_host, source_inventory,
+                )
             _bounded_existing_projects(
                 projects_namespace, request.project_name, request.service_id,
                 request.known_hosts, operation_budget,
@@ -5458,19 +5491,21 @@ class Publication:
                 raise PublicationRecoveryRequired(owned_session.name) from exc
             session = Path(f"/proc/self/fd/{owned_session.session_fd}")
             if catalog_entry is not None:
-                render_bindings = reviewed_render_bindings_from_inventory(
-                    request.service_id,
-                    request.observing_host,
-                    catalog_authority.source_loader(Path("/"), catalog_entry),
-                )
                 rendered_catalog = render_catalog_project(
                     catalog_entry,
-                    render_bindings,
+                    candidate_bindings,
                     Path("/"),
                     source_loader=catalog_authority.source_loader,
                     private_root=owned_session.path,
                     private_root_fd=owned_session.session_fd,
                     operation_budget=operation_budget,
+                )
+                fixture_items = [
+                    item for item in rendered_catalog.inventory
+                    if item.path == "compose.fixture.env"
+                ]
+                catalog_environment = compose_fixture_environment_from_inventory(
+                    fixture_items,
                 )
             candidate_parent = session / "projects"
             operation_budget.charge_namespace_entry()
@@ -5492,6 +5527,7 @@ class Publication:
             compose_bind_guard.preflight(
                 source / "compose.yaml", source, destination, baseline,
                 baseline_directory_fd=owned_session.session_fd,
+                environment=catalog_environment,
                 operation_budget=operation_budget,
             )
             if self._after_preflight_hook is not None:
@@ -5534,6 +5570,7 @@ class Publication:
                 self._after_copy_hook(candidate)
             actual_model = _canonical_compose_model(
                 candidate, destination, directory_fds=(owned_session.session_fd,),
+                environment=catalog_environment,
                 operation_budget=operation_budget,
             )
             if self._after_render_hook is not None:
@@ -5593,6 +5630,7 @@ class Publication:
                 candidate / "compose.yaml", candidate, destination, baseline,
                 directory_fds=(owned_session.session_fd,),
                 baseline_directory_fd=owned_session.session_fd,
+                environment=catalog_environment,
                 operation_budget=operation_budget,
             )
             if self._after_verify_hook is not None:
@@ -5697,6 +5735,7 @@ class Publication:
                 operation_budget,
                 tuple(sorted(request.known_hosts.items())),
                 catalog_authority,
+                tuple(sorted((catalog_environment or {}).items())),
                 source_snapshot,
                 candidate_snapshot,
                 destination_snapshot,

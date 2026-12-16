@@ -1584,35 +1584,22 @@ def build_report(
                     )
                     if entry is None:
                         raise OwnershipError("unknown catalog provenance")
-                    from catalog.render import RenderBindings, render_catalog_project
+                    from catalog.render import (
+                        RenderedFile,
+                        candidate_render_bindings_from_inventory,
+                        render_catalog_project,
+                    )
                     try:
-                        render_bindings = RenderBindings(
-                            metadata.service_id, metadata.designated_host
+                        render_bindings = candidate_render_bindings_from_inventory(
+                            metadata.service_id,
+                            metadata.designated_host,
+                            tuple(
+                                RenderedFile(path, executable, content)
+                                for path, executable, content in (
+                                    committed if committed is not None else candidate_inventory
+                                )
+                            ),
                         )
-                        if metadata.installation is not None:
-                            selections = tuple(
-                                (item.id, item.source)
-                                for item in (*metadata.persistent_storage, *metadata.required_mounts)
-                            )
-                            models = [item[2] for item in definitions if item[0] == "compose.rendered.json"]
-                            if len(models) != 1:
-                                raise ValidationError("normalized Compose model is required")
-                            model = load_bounded_json(models[0])
-                            timezones = {
-                                service.get("environment", {}).get("TZ")
-                                for service in model.get("services", {}).values()
-                                if isinstance(service, dict)
-                                and isinstance(service.get("environment"), dict)
-                                and type(service["environment"].get("TZ")) is str
-                            }
-                            if len(timezones) != 1:
-                                raise ValidationError("reviewed timezone is required")
-                            render_bindings = RenderBindings(
-                                metadata.service_id,
-                                metadata.designated_host,
-                                selections,
-                                timezones.pop(),
-                            )
                         rendered = render_catalog_project(
                             entry,
                             render_bindings,
