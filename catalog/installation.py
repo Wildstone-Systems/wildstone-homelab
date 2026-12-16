@@ -47,7 +47,10 @@ _OPEN_DIRECTORY = (
     | getattr(os, "O_NOFOLLOW", 0)
 )
 _OPEN_REGULAR = (
-    os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    os.O_RDONLY
+    | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
 )
 _clock = time.monotonic
 _timezone_cache_lock = threading.Lock()
@@ -151,17 +154,23 @@ def _origin(value: Any, label: str, *, allow_loopback_http: bool) -> str:
     return value
 
 
-def _directory_identity(metadata: os.stat_result) -> tuple[int, int, int]:
-    return (metadata.st_dev, metadata.st_ino, stat.S_IFMT(metadata.st_mode))
+def _directory_identity(metadata: os.stat_result) -> tuple[int, int, int, int]:
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        stat.S_IFMT(metadata.st_mode),
+        metadata.st_ctime_ns,
+    )
 
 
-def _file_identity(metadata: os.stat_result) -> tuple[int, int, int, int, int]:
+def _file_identity(metadata: os.stat_result) -> tuple[int, int, int, int, int, int]:
     return (
         metadata.st_dev,
         metadata.st_ino,
         stat.S_IFMT(metadata.st_mode),
         metadata.st_size,
         metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
     )
 
 
@@ -183,9 +192,9 @@ def _canonical_root(root: Any) -> str:
 
 def _open_root_chain(
     root: str, budget: _AuthorityBudget
-) -> tuple[int, list[tuple[int, str, int, tuple[int, int, int]]], list[int]]:
+) -> tuple[int, list[tuple[int, str, int, tuple[int, int, int, int]]], list[int]]:
     descriptors: list[int] = []
-    links: list[tuple[int, str, int, tuple[int, int, int]]] = []
+    links: list[tuple[int, str, int, tuple[int, int, int, int]]] = []
     try:
         budget.charge()
         current = os.open("/", _OPEN_DIRECTORY)
@@ -220,7 +229,7 @@ def _open_root_chain(
 
 def _open_authority_file(
     root_descriptor: int, filename: str, budget: _AuthorityBudget
-) -> tuple[int, tuple[int, int, int, int, int]]:
+) -> tuple[int, tuple[int, int, int, int, int, int]]:
     try:
         budget.charge()
         descriptor = os.open(filename, _OPEN_REGULAR, dir_fd=root_descriptor)
@@ -246,7 +255,7 @@ def _open_authority_file(
 
 def _read_authority_file(
     descriptor: int,
-    expected: tuple[int, int, int, int, int],
+    expected: tuple[int, int, int, int, int, int],
     budget: _AuthorityBudget,
 ) -> bytes:
     chunks: list[bytes] = []
@@ -274,9 +283,9 @@ def _read_authority_file(
 
 
 def _revalidate_authority_snapshot(
-    links: list[tuple[int, str, int, tuple[int, int, int]]],
+    links: list[tuple[int, str, int, tuple[int, int, int, int]]],
     root_descriptor: int,
-    files: list[tuple[str, int, tuple[int, int, int, int, int]]],
+    files: list[tuple[str, int, tuple[int, int, int, int, int, int]]],
     budget: _AuthorityBudget,
 ) -> None:
     for parent, component, child, expected in links:
@@ -301,21 +310,26 @@ def _revalidate_authority_snapshot(
             raise ValidationError(_INVALID_REQUEST)
 
 
-def _read_authority_root(root: str, budget: _AuthorityBudget) -> tuple[bytes, bytes]:
+def _read_authority_root(root: str, budget: _AuthorityBudget) -> tuple[bytes, ...]:
     root_descriptor, links, descriptors = _open_root_chain(root, budget)
-    files: list[tuple[str, int, tuple[int, int, int, int, int]]] = []
+    files: list[tuple[str, int, tuple[int, int, int, int, int, int]]] = []
     try:
         for filename in ("zone1970.tab", "zone.tab"):
-            descriptor, identity = _open_authority_file(
-                root_descriptor, filename, budget
-            )
+            try:
+                descriptor, identity = _open_authority_file(
+                    root_descriptor, filename, budget
+                )
+            except _AuthorityMissing:
+                continue
             files.append((filename, descriptor, identity))
+        if not files:
+            raise _AuthorityMissing
         contents = tuple(
             _read_authority_file(descriptor, identity, budget)
             for _, descriptor, identity in files
         )
         _revalidate_authority_snapshot(links, root_descriptor, files, budget)
-        return contents[0], contents[1]
+        return contents
     finally:
         for _, descriptor, _ in reversed(files):
             try:
@@ -334,7 +348,7 @@ def _load_canonical_timezones() -> frozenset[str]:
     if type(roots) is not tuple or not 1 <= len(roots) <= _MAX_TZPATH_ROOTS:
         raise ValidationError(_INVALID_REQUEST)
     budget = _AuthorityBudget()
-    authority: tuple[bytes, bytes] | None = None
+    authority: tuple[bytes, ...] | None = None
     for candidate in roots:
         root = _canonical_root(candidate)
         try:
@@ -422,9 +436,9 @@ class CatalogSelection(tuple):
             raise ValidationError(_INVALID_REQUEST)
         return tuple.__new__(cls, args[1])
 
-    id = property(lambda self: self[0])
-    version = property(lambda self: self[1])
-    digest = property(lambda self: self[2])
+    id = property(lambda self: _validated_catalog_snapshot(self)[0])
+    version = property(lambda self: _validated_catalog_snapshot(self)[1])
+    digest = property(lambda self: _validated_catalog_snapshot(self)[2])
 
 
 class BindingSelection(tuple):
@@ -441,8 +455,8 @@ class BindingSelection(tuple):
             raise ValidationError(_INVALID_REQUEST)
         return tuple.__new__(cls, args[1])
 
-    id = property(lambda self: self[0])
-    path = property(lambda self: self[1])
+    id = property(lambda self: _validated_binding_snapshot(self)[0])
+    path = property(lambda self: _validated_binding_snapshot(self)[1])
 
 
 class ReviewedOptions(tuple):
@@ -459,10 +473,68 @@ class ReviewedOptions(tuple):
             raise ValidationError(_INVALID_REQUEST)
         return tuple.__new__(cls, args[1])
 
-    application_origin = property(lambda self: self[0])
-    timezone = property(lambda self: self[1])
-    homarr_origin = property(lambda self: self[2])
-    homarr_board = property(lambda self: self[3])
+    application_origin = property(lambda self: _validated_options_snapshot(self)[0])
+    timezone = property(lambda self: _validated_options_snapshot(self)[1])
+    homarr_origin = property(lambda self: _validated_options_snapshot(self)[2])
+    homarr_board = property(lambda self: _validated_options_snapshot(self)[3])
+
+
+def _validated_catalog_snapshot(value: Any) -> tuple[str, str, str]:
+    try:
+        if type(value) is not CatalogSelection or tuple.__len__(value) != 3:
+            raise ValidationError(_INVALID_REQUEST)
+        values = tuple(tuple.__iter__(value))
+        if (
+            validate_project_name(values[0]) != values[0]
+            or _matching_text(values[1], _VERSION, "catalog.version") != values[1]
+            or _matching_text(values[2], _DIGEST, "catalog.digest") != values[2]
+        ):
+            raise ValidationError(_INVALID_REQUEST)
+        return values
+    except Exception:
+        raise ValidationError(_INVALID_REQUEST) from None
+
+
+def _validated_binding_snapshot(value: Any) -> tuple[str, str]:
+    try:
+        if type(value) is not BindingSelection or tuple.__len__(value) != 2:
+            raise ValidationError(_INVALID_REQUEST)
+        values = tuple(tuple.__iter__(value))
+        if (
+            validate_project_name(values[0]) != values[0]
+            or _canonical_absolute_path(values[1]) != values[1]
+        ):
+            raise ValidationError(_INVALID_REQUEST)
+        return values
+    except Exception:
+        raise ValidationError(_INVALID_REQUEST) from None
+
+
+def _validated_options_snapshot(value: Any) -> tuple[str, str, str, str]:
+    try:
+        if type(value) is not ReviewedOptions or tuple.__len__(value) != 4:
+            raise ValidationError(_INVALID_REQUEST)
+        values = tuple(tuple.__iter__(value))
+        if (
+            _origin(
+                values[0],
+                "options.application_origin",
+                allow_loopback_http=False,
+            )
+            != values[0]
+            or _timezone(values[1]) != values[1]
+            or _origin(
+                values[2],
+                "options.homarr_origin",
+                allow_loopback_http=True,
+            )
+            != values[2]
+            or _text(values[3], "options.homarr_board") != values[3]
+        ):
+            raise ValidationError(_INVALID_REQUEST)
+        return values
+    except Exception:
+        raise ValidationError(_INVALID_REQUEST) from None
 
 
 def _bindings_are_unique_and_disjoint(bindings: list[BindingSelection]) -> bool:
@@ -591,6 +663,46 @@ def _parse_request(raw: str | bytes) -> "InstallRequestV1":
     return InstallRequestV1(_CONSTRUCTION_TOKEN, values + (canonical, digest))
 
 
+def _validated_request_snapshot(value: Any) -> tuple[Any, ...]:
+    try:
+        if type(value) is not InstallRequestV1 or tuple.__len__(value) != 10:
+            raise ValidationError(_INVALID_REQUEST)
+        values = tuple(tuple.__iter__(value))
+        if type(values[0]) is not int or values[0] != 1:
+            raise ValidationError(_INVALID_REQUEST)
+        _matching_text(values[1], _REQUEST_ID, "request_id")
+        _validated_catalog_snapshot(values[2])
+        validate_project_name(values[3])
+        validate_service_id(values[4])
+        validate_host_id(values[5])
+        bindings = values[6]
+        if (
+            type(bindings) is not tuple
+            or not 1 <= len(bindings) <= MAX_COLLECTION_ITEMS
+        ):
+            raise ValidationError(_INVALID_REQUEST)
+        for binding in bindings:
+            _validated_binding_snapshot(binding)
+        if tuple(sorted(bindings, key=lambda item: item.id)) != bindings:
+            raise ValidationError(_INVALID_REQUEST)
+        if not _bindings_are_unique_and_disjoint(list(bindings)):
+            raise ValidationError(_INVALID_REQUEST)
+        _validated_options_snapshot(values[7])
+        if type(values[8]) is not bytes or type(values[9]) is not str:
+            raise ValidationError(_INVALID_REQUEST)
+        canonical = json.dumps(
+            _request_dict(values[:8]),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if canonical != values[8] or hashlib.sha256(canonical).hexdigest() != values[9]:
+            raise ValidationError(_INVALID_REQUEST)
+        return values
+    except Exception:
+        raise ValidationError(_INVALID_REQUEST) from None
+
+
 class InstallRequestV1(tuple):
     __slots__ = ()
 
@@ -605,16 +717,16 @@ class InstallRequestV1(tuple):
             raise ValidationError(_INVALID_REQUEST)
         return tuple.__new__(cls, args[1])
 
-    schema_version = property(lambda self: self[0])
-    request_id = property(lambda self: self[1])
-    catalog = property(lambda self: self[2])
-    project_name = property(lambda self: self[3])
-    service_id = property(lambda self: self[4])
-    designated_host = property(lambda self: self[5])
-    bindings = property(lambda self: self[6])
-    options = property(lambda self: self[7])
-    canonical_json = property(lambda self: self[8])
-    request_sha256 = property(lambda self: self[9])
+    schema_version = property(lambda self: _validated_request_snapshot(self)[0])
+    request_id = property(lambda self: _validated_request_snapshot(self)[1])
+    catalog = property(lambda self: _validated_request_snapshot(self)[2])
+    project_name = property(lambda self: _validated_request_snapshot(self)[3])
+    service_id = property(lambda self: _validated_request_snapshot(self)[4])
+    designated_host = property(lambda self: _validated_request_snapshot(self)[5])
+    bindings = property(lambda self: _validated_request_snapshot(self)[6])
+    options = property(lambda self: _validated_request_snapshot(self)[7])
+    canonical_json = property(lambda self: _validated_request_snapshot(self)[8])
+    request_sha256 = property(lambda self: _validated_request_snapshot(self)[9])
 
     @classmethod
     def from_json(cls, raw: str | bytes) -> "InstallRequestV1":
@@ -634,4 +746,4 @@ class InstallRequestV1(tuple):
             raise ValidationError(_INVALID_REQUEST) from None
 
     def as_dict(self) -> dict[str, Any]:
-        return _request_dict(self)
+        return _request_dict(_validated_request_snapshot(self))

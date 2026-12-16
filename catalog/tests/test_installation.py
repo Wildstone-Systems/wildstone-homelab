@@ -2,6 +2,8 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from copy import deepcopy
 from pathlib import Path
@@ -124,6 +126,86 @@ class InstallRequestV1Tests(unittest.TestCase):
                 object.__setattr__(target, name, value)
         with self.assertRaises(TypeError):
             request.bindings[0] = request.bindings[1]
+
+    def test_forged_tuple_records_never_expose_unvalidated_snapshot_data(self):
+        forged_records = (
+            (
+                tuple.__new__(
+                    installation.CatalogSelection,
+                    ("wildstone-bundled", "3", "ATTACKER-DIGEST"),
+                ),
+                ("id", "version", "digest"),
+            ),
+            (
+                tuple.__new__(
+                    installation.BindingSelection,
+                    ("config", "ATTACKER-RELATIVE-PATH"),
+                ),
+                ("id", "path"),
+            ),
+            (
+                tuple.__new__(
+                    installation.ReviewedOptions,
+                    (
+                        "https://books.wildstone.home.arpa",
+                        "ATTACKER/TIMEZONE",
+                        "https://wildstone.home.arpa",
+                        "Home",
+                    ),
+                ),
+                ("application_origin", "timezone", "homarr_origin", "homarr_board"),
+            ),
+        )
+        for forged, attributes in forged_records:
+            for attribute in attributes:
+                with self.subTest(
+                    record=type(forged), attribute=attribute
+                ), self.assertRaisesRegex(ValidationError, r"^invalid install request$"):
+                    getattr(forged, attribute)
+
+        valid = installation.InstallRequestV1.from_json(
+            json.dumps(valid_document()).encode()
+        )
+        invalid_binding = tuple.__new__(
+            installation.BindingSelection,
+            ("config", "ATTACKER-RELATIVE-PATH"),
+        )
+        forged_requests = (
+            tuple.__new__(
+                installation.InstallRequestV1,
+                tuple(valid[:8])
+                + (b"ATTACKER-CANONICAL-BYTES", valid.request_sha256),
+            ),
+            tuple.__new__(
+                installation.InstallRequestV1,
+                tuple(valid[:8]) + (valid.canonical_json, "a" * 64),
+            ),
+            tuple.__new__(
+                installation.InstallRequestV1,
+                tuple(valid[:6])
+                + ((invalid_binding,), valid.options, valid.canonical_json, valid.request_sha256),
+            ),
+        )
+        request_accesses = (
+            "schema_version",
+            "request_id",
+            "catalog",
+            "project_name",
+            "service_id",
+            "designated_host",
+            "bindings",
+            "options",
+            "canonical_json",
+            "request_sha256",
+        )
+        for forged in forged_requests:
+            for attribute in request_accesses:
+                with self.subTest(attribute=attribute), self.assertRaisesRegex(
+                    ValidationError, r"^invalid install request$"
+                ):
+                    getattr(forged, attribute)
+            with self.assertRaisesRegex(ValidationError, r"^invalid install request$"):
+                forged.as_dict()
 
     def test_raw_boundary_rejects_hostile_types_without_behavior_and_redacts(self):
         calls = []
@@ -427,6 +509,17 @@ class TimezoneAuthorityTests(unittest.TestCase):
                 json.dumps(valid_document()).encode()
             )
 
+    def test_timezone_authority_accepts_either_regular_authority_file(self):
+        for retained in ("zone1970.tab", "zone.tab"):
+            with self.subTest(retained=retained), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary) / "zoneinfo"
+                write_timezone_authority(root)
+                for filename in ("zone1970.tab", "zone.tab"):
+                    if filename != retained:
+                        (root / filename).unlink()
+                parsed = self.parse_with_root(root)
+                self.assertEqual(parsed.options.timezone, "America/Chicago")
+
     def test_timezone_authority_rejects_symlinked_ancestor(self):
         with tempfile.TemporaryDirectory() as temporary:
             parent = Path(temporary)
@@ -493,6 +586,84 @@ class TimezoneAuthorityTests(unittest.TestCase):
                         installation.InstallRequestV1.from_json(
                             json.dumps(valid_document()).encode()
                         )
+
+    def test_timezone_authority_rejects_same_inode_rewrite_with_restored_mtime(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "zoneinfo"
+            write_timezone_authority(root)
+            zone_tab = root / "zone.tab"
+            original_metadata = zone_tab.stat()
+            time.sleep(0.01)
+            original_read = os.read
+            rewritten = False
+
+            def rewrite_zone_tab(descriptor, size):
+                nonlocal rewritten
+                if not rewritten:
+                    rewritten = True
+                    with zone_tab.open("r+b", buffering=0) as authority:
+                        authority.write(b"US\t+415100-0873900\tAmerica/Detroit\n")
+                    os.utime(
+                        zone_tab,
+                        ns=(original_metadata.st_atime_ns, original_metadata.st_mtime_ns),
+                    )
+                return original_read(descriptor, size)
+
+            with mock.patch.object(installation, "TZPATH", (str(root),)):
+                refresh_timezone_cache()
+                with mock.patch.object(
+                    installation.os, "read", side_effect=rewrite_zone_tab
+                ):
+                    with self.assertRaisesRegex(
+                        ValidationError, r"^invalid install request$"
+                    ):
+                        installation.InstallRequestV1.from_json(
+                            json.dumps(valid_document()).encode()
+                        )
+
+    def test_timezone_authority_refuses_fifo_without_blocking_or_leaking(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "zoneinfo"
+            write_timezone_authority(root)
+            fifo = root / "zone1970.tab"
+            fifo.unlink()
+            os.mkfifo(fifo)
+            descriptors_before = set(os.listdir("/proc/self/fd"))
+            outcome = []
+
+            def parse():
+                try:
+                    installation.InstallRequestV1.from_json(
+                        json.dumps(valid_document()).encode()
+                    )
+                except Exception as exc:
+                    outcome.append(exc)
+
+            with mock.patch.object(installation, "TZPATH", (str(root),)):
+                refresh_timezone_cache()
+                parser = threading.Thread(target=parse, daemon=True)
+                parser.start()
+                parser.join(installation._TIMEZONE_AUTHORITY_SECONDS / 4)
+                blocked = parser.is_alive()
+                if blocked:
+                    writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    os.close(writer)
+                    parser.join(installation._TIMEZONE_AUTHORITY_SECONDS)
+                fifo.unlink()
+                fifo.write_text(
+                    "US\t+415100-0873900\tAmerica/Chicago\n", encoding="utf-8"
+                )
+                recovered = installation.InstallRequestV1.from_json(
+                    json.dumps(valid_document()).encode()
+                )
+
+            self.assertFalse(blocked, "FIFO authority open blocked under the cache lock")
+            self.assertFalse(parser.is_alive())
+            self.assertEqual(len(outcome), 1)
+            self.assertIs(type(outcome[0]), ValidationError)
+            self.assertEqual(str(outcome[0]), "invalid install request")
+            self.assertEqual(recovered.options.timezone, "America/Chicago")
+            self.assertEqual(set(os.listdir("/proc/self/fd")), descriptors_before)
 
     def test_timezone_authority_io_and_decode_failures_are_redacted(self):
         payload = "ATTACKER-TIMEZONE-IO-PAYLOAD"
