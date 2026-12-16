@@ -279,7 +279,7 @@ jobs:
               chown -R "$RUNNER_UID:$RUNNER_GID" "$UNIT_WORKSPACE"
               cd "$UNIT_WORKSPACE/repo"
               exec setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups \
-                env -u PYTHONPATH HOME="$RUNNER_HOME" TMPDIR="$UNIT_WORKSPACE/tmp" PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/catalog-venv/bin/python" -B -m unittest discover -s catalog/tests -p "test_*.py" -v
+                env -u PYTHONPATH HOME="$RUNNER_HOME" TMPDIR="$UNIT_WORKSPACE/tmp" PATH="$RUNNER_TEMP/catalog-venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/catalog-venv/bin/python" -B -m unittest discover -s catalog/tests -p "test_*.py" -v
             '
       - name: Isolated real Audiobookshelf installer qualification
         run: sudo -n env -u PYTHONPATH PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/catalog-venv/bin/python" -B catalog/tests/real_audiobookshelf_installer_smoke.py
