@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import os
 import re
+import stat
 import unicodedata
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import TZPATH, ZoneInfo, ZoneInfoNotFoundError
 
 from catalog.schema import (
     MAX_COLLECTION_ITEMS,
@@ -28,6 +30,11 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _REQUEST_ID = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 )
+_MAX_TZPATH_ROOTS = 16
+_MAX_TZ_TAB_BYTES = 1024 * 1024
+_MAX_TZ_TAB_LINES = 4096
+_MAX_CANONICAL_TIMEZONES = 1024
+_TIMEZONE_NAME = re.compile(r"[A-Za-z_+-]+(?:/[A-Za-z0-9_+-]+)+")
 
 
 def _closed_object(value: Any, fields: set[str], label: str) -> dict[str, Any]:
@@ -87,9 +94,18 @@ def _origin(value: Any, label: str, *, allow_loopback_http: bool) -> str:
         allow_loopback_http and parsed.scheme == "http" and is_loopback
     ):
         raise ValidationError(f"invalid {label}")
-    if port in {80, 443}:
+    if port is not None and (
+        not 1 <= port <= 65535
+        or (parsed.scheme == "https" and port == 443)
+        or (parsed.scheme == "http" and port == 80)
+    ):
         raise ValidationError(f"invalid {label}")
-    canonical_host = f"[{host}]" if address is not None and address.version == 6 else host
+    canonical_host_value = str(address) if address is not None else host
+    canonical_host = (
+        f"[{canonical_host_value}]"
+        if address is not None and address.version == 6
+        else canonical_host_value
+    )
     canonical = f"{parsed.scheme}://{canonical_host}"
     if port is not None:
         canonical += f":{port}"
@@ -98,12 +114,90 @@ def _origin(value: Any, label: str, *, allow_loopback_http: bool) -> str:
     return value
 
 
+def _read_timezone_authority(path: str) -> bytes | None:
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValidationError("canonical timezone authority is unavailable") from exc
+    try:
+        before = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_size <= 0
+            or before.st_size > _MAX_TZ_TAB_BYTES
+        ):
+            raise ValidationError("canonical timezone authority is unavailable")
+        chunks = []
+        remaining = _MAX_TZ_TAB_BYTES + 1
+        while remaining:
+            chunk = os.read(descriptor, min(64 * 1024, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        content = b"".join(chunks)
+        after = os.fstat(descriptor)
+        if (
+            len(content) > _MAX_TZ_TAB_BYTES
+            or len(content) != before.st_size
+            or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+        ):
+            raise ValidationError("canonical timezone authority changed during validation")
+        return content
+    finally:
+        os.close(descriptor)
+
+
+def _canonical_timezones() -> frozenset[str]:
+    roots = TZPATH
+    if type(roots) is not tuple or not 1 <= len(roots) <= _MAX_TZPATH_ROOTS:
+        raise ValidationError("canonical timezone authority is unavailable")
+    authority: list[bytes] = []
+    for root in roots:
+        if type(root) is not str or not os.path.isabs(root):
+            raise ValidationError("canonical timezone authority is unavailable")
+        root_authority = []
+        for filename in ("zone1970.tab", "zone.tab"):
+            content = _read_timezone_authority(os.path.join(root, filename))
+            if content is not None:
+                root_authority.append(content)
+        if root_authority:
+            authority = root_authority
+            break
+    if not authority:
+        raise ValidationError("canonical timezone authority is unavailable")
+
+    names = {"UTC"}
+    line_count = 0
+    try:
+        for content in authority:
+            for line in content.decode("utf-8", "strict").splitlines():
+                line_count += 1
+                if line_count > _MAX_TZ_TAB_LINES:
+                    raise ValidationError("canonical timezone authority exceeds v1 bounds")
+                if not line or line.startswith("#"):
+                    continue
+                fields = line.split("\t")
+                if len(fields) < 3:
+                    raise ValidationError("canonical timezone authority is invalid")
+                name = fields[2]
+                if _TIMEZONE_NAME.fullmatch(name) is None:
+                    raise ValidationError("canonical timezone authority is invalid")
+                names.add(name)
+                if len(names) > _MAX_CANONICAL_TIMEZONES:
+                    raise ValidationError("canonical timezone authority exceeds v1 bounds")
+    except UnicodeError as exc:
+        raise ValidationError("canonical timezone authority is invalid") from exc
+    return frozenset(names)
+
+
 def _timezone(value: Any) -> str:
     value = _text(value, "options.timezone")
-    if value != "UTC" and (
-        value.startswith(("Etc/", "US/", "Canada/", "SystemV/"))
-        or re.fullmatch(r"[A-Za-z_+-]+(?:/[A-Za-z0-9_+-]+)+", value) is None
-    ):
+    if value not in _canonical_timezones():
         raise ValidationError("invalid options.timezone")
     try:
         ZoneInfo(value)

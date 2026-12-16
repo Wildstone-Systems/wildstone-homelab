@@ -3,6 +3,7 @@ import json
 import unittest
 from copy import deepcopy
 from pathlib import Path
+from unittest import mock
 
 from catalog import installation
 from catalog.schema import MAX_COLLECTION_ITEMS, MAX_PATH_CHARS, MAX_RAW_JSON_BYTES, MAX_TEXT_CHARS, ValidationError
@@ -185,6 +186,73 @@ class InstallRequestV1Tests(unittest.TestCase):
         parsed = installation.InstallRequestV1.from_json(json.dumps(loopback).encode())
         self.assertEqual(parsed.options.homarr_origin, "http://127.0.0.1:7575")
 
+    def test_ipv6_origins_require_compressed_lowercase_spelling(self):
+        noncanonical = deepcopy(valid_document())
+        noncanonical["options"]["application_origin"] = (
+            "https://[2001:0db8:0000:0000:0000:0000:0000:0001]"
+        )
+        with self.assertRaises(ValidationError):
+            installation.InstallRequestV1.from_json(json.dumps(noncanonical).encode())
+
+        canonical = deepcopy(valid_document())
+        canonical["options"]["application_origin"] = "https://[2001:db8::1]"
+        parsed = installation.InstallRequestV1.from_json(json.dumps(canonical).encode())
+        self.assertEqual(parsed.options.application_origin, "https://[2001:db8::1]")
+
+    def test_origin_ports_are_bounded_and_canonical(self):
+        for field in ("application_origin", "homarr_origin"):
+            zero = deepcopy(valid_document())
+            zero["options"][field] = "https://books.example.test:0"
+            with self.subTest(field=field, port=0), self.assertRaises(ValidationError):
+                installation.InstallRequestV1.from_json(json.dumps(zero).encode())
+
+            for port in (1, 65535):
+                bounded = deepcopy(valid_document())
+                bounded["options"][field] = f"https://books.example.test:{port}"
+                parsed = installation.InstallRequestV1.from_json(
+                    json.dumps(bounded).encode()
+                )
+                self.assertEqual(
+                    getattr(parsed.options, field),
+                    f"https://books.example.test:{port}",
+                )
+
+        for port in (0, 80):
+            changed = deepcopy(valid_document())
+            changed["options"]["homarr_origin"] = f"http://127.0.0.1:{port}"
+            with self.subTest(scheme="http", port=port), self.assertRaises(ValidationError):
+                installation.InstallRequestV1.from_json(json.dumps(changed).encode())
+        for port in (1, 65535):
+            changed = deepcopy(valid_document())
+            changed["options"]["homarr_origin"] = f"http://127.0.0.1:{port}"
+            parsed = installation.InstallRequestV1.from_json(json.dumps(changed).encode())
+            self.assertEqual(parsed.options.homarr_origin, f"http://127.0.0.1:{port}")
+
+    def test_timezone_accepts_only_canonical_tab_authority_names(self):
+        for alias in (
+            "America/Atka",
+            "America/Coral_Harbour",
+            "Asia/Chongqing",
+            "Europe/Belfast",
+        ):
+            changed = deepcopy(valid_document())
+            changed["options"]["timezone"] = alias
+            with self.subTest(alias=alias), self.assertRaises(ValidationError):
+                installation.InstallRequestV1.from_json(json.dumps(changed).encode())
+
+        for canonical in ("UTC", "America/Adak", "Asia/Shanghai", "Europe/London"):
+            changed = deepcopy(valid_document())
+            changed["options"]["timezone"] = canonical
+            parsed = installation.InstallRequestV1.from_json(json.dumps(changed).encode())
+            self.assertEqual(parsed.options.timezone, canonical)
+
+    def test_timezone_fails_closed_without_bounded_canonical_authority(self):
+        with mock.patch.object(installation, "TZPATH", (), create=True):
+            with self.assertRaises(ValidationError):
+                installation.InstallRequestV1.from_json(
+                    json.dumps(valid_document()).encode()
+                )
+
     def test_rejects_invalid_identifiers_versions_and_collection_bounds(self):
         invalid_fields = (
             (("schema_version",), 2),
@@ -247,6 +315,31 @@ class InstallRequestSchemaTests(unittest.TestCase):
         self.assertEqual(options["timezone"]["format"], "iana-time-zone")
         self.assertEqual(self.schema["properties"]["bindings"]["maxItems"], MAX_COLLECTION_ITEMS)
 
+        for field in ("application_origin", "homarr_origin"):
+            for port in (1, 65535):
+                bounded = deepcopy(document)
+                bounded["options"][field] = f"https://books.example.test:{port}"
+                validate(bounded, self.schema)
+            for port in (0, 443, 65536):
+                unbounded = deepcopy(document)
+                unbounded["options"][field] = f"https://books.example.test:{port}"
+                with self.subTest(field=field, port=port), self.assertRaises(
+                    SchemaValidationError
+                ):
+                    validate(unbounded, self.schema)
+
+        for port in (1, 65535):
+            bounded = deepcopy(document)
+            bounded["options"]["homarr_origin"] = f"http://127.0.0.1:{port}"
+            validate(bounded, self.schema)
+        for port in (0, 80, 65536):
+            unbounded = deepcopy(document)
+            unbounded["options"]["homarr_origin"] = f"http://127.0.0.1:{port}"
+            with self.subTest(scheme="http", port=port), self.assertRaises(
+                SchemaValidationError
+            ):
+                validate(unbounded, self.schema)
+
         shared_rejections = []
         for path, value in (
             (("schema_version",), 2),
@@ -278,12 +371,23 @@ class InstallRequestSchemaTests(unittest.TestCase):
         overlapping = deepcopy(document)
         overlapping["bindings"][1]["path"] = "/srv/media/podcasts/child"
         runtime_only_cases.append(overlapping)
-        default_port = deepcopy(document)
-        default_port["options"]["application_origin"] = "https://books.example.test:443"
-        runtime_only_cases.append(default_port)
+        expanded_ipv6 = deepcopy(document)
+        expanded_ipv6["options"]["application_origin"] = (
+            "https://[2001:0db8:0000:0000:0000:0000:0000:0001]"
+        )
+        runtime_only_cases.append(expanded_ipv6)
         unknown_timezone = deepcopy(document)
         unknown_timezone["options"]["timezone"] = "Not/AZone"
         runtime_only_cases.append(unknown_timezone)
+        for alias in (
+            "America/Atka",
+            "America/Coral_Harbour",
+            "Asia/Chongqing",
+            "Europe/Belfast",
+        ):
+            alias_document = deepcopy(document)
+            alias_document["options"]["timezone"] = alias
+            runtime_only_cases.append(alias_document)
         unicode_control = deepcopy(document)
         unicode_control["bindings"][0]["path"] = "/srv/media\u0085archive"
         runtime_only_cases.append(unicode_control)
