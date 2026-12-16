@@ -88,10 +88,92 @@ class StoragePreflightTests(unittest.TestCase):
             create_policy="require-existing", mountpoint_required=True,
             expected_mount_source="/dev/reviewed", allowed_filesystems=("ext4",)),))
 
-    def fake_mountinfo(self, *, target=None, source="/dev/reviewed", fs="ext4", options="rw"):
+    def fake_mountinfo(self, *, target=None, source="/dev/reviewed", fs="ext4", options="rw", super_options="rw"):
         device = self.path.stat().st_dev
         return (f"123 1 {os.major(device)}:{os.minor(device)} / {target or self.path} "
-                f"{options} - {fs} {source} rw\n").encode("ascii")
+                f"{options} - {fs} {source} {super_options}\n").encode("ascii")
+
+    def test_owned_effective_read_only_refuses_existing_and_missing_leaf(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from catalog.storage_preflight import inspect, StorageRefusal
+        device = self.path.stat().st_dev
+        filesystem = os.statvfs(self.path)
+        # Each independent source is sufficient; space and DAC remain valid.
+        for missing in (False, True):
+            if missing:
+                self.path.rmdir()
+            for mount_options, super_options, flags in (
+                    ("ro", "rw", 0), ("rw", "ro", 0),
+                    ("rw", "rw", os.ST_RDONLY), ("rw", "ro", os.ST_RDONLY)):
+                raw = (f"123 1 {os.major(device)}:{os.minor(device)} / / {mount_options} "
+                       f"- ext4 /dev/fixture {super_options}\n").encode("ascii")
+                space = SimpleNamespace(f_bavail=100, f_frsize=4096,
+                                        f_fsid=filesystem.f_fsid, f_flag=flags)
+                with self.subTest(missing=missing, mount=mount_options,
+                                  superblock=super_options, flags=flags), patch(
+                        "catalog.storage_preflight._read_mountinfo", return_value=raw), patch(
+                        "catalog.storage_preflight._descriptor_mount_id", return_value=123), patch(
+                        "catalog.storage_preflight.os.fstatvfs", return_value=space):
+                    with self.assertRaisesRegex(StorageRefusal, "storage: host filesystem not writable"):
+                        inspect(self.policy, self.selections)
+            self.assertEqual(self.path.exists(), not missing)
+
+    def test_effective_access_change_refuses_revalidation(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from catalog.storage_preflight import inspect, revalidate, StorageRefusal
+        real = os.statvfs(self.path)
+        for source in ("mount", "superblock", "statvfs"):
+            space = SimpleNamespace(f_bavail=100, f_frsize=4096, f_fsid=real.f_fsid, f_flag=0)
+            raw = self.fake_mountinfo(target="/")
+            with self.subTest(source=source), patch(
+                    "catalog.storage_preflight._read_mountinfo", return_value=raw) as read, patch(
+                    "catalog.storage_preflight._descriptor_mount_id", return_value=123), patch(
+                    "catalog.storage_preflight.os.fstatvfs", return_value=space):
+                snapshot = inspect(self.policy, self.selections)
+                if source == "statvfs":
+                    space.f_flag = os.ST_RDONLY
+                else:
+                    read.return_value = self.fake_mountinfo(target="/", **{
+                        "options" if source == "mount" else "super_options": "ro"})
+                with self.assertRaises(StorageRefusal):
+                    revalidate(snapshot, self.policy, self.selections)
+
+    def test_external_bind_accepts_host_ro_or_rw_but_binds_access_evidence(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from catalog.storage_preflight import inspect, revalidate, StorageRefusal
+        real = os.statvfs(self.path)
+        for mount_options, super_options, flags in (
+                ("rw", "rw", 0), ("ro", "rw", os.ST_RDONLY),
+                ("rw", "ro", os.ST_RDONLY), ("ro", "ro", os.ST_RDONLY),
+                ("rw", "rw", os.ST_RDONLY)):
+            raw = self.fake_mountinfo(options=mount_options, super_options=super_options)
+            space = SimpleNamespace(f_bavail=100, f_frsize=4096, f_fsid=real.f_fsid, f_flag=flags)
+            with self.subTest(mount=mount_options, superblock=super_options, flags=flags), patch(
+                    "catalog.storage_preflight._read_mountinfo", return_value=raw), patch(
+                    "catalog.storage_preflight._descriptor_mount_id", return_value=123), patch(
+                    "catalog.storage_preflight.os.fstatvfs", return_value=space):
+                snapshot = inspect(self.mount_policy(), self.selections)
+                self.assertIsNone(revalidate(snapshot, self.mount_policy(), self.selections))
+                space.f_flag ^= os.ST_RDONLY
+                # Both observations are allowed, but an old snapshot is not current evidence.
+                self.assertIsNotNone(inspect(self.mount_policy(), self.selections))
+                with self.assertRaises(StorageRefusal):
+                    revalidate(snapshot, self.mount_policy(), self.selections)
+
+    def test_malformed_mount_or_superblock_access_options_refuse(self):
+        from unittest.mock import patch
+        from catalog.storage_preflight import inspect, StorageRefusal
+        for field in ("options", "super_options"):
+            for malformed in ("ro,rw", "rw,rw", "rw,,nosuid", "rw,", "nosuid", "rw,ro=1", "rw,rw=1"):
+                raw = self.fake_mountinfo(**{field: malformed})
+                with self.subTest(field=field, options=malformed), patch(
+                        "catalog.storage_preflight._read_mountinfo", return_value=raw), patch(
+                        "catalog.storage_preflight._descriptor_mount_id", return_value=123):
+                    with self.assertRaisesRegex(StorageRefusal, "storage: malformed mount access"):
+                        inspect(self.mount_policy(), self.selections)
 
     def test_exact_mount_policy_and_bind_read_only_is_not_host_ro(self):
         from unittest.mock import patch
@@ -150,7 +232,8 @@ class StoragePreflightTests(unittest.TestCase):
                         return SimpleNamespace(
                             f_bavail=99 if space_change[0] and source == "free-space" else observed.f_bavail,
                             f_frsize=1 if space_change[0] and source == "free-space" else observed.f_frsize,
-                            f_fsid=observed.f_fsid + (1 if space_change[0] and source == "filesystem" else 0))
+                            f_fsid=observed.f_fsid + (1 if space_change[0] and source == "filesystem" else 0),
+                            f_flag=observed.f_flag)
                     original_read = storage._read_mountinfo
                     def mount_read(fd, budget):
                         raw = original_read(fd, budget)
@@ -226,7 +309,7 @@ class StoragePreflightTests(unittest.TestCase):
         real = os.statvfs(self.path)
         available = [100]
         def space(fd):
-            return SimpleNamespace(f_bavail=available[0], f_frsize=1, f_fsid=real.f_fsid)
+            return SimpleNamespace(f_bavail=available[0], f_frsize=1, f_fsid=real.f_fsid, f_flag=real.f_flag)
         with patch("catalog.storage_preflight.os.fstatvfs", side_effect=space):
             snapshot = inspect(self.policy, self.selections)
             self.assertEqual(snapshot.free_bytes, (("state", 100),))

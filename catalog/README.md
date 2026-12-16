@@ -45,7 +45,12 @@ ID and device. Evidence includes the effective mount record (ID, parent ID,
 device, root, exact mountpoint, source, filesystem, mount/optional/super options).
 Exact mountpoint, source and filesystem requirements are enforced when declared.
 `read_only` is application bind policy: an external read-only input may live on
-a writable host filesystem. Application-owned writable paths require host `rw`.
+a writable or read-only host filesystem. Application-owned writable paths (or
+the exact parent of a missing create-leaf path) require `rw` in both per-mount
+and superblock options, and a clear `fstatvfs.f_flag & ST_RDONLY`. Malformed or
+contradictory option lists refuse. Evidence retains both option lists and the
+relevant statvfs read-only flag; changes require fresh evidence even for external
+read-only binds that remain permitted under either host access mode.
 Free bytes are recorded when required and must still meet the threshold, while
 filesystem identity remains exact; harmless free-byte variation is not drift.
 

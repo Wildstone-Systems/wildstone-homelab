@@ -197,11 +197,21 @@ def _mount_for(path, metadata, mount_id, mounts, policy, budget):
             or policy.expected_mount_source is not None and mount[-2] != policy.expected_mount_source
             or policy.allowed_filesystems and mount[-3] not in policy.allowed_filesystems):
         raise StorageRefusal("storage: mount policy")
-    options = mount[5].split(",")
-    if ("ro" in options) == ("rw" in options):
-        raise StorageRefusal("storage: malformed mount access")
+    host_read_only = False
+    for raw_options in (mount[5], mount[-1]):
+        budget.check(size=len(raw_options), entries=1)
+        options = raw_options.split(",")
+        budget.check(entries=len(options))
+        if (len(options) != len(set(options))
+                or ("ro" in options) == ("rw" in options)
+                or any(not option or option.startswith(("ro=", "rw="))
+                       or any(not 33 <= ord(c) <= 126 for c in option)
+                       for option in options)):
+            raise StorageRefusal("storage: malformed mount access")
+        host_read_only |= "ro" in options
+    # Both the per-mount view and its superblock constrain effective writes.
     # read_only describes the application bind, not the host filesystem.
-    if not policy.read_only and "rw" not in options:
+    if not policy.read_only and host_read_only:
         raise StorageRefusal("storage: host filesystem not writable")
     return mount
 
@@ -252,12 +262,16 @@ def _path(path, policy, mounts, budget, retained=None):
             if ((final.st_mode >> shift) & required) != required:
                 raise StorageRefusal("storage: application access")
         space = budget.call(os.fstatvfs, fd)
+        read_only_flag = space.f_flag & os.ST_RDONLY
+        # For a missing leaf fd names its exact parent, so the same check applies.
+        if not policy.read_only and read_only_flag:
+            raise StorageRefusal("storage: host filesystem not writable")
         free = space.f_bavail * space.f_frsize
         if policy.minimum_free_bytes is not None and free < policy.minimum_free_bytes:
             raise StorageRefusal("storage: insufficient space")
         probe = path if exists else path.rsplit("/", 1)[0] or "/"
         mount = _mount_for(probe, final, _descriptor_mount_id(fd, budget), mounts, policy, budget)
-        return (exists, tuple(identities), mount, space.f_fsid), free
+        return (exists, tuple(identities), mount, space.f_fsid, read_only_flag), free
     finally:
         os.close(fd)
 
