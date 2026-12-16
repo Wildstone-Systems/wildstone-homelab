@@ -124,7 +124,7 @@ class PublicationGitTests(unittest.TestCase):
             catalog_source_root=catalog_root,
         )
 
-    def _v3_managed_request(self, *, timezone="UTC"):
+    def _v3_managed_request(self, *, timezone="UTC", strict_external=False):
         bundled_root = Path(__file__).resolve().parents[1] / "bundled"
         catalog_root = self.fixture.root / "v3-catalog"
         if catalog_root.exists():
@@ -132,6 +132,33 @@ class PublicationGitTests(unittest.TestCase):
         shutil.copytree(bundled_root, catalog_root)
         catalog = json.loads((catalog_root / "catalog-v1.json").read_text())
         catalog_item = catalog["projects"][0]
+        if strict_external:
+            template_root = catalog_root / catalog_item["template_root"]
+            metadata_path = template_root / catalog_item["metadata_template"]
+            metadata = json.loads(metadata_path.read_text())
+            policy = next(
+                item for item in metadata["installation"]["bindings"]
+                if item["id"] == "audiobook-archive"
+            )
+            policy.update(
+                expected_mount_source="/dev/mapper/reviewed-audiobooks",
+                allowed_filesystems=["ext4", "xfs"],
+                minimum_free_bytes=1073741824,
+            )
+            metadata_path.write_text(
+                json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n"
+            )
+            catalog_item["catalog_project_digest"] = canonical_project_digest(
+                (
+                    path.relative_to(template_root).as_posix(),
+                    bool(path.stat().st_mode & 0o111),
+                    path.read_bytes(),
+                )
+                for path in sorted(template_root.rglob("*")) if path.is_file()
+            )
+            (catalog_root / "catalog-v1.json").write_text(
+                json.dumps(catalog, sort_keys=True, separators=(",", ":")) + "\n"
+            )
         entry = CatalogProject(
             catalog_item["catalog_project_id"], catalog_item["catalog_project_version"],
             catalog_item["catalog_project_digest"], catalog_item["template_root"],
@@ -197,6 +224,45 @@ class PublicationGitTests(unittest.TestCase):
         plan = publisher.prepare(request)
 
         self.assertEqual(plan.expected_state, "managed")
+
+    def test_v3_existing_candidate_cannot_weaken_owned_identity_or_mode(self) -> None:
+        request, _rendered = self._v3_managed_request()
+        publisher = Publication()
+        publisher.publish(publisher.prepare(request))
+        path = self.fixture.source / "project.metadata.json"
+        metadata = json.loads(path.read_text())
+        policy = next(
+            item for item in metadata["installation"]["bindings"]
+            if item["id"] == "config"
+        )
+        policy.update(uid=0, gid=0, mode="0777")
+        path.write_text(json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n")
+        path.chmod(0o640)
+
+        with self.assertRaises(PublicationError):
+            publisher.prepare(request)
+
+    def test_v3_existing_candidate_cannot_weaken_external_mount_evidence(self) -> None:
+        request, _rendered = self._v3_managed_request(strict_external=True)
+        publisher = Publication()
+        publisher.publish(publisher.prepare(request))
+        path = self.fixture.source / "project.metadata.json"
+        metadata = json.loads(path.read_text())
+        policy = next(
+            item for item in metadata["installation"]["bindings"]
+            if item["id"] == "audiobook-archive"
+        )
+        policy.update(
+            mountpoint_required=False,
+            expected_mount_source=None,
+            allowed_filesystems=[],
+            minimum_free_bytes=None,
+        )
+        path.write_text(json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n")
+        path.chmod(0o640)
+
+        with self.assertRaises(PublicationError):
+            publisher.prepare(request)
 
     def test_v3_catalog_reset_preserves_nondefault_bindings(self) -> None:
         request, rendered = self._v3_managed_request()

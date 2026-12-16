@@ -428,6 +428,7 @@ def _canonical_absolute_path(value: Any) -> str:
         or value.endswith("/")
         or "//" in value
         or "\\" in value
+        or any(not 32 <= ord(character) <= 126 for character in value)
         or unicodedata.normalize("NFC", value) != value
         or any(unicodedata.category(character).startswith("C") for character in value)
         or any(component in {"", ".", ".."} for component in value.split("/")[1:])

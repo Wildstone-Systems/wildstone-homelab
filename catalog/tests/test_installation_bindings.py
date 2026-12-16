@@ -13,8 +13,10 @@ from catalog.render import (
     RenderBindings,
     RenderedFile,
     candidate_render_bindings_from_inventory,
+    compose_fixture_environment_from_inventory,
     render_catalog_project,
     reviewed_render_bindings,
+    reviewed_render_bindings_from_inventory,
 )
 from catalog.schema import BundledCatalog, ProjectMetadata, ValidationError
 
@@ -139,8 +141,104 @@ class InstallationBindingSchemaTests(unittest.TestCase):
         self.assertEqual(policy.expected_mount_source, "/dev/mapper/reviewed-audiobooks")
         self.assertEqual(policy.allowed_filesystems, ("ext4", "xfs"))
 
+    def test_v3_absolute_paths_are_ascii_and_schema_runtime_equivalent(self):
+        rendered = render_catalog_project(entry(), bindings(), PROJECT_ROOT)
+        baseline = json.loads(rendered.file_bytes("project.metadata.json"))
+        invalid = (
+            "/srv/cafe\u0301", "/srv/café", "/srv/control\x01",
+            "/srv/back\\slash", "/srv/../escape", "/srv//repeated", "/srv/trailing/",
+        )
+        fields = {
+            "storage-source": lambda value, path: value["persistent_storage"][0].update(source=path),
+            "storage-target": lambda value, path: value["persistent_storage"][0].update(target=path),
+            "mount-source": lambda value, path: value["required_mounts"][0].update(source=path),
+            "mount-target": lambda value, path: value["required_mounts"][0].update(target=path),
+            "policy-target": lambda value, path: value["installation"]["bindings"][0].update(target=path),
+            "expected-mount-source": lambda value, path: value["installation"]["bindings"][-1].update(expected_mount_source=path),
+        }
+        temporary, project = materialize(rendered)
+        try:
+            for field, mutate in fields.items():
+                for path in invalid:
+                    changed = deepcopy(baseline)
+                    mutate(changed, path)
+                    with self.subTest(field=field, path=path):
+                        self.assertTrue(list(self.validator.iter_errors(changed)))
+                        with self.assertRaises(ValidationError):
+                            ProjectMetadata.from_json(
+                                json.dumps(changed), project,
+                                {HOST_ID: {"audiobookshelf"}},
+                            )
+        finally:
+            temporary.cleanup()
+
 
 class BindingAwareRenderTests(unittest.TestCase):
+    def test_v3_binding_selections_refuse_every_noncanonical_ascii_path(self):
+        invalid = (
+            "/srv/cafe\u0301", "/srv/café", "/srv/control\x01",
+            "/srv/back\\slash", "/srv/../escape", "/srv//repeated", "/srv/trailing/",
+        )
+        for path in invalid:
+            selected = tuple(
+                (identifier, path if identifier == "config" else source)
+                for identifier, source in SOURCES
+            )
+            with self.subTest(path=path), self.assertRaises(ValidationError):
+                render_catalog_project(entry(), bindings(selected), PROJECT_ROOT)
+
+    def test_inventory_binding_helpers_refuse_hostile_containers_without_execution(self):
+        rendered = render_catalog_project(entry(), bindings(), PROJECT_ROOT)
+        fixture = tuple(
+            item for item in rendered.inventory if item.path == "compose.fixture.env"
+        )
+        calls = []
+
+        class HostileTuple(tuple):
+            def __iter__(self):
+                calls.append("tuple-iter")
+                raise AssertionError("hostile behavior executed")
+
+            def __len__(self):
+                calls.append("tuple-len")
+                raise AssertionError("hostile behavior executed")
+
+        class HostileList(list):
+            def __iter__(self):
+                calls.append("list-iter")
+                raise AssertionError("hostile behavior executed")
+
+            def __len__(self):
+                calls.append("list-len")
+                raise AssertionError("hostile behavior executed")
+
+        class HostileIterable:
+            def __iter__(self):
+                calls.append("custom-iter")
+                raise AssertionError("hostile behavior executed")
+
+        for hostile in (
+            HostileTuple(rendered.inventory), HostileList(rendered.inventory),
+            HostileIterable(),
+        ):
+            with self.subTest(helper="reviewed", hostile=type(hostile).__name__):
+                with self.assertRaises(ValidationError):
+                    reviewed_render_bindings_from_inventory(SERVICE_ID, HOST_ID, hostile)
+            with self.subTest(helper="fixture", hostile=type(hostile).__name__):
+                with self.assertRaises(ValidationError):
+                    compose_fixture_environment_from_inventory(hostile)
+        self.assertEqual([], calls)
+
+        self.assertEqual(
+            reviewed_render_bindings_from_inventory(
+                SERVICE_ID, HOST_ID, list(rendered.inventory),
+            ).timezone,
+            "UTC",
+        )
+        self.assertEqual(
+            compose_fixture_environment_from_inventory(list(fixture))["TZ"], "UTC",
+        )
+
     def test_candidate_inventory_derives_exact_reviewed_selections(self):
         rendered = render_catalog_project(entry(), bindings(), PROJECT_ROOT)
 

@@ -6,13 +6,18 @@ second ownership model. These procedures are review material; they do not
 authorize a live deployment.
 
 Project metadata v3 adds a closed reviewed installation policy for every bind.
-Clients select only canonical host paths for the exact declared binding IDs and
-a reviewed canonical time zone. Binding kind, target, access, creation policy,
-ownership, mode, mountpoint/source/filesystem evidence, and free-space minimum
-remain catalog authority. Rendering writes one selection map into the fixture
-environment, normalized Compose model, and metadata before repeating the full
-real-Compose model equality check. Metadata v1 and v2 remain supported for
-existing non-installation projects.
+Clients select only canonical printable-ASCII absolute host paths for the exact
+declared binding IDs and a reviewed canonical time zone. V3 storage, mount, and
+policy paths reject non-ASCII, control characters, backslashes, traversal,
+repeated separators, and trailing separators in both JSON Schema and runtime
+validation. Binding kind, target, access, creation policy, ownership, mode,
+mountpoint/source/filesystem evidence, and free-space minimum remain catalog
+authority and are compared exactly with the rendered checked-in policy before
+fresh publication, update, reset, or classification. Rendering writes one
+selection map into the fixture environment, normalized Compose model, and
+metadata before repeating the full real-Compose model equality check. Metadata
+v1 and v2 remain supported with their existing path behavior for existing
+non-installation projects.
 
 ## One project root and one classifier
 

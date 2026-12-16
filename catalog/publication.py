@@ -28,6 +28,7 @@ from catalog.render import (
     canonical_project_digest,
     compose_fixture_environment_from_inventory,
     render_catalog_project,
+    require_reviewed_installation_policy,
 )
 from catalog.schema import (
     MAX_COLLECTION_ITEMS,
@@ -4077,6 +4078,9 @@ class Publication:
                     Path("/"), source_loader=authority.source_loader,
                     private_root=reset_root, operation_budget=budget,
                 )
+                require_reviewed_installation_policy(
+                    old_inventory, rendered.inventory,
+                )
                 source_inventory = tuple(
                     PlanFile(item.path, item.executable, item.content, 0o600)
                     for item in rendered.inventory
@@ -5499,6 +5503,9 @@ class Publication:
                     private_root=owned_session.path,
                     private_root_fd=owned_session.session_fd,
                     operation_budget=operation_budget,
+                )
+                require_reviewed_installation_policy(
+                    source_inventory, rendered_catalog.inventory,
                 )
                 fixture_items = [
                     item for item in rendered_catalog.inventory

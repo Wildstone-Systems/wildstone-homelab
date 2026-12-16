@@ -1588,17 +1588,19 @@ def build_report(
                         RenderedFile,
                         candidate_render_bindings_from_inventory,
                         render_catalog_project,
+                        require_reviewed_installation_policy,
                     )
                     try:
+                        candidate_render_inventory = tuple(
+                            RenderedFile(path, executable, content)
+                            for path, executable, content in (
+                                committed if committed is not None else candidate_inventory
+                            )
+                        )
                         render_bindings = candidate_render_bindings_from_inventory(
                             metadata.service_id,
                             metadata.designated_host,
-                            tuple(
-                                RenderedFile(path, executable, content)
-                                for path, executable, content in (
-                                    committed if committed is not None else candidate_inventory
-                                )
-                            ),
+                            candidate_render_inventory,
                         )
                         rendered = render_catalog_project(
                             entry,
@@ -1606,6 +1608,10 @@ def build_report(
                             Path("/"),
                             source_loader=catalog_authority.source_loader,
                             operation_budget=operation_budget,
+                        )
+                        require_reviewed_installation_policy(
+                            candidate_render_inventory,
+                            rendered.inventory,
                         )
                     except ValidationError as error:
                         raise OwnershipError("catalog provenance cannot be rendered") from error

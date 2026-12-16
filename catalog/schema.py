@@ -649,6 +649,13 @@ def _safe_absolute_path(value: Any, path: str) -> str:
     return value
 
 
+def _safe_v3_absolute_path(value: Any, path: str) -> str:
+    value = _safe_absolute_path(value, path)
+    if any(not 32 <= ord(character) <= 126 for character in value):
+        raise ValidationError(f"unsafe {path}")
+    return value
+
+
 def _contains_forbidden_text(value: Any, forbidden: set[str]) -> bool:
     if isinstance(value, str):
         return any(item in value for item in forbidden)
@@ -1829,6 +1836,9 @@ class ProjectMetadata:
                 HomarrLink(_bounded_text(homarr["label"], "homarr.label"), homarr_visibility),
             ))
 
+        metadata_path = (
+            _safe_v3_absolute_path if schema_version == 3 else _safe_absolute_path
+        )
         mounts = []
         for index, item in enumerate(_array(document["required_mounts"], "metadata.required_mounts")):
             _check_deadline(deadline)
@@ -1840,8 +1850,8 @@ class ProjectMetadata:
             if create:
                 raise ValidationError("create_host_path must be false")
             mounts.append(RequiredMount(
-                _safe_absolute_path(mount["source"], "mount.source"),
-                _safe_absolute_path(mount["target"], "mount.target"),
+                metadata_path(mount["source"], "mount.source"),
+                metadata_path(mount["target"], "mount.target"),
                 _boolean(mount["read_only"], "mount.read_only"),
                 create,
                 _string(mount["id"], _ID, "mount.id") if schema_version == 3 else None,
@@ -1876,8 +1886,8 @@ class ProjectMetadata:
             storage.append(PersistentStorage(
                 _string(entry["id"], _ID, "storage.id"),
                 "bind",
-                _safe_absolute_path(entry["source"], "storage.source"),
-                _safe_absolute_path(entry["target"], "storage.target"),
+                metadata_path(entry["source"], "storage.source"),
+                metadata_path(entry["target"], "storage.target"),
                 role,
                 create_host_path,
                 continuity,
@@ -1907,7 +1917,7 @@ class ProjectMetadata:
                 )
                 expected_source = policy["expected_mount_source"]
                 if expected_source is not None:
-                    expected_source = _safe_absolute_path(
+                    expected_source = _safe_v3_absolute_path(
                         expected_source, "installation.expected_mount_source"
                     )
                 filesystems = tuple(
@@ -1935,7 +1945,7 @@ class ProjectMetadata:
                     raise ValidationError("incoherent installation binding policy")
                 policies.append(InstallationBindingPolicy(
                     _string(policy["id"], _ID, "installation.id"),
-                    _safe_absolute_path(policy["target"], "installation.target"),
+                    _safe_v3_absolute_path(policy["target"], "installation.target"),
                     kind,
                     _boolean(policy["read_only"], "installation.read_only"),
                     create_policy,

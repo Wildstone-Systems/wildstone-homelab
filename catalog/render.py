@@ -127,6 +127,20 @@ class RenderedProject:
 SourceLoader = Callable[[Path, CatalogProject], Iterable[RenderedFile]]
 
 
+def _exact_inventory_snapshot(files: object, message: str) -> tuple[object, ...]:
+    if type(files) is tuple:
+        length = tuple.__len__(files)
+        if length > MAX_PROJECT_FILES:
+            raise ValidationError(message)
+        return tuple(tuple.__getitem__(files, index) for index in range(length))
+    if type(files) is list:
+        length = list.__len__(files)
+        if length > MAX_PROJECT_FILES:
+            raise ValidationError(message)
+        return tuple(list.__getitem__(files, index) for index in range(length))
+    raise ValidationError(message)
+
+
 def reviewed_render_bindings(
     service_id: str,
     designated_host: str,
@@ -148,10 +162,7 @@ def reviewed_render_bindings_from_inventory(
 ) -> RenderBindings:
     """Build complete bindings from an already retained reviewed inventory."""
 
-    try:
-        files = tuple(files)
-    except Exception as exc:
-        raise ValidationError("invalid catalog source inventory") from exc
+    files = _exact_inventory_snapshot(files, "invalid catalog source inventory")
     if any(type(item) not in (RenderedFile, ProjectInventoryFile) for item in files):
         raise ValidationError("invalid catalog source inventory")
     metadata_files = [item for item in files if item.path == "project.metadata.json"]
@@ -196,9 +207,7 @@ def candidate_render_bindings_from_inventory(
 ) -> RenderBindings:
     """Derive immutable v3 selections from one retained candidate inventory."""
 
-    if type(files) is not tuple:
-        raise ValidationError("invalid candidate project inventory")
-    retained = files
+    retained = _exact_inventory_snapshot(files, "invalid candidate project inventory")
     if (
         not retained
         or len(retained) > MAX_PROJECT_FILES
@@ -370,10 +379,7 @@ def compose_fixture_environment_from_inventory(
 ) -> dict[str, str]:
     """Parse one retained Compose fixture environment into exact built-ins."""
 
-    try:
-        retained = tuple(files)
-    except Exception as exc:
-        raise ValidationError("Compose fixture environment is invalid") from exc
+    retained = _exact_inventory_snapshot(files, "Compose fixture environment is invalid")
     if (
         len(retained) != 1
         or type(retained[0]) not in (RenderedFile, ProjectInventoryFile)
@@ -405,6 +411,54 @@ def compose_fixture_environment_from_inventory(
             raise ValidationError("Compose fixture environment is invalid")
         environment[key] = value
     return environment
+
+
+def require_reviewed_installation_policy(
+    candidate_files: object,
+    reviewed_files: object,
+) -> None:
+    """Require candidate v3 policy bytes to retain reviewed catalog authority."""
+
+    candidate = _exact_inventory_snapshot(
+        candidate_files, "invalid candidate project inventory",
+    )
+    reviewed = _exact_inventory_snapshot(
+        reviewed_files, "invalid reviewed project inventory",
+    )
+    if any(type(item) not in (RenderedFile, ProjectInventoryFile) for item in candidate):
+        raise ValidationError("invalid candidate project inventory")
+    if any(type(item) not in (RenderedFile, ProjectInventoryFile) for item in reviewed):
+        raise ValidationError("invalid reviewed project inventory")
+
+    def metadata_document(
+        inventory: tuple[object, ...], message: str,
+    ) -> dict[str, object]:
+        items = [
+            item for item in inventory
+            if object.__getattribute__(item, "path") == "project.metadata.json"
+        ]
+        if len(items) != 1:
+            raise ValidationError(message)
+        document = load_bounded_json(object.__getattribute__(items[0], "content"))
+        if type(document) is not dict:
+            raise ValidationError(message)
+        return document
+
+    candidate_metadata = metadata_document(
+        candidate, "invalid candidate project metadata",
+    )
+    if candidate_metadata.get("schema_version") in {1, 2}:
+        return
+    reviewed_metadata = metadata_document(
+        reviewed, "invalid reviewed project metadata",
+    )
+    if (
+        candidate_metadata.get("schema_version") != 3
+        or reviewed_metadata.get("schema_version") != 3
+        or candidate_metadata.get("installation")
+        != reviewed_metadata.get("installation")
+    ):
+        raise ValidationError("candidate installation policy differs from reviewed catalog")
 
 
 def _canonical_root(value: str | Path) -> Path:
