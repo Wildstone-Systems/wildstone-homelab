@@ -33,7 +33,7 @@ docker compose --env-file /srv/wildstone/apps/audiobookshelf/config/.wildstone-a
 
 ## Storage and media boundary
 
-`/config` and `/metadata` are writable application state. `/audiobooks` and `/podcasts` are dedicated app-owned writable primary media roots. The external archives remain outside Audiobookshelf deletion authority at read-only `/archives/audiobooks` and `/archives/podcasts`. The household contract requires both external archive mounts; neither is optional. Every bind sets `create_host_path: false`; a missing host path must refuse deployment rather than becoming an empty Docker-created directory.
+`/config` and `/metadata` are writable application state. `/audiobooks` and `/podcasts` are dedicated app-owned writable primary media roots. Project metadata v3 lets installation clients select only the six declared canonical source paths and the reviewed time zone; it retains all access, ownership, mode, creation, and mountpoint rules as catalog authority. The four app-owned leaves are `1000:1000` mode `0750` and use `create-leaf`. The external archives remain outside Audiobookshelf deletion authority at read-only `/archives/audiobooks` and `/archives/podcasts`; both use `require-existing` and must be mountpoints. No exact mount source or filesystem is pinned for these archives. The household contract requires both external archive mounts; neither is optional. Every bind sets `create_host_path: false`; a missing host path must refuse deployment rather than becoming an empty Docker-created directory.
 
 In-app upload is supported in `/audiobooks`, and in-app podcast downloading is supported in `/podcasts`. Both features are confined to the dedicated writable roots. Archive files remain externally curated and read-only.
 

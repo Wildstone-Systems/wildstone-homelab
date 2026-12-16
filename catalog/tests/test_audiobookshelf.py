@@ -29,6 +29,18 @@ PROJECT_ROOT = CATALOG_ROOT / "projects/audiobookshelf"
 SERVICE_ID = "svc_0123456789abcdef0123456789abcdef"
 HOST_ID = "host_0123456789abcdef0123456789abcdef"
 IMAGE = "ghcr.io/advplyr/audiobookshelf@sha256:9bea16b9d1808a117b8a0420182d63961a1792ca4bf07c75114e42106a17a495"
+RENDER_SOURCES = (
+    ("config", "/srv/wildstone/apps/audiobookshelf/config"),
+    ("metadata", "/srv/wildstone/apps/audiobookshelf/metadata"),
+    ("audiobooks", "/srv/wildstone/apps/audiobookshelf/audiobooks"),
+    ("podcasts", "/srv/wildstone/apps/audiobookshelf/podcasts"),
+    ("audiobook-archive", "/srv/wildstone/media/audiobooks"),
+    ("podcast-archive", "/srv/wildstone/media/podcasts"),
+)
+
+
+def render_bindings():
+    return RenderBindings(SERVICE_ID, HOST_ID, RENDER_SOURCES, "America/Chicago")
 
 
 def load_contract():
@@ -42,7 +54,7 @@ def load_catalog():
 def render_project():
     catalog = load_catalog()
     entry = next(project for project in catalog.projects if project.catalog_project_id == "audiobookshelf")
-    return entry, render_catalog_project(entry, RenderBindings(SERVICE_ID, HOST_ID), PROJECT_ROOT)
+    return entry, render_catalog_project(entry, render_bindings(), PROJECT_ROOT)
 
 
 def source_inventory():
@@ -74,7 +86,7 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         self.assertEqual(catalog.catalog_version, "3")
         self.assertEqual(len(catalog.projects), 1)
         self.assertEqual(catalog.projects[0].catalog_project_id, "audiobookshelf")
-        self.assertEqual(catalog.projects[0].catalog_project_version, "2")
+        self.assertEqual(catalog.projects[0].catalog_project_version, "3")
 
     def test_authoritative_docs_track_the_exact_nonempty_catalog(self):
         document = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
@@ -267,7 +279,7 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
                     ):
                         render_catalog_project(
                             changed_entry,
-                            RenderBindings(SERVICE_ID, HOST_ID),
+                            render_bindings(),
                             PROJECT_ROOT,
                             source_loader=lambda _root, _entry, items=changed: items,
                         )
@@ -302,7 +314,7 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
                     ):
                         render_catalog_project(
                             changed_entry,
-                            RenderBindings(SERVICE_ID, HOST_ID),
+                            render_bindings(),
                             PROJECT_ROOT,
                             source_loader=lambda _root, _entry, items=changed: items,
                         )
@@ -313,8 +325,8 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         self.assertEqual(metadata["service_id"], SERVICE_ID)
         self.assertEqual(metadata["designated_host"], HOST_ID)
         self.assertEqual(metadata["desired_configuration_sha256"], rendered.desired_configuration_sha256)
-        self.assertEqual(metadata["schema_version"], 2)
-        self.assertEqual(metadata["catalog"], {"id": "audiobookshelf", "version": "2", "digest": entry.catalog_project_digest})
+        self.assertEqual(metadata["schema_version"], 3)
+        self.assertEqual(metadata["catalog"], {"id": "audiobookshelf", "version": "3", "digest": entry.catalog_project_digest})
         self.assertEqual(metadata["routes"], [{
             "hostname": "audiobooks.wildstone.home.arpa",
             "target_service": "audiobookshelf",
@@ -329,8 +341,8 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
             {"id": "podcasts", "kind": "bind", "role": "bulk-media", "source": "/srv/wildstone/apps/audiobookshelf/podcasts", "target": "/podcasts", "create_host_path": False, "continuity": "backup-restore"},
         ])
         self.assertEqual(metadata["required_mounts"], [
-            {"source": "/srv/wildstone/media/audiobooks", "target": "/archives/audiobooks", "read_only": True, "create_host_path": False},
-            {"source": "/srv/wildstone/media/podcasts", "target": "/archives/podcasts", "read_only": True, "create_host_path": False},
+            {"id": "audiobook-archive", "source": "/srv/wildstone/media/audiobooks", "target": "/archives/audiobooks", "read_only": True, "create_host_path": False},
+            {"id": "podcast-archive", "source": "/srv/wildstone/media/podcasts", "target": "/archives/podcasts", "read_only": True, "create_host_path": False},
         ])
         self.assertEqual(metadata["secret_references"], [])
         self.assertEqual(metadata["health_checks"], [{"service": "audiobookshelf", "kind": "compose-health"}])
@@ -402,7 +414,7 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
             head_present=True,
             head_valid=True,
             candidate_differs=False,
-            catalog_provenance=CatalogProvenance("audiobookshelf", "2", entry.catalog_project_digest),
+            catalog_provenance=CatalogProvenance("audiobookshelf", "3", entry.catalog_project_digest),
             catalog_resolves=True,
             metadata_digest=digest,
             head_digest=digest,

@@ -1644,6 +1644,7 @@ class RequiredMount:
     target: str
     read_only: bool
     create_host_path: bool
+    id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1655,6 +1656,27 @@ class PersistentStorage:
     role: str | None = None
     create_host_path: bool | None = None
     continuity: str | None = None
+
+
+@dataclass(frozen=True)
+class InstallationBindingPolicy:
+    id: str
+    target: str
+    kind: str
+    read_only: bool
+    create_policy: str
+    uid: int
+    gid: int
+    mode: str
+    mountpoint_required: bool
+    expected_mount_source: str | None
+    allowed_filesystems: tuple[str, ...]
+    minimum_free_bytes: int | None
+
+
+@dataclass(frozen=True)
+class InstallationPolicy:
+    bindings: tuple[InstallationBindingPolicy, ...]
 
 
 @dataclass(frozen=True)
@@ -1742,6 +1764,7 @@ class ProjectMetadata:
     recovery: Recovery
     backup: Backup
     evidence: Evidence
+    installation: InstallationPolicy | None
 
     @classmethod
     def from_json(
@@ -1763,7 +1786,7 @@ class ProjectMetadata:
             if operation_budget is None
             else _ValidationBudget(deadline, operation=operation_budget)
         )
-        keys = {
+        base_keys = {
             "schema_version", "service_id", "project_name", "designated_host",
             "desired_configuration_sha256", "catalog", "routes", "required_mounts",
             "persistent_storage", "secret_references", "health_checks", "recovery",
@@ -1773,10 +1796,11 @@ class ProjectMetadata:
         if (
             type(loaded) is not dict
             or type(loaded.get("schema_version")) is not int
-            or loaded["schema_version"] not in {1, 2}
+            or loaded["schema_version"] not in {1, 2, 3}
         ):
             raise ValidationError("unsupported schema_version")
         schema_version = loaded["schema_version"]
+        keys = base_keys | ({"installation"} if schema_version == 3 else set())
         document = _object(loaded, keys, "metadata")
         catalog = document["catalog"]
         reference = None
@@ -1808,7 +1832,10 @@ class ProjectMetadata:
         mounts = []
         for index, item in enumerate(_array(document["required_mounts"], "metadata.required_mounts")):
             _check_deadline(deadline)
-            mount = _object(item, {"source", "target", "read_only", "create_host_path"}, f"required_mount[{index}]")
+            mount_keys = {"source", "target", "read_only", "create_host_path"}
+            if schema_version == 3:
+                mount_keys.add("id")
+            mount = _object(item, mount_keys, f"required_mount[{index}]")
             create = _boolean(mount["create_host_path"], "create_host_path")
             if create:
                 raise ValidationError("create_host_path must be false")
@@ -1817,6 +1844,7 @@ class ProjectMetadata:
                 _safe_absolute_path(mount["target"], "mount.target"),
                 _boolean(mount["read_only"], "mount.read_only"),
                 create,
+                _string(mount["id"], _ID, "mount.id") if schema_version == 3 else None,
             ))
 
         storage = []
@@ -1833,7 +1861,7 @@ class ProjectMetadata:
             role = None
             create_host_path = None
             continuity = None
-            if schema_version == 2:
+            if schema_version in {2, 3}:
                 role = _string(entry["role"], None, "storage.role")
                 continuity = _string(entry["continuity"], None, "storage.continuity")
                 create_host_path = _boolean(entry["create_host_path"], "storage.create_host_path")
@@ -1854,6 +1882,72 @@ class ProjectMetadata:
                 create_host_path,
                 continuity,
             ))
+
+        installation = None
+        if schema_version == 3:
+            installation_value = _object(document["installation"], {"bindings"}, "metadata.installation")
+            policies: list[InstallationBindingPolicy] = []
+            policy_keys = {
+                "id", "target", "kind", "read_only", "create_policy", "uid", "gid",
+                "mode", "mountpoint_required", "expected_mount_source",
+                "allowed_filesystems", "minimum_free_bytes",
+            }
+            filesystem_pattern = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
+            for index, item in enumerate(_array(installation_value["bindings"], "installation.bindings")):
+                policy = _object(item, policy_keys, f"installation.binding[{index}]")
+                kind = _string(policy["kind"], None, "installation.kind")
+                create_policy = _string(policy["create_policy"], None, "installation.create_policy")
+                if kind not in {"application-owned", "external"}:
+                    raise ValidationError("unsupported installation binding kind")
+                if create_policy not in {"create-leaf", "require-existing"}:
+                    raise ValidationError("unsupported installation create policy")
+                mode = _string(policy["mode"], re.compile(r"0[0-7]{3}"), "installation.mode")
+                mountpoint_required = _boolean(
+                    policy["mountpoint_required"], "installation.mountpoint_required"
+                )
+                expected_source = policy["expected_mount_source"]
+                if expected_source is not None:
+                    expected_source = _safe_absolute_path(
+                        expected_source, "installation.expected_mount_source"
+                    )
+                filesystems = tuple(
+                    _string(value, filesystem_pattern, "installation.allowed_filesystem")
+                    for value in _array(
+                        policy["allowed_filesystems"], "installation.allowed_filesystems"
+                    )
+                )
+                if len(filesystems) != len(set(filesystems)):
+                    raise ValidationError("duplicate installation filesystem")
+                minimum_free_bytes = policy["minimum_free_bytes"]
+                if minimum_free_bytes is not None and (
+                    type(minimum_free_bytes) is not int
+                    or not 0 <= minimum_free_bytes <= 9223372036854775807
+                ):
+                    raise ValidationError("invalid installation minimum free bytes")
+                if (
+                    (kind == "application-owned")
+                    != (create_policy == "create-leaf")
+                    or (kind == "application-owned" and policy["read_only"] is not False)
+                    or (kind == "application-owned" and mountpoint_required)
+                    or (kind == "external" and policy["read_only"] is not True)
+                    or (not mountpoint_required and (expected_source is not None or filesystems))
+                ):
+                    raise ValidationError("incoherent installation binding policy")
+                policies.append(InstallationBindingPolicy(
+                    _string(policy["id"], _ID, "installation.id"),
+                    _safe_absolute_path(policy["target"], "installation.target"),
+                    kind,
+                    _boolean(policy["read_only"], "installation.read_only"),
+                    create_policy,
+                    _integer(policy["uid"], "installation.uid", 0, 65535),
+                    _integer(policy["gid"], "installation.gid", 0, 65535),
+                    mode,
+                    mountpoint_required,
+                    expected_source,
+                    filesystems,
+                    minimum_free_bytes,
+                ))
+            installation = InstallationPolicy(tuple(policies))
 
         secrets = []
         for index, item in enumerate(_array(document["secret_references"], "metadata.secret_references")):
@@ -1975,6 +2069,34 @@ class ProjectMetadata:
         for collection, label in ((all_sources, "mount sources"), (all_targets, "mount targets")):
             if _paths_casefold_overlap(collection):
                 raise ValidationError(f"case-colliding or overlapping {label}")
+        if installation is not None:
+            policies = installation.bindings
+            policy_ids = [item.id for item in policies]
+            policy_targets = [item.target for item in policies]
+            metadata_ids = [item.id for item in storage] + [item.id for item in mounts]
+            metadata_targets = [item.target for item in storage] + [item.target for item in mounts]
+            if (
+                len(policy_ids) != len(set(policy_ids))
+                or len({value.casefold() for value in policy_ids}) != len(policy_ids)
+                or len(policy_targets) != len(set(policy_targets))
+                or _paths_casefold_overlap(policy_targets)
+                or len(metadata_ids) != len(set(metadata_ids))
+                or len({value.casefold() for value in metadata_ids}) != len(metadata_ids)
+                or set(policy_ids) != set(metadata_ids)
+                or set(policy_targets) != set(metadata_targets)
+            ):
+                raise ValidationError("installation policy must exactly cover metadata binds")
+            storage_by_id = {item.id: item for item in storage}
+            mounts_by_id = {item.id: item for item in mounts}
+            for policy in policies:
+                metadata_bind = storage_by_id.get(policy.id) or mounts_by_id.get(policy.id)
+                if metadata_bind is None or metadata_bind.target != policy.target:
+                    raise ValidationError("installation policy must exactly cover metadata binds")
+                if policy.kind == "application-owned":
+                    if policy.id not in storage_by_id or policy.read_only:
+                        raise ValidationError("incoherent installation binding policy")
+                elif policy.id not in mounts_by_id or not policy.read_only:
+                    raise ValidationError("incoherent installation binding policy")
         try:
             rendered_bytes = inventory["compose.rendered.json"]
         except KeyError as exc:
@@ -2091,10 +2213,13 @@ class ProjectMetadata:
                 if (
                     type(sibling_loaded) is not dict
                     or type(sibling_loaded.get("schema_version")) is not int
-                    or sibling_loaded["schema_version"] not in {1, 2}
+                    or sibling_loaded["schema_version"] not in {1, 2, 3}
                 ):
                     raise ValidationError("unsupported schema_version")
-                other = _object(sibling_loaded, keys, "sibling metadata")
+                sibling_keys = base_keys | (
+                    {"installation"} if sibling_loaded["schema_version"] == 3 else set()
+                )
+                other = _object(sibling_loaded, sibling_keys, "sibling metadata")
                 other_service_id, other_project_name, other_hostnames = _validate_sibling_global_fields(
                     other, sibling_name, deadline
                 )
@@ -2123,5 +2248,5 @@ class ProjectMetadata:
             _string(document["desired_configuration_sha256"], _DIGEST, "desired_configuration_sha256"),
             reference,
             tuple(routes), tuple(mounts), tuple(storage), tuple(secrets), tuple(health_checks),
-            recovery, backup, evidence,
+            recovery, backup, evidence, installation,
         )

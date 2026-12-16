@@ -377,7 +377,7 @@ class SchemaNegativeTests(unittest.TestCase):
     def test_unknown_metadata_version_fails_before_interpretation(self):
         with tempfile.TemporaryDirectory() as temporary:
             project = write_project(Path(temporary))
-            for version in (0, 3, True, "2"):
+            for version in (0, 4, True, "3"):
                 with self.subTest(version=version), self.assertRaisesRegex(
                     ValidationError, "^unsupported schema_version$",
                 ):

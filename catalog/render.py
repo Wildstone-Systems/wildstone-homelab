@@ -22,6 +22,7 @@ from catalog.schema import (
     VALIDATION_DEADLINE_SECONDS,
     CatalogProject,
     OperationBudget,
+    ProjectInventoryFile,
     ValidationError,
     inventory_project_files,
     load_bounded_json,
@@ -88,6 +89,8 @@ _TEMPLATE_SENTINELS = {
 class RenderBindings:
     service_id: str
     designated_host: str
+    binding_sources: tuple[tuple[str, str], ...] = ()
+    timezone: str | None = None
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,68 @@ class RenderedProject:
 
 
 SourceLoader = Callable[[Path, CatalogProject], Iterable[RenderedFile]]
+
+
+def reviewed_render_bindings(
+    service_id: str,
+    designated_host: str,
+    source_root: str | Path,
+    *,
+    operation_budget: OperationBudget | None = None,
+) -> RenderBindings:
+    """Build complete bindings from one reviewed template's checked-in defaults."""
+
+    root = _canonical_root(source_root)
+    files = inventory_project_files(root, operation_budget=operation_budget)
+    return reviewed_render_bindings_from_inventory(service_id, designated_host, files)
+
+
+def reviewed_render_bindings_from_inventory(
+    service_id: str,
+    designated_host: str,
+    files: Iterable[object],
+) -> RenderBindings:
+    """Build complete bindings from an already retained reviewed inventory."""
+
+    try:
+        files = tuple(files)
+    except Exception as exc:
+        raise ValidationError("invalid catalog source inventory") from exc
+    if any(type(item) not in (RenderedFile, ProjectInventoryFile) for item in files):
+        raise ValidationError("invalid catalog source inventory")
+    metadata_files = [item for item in files if item.path == "project.metadata.json"]
+    fixture_files = [item for item in files if item.path == "compose.fixture.env"]
+    if len(metadata_files) != 1:
+        raise ValidationError("project metadata template is required")
+    document = load_bounded_json(metadata_files[0].content)
+    if not isinstance(document, dict):
+        raise ValidationError("invalid project metadata template")
+    if document.get("schema_version") in {1, 2}:
+        return RenderBindings(service_id, designated_host)
+    if document.get("schema_version") != 3 or len(fixture_files) != 1:
+        raise ValidationError("invalid project metadata template")
+    installation = document.get("installation")
+    policies = installation.get("bindings") if isinstance(installation, dict) else None
+    storage = document.get("persistent_storage")
+    mounts = document.get("required_mounts")
+    if not isinstance(policies, list) or not isinstance(storage, list) or not isinstance(mounts, list):
+        raise ValidationError("invalid project metadata template")
+    policy_ids = {item.get("id") for item in policies if isinstance(item, dict)}
+    selections = []
+    for item in (*storage, *mounts):
+        if not isinstance(item, dict) or type(item.get("id")) is not str or type(item.get("source")) is not str:
+            raise ValidationError("invalid project metadata template")
+        selections.append((item["id"], item["source"]))
+    if len(policy_ids) != len(policies) or policy_ids != {item[0] for item in selections}:
+        raise ValidationError("invalid project metadata template")
+    timezone = None
+    for line in fixture_files[0].content.decode("utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        if key == "TZ" and separator and timezone is None:
+            timezone = value
+    if timezone is None:
+        raise ValidationError("Compose fixture environment is invalid")
+    return RenderBindings(service_id, designated_host, tuple(selections), timezone)
 
 
 def _canonical_root(value: str | Path) -> Path:
@@ -483,6 +548,157 @@ def _render_metadata(
     return (json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def _validated_binding_values(
+    bindings: RenderBindings, metadata_template: bytes,
+) -> tuple[RenderBindings, int]:
+    try:
+        document = load_bounded_json(metadata_template)
+    except ValidationError as exc:
+        raise ValidationError("invalid project metadata template") from exc
+    if not isinstance(document, dict) or type(document.get("schema_version")) is not int:
+        raise ValidationError("invalid project metadata template")
+    schema_version = document["schema_version"]
+    service_id = object.__getattribute__(bindings, "service_id")
+    designated_host = object.__getattribute__(bindings, "designated_host")
+    selections = object.__getattribute__(bindings, "binding_sources")
+    timezone = object.__getattribute__(bindings, "timezone")
+    if (
+        type(service_id) is not str
+        or type(designated_host) is not str
+        or _SERVICE_ID.fullmatch(service_id) is None
+        or _HOST_ID.fullmatch(designated_host) is None
+        or type(selections) is not tuple
+    ):
+        raise ValidationError("unsafe render bindings")
+    if schema_version in {1, 2}:
+        if selections or timezone is not None:
+            raise ValidationError("unsafe render bindings")
+        return RenderBindings(service_id, designated_host), schema_version
+    if schema_version != 3 or type(timezone) is not str:
+        raise ValidationError("unsafe render bindings")
+    try:
+        from catalog.installation import _canonical_absolute_path, _timezone
+
+        if _timezone(timezone) != timezone:
+            raise ValidationError("unsafe render bindings")
+    except Exception:
+        raise ValidationError("unsafe render bindings") from None
+    normalized: list[tuple[str, str]] = []
+    for selection in selections:
+        if type(selection) is not tuple or len(selection) != 2:
+            raise ValidationError("unsafe render bindings")
+        identifier, path = selection
+        if (
+            type(identifier) is not str
+            or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?", identifier) is None
+            or type(path) is not str
+        ):
+            raise ValidationError("unsafe render bindings")
+        try:
+            canonical = _canonical_absolute_path(path)
+        except ValidationError:
+            raise ValidationError("unsafe render bindings") from None
+        if canonical != path:
+            raise ValidationError("unsafe render bindings")
+        normalized.append((identifier, path))
+    ids = [item[0] for item in normalized]
+    paths = [item[1] for item in normalized]
+    folded = [path.casefold() for path in paths]
+    if (
+        len(ids) != len(set(ids))
+        or len({value.casefold() for value in ids}) != len(ids)
+        or len(folded) != len(set(folded))
+        or any(
+            left.startswith(right + "/") or right.startswith(left + "/")
+            for index, left in enumerate(folded)
+            for right in folded[index + 1:]
+        )
+    ):
+        raise ValidationError("unsafe render bindings")
+    installation = document.get("installation")
+    policies = installation.get("bindings") if isinstance(installation, dict) else None
+    if not isinstance(policies, list):
+        raise ValidationError("invalid project metadata template")
+    policy_ids = [item.get("id") for item in policies if isinstance(item, dict)]
+    if len(policy_ids) != len(policies) or set(ids) != set(policy_ids):
+        raise ValidationError("unsafe render bindings")
+    return (
+        RenderBindings(service_id, designated_host, tuple(sorted(normalized)), timezone),
+        schema_version,
+    )
+
+
+def _render_binding_definitions(
+    source: tuple[RenderedFile, ...], metadata_path: str, bindings: RenderBindings,
+) -> tuple[RenderedFile, ...]:
+    template = next(item for item in source if item.path == metadata_path)
+    document = load_bounded_json(template.content)
+    if not isinstance(document, dict) or document.get("schema_version") != 3:
+        return source
+    selected = dict(bindings.binding_sources)
+    storage = document.get("persistent_storage")
+    mounts = document.get("required_mounts")
+    if not isinstance(storage, list) or not isinstance(mounts, list):
+        raise ValidationError("invalid project metadata template")
+    old_sources: dict[str, str] = {}
+    target_sources: dict[str, str] = {}
+    for item in (*storage, *mounts):
+        if not isinstance(item, dict) or set(("id", "source", "target")) - set(item):
+            raise ValidationError("invalid project metadata template")
+        identifier = item["id"]
+        if identifier not in selected or not isinstance(item["source"], str):
+            raise ValidationError("unsafe render bindings")
+        old_sources[item["source"]] = selected[identifier]
+        target_sources[item["target"]] = selected[identifier]
+        item["source"] = selected[identifier]
+
+    result: list[RenderedFile] = []
+    fixture_seen: set[str] = set()
+    for item in source:
+        content = item.content
+        if item.path == metadata_path:
+            content = (json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
+        elif item.path == "compose.fixture.env":
+            lines = []
+            timezone_seen = False
+            for line in content.decode("utf-8").splitlines():
+                key, separator, value = line.partition("=")
+                if not separator:
+                    raise ValidationError("Compose fixture environment is invalid")
+                if value in old_sources:
+                    fixture_seen.add(value)
+                    value = old_sources[value]
+                if key == "TZ":
+                    timezone_seen = True
+                    value = bindings.timezone
+                lines.append(f"{key}={value}")
+            if fixture_seen != set(old_sources) or not timezone_seen:
+                raise ValidationError("Compose fixture environment is invalid")
+            content = ("\n".join(lines) + "\n").encode()
+        elif item.path == "compose.rendered.json":
+            model = load_bounded_json(content)
+            if not isinstance(model, dict) or not isinstance(model.get("services"), dict):
+                raise ValidationError("invalid normalized Compose model")
+            observed_targets: set[str] = set()
+            timezone_seen = False
+            for service in model["services"].values():
+                if not isinstance(service, dict):
+                    raise ValidationError("invalid normalized Compose model")
+                for volume in service.get("volumes", []):
+                    if isinstance(volume, dict) and volume.get("target") in target_sources:
+                        observed_targets.add(volume["target"])
+                        volume["source"] = target_sources[volume["target"]]
+                environment = service.get("environment")
+                if isinstance(environment, dict) and "TZ" in environment:
+                    environment["TZ"] = bindings.timezone
+                    timezone_seen = True
+            if observed_targets != set(target_sources) or not timezone_seen:
+                raise ValidationError("complete Compose model does not match reviewed artifact")
+            content = (json.dumps(model, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
+        result.append(RenderedFile(item.path, item.executable, content))
+    return tuple(result)
+
+
 def render_catalog_project(
     entry: CatalogProject,
     bindings: RenderBindings | Mapping[str, str],
@@ -520,19 +736,8 @@ def render_catalog_project(
         if set(bindings) != {"service_id", "designated_host"}:
             raise ValidationError("unsafe render bindings")
         bindings = RenderBindings(bindings["service_id"], bindings["designated_host"])
-    if (
-        type(bindings) is not RenderBindings
-    ):
+    if type(bindings) is not RenderBindings:
         raise ValidationError("unsafe render bindings")
-    service_id = object.__getattribute__(bindings, "service_id")
-    designated_host = object.__getattribute__(bindings, "designated_host")
-    if (
-        type(service_id) is not str or type(designated_host) is not str
-        or _SERVICE_ID.fullmatch(service_id) is None
-        or _HOST_ID.fullmatch(designated_host) is None
-    ):
-        raise ValidationError("unsafe render bindings")
-    bindings = RenderBindings(service_id, designated_host)
     if operation_budget is not None and type(operation_budget) is not OperationBudget:
         raise ValidationError("invalid catalog render budget")
     if private_root_fd is not None and type(private_root_fd) is not int:
@@ -562,14 +767,17 @@ def render_catalog_project(
     catalog_digest = _digest(source)
     if catalog_digest != entry.catalog_project_digest:
         raise ValidationError("catalog project digest mismatch")
-    source, actual_model = _materialize_validate_and_render(
-        source, entry.catalog_project_id, private, private_root_fd,
-        operation_budget,
-    )
     metadata_path = entry.metadata_template
     templates = [item for item in source if item.path == metadata_path]
     if len(templates) != 1:
         raise ValidationError("project metadata template is required")
+    bindings, _schema_version = _validated_binding_values(bindings, templates[0].content)
+    source = _render_binding_definitions(source, metadata_path, bindings)
+    source, actual_model = _materialize_validate_and_render(
+        source, entry.catalog_project_id, private, private_root_fd,
+        operation_budget,
+    )
+    templates = [item for item in source if item.path == metadata_path]
     models = [item for item in source if item.path == "compose.rendered.json"]
     if len(models) != 1:
         raise ValidationError("normalized Compose model is required")

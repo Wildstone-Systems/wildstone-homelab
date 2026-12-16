@@ -23,7 +23,11 @@ from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Callable, Mapping, Protocol
 
-from catalog.render import RenderBindings, canonical_project_digest, render_catalog_project
+from catalog.render import (
+    canonical_project_digest,
+    render_catalog_project,
+    reviewed_render_bindings_from_inventory,
+)
 from catalog.schema import (
     MAX_COLLECTION_ITEMS,
     MAX_HOST_ASSIGNMENTS,
@@ -3129,7 +3133,7 @@ def _derived_application_roots(inventory, project: str) -> tuple[Path, ...]:
         metadata = json.loads(metadata_items[0].content)
         compose = json.loads(compose_items[0].content)
         schema_version = metadata["schema_version"]
-        if type(schema_version) is not int or schema_version not in {1, 2}:
+        if type(schema_version) is not int or schema_version not in {1, 2, 3}:
             raise _action_refused()
         storage = metadata["persistent_storage"]
         artifacts = metadata["backup"].get("artifacts")
@@ -3150,7 +3154,7 @@ def _derived_application_roots(inventory, project: str) -> tuple[Path, ...]:
                 or not Path(item["source"]).is_absolute()
             ):
                 raise _action_refused()
-            if schema_version == 2 and (
+            if schema_version in {2, 3} and (
                 item["role"] not in {"application-state", "bulk-media"}
                 or item["continuity"] not in {"backup-restore", "require-existing"}
                 or item["create_host_path"] is not False
@@ -3190,7 +3194,7 @@ def _derived_application_roots(inventory, project: str) -> tuple[Path, ...]:
                         if source_path.exists() else source_path.resolve(strict=False)
                     )
                     observed.add(canonical_source)
-                    if schema_version == 2:
+                    if schema_version in {2, 3}:
                         if type(volume.get("read_only", False)) is not bool:
                             raise _action_refused()
                         if volume.get("read_only", False) is False:
@@ -3201,7 +3205,7 @@ def _derived_application_roots(inventory, project: str) -> tuple[Path, ...]:
                     observed.add(Path("/var/lib/docker/volumes") / source / "_data")
         if not roots.issubset(observed):
             raise _action_refused()
-        if schema_version == 2:
+        if schema_version in {2, 3}:
             if roots != observed_writable:
                 raise _action_refused()
             return tuple(sorted(roots, key=str))
@@ -4058,8 +4062,13 @@ class Publication:
                 ) == (reference.id, reference.version, reference.digest)]
                 if len(matches) != 1:
                     raise _action_refused()
+                render_bindings = reviewed_render_bindings_from_inventory(
+                    request.service_id,
+                    request.observing_host,
+                    authority.source_loader(Path("/"), matches[0]),
+                )
                 rendered = render_catalog_project(
-                    matches[0], RenderBindings(request.service_id, request.observing_host),
+                    matches[0], render_bindings,
                     Path("/"), source_loader=authority.source_loader,
                     private_root=reset_root, operation_budget=budget,
                 )
@@ -5449,9 +5458,14 @@ class Publication:
                 raise PublicationRecoveryRequired(owned_session.name) from exc
             session = Path(f"/proc/self/fd/{owned_session.session_fd}")
             if catalog_entry is not None:
+                render_bindings = reviewed_render_bindings_from_inventory(
+                    request.service_id,
+                    request.observing_host,
+                    catalog_authority.source_loader(Path("/"), catalog_entry),
+                )
                 rendered_catalog = render_catalog_project(
                     catalog_entry,
-                    RenderBindings(request.service_id, request.observing_host),
+                    render_bindings,
                     Path("/"),
                     source_loader=catalog_authority.source_loader,
                     private_root=owned_session.path,
