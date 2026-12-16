@@ -90,6 +90,8 @@ def _origin(value: Any, label: str, *, allow_loopback_http: bool) -> str:
         ) is None:
             raise ValidationError(f"invalid {label}") from None
     is_loopback = host == "localhost" or (address is not None and address.is_loopback)
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        raise ValidationError(f"invalid {label}")
     if parsed.scheme != "https" and not (
         allow_loopback_http and parsed.scheme == "http" and is_loopback
     ):

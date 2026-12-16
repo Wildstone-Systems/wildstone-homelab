@@ -199,6 +199,19 @@ class InstallRequestV1Tests(unittest.TestCase):
         parsed = installation.InstallRequestV1.from_json(json.dumps(canonical).encode())
         self.assertEqual(parsed.options.application_origin, "https://[2001:db8::1]")
 
+    def test_rejects_ipv4_mapped_ipv6_origins_by_address_semantics(self):
+        for field in ("application_origin", "homarr_origin"):
+            for origin in (
+                "https://[::ffff:192.0.2.1]",
+                "https://[::ffff:c000:201]",
+            ):
+                changed = deepcopy(valid_document())
+                changed["options"][field] = origin
+                with self.subTest(field=field, origin=origin), self.assertRaises(
+                    ValidationError
+                ):
+                    installation.InstallRequestV1.from_json(json.dumps(changed).encode())
+
     def test_origin_ports_are_bounded_and_canonical(self):
         for field in ("application_origin", "homarr_origin"):
             zero = deepcopy(valid_document())
@@ -313,6 +326,14 @@ class InstallRequestSchemaTests(unittest.TestCase):
         self.assertEqual(options["application_origin"]["format"], "uri")
         self.assertEqual(options["homarr_origin"]["format"], "uri")
         self.assertEqual(options["timezone"]["format"], "iana-time-zone")
+        self.assertEqual(
+            options["application_origin"]["x-runtime-invariants"],
+            ["canonical-ip-literal", "reject-ipv4-mapped-ipv6"],
+        )
+        self.assertEqual(
+            options["homarr_origin"]["x-runtime-invariants"],
+            ["canonical-ip-literal", "reject-ipv4-mapped-ipv6"],
+        )
         self.assertEqual(self.schema["properties"]["bindings"]["maxItems"], MAX_COLLECTION_ITEMS)
 
         for field in ("application_origin", "homarr_origin"):
@@ -339,6 +360,18 @@ class InstallRequestSchemaTests(unittest.TestCase):
                 SchemaValidationError
             ):
                 validate(unbounded, self.schema)
+
+        for field in ("application_origin", "homarr_origin"):
+            for origin in (
+                "https://[::ffff:192.0.2.1]",
+                "https://[::ffff:c000:201]",
+            ):
+                mapped = deepcopy(document)
+                mapped["options"][field] = origin
+                with self.subTest(field=field, mapped_origin=origin), self.assertRaises(
+                    SchemaValidationError
+                ):
+                    validate(mapped, self.schema)
 
         shared_rejections = []
         for path, value in (
