@@ -224,9 +224,14 @@ class SourceCustodyTests(unittest.TestCase):
             budget.charge_file(1)
         with self.assertRaises(self.module.CustodyError):
             self.module.SourceCustodyBudget(limits).charge_object(2)
-        expired = self.module.SourceCustodyBudget(limits, started=0.0)
-        with self.assertRaises(self.module.CustodyError):
-            expired.check()
+        started = 100.0
+        exact_boundary = self.module.SourceCustodyBudget(limits, started=started)
+        with mock.patch.object(self.module.time, "monotonic", return_value=160.0):
+            exact_boundary.check()
+        first_over = self.module.SourceCustodyBudget(limits, started=started)
+        with mock.patch.object(self.module.time, "monotonic", return_value=160.000001):
+            with self.assertRaises(self.module.CustodyError):
+                first_over.check()
 
     def _fd_count(self) -> int:
         return len(list(Path("/proc/self/fd").iterdir()))
