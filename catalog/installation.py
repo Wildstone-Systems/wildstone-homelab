@@ -11,6 +11,7 @@ import stat
 import threading
 import time
 import unicodedata
+import weakref
 from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import TZPATH, ZoneInfo, ZoneInfoNotFoundError
@@ -55,6 +56,19 @@ _OPEN_REGULAR = (
 _clock = time.monotonic
 _timezone_cache_lock = threading.Lock()
 _timezone_cache: frozenset[str] | None = None
+_dto_state_lock = threading.RLock()
+_catalog_states: weakref.WeakKeyDictionary[Any, tuple[str, str, str]] = (
+    weakref.WeakKeyDictionary()
+)
+_binding_states: weakref.WeakKeyDictionary[Any, tuple[str, str]] = (
+    weakref.WeakKeyDictionary()
+)
+_options_states: weakref.WeakKeyDictionary[Any, tuple[str, str, str, str]] = (
+    weakref.WeakKeyDictionary()
+)
+_request_states: weakref.WeakKeyDictionary[Any, tuple[Any, ...]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 class _AuthorityMissing(Exception):
@@ -422,56 +436,92 @@ def _canonical_absolute_path(value: Any) -> str:
     return value
 
 
-class CatalogSelection(tuple):
+class _OpaqueRecord:
     __slots__ = ()
+    __hash__ = object.__hash__
+    __eq__ = object.__eq__
+
+    def __reduce__(self):
+        raise TypeError("serialization is not supported")
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("serialization is not supported")
+
+    def __copy__(self):
+        raise TypeError("copy is not supported")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("copy is not supported")
+
+
+class CatalogSelection(_OpaqueRecord):
+    __slots__ = ("__weakref__",)
 
     def __new__(cls, *args: Any, **kwargs: Any):
         if (
-            kwargs
+            cls is not CatalogSelection
+            or kwargs
             or len(args) != 2
             or args[0] is not _CONSTRUCTION_TOKEN
-            or type(args[1]) is not tuple
-            or len(args[1]) != 3
         ):
             raise ValidationError(_INVALID_REQUEST)
-        return tuple.__new__(cls, args[1])
+        state = _validate_catalog_state(args[1])
+        instance = object.__new__(cls)
+        with _dto_state_lock:
+            _catalog_states[instance] = state
+        return instance
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
 
     id = property(lambda self: _validated_catalog_snapshot(self)[0])
     version = property(lambda self: _validated_catalog_snapshot(self)[1])
     digest = property(lambda self: _validated_catalog_snapshot(self)[2])
 
 
-class BindingSelection(tuple):
-    __slots__ = ()
+class BindingSelection(_OpaqueRecord):
+    __slots__ = ("__weakref__",)
 
     def __new__(cls, *args: Any, **kwargs: Any):
         if (
-            kwargs
+            cls is not BindingSelection
+            or kwargs
             or len(args) != 2
             or args[0] is not _CONSTRUCTION_TOKEN
-            or type(args[1]) is not tuple
-            or len(args[1]) != 2
         ):
             raise ValidationError(_INVALID_REQUEST)
-        return tuple.__new__(cls, args[1])
+        state = _validate_binding_state(args[1])
+        instance = object.__new__(cls)
+        with _dto_state_lock:
+            _binding_states[instance] = state
+        return instance
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
 
     id = property(lambda self: _validated_binding_snapshot(self)[0])
     path = property(lambda self: _validated_binding_snapshot(self)[1])
 
 
-class ReviewedOptions(tuple):
-    __slots__ = ()
+class ReviewedOptions(_OpaqueRecord):
+    __slots__ = ("__weakref__",)
 
     def __new__(cls, *args: Any, **kwargs: Any):
         if (
-            kwargs
+            cls is not ReviewedOptions
+            or kwargs
             or len(args) != 2
             or args[0] is not _CONSTRUCTION_TOKEN
-            or type(args[1]) is not tuple
-            or len(args[1]) != 4
         ):
             raise ValidationError(_INVALID_REQUEST)
-        return tuple.__new__(cls, args[1])
+        state = _validate_options_state(args[1])
+        instance = object.__new__(cls)
+        with _dto_state_lock:
+            _options_states[instance] = state
+        return instance
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
 
     application_origin = property(lambda self: _validated_options_snapshot(self)[0])
     timezone = property(lambda self: _validated_options_snapshot(self)[1])
@@ -479,62 +529,81 @@ class ReviewedOptions(tuple):
     homarr_board = property(lambda self: _validated_options_snapshot(self)[3])
 
 
-def _validated_catalog_snapshot(value: Any) -> tuple[str, str, str]:
+def _validate_catalog_state(value: Any) -> tuple[str, str, str]:
     try:
-        if type(value) is not CatalogSelection or tuple.__len__(value) != 3:
+        if type(value) is not tuple or len(value) != 3:
             raise ValidationError(_INVALID_REQUEST)
-        values = tuple(tuple.__iter__(value))
         if (
-            validate_project_name(values[0]) != values[0]
-            or _matching_text(values[1], _VERSION, "catalog.version") != values[1]
-            or _matching_text(values[2], _DIGEST, "catalog.digest") != values[2]
+            validate_project_name(value[0]) != value[0]
+            or _matching_text(value[1], _VERSION, "catalog.version") != value[1]
+            or _matching_text(value[2], _DIGEST, "catalog.digest") != value[2]
         ):
             raise ValidationError(_INVALID_REQUEST)
-        return values
+        return value
     except Exception:
         raise ValidationError(_INVALID_REQUEST) from None
 
 
-def _validated_binding_snapshot(value: Any) -> tuple[str, str]:
+def _validate_binding_state(value: Any) -> tuple[str, str]:
     try:
-        if type(value) is not BindingSelection or tuple.__len__(value) != 2:
+        if type(value) is not tuple or len(value) != 2:
             raise ValidationError(_INVALID_REQUEST)
-        values = tuple(tuple.__iter__(value))
         if (
-            validate_project_name(values[0]) != values[0]
-            or _canonical_absolute_path(values[1]) != values[1]
+            validate_project_name(value[0]) != value[0]
+            or _canonical_absolute_path(value[1]) != value[1]
         ):
             raise ValidationError(_INVALID_REQUEST)
-        return values
+        return value
     except Exception:
         raise ValidationError(_INVALID_REQUEST) from None
 
 
-def _validated_options_snapshot(value: Any) -> tuple[str, str, str, str]:
+def _validate_options_state(value: Any) -> tuple[str, str, str, str]:
     try:
-        if type(value) is not ReviewedOptions or tuple.__len__(value) != 4:
+        if type(value) is not tuple or len(value) != 4:
             raise ValidationError(_INVALID_REQUEST)
-        values = tuple(tuple.__iter__(value))
         if (
             _origin(
-                values[0],
+                value[0],
                 "options.application_origin",
                 allow_loopback_http=False,
             )
-            != values[0]
-            or _timezone(values[1]) != values[1]
+            != value[0]
+            or _timezone(value[1]) != value[1]
             or _origin(
-                values[2],
+                value[2],
                 "options.homarr_origin",
                 allow_loopback_http=True,
             )
-            != values[2]
-            or _text(values[3], "options.homarr_board") != values[3]
+            != value[2]
+            or _text(value[3], "options.homarr_board") != value[3]
         ):
             raise ValidationError(_INVALID_REQUEST)
-        return values
+        return value
     except Exception:
         raise ValidationError(_INVALID_REQUEST) from None
+
+
+def _registered_state(states, value: Any, expected_type: type) -> tuple[Any, ...]:
+    if type(value) is not expected_type:
+        raise ValidationError(_INVALID_REQUEST)
+    try:
+        with _dto_state_lock:
+            return states[value]
+    except Exception:
+        raise ValidationError(_INVALID_REQUEST) from None
+
+
+def _validated_catalog_snapshot(value: Any) -> tuple[str, str, str]:
+    return _registered_state(_catalog_states, value, CatalogSelection)
+
+
+def _validated_binding_snapshot(value: Any) -> tuple[str, str]:
+    return _registered_state(_binding_states, value, BindingSelection)
+
+
+def _validated_options_snapshot(value: Any) -> tuple[str, str, str, str]:
+    return _registered_state(_options_states, value, ReviewedOptions)
 
 
 def _bindings_are_unique_and_disjoint(bindings: list[BindingSelection]) -> bool:
@@ -663,19 +732,18 @@ def _parse_request(raw: str | bytes) -> "InstallRequestV1":
     return InstallRequestV1(_CONSTRUCTION_TOKEN, values + (canonical, digest))
 
 
-def _validated_request_snapshot(value: Any) -> tuple[Any, ...]:
+def _validate_request_state(value: Any) -> tuple[Any, ...]:
     try:
-        if type(value) is not InstallRequestV1 or tuple.__len__(value) != 10:
+        if type(value) is not tuple or len(value) != 10:
             raise ValidationError(_INVALID_REQUEST)
-        values = tuple(tuple.__iter__(value))
-        if type(values[0]) is not int or values[0] != 1:
+        if type(value[0]) is not int or value[0] != 1:
             raise ValidationError(_INVALID_REQUEST)
-        _matching_text(values[1], _REQUEST_ID, "request_id")
-        _validated_catalog_snapshot(values[2])
-        validate_project_name(values[3])
-        validate_service_id(values[4])
-        validate_host_id(values[5])
-        bindings = values[6]
+        _matching_text(value[1], _REQUEST_ID, "request_id")
+        _validated_catalog_snapshot(value[2])
+        validate_project_name(value[3])
+        validate_service_id(value[4])
+        validate_host_id(value[5])
+        bindings = value[6]
         if (
             type(bindings) is not tuple
             or not 1 <= len(bindings) <= MAX_COLLECTION_ITEMS
@@ -687,35 +755,45 @@ def _validated_request_snapshot(value: Any) -> tuple[Any, ...]:
             raise ValidationError(_INVALID_REQUEST)
         if not _bindings_are_unique_and_disjoint(list(bindings)):
             raise ValidationError(_INVALID_REQUEST)
-        _validated_options_snapshot(values[7])
-        if type(values[8]) is not bytes or type(values[9]) is not str:
+        _validated_options_snapshot(value[7])
+        if type(value[8]) is not bytes or type(value[9]) is not str:
             raise ValidationError(_INVALID_REQUEST)
         canonical = json.dumps(
-            _request_dict(values[:8]),
+            _request_dict(value[:8]),
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
-        if canonical != values[8] or hashlib.sha256(canonical).hexdigest() != values[9]:
+        if canonical != value[8] or hashlib.sha256(canonical).hexdigest() != value[9]:
             raise ValidationError(_INVALID_REQUEST)
-        return values
+        return value
     except Exception:
         raise ValidationError(_INVALID_REQUEST) from None
 
 
-class InstallRequestV1(tuple):
-    __slots__ = ()
+def _validated_request_snapshot(value: Any) -> tuple[Any, ...]:
+    return _registered_state(_request_states, value, InstallRequestV1)
+
+
+class InstallRequestV1(_OpaqueRecord):
+    __slots__ = ("__weakref__",)
 
     def __new__(cls, *args: Any, **kwargs: Any):
         if (
-            kwargs
+            cls is not InstallRequestV1
+            or kwargs
             or len(args) != 2
             or args[0] is not _CONSTRUCTION_TOKEN
-            or type(args[1]) is not tuple
-            or len(args[1]) != 10
         ):
             raise ValidationError(_INVALID_REQUEST)
-        return tuple.__new__(cls, args[1])
+        state = _validate_request_state(args[1])
+        instance = object.__new__(cls)
+        with _dto_state_lock:
+            _request_states[instance] = state
+        return instance
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
 
     schema_version = property(lambda self: _validated_request_snapshot(self)[0])
     request_id = property(lambda self: _validated_request_snapshot(self)[1])

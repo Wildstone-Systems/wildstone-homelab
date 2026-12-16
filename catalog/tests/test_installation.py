@@ -1,6 +1,8 @@
+import copy
 import hashlib
 import json
 import os
+import pickle
 import tempfile
 import threading
 import time
@@ -90,7 +92,7 @@ class InstallRequestV1Tests(unittest.TestCase):
         self.assertEqual(equivalent.canonical_json, request.canonical_json)
         self.assertEqual(equivalent.request_sha256, request.request_sha256)
 
-    def test_request_and_nested_records_are_factory_only_immutable_tuples(self):
+    def test_request_and_nested_records_are_opaque_factory_only_objects(self):
         constructors = (
             lambda: installation.InstallRequestV1(
                 1, "bad", None, "bad", "bad", "bad", (), None
@@ -108,7 +110,12 @@ class InstallRequestV1Tests(unittest.TestCase):
         request = installation.InstallRequestV1.from_json(
             json.dumps(valid_document()).encode()
         )
-        self.assertIsInstance(request, tuple)
+        records = (request, request.catalog, *request.bindings, request.options)
+        self.assertIs(type(request.bindings), tuple)
+        self.assertTrue(
+            all(type(binding) is installation.BindingSelection for binding in request.bindings)
+        )
+        self.assertFalse(any(isinstance(record, tuple) for record in records))
         self.assertFalse(hasattr(request, "__dict__"))
         self.assertIs(request.canonical_json, request.canonical_json)
         self.assertEqual(request.request_sha256, hashlib.sha256(request.canonical_json).hexdigest())
@@ -127,85 +134,90 @@ class InstallRequestV1Tests(unittest.TestCase):
         with self.assertRaises(TypeError):
             request.bindings[0] = request.bindings[1]
 
-    def test_forged_tuple_records_never_expose_unvalidated_snapshot_data(self):
-        forged_records = (
+        for record in records:
+            with self.subTest(record=type(record)):
+                with self.assertRaises(TypeError):
+                    record[0]
+                with self.assertRaises(TypeError):
+                    iter(record)
+                with self.assertRaises(TypeError):
+                    tuple(record)
+                with self.assertRaises(TypeError):
+                    vars(record)
+                with self.assertRaises((AttributeError, TypeError)):
+                    object.__setattr__(record, "attacker", "payload")
+                with self.assertRaises(TypeError):
+                    pickle.dumps(record)
+                with self.assertRaises(TypeError):
+                    object.__reduce__(record)
+                with self.assertRaises(TypeError):
+                    object.__reduce_ex__(record, 4)
+                with self.assertRaises(TypeError):
+                    copy.copy(record)
+                with self.assertRaises(TypeError):
+                    copy.deepcopy(record)
+                with self.assertRaises(TypeError):
+                    json.dumps(record)
+
+    def test_unregistered_forged_objects_have_no_usable_or_serializable_state(self):
+        classes_and_attributes = (
+            (installation.CatalogSelection, ("id", "version", "digest")),
+            (installation.BindingSelection, ("id", "path")),
             (
-                tuple.__new__(
-                    installation.CatalogSelection,
-                    ("wildstone-bundled", "3", "ATTACKER-DIGEST"),
-                ),
-                ("id", "version", "digest"),
-            ),
-            (
-                tuple.__new__(
-                    installation.BindingSelection,
-                    ("config", "ATTACKER-RELATIVE-PATH"),
-                ),
-                ("id", "path"),
-            ),
-            (
-                tuple.__new__(
-                    installation.ReviewedOptions,
-                    (
-                        "https://books.wildstone.home.arpa",
-                        "ATTACKER/TIMEZONE",
-                        "https://wildstone.home.arpa",
-                        "Home",
-                    ),
-                ),
+                installation.ReviewedOptions,
                 ("application_origin", "timezone", "homarr_origin", "homarr_board"),
             ),
+            (
+                installation.InstallRequestV1,
+                (
+                    "schema_version",
+                    "request_id",
+                    "catalog",
+                    "project_name",
+                    "service_id",
+                    "designated_host",
+                    "bindings",
+                    "options",
+                    "canonical_json",
+                    "request_sha256",
+                ),
+            ),
         )
-        for forged, attributes in forged_records:
+        for record_type, attributes in classes_and_attributes:
+            with self.subTest(record_type=record_type, bypass="tuple.__new__"):
+                with self.assertRaises(TypeError):
+                    tuple.__new__(record_type, ("ATTACKER",))
+            forged = object.__new__(record_type)
             for attribute in attributes:
                 with self.subTest(
                     record=type(forged), attribute=attribute
                 ), self.assertRaisesRegex(ValidationError, r"^invalid install request$"):
                     getattr(forged, attribute)
-
-        valid = installation.InstallRequestV1.from_json(
-            json.dumps(valid_document()).encode()
-        )
-        invalid_binding = tuple.__new__(
-            installation.BindingSelection,
-            ("config", "ATTACKER-RELATIVE-PATH"),
-        )
-        forged_requests = (
-            tuple.__new__(
-                installation.InstallRequestV1,
-                tuple(valid[:8])
-                + (b"ATTACKER-CANONICAL-BYTES", valid.request_sha256),
-            ),
-            tuple.__new__(
-                installation.InstallRequestV1,
-                tuple(valid[:8]) + (valid.canonical_json, "a" * 64),
-            ),
-            tuple.__new__(
-                installation.InstallRequestV1,
-                tuple(valid[:6])
-                + ((invalid_binding,), valid.options, valid.canonical_json, valid.request_sha256),
-            ),
-        )
-        request_accesses = (
-            "schema_version",
-            "request_id",
-            "catalog",
-            "project_name",
-            "service_id",
-            "designated_host",
-            "bindings",
-            "options",
-            "canonical_json",
-            "request_sha256",
-        )
-        for forged in forged_requests:
-            for attribute in request_accesses:
-                with self.subTest(attribute=attribute), self.assertRaisesRegex(
-                    ValidationError, r"^invalid install request$"
-                ):
-                    getattr(forged, attribute)
-            with self.assertRaisesRegex(ValidationError, r"^invalid install request$"):
-                forged.as_dict()
+            if record_type is installation.InstallRequestV1:
+                with self.assertRaisesRegex(ValidationError, r"^invalid install request$"):
+                    forged.as_dict()
+            with self.assertRaises(TypeError):
+                forged[0]
+            with self.assertRaises(TypeError):
+                iter(forged)
+            with self.assertRaises(TypeError):
+                tuple(forged)
+            with self.assertRaises(TypeError):
+                vars(forged)
+            with self.assertRaises((AttributeError, TypeError)):
+                object.__setattr__(forged, "attacker", "payload")
+            with self.assertRaises(TypeError):
+                pickle.dumps(forged)
+            with self.assertRaises(TypeError):
+                object.__reduce__(forged)
+            with self.assertRaises(TypeError):
+                object.__reduce_ex__(forged, 4)
+            with self.assertRaises(TypeError):
+                copy.copy(forged)
+            with self.assertRaises(TypeError):
+                copy.deepcopy(forged)
+            with self.assertRaises(TypeError):
+                json.dumps(forged)
 
     def test_raw_boundary_rejects_hostile_types_without_behavior_and_redacts(self):
         calls = []
