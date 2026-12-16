@@ -12,9 +12,33 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/architecture.yml"
-REQUIRED_JOBS = {"bootstrap", "secret-custody", "boundaries", "compose", "identity", "arcane", "homarr", "catalog"}
+REQUIRED_JOBS = {
+    "bootstrap", "secret-custody", "boundaries", "compose", "identity",
+    "arcane", "homarr", "catalog", "audiobookshelf-reboot",
+}
 CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 COMPOSE_SHA256 = "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372"
+CATALOG_UNIT_COMMAND = (
+    'env -u PYTHONPATH HOME="$RUNNER_HOME" TMPDIR="$UNIT_WORKSPACE/tmp" '
+    'PATH="$RUNNER_TEMP/catalog-venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 '
+    '"$RUNNER_TEMP/catalog-venv/bin/python" -B -m unittest '
+    'discover -s catalog/tests -p "test_*.py" -v'
+)
+CATALOG_UNIT_NAMESPACE = (
+    'mount --bind "$UNIT_DOCKER_ROOT" /var/lib/docker',
+    'mount -t tmpfs -o size=1g,mode=0755 tmpfs "$UNIT_WORKSPACE"',
+    'cp -a . "$UNIT_WORKSPACE/repo"',
+    'chown -R "$RUNNER_UID:$RUNNER_GID" "$UNIT_WORKSPACE"',
+    'cd "$UNIT_WORKSPACE/repo"',
+    'setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups',
+)
+REBOOT_BOUNDARY_COMMAND = (
+    "python3 -m unittest catalog.tests.test_real_audiobookshelf_reboot_smoke -v"
+)
+PRIVILEGED_INSTALLER_COMMAND = (
+    "sudo -n env -u PYTHONPATH PYTHONDONTWRITEBYTECODE=1 \"$RUNNER_TEMP/catalog-venv/bin/python\" -B "
+    "catalog/tests/real_audiobookshelf_installer_smoke.py"
+)
 
 
 def job_blocks(text: str) -> dict[str, str]:
@@ -39,7 +63,7 @@ class CatalogCIContracts(unittest.TestCase):
     def test_existing_job_set_is_preserved_and_catalog_is_unconditional(self) -> None:
         self.assertTrue(REQUIRED_JOBS.issubset(self.jobs), REQUIRED_JOBS - set(self.jobs))
         block = self.jobs["catalog"]
-        self.assertIn("runs-on: ubuntu-latest", block)
+        self.assertIn("runs-on: ubuntu-24.04", block)
         self.assertNotIn("self-hosted", block)
         self.assertNotRegex(block, r"(?m)^\s+if:")
         self.assertNotIn("paths:", self.text)
@@ -100,15 +124,23 @@ class CatalogCIContracts(unittest.TestCase):
         requirements = (ROOT / "platform/homarr/ci-requirements.txt").read_text(encoding="utf-8")
         self.assertIn("PyYAML==6.0.3", requirements)
         self.assertRegex(requirements, r"--hash=sha256:[0-9a-f]{64}")
-        self.assertIn("--require-hashes --only-binary=:all: --no-deps -r platform/homarr/ci-requirements.txt", block)
-        for command in re.findall(r"(?m)^\s*(python3 -m pip install .*)$", block):
+        self.assertIn('python3 -m venv "$RUNNER_TEMP/catalog-venv"', block)
+        self.assertIn("--require-hashes --only-binary=:all: --no-deps", block)
+        self.assertIn('"$RUNNER_TEMP/catalog-venv/bin/python" -m pip install', block)
+        self.assertIn('env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" -I -c', block)
+        self.assertNotIn("catalog-python", block)
+        self.assertNotRegex(block, r"PYTHONPATH=")
+        self.assertIn("sudo apt-get install -y --no-install-recommends ffmpeg", block)
+        self.assertIn("ffmpeg -version", block)
+        for command in re.findall(r"(?m)^\s*(.*python\"? -m pip install .*)$", block):
             self.assertIn("--require-hashes", command)
         required = (
-            "python3 -m unittest discover -s catalog/tests -p 'test_*.py' -v",
-            "python3 catalog/tests/real_publication_smoke.py",
-            "python3 -m unittest discover -s platform/arcane/tests -p 'test_*.py' -v",
-            "python3 tools/architecture/check_boundaries.py",
-            "python3 tools/architecture/check_compose.py",
+            CATALOG_UNIT_COMMAND,
+            PRIVILEGED_INSTALLER_COMMAND,
+            'env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" catalog/tests/real_publication_smoke.py',
+            'env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" -m unittest discover -s platform/arcane/tests -p \'test_*.py\' -v',
+            'env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" tools/architecture/check_boundaries.py',
+            'env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" tools/architecture/check_compose.py',
             "gitleaks_${v}_linux_x64.tar.gz",
             "gitleaks\" dir --redact --no-banner",
         )
@@ -117,11 +149,55 @@ class CatalogCIContracts(unittest.TestCase):
                 self.assertIn(command, block)
         self.assertRegex(block, r"WILDSTONE_CATALOG_EVIDENCE:\s*\$\{\{ runner\.temp \}\}/catalog-evidence")
 
+    def test_every_catalog_test_module_runs_once_unprivileged_before_stateful_smokes(self) -> None:
+        block = self.jobs["catalog"]
+        modules = sorted(path.name for path in (ROOT / "catalog/tests").glob("test_*.py"))
+        self.assertTrue(modules)
+        self.assertEqual(block.count(CATALOG_UNIT_COMMAND), 1)
+        for contract in CATALOG_UNIT_NAMESPACE:
+            self.assertIn(contract, block)
+        positions = [block.index(contract) for contract in CATALOG_UNIT_NAMESPACE]
+        self.assertEqual(positions, sorted(positions))
+        self.assertLess(positions[-1], block.index(CATALOG_UNIT_COMMAND))
+        self.assertIn("sudo -n env", block[:block.index(CATALOG_UNIT_COMMAND)])
+        self.assertIn("unshare --mount --propagation private --fork", block)
+        self.assertNotRegex(block, r"sudo[^\n]*python3[^\n]*unittest[^\n]*catalog\.tests\.")
+        unit = block.index(CATALOG_UNIT_COMMAND)
+        for command in (
+            PRIVILEGED_INSTALLER_COMMAND,
+            'env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" catalog/tests/real_audiobookshelf_smoke.py',
+            'env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" catalog/tests/real_publication_smoke.py',
+        ):
+            with self.subTest(command=command):
+                self.assertGreater(block.index(command), unit)
+        suite = unittest.defaultTestLoader.discover(
+            str(ROOT / "catalog/tests"), pattern="test_*.py", top_level_dir=str(ROOT),
+        )
+
+        def cases(candidate):
+            for item in candidate:
+                if isinstance(item, unittest.TestSuite):
+                    yield from cases(item)
+                else:
+                    yield item
+
+        discovered = sorted({case.__class__.__module__.rsplit(".", 1)[-1] + ".py" for case in cases(suite)})
+        self.assertEqual(modules, discovered)
+
+    def test_dedicated_reboot_job_runs_vm_boundary_suite_after_installing_qemu(self) -> None:
+        block = self.jobs["audiobookshelf-reboot"]
+        self.assertIn("name: Audiobookshelf reboot qualification", block)
+        self.assertIn("sudo DEBIAN_FRONTEND=noninteractive apt-get install", block)
+        self.assertIn("qemu-img --version", block)
+        self.assertIn("- name: VM boundary suite", block)
+        self.assertIn(REBOOT_BOUNDARY_COMMAND, block)
+        self.assertLess(block.index("qemu-img --version"), block.index(REBOOT_BOUNDARY_COMMAND))
+
     def test_catalog_runs_exhaustive_recovery_as_an_explicit_unskippable_step(self) -> None:
         block = self.jobs["catalog"]
         exact = (
-            "WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS=1 "
-            "python3 -m unittest catalog.tests.test_publication_recovery -v"
+            'env -u PYTHONPATH WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS=1 '
+            '"$RUNNER_TEMP/catalog-venv/bin/python" -m unittest catalog.tests.test_publication_recovery -v'
         )
         self.assertIn(exact, block)
         self.assertRegex(
@@ -132,9 +208,13 @@ class CatalogCIContracts(unittest.TestCase):
         )
         self.assertNotRegex(block, r"(?s)Exhaustive publication recovery matrix.{0,300}continue-on-error")
 
-    def test_production_catalog_stays_empty_and_homarr_stays_platform_only(self) -> None:
+    def test_production_catalog_has_first_app_and_homarr_stays_platform_only(self) -> None:
         catalog = json.loads((ROOT / "catalog/bundled/catalog-v1.json").read_text(encoding="utf-8"))
-        self.assertEqual(catalog["projects"], [])
+        self.assertEqual(catalog["catalog_version"], "3")
+        self.assertEqual(
+            [project["catalog_project_id"] for project in catalog["projects"]],
+            ["audiobookshelf"],
+        )
         self.assertNotIn("catalog/", self.jobs["homarr"])
 
 

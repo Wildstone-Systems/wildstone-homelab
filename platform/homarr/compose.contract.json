@@ -1,6 +1,6 @@
 {
   "persistence": [
-    {"service": "homarr", "target": "/appdata"}
+    {"service": "homarr", "source": "/tmp/wildstone-homarr-fixture/appdata", "target": "/appdata"}
   ],
   "secrets": [
     {"service": "homarr", "name": "homarr_oidc_client_secret"},

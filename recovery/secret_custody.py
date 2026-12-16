@@ -266,14 +266,16 @@ class _RetainedDirectoryChain:
             ):
                 if observed != identity:
                     raise _bundle_refused()
-            elif observed[:5] != identity[:5]:
+            # Unowned shared ancestors can gain unrelated child directories. Their
+            # link count is not part of our boundary; inode, mode, and owner are.
+            elif observed[:4] != identity[:4]:
                 raise _bundle_refused()
             if index:
                 visible = os.stat(
                     self.path.parts[index], dir_fd=self.descriptors[index - 1],
                     follow_symlinks=False,
                 )
-                if _full_identity(visible)[:5] != identity[:5]:
+                if _full_identity(visible)[:4] != identity[:4]:
                     raise _bundle_refused()
 
     def close(self) -> None:

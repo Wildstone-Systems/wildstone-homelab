@@ -223,7 +223,7 @@ jobs:
 
   catalog:
     name: Catalog publication qualification
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
       contents: read
@@ -244,25 +244,62 @@ jobs:
         run: |
           set -euo pipefail
           python3 -c "import sys; assert sys.implementation.name == 'cpython' and (3, 11) <= sys.version_info[:2] <= (3, 14)"
-          python3 -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: --no-deps -r platform/homarr/ci-requirements.txt
-          python3 -c "import yaml; assert yaml.__version__ == '6.0.3'"
-      - name: Full catalog unit suite
-        run: python3 -m unittest discover -s catalog/tests -p 'test_*.py' -v
+          python3 -m venv "$RUNNER_TEMP/catalog-venv"
+          "$RUNNER_TEMP/catalog-venv/bin/python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: --no-deps \
+            -r platform/homarr/ci-requirements.txt
+          env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" -I -c "import yaml; assert yaml.__version__ == '6.0.3'"
+      - name: Install Audiobookshelf fixture generator
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
+      # Keep complete unit discovery ahead of every stateful Docker smoke. A
+      # private tmpfs checkout and TMPDIR make unit ancestry independent of the
+      # runner's overlay backing store; setpriv then returns execution to the
+      # runner identity without changing production fail-closed ancestry.
+      - name: Isolated unprivileged full catalog unit suite
+        run: |
+          set -euo pipefail
+          unit_workspace="$RUNNER_TEMP/catalog-unit-workspace"
+          unit_docker_root="$RUNNER_TEMP/catalog-unit-docker"
+          install -d -m 0755 "$unit_workspace"
+          install -d -m 0755 "$unit_docker_root/volumes"
+          runner_uid="$(id -u)"
+          runner_gid="$(id -g)"
+          sudo -n env \
+            RUNNER_UID="$runner_uid" RUNNER_GID="$runner_gid" \
+            RUNNER_HOME="$HOME" RUNNER_TEMP="$RUNNER_TEMP" \
+            UNIT_WORKSPACE="$unit_workspace" UNIT_DOCKER_ROOT="$unit_docker_root" \
+            unshare --mount --propagation private --fork sh -ceu '
+              mount --bind "$UNIT_DOCKER_ROOT" /var/lib/docker
+              mount -t tmpfs -o size=1g,mode=0755 tmpfs "$UNIT_WORKSPACE"
+              cp -a . "$UNIT_WORKSPACE/repo"
+              mkdir -m 0755 "$UNIT_WORKSPACE/tmp"
+              chown -R "$RUNNER_UID:$RUNNER_GID" "$UNIT_WORKSPACE"
+              cd "$UNIT_WORKSPACE/repo"
+              exec setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups \
+                env -u PYTHONPATH HOME="$RUNNER_HOME" TMPDIR="$UNIT_WORKSPACE/tmp" PATH="$RUNNER_TEMP/catalog-venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/catalog-venv/bin/python" -B -m unittest discover -s catalog/tests -p "test_*.py" -v
+            '
+      - name: Isolated real Audiobookshelf installer qualification
+        run: sudo -n env -u PYTHONPATH PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/catalog-venv/bin/python" -B catalog/tests/real_audiobookshelf_installer_smoke.py
+      - name: Isolated real Audiobookshelf runtime qualification
+        run: env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" catalog/tests/real_audiobookshelf_smoke.py
       - name: Exhaustive publication recovery matrix
         timeout-minutes: 40
-        run: WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS=1 python3 -m unittest catalog.tests.test_publication_recovery -v
+        run: env -u PYTHONPATH WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS=1 "$RUNNER_TEMP/catalog-venv/bin/python" -m unittest catalog.tests.test_publication_recovery -v
       - name: Isolated real publication lifecycle
         env:
           WILDSTONE_CATALOG_EVIDENCE: ${{ runner.temp }}/catalog-evidence
-        run: python3 catalog/tests/real_publication_smoke.py
+        run: env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" catalog/tests/real_publication_smoke.py
       - name: Full Arcane suite
-        run: python3 -m unittest discover -s platform/arcane/tests -p 'test_*.py' -v
+        run: env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" -m unittest discover -s platform/arcane/tests -p 'test_*.py' -v
       - name: Architecture checks
         run: |
           set -euo pipefail
-          python3 -m unittest discover -s tools/architecture -p 'test_*.py' -v
-          python3 tools/architecture/check_boundaries.py
-          python3 tools/architecture/check_compose.py
+          env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" -m unittest discover -s tools/architecture -p 'test_*.py' -v
+          env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" tools/architecture/check_boundaries.py
+          env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" tools/architecture/check_compose.py
       - name: Scan generated catalog evidence
         run: |
           set -euo pipefail
@@ -272,3 +309,68 @@ jobs:
           echo "a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
           "$RUNNER_TEMP/gitleaks" dir --redact --no-banner "$RUNNER_TEMP/catalog-evidence"
+
+  audiobookshelf-reboot:
+    name: Audiobookshelf reboot qualification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install signature and manifest-locked QEMU closure
+        run: |
+          set -euo pipefail
+          snapshot=20261212T000000Z
+          sudo rm -f /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources
+          cat >"$RUNNER_TEMP/ubuntu-snapshot.sources" <<EOF
+          Types: deb
+          URIs: https://snapshot.ubuntu.com/ubuntu/$snapshot/
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Check-Valid-Until: no
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo install -m 0644 "$RUNNER_TEMP/ubuntu-snapshot.sources" /etc/apt/sources.list.d/ubuntu-snapshot.sources
+          sudo apt-get update
+          mapfile -t packages < <(grep -Ev '^(#|$)' catalog/tests/qemu-ci-packages.txt)
+          apt-get --simulate --no-install-recommends --allow-downgrades install "${packages[@]}" \
+            | sed -nE 's/^Inst ([^ ]+)( \[[^]]+\])? \(([^ ]+).*/\1=\3/p' | sort -u >"$RUNNER_TEMP/qemu-transaction.txt"
+          unlocked=()
+          while IFS= read -r package; do
+            grep -Fqx "$package" catalog/tests/qemu-ci-packages.txt || unlocked+=("$package")
+          done <"$RUNNER_TEMP/qemu-transaction.txt"
+          if (( ${#unlocked[@]} )); then
+            printf 'unlocked QEMU dependency refused: %s\n' "${unlocked[@]}" >&2
+            exit 1
+          fi
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --allow-downgrades "${packages[@]}"
+          while IFS='=' read -r package version; do
+            test "$(dpkg-query -W -f='${Version}' "$package")" = "$version"
+          done < <(grep -Ev '^(#|$)' catalog/tests/qemu-ci-packages.txt)
+          qemu-system-x86_64 --version
+          qemu-img --version
+          command -v ssh scp ssh-keygen >/dev/null
+      - name: VM boundary suite
+        run: python3 -m unittest catalog.tests.test_real_audiobookshelf_reboot_smoke -v
+      - name: Required disposable VM Audiobookshelf reboot qualification
+        timeout-minutes: 32
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/reboot-evidence.json"
+          python3 catalog/tests/real_audiobookshelf_reboot_smoke.py | tee "$evidence"
+          python3 - "$evidence" <<'PY'
+          import json, re, sys
+          value = json.load(open(sys.argv[1], encoding="utf-8"))
+          uuid = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+          assert value["result"] == "pass"
+          assert value["virtualization"] == "qemu-tcg"
+          assert value["docker_auto_start"] is True
+          assert value["compose_restart"] == "unless-stopped"
+          assert value["arcane_started"] is False
+          assert value["state"] == {"items": 2, "libraries": 2, "progress": 0.5, "users": 2}
+          assert uuid.fullmatch(value["guest_boot_id_before"])
+          assert uuid.fullmatch(value["guest_boot_id_after"])
+          assert value["guest_boot_id_before"] != value["guest_boot_id_after"]
+          assert value["cleanup"] == "owned QEMU process group/private disk/seed/temp root absent"
+          PY

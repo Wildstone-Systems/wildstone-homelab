@@ -219,7 +219,11 @@ class ArcaneComposeTests(unittest.TestCase):
         contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
 
         self.assertEqual(
-            [{"service": "arcane", "target": "/app/data"}],
+            [{
+                "service": "arcane",
+                "source": "/tmp/wildstone-arcane-fixture/data",
+                "target": "/app/data",
+            }],
             contract["persistence"],
         )
         self.assertEqual(

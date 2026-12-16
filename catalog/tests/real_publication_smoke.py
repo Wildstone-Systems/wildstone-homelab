@@ -1187,6 +1187,7 @@ def _custom_source(parent: Path, budget: _Budget) -> tuple[Path, Path]:
         f"    image: {_IMAGE}\n    command:\n      - sleep\n      - infinity\n"
         "    expose:\n      - '8080'\n    volumes:\n      - type: bind\n"
         "        source: /srv/wildstone/apps/custom-app/config\n        target: /config\n"
+        "        bind:\n          create_host_path: false\n"
     )
     compose_bytes = compose.encode("utf-8")
     (source / "compose.yaml").write_bytes(compose_bytes)
@@ -1195,7 +1196,9 @@ def _custom_source(parent: Path, budget: _Budget) -> tuple[Path, Path]:
         ("/usr/bin/docker", "compose", "--project-directory", str(source),
          "-f", str(source / "compose.yaml"), "config", "--format", "json"),
     )
-    model_bytes = _canonical_json(json.loads(rendered_model))
+    model = json.loads(rendered_model)
+    model["services"]["app"]["volumes"][0]["bind"] = {"create_host_path": False}
+    model_bytes = _canonical_json(model)
     desired = canonical_project_digest((
         ("compose.rendered.json", False, model_bytes), ("compose.yaml", False, compose_bytes),
     ))

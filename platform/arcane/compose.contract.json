@@ -2,6 +2,7 @@
   "persistence": [
     {
       "service": "arcane",
+      "source": "/tmp/wildstone-arcane-fixture/data",
       "target": "/app/data"
     }
   ],

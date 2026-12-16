@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
+from types import SimpleNamespace
 
 import catalog.publication as publication_module
 from catalog.publication import (
@@ -31,6 +32,36 @@ IMAGE = "docker.io/library/busybox@sha256:" + "1" * 64
 
 
 class PublicationPrepareTests(unittest.TestCase):
+    def test_v2_forbidden_application_roots_include_all_writable_continuity_classes_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = root / "state"
+            media = root / "media"
+            archive = root / "archive"
+            for path in (state, media, archive):
+                path.mkdir()
+            metadata = {
+                "schema_version": 2,
+                "persistent_storage": [
+                    {"id": "state", "kind": "bind", "role": "application-state", "source": str(state), "target": "/config", "create_host_path": False, "continuity": "backup-restore"},
+                    {"id": "media", "kind": "bind", "role": "bulk-media", "source": str(media), "target": "/media", "create_host_path": False, "continuity": "require-existing"},
+                ],
+                "backup": {"consistency": "stop", "encryption": "required", "retention": "operator-policy"},
+            }
+            compose = {"services": {"app": {"volumes": [
+                {"type": "bind", "source": str(state), "target": "/config", "read_only": False},
+                {"type": "bind", "source": str(media), "target": "/media", "read_only": False},
+                {"type": "bind", "source": str(archive), "target": "/archive", "read_only": True},
+            ]}}}
+            inventory = (
+                SimpleNamespace(path="project.metadata.json", content=json.dumps(metadata).encode()),
+                SimpleNamespace(path="compose.rendered.json", content=json.dumps(compose).encode()),
+            )
+            self.assertEqual(
+                publication_module._derived_application_roots(inventory, "example"),
+                tuple(sorted((state, media), key=str)),
+            )
+
     def test_operation_usage_rejects_hostile_values_before_mutation(self) -> None:
         class IntSubclass(int):
             pass
@@ -178,6 +209,8 @@ class PublicationPrepareTests(unittest.TestCase):
             "      - type: bind\n"
             f"        source: {source}\n"
             "        target: /config\n"
+            "        bind:\n"
+            "          create_host_path: false\n"
         )
         (self.source / "compose.yaml").write_text(compose, encoding="utf-8")
         rendered = subprocess.run(
@@ -186,6 +219,7 @@ class PublicationPrepareTests(unittest.TestCase):
             check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         ).stdout
         model = json.loads(rendered)
+        model["services"]["app"]["volumes"][0]["bind"] = {"create_host_path": False}
         canonical_model = (json.dumps(model, sort_keys=True, separators=(",", ":")) + "\n").encode()
         (self.source / "compose.rendered.json").write_bytes(canonical_model)
         definitions = (
@@ -247,7 +281,7 @@ class PublicationPrepareTests(unittest.TestCase):
             "observing_host": HOST_ID,
             "catalog_ref": None,
             "catalog_path": Path(__file__).resolve().parents[1] / "bundled" / "catalog-v1.json",
-            "catalog_source_root": Path(__file__).resolve().parents[2],
+            "catalog_source_root": Path(__file__).resolve().parents[1] / "bundled",
             "allowlist": self.allowlist,
             "repository_root": self.repo,
             "transaction_root": self.transactions,
@@ -872,13 +906,13 @@ class PublicationPrepareTests(unittest.TestCase):
     def test_preparation_and_publication_share_one_cumulative_entry_budget(self) -> None:
         limits = replace(
             publication_module.PUBLICATION_OPERATION_LIMITS,
-            filesystem_entries=170,
+            filesystem_entries=197,
         )
         plan = Publication(operation_limits=limits).prepare(self._request())
-        self.assertLessEqual(plan._operation_budget.filesystem_entries, 170)
+        self.assertLessEqual(plan._operation_budget.filesystem_entries, 197)
         with self.assertRaisesRegex(PublicationError, r"^publication refused$"):
             Publication().publish(plan)
-        self.assertEqual(171, plan._operation_budget.filesystem_entries)
+        self.assertEqual(198, plan._operation_budget.filesystem_entries)
         self.assertFalse(plan.destination.exists())
         plan.cleanup()
         self.assertEqual([], list(self.transactions.iterdir()))

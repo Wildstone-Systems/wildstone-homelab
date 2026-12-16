@@ -1,6 +1,14 @@
 {
   "schema_version": 1,
   "catalog_id": "wildstone-bundled",
-  "catalog_version": "1",
-  "projects": []
+  "catalog_version": "3",
+  "projects": [
+    {
+      "catalog_project_id": "audiobookshelf",
+      "catalog_project_version": "2",
+      "catalog_project_digest": "e70bd0147c6aba2e536acf6eb6ed3302fe5ee169dccbcf10ad758b7f518b69d7",
+      "template_root": "projects/audiobookshelf",
+      "metadata_template": "project.metadata.json"
+    }
+  ]
 }

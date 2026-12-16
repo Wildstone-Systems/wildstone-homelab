@@ -35,7 +35,14 @@ class HomarrComposeTests(unittest.TestCase):
         source = (PROJECT / "compose.yaml").read_text(encoding="utf-8")
         self.assertRegex(source, r"(?s)target: /appdata.{0,120}create_host_path: false")
         contract = json.loads((PROJECT / "compose.contract.json").read_text())
-        self.assertIn({"service": "homarr", "target": "/appdata"}, contract["persistence"])
+        self.assertEqual(
+            [{
+                "service": "homarr",
+                "source": "/tmp/wildstone-homarr-fixture/appdata",
+                "target": "/appdata",
+            }],
+            contract["persistence"],
+        )
 
     def test_routing_is_caddy_only(self) -> None:
         self.assertNotIn("ports", self.service)

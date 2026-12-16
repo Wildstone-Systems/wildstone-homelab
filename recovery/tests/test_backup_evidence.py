@@ -34,8 +34,8 @@ class BackupEvidenceTests(unittest.TestCase):
         project.mkdir(parents=True)
         (project / "compose.yaml").write_text("services:\n  app:\n    image: pinned\n", encoding="utf-8")
         model = {"services": {"app": {"image": PINNED_IMAGE, "expose": ["8080"], "volumes": [
-            {"type": "bind", "source": "/srv/wildstone/apps/example-app/config", "target": "/config", "read_only": False},
-            {"type": "bind", "source": "/srv/example-media", "target": "/media", "read_only": True},
+            {"type": "bind", "source": "/srv/wildstone/apps/example-app/config", "target": "/config", "read_only": False, "bind": {"create_host_path": False}},
+            {"type": "bind", "source": "/srv/example-media", "target": "/media", "read_only": True, "bind": {"create_host_path": False}},
         ]}}}
         (project / "compose.rendered.json").write_bytes(canonical_json(model))
         metadata = json.loads((ROOT / "catalog/fixtures/valid/project-managed.json").read_text(encoding="utf-8"))

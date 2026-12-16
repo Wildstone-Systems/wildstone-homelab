@@ -50,12 +50,13 @@ canonical operator contract. Every durable application definition lives at
 fail closed before any state. Publish, adopt, and reset are explicit actions,
 not states, and adoption is never inferred.
 
-The bundled, versioned catalog may supply reviewed Compose projects, immutable
+The bundled, versioned catalog supplies reviewed Compose projects, immutable
 image references, host requirements, persistent paths, routing, identity
 integration where supported, health checks, and backup and restore guidance.
-This branch intentionally keeps the production catalog empty: Homarr is
-platform-only, and the first real catalog application lands in a later issue
-after its install, persistence, and recovery contract is proven.
+The production bundled catalog is catalog version 3 and contains Audiobookshelf
+as its first reviewed application. Homarr remains a platform service rather
+than a catalog application. Catalog browsing and installation UI remains
+separate issue #390.
 
 Arcane's canonical project bind is read-only and declares no `.git`, repository,
 Git credential, private key, or repository write bind. That limits direct
@@ -68,9 +69,14 @@ reviews bounded private diff evidence and publishes/adopts it, or performs an
 exact deliberate reset. Publication never deploys or restarts containers and
 never mutates application data; deployment requires separate approval.
 
-A later application issue may publish reviewed Homarr link and visibility
-metadata only. Operators apply it with conflict-preserving manual onboarding;
-existing boards and user edits are never reset or overwritten.
+Audiobookshelf catalog metadata declares the reviewed Homarr link and visibility
+policy. The minimal application installer uses supported authenticated Homarr
+OpenAPI REST endpoints to create or reuse the exact app and add one tile. It
+never edits the Homarr database or replaces full board content. A durable
+receipt makes normal reruns conflict-preserving and idempotent; after an unknown
+item-POST outcome, the installer preserves prepared evidence and requires manual
+recovery instead of risking a duplicate. Homarr remains a platform service, and
+the future Catalog UI in issue #390 uses the same supported behavior.
 
 ## Configuration authority
 

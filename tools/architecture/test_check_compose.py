@@ -39,6 +39,8 @@ class Fixture:
       - type: bind
         source: ${{STATE_PATH:?set by compose.fixture.env}}
         target: /var/lib/fixture
+        bind:
+          create_host_path: false
       - type: bind
         source: ${{MEDIA_PATH:?set by compose.fixture.env}}
         target: /media
@@ -61,9 +63,9 @@ secrets:
         (self.project / "compose.contract.json").write_text(
             json.dumps(
                 {
-                    "persistence": [{"service": "fixture", "target": "/var/lib/fixture"}],
+                    "persistence": [{"service": "fixture", "source": "/tmp/wildstone-fixture/state", "target": "/var/lib/fixture"}],
                     "secrets": [{"service": "fixture", "name": "fixture_token"}],
-                    "media": [{"service": "fixture", "target": "/media"}],
+                    "media": [{"service": "fixture", "source": "/tmp/wildstone-fixture/media", "target": "/media"}],
                     "published_ports": [],
                 }
             ),
@@ -72,6 +74,41 @@ secrets:
 
 
 class ComposeValidationTests(unittest.TestCase):
+    def test_contract_binds_require_exact_source_and_fail_closed_long_syntax(self):
+        contract = {
+            "persistence": [{"service": "app", "source": "/srv/state", "target": "/config"}],
+            "media": [{"service": "app", "source": "/srv/media", "target": "/media"}],
+            "secrets": [],
+            "published_ports": [],
+        }
+        safe = {
+            "services": {"app": {
+                "image": f"docker.io/library/busybox@{DIGEST}",
+                "volumes": [
+                    {"type": "bind", "source": "/srv/state", "target": "/config", "bind": {"create_host_path": False}},
+                    {"type": "bind", "source": "/srv/media", "target": "/media", "read_only": True, "bind": {"create_host_path": False}},
+                ],
+            }},
+        }
+        self.assertEqual(cc.validate_model("fixture", safe, contract), [])
+        for target in ("/config", "/media"):
+            for mutation in ("missing-bind", "true", "wrong-source", "volume", "duplicate"):
+                with self.subTest(target=target, mutation=mutation):
+                    model = json.loads(json.dumps(safe))
+                    mount = next(item for item in model["services"]["app"]["volumes"] if item["target"] == target)
+                    if mutation == "missing-bind":
+                        mount.pop("bind")
+                    elif mutation == "true":
+                        mount["bind"]["create_host_path"] = True
+                    elif mutation == "wrong-source":
+                        mount["source"] += "-wrong"
+                    elif mutation == "volume":
+                        mount["type"] = "volume"
+                    else:
+                        model["services"]["app"]["volumes"].append(dict(mount))
+                    reasons = [item.reason for item in cc.validate_model("fixture", model, contract)]
+                    self.assertTrue(any("fail-closed bind" in reason for reason in reasons), reasons)
+
     def test_exactly_allowlisted_published_port_is_allowed(self):
         fixture = Fixture(self)
         fixture.write_project()
@@ -276,11 +313,13 @@ class ComposeValidationTests(unittest.TestCase):
         block = """      - type: bind
         source: ${STATE_PATH:?set by compose.fixture.env}
         target: /var/lib/fixture
+        bind:
+          create_host_path: false
 """
         compose.write_text(text.replace(block, ""), encoding="utf-8")
 
         found = [str(v) for v in cc.check_repository(fixture.root)]
-        self.assertTrue(any("required persistence target /var/lib/fixture" in value for value in found), found)
+        self.assertTrue(any("contract persistence target /var/lib/fixture requires one exact fail-closed bind" in value for value in found), found)
 
     def test_required_persistence_target_rejects_tmpfs(self):
         fixture = Fixture(self)
@@ -290,6 +329,8 @@ class ComposeValidationTests(unittest.TestCase):
         bind = """      - type: bind
         source: ${STATE_PATH:?set by compose.fixture.env}
         target: /var/lib/fixture
+        bind:
+          create_host_path: false
 """
         tmpfs = """      - type: tmpfs
         target: /var/lib/fixture
@@ -298,7 +339,7 @@ class ComposeValidationTests(unittest.TestCase):
 
         found = [str(v) for v in cc.check_repository(fixture.root)]
 
-        self.assertTrue(any("persistence target /var/lib/fixture must use a bind or volume mount" in value for value in found), found)
+        self.assertTrue(any("contract persistence target /var/lib/fixture requires one exact fail-closed bind" in value for value in found), found)
 
     def test_required_service_secret_reference_is_rejected_when_missing(self):
         fixture = Fixture(self)
@@ -352,7 +393,7 @@ class ComposeValidationTests(unittest.TestCase):
         )
 
         found = [str(v) for v in cc.check_repository(fixture.root)]
-        self.assertTrue(any("catalog media target /media must be read-only" in value for value in found), found)
+        self.assertTrue(any("contract media target /media requires one exact fail-closed bind" in value for value in found), found)
 
     def test_catalog_media_volume_mount_is_rejected(self):
         fixture = Fixture(self)
@@ -363,6 +404,8 @@ class ComposeValidationTests(unittest.TestCase):
         source: ${MEDIA_PATH:?set by compose.fixture.env}
         target: /media
         read_only: true
+        bind:
+          create_host_path: false
 """
         volume = """      - type: volume
         source: fixture-media
@@ -373,7 +416,7 @@ class ComposeValidationTests(unittest.TestCase):
 
         found = [str(v) for v in cc.check_repository(fixture.root)]
 
-        self.assertTrue(any("catalog media target /media must be a bind mount" in value for value in found), found)
+        self.assertTrue(any("contract media target /media requires one exact fail-closed bind" in value for value in found), found)
 
     def test_catalog_media_bind_must_disable_host_path_creation(self):
         fixture = Fixture(self)
@@ -389,7 +432,7 @@ class ComposeValidationTests(unittest.TestCase):
 
         found = [str(v) for v in cc.check_repository(fixture.root)]
 
-        self.assertTrue(any("catalog media target /media must set bind.create_host_path=false" in value for value in found), found)
+        self.assertTrue(any("contract media target /media requires one exact fail-closed bind" in value for value in found), found)
 
     def test_catalog_media_bind_without_options_is_rejected(self):
         fixture = Fixture(self)
@@ -405,7 +448,7 @@ class ComposeValidationTests(unittest.TestCase):
 
         found = [str(v) for v in cc.check_repository(fixture.root)]
 
-        self.assertTrue(any("catalog media target /media must set bind.create_host_path=false" in value for value in found), found)
+        self.assertTrue(any("contract media target /media requires one exact fail-closed bind" in value for value in found), found)
 
     def test_missing_contract_is_reported_without_crashing(self):
         fixture = Fixture(self)

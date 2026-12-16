@@ -2,10 +2,12 @@
   "persistence": [
     {
       "service": "caddy",
+      "source": "/tmp/wildstone-caddy-fixture/data",
       "target": "/data"
     },
     {
       "service": "caddy",
+      "source": "/tmp/wildstone-caddy-fixture/config",
       "target": "/config"
     }
   ],

@@ -28,6 +28,20 @@ def fixture_text(name):
     return (VALID / name).read_text(encoding="utf-8")
 
 
+def v2_document():
+    document = json.loads(fixture_text("project-managed.json"))
+    document["schema_version"] = 2
+    document["persistent_storage"] = [
+        {
+            "id": "config", "kind": "bind", "role": "application-state",
+            "source": "/srv/wildstone/apps/example-app/config", "target": "/config",
+            "create_host_path": False, "continuity": "backup-restore",
+        }
+    ]
+    document["backup"].pop("artifacts")
+    return document
+
+
 def write_project(root, metadata_text=None, model=None, project_name="example-app", port=8080):
     project = root / f"projects/{project_name}"
     project.mkdir(parents=True)
@@ -40,8 +54,8 @@ def write_project(root, metadata_text=None, model=None, project_name="example-ap
                 "image": PINNED_IMAGE,
                 "expose": [str(port)],
                 "volumes": [
-                    {"type": "bind", "source": f"/srv/wildstone/apps/{project_name}/config", "target": "/config", "read_only": False},
-                    {"type": "bind", "source": "/srv/example-media" if project_name == "example-app" else "/srv/local-media", "target": "/media", "read_only": True},
+                    {"type": "bind", "source": f"/srv/wildstone/apps/{project_name}/config", "target": "/config", "read_only": False, "bind": {"create_host_path": False}},
+                    {"type": "bind", "source": "/srv/example-media" if project_name == "example-app" else "/srv/local-media", "target": "/media", "read_only": True, "bind": {"create_host_path": False}},
                 ],
             }
         }
@@ -151,6 +165,31 @@ class SchemaPositiveTests(unittest.TestCase):
         self.assertEqual(metadata.routes[0].target_port, 8080)
         with self.assertRaises((AttributeError, TypeError)):
             metadata.project_name = "changed"
+
+    def test_accepts_v2_storage_and_derives_backup_membership_from_continuity(self):
+        document = v2_document()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            metadata = ProjectMetadata.from_json(
+                json.dumps(document), project, {HOST: {"example-app"}},
+            )
+        self.assertEqual(metadata.schema_version, 2)
+        self.assertEqual(metadata.persistent_storage[0].role, "application-state")
+        self.assertEqual(metadata.persistent_storage[0].continuity, "backup-restore")
+        self.assertFalse(metadata.persistent_storage[0].create_host_path)
+        self.assertEqual(metadata.backup.artifacts, ("config",))
+
+    def test_v1_fixture_bytes_and_behavior_remain_unchanged(self):
+        raw = fixture_text("project-managed.json")
+        self.assertEqual(json.loads(raw)["schema_version"], 1)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            metadata = ProjectMetadata.from_json(raw, project, {HOST: {"example-app"}})
+        self.assertEqual(metadata.schema_version, 1)
+        self.assertEqual(metadata.backup.artifacts, ("config",))
+        self.assertIsNone(metadata.persistent_storage[0].role)
 
     def test_accepts_custom_fixture_with_null_provenance(self):
         host = "host_fedcba9876543210fedcba9876543210"
@@ -335,6 +374,68 @@ class SchemaPositiveTests(unittest.TestCase):
 
 
 class SchemaNegativeTests(unittest.TestCase):
+    def test_unknown_metadata_version_fails_before_interpretation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            project = write_project(Path(temporary))
+            for version in (0, 3, True, "2"):
+                with self.subTest(version=version), self.assertRaisesRegex(
+                    ValidationError, "^unsupported schema_version$",
+                ):
+                    ProjectMetadata.from_json(
+                        json.dumps({"schema_version": version, "hostile": "uninterpreted"}),
+                        project,
+                        {HOST: {"example-app"}},
+                    )
+
+    def test_v2_storage_roles_continuity_and_restore_permutation_are_closed(self):
+        base = v2_document()
+        mutations = []
+        for field, value in (
+            ("role", "external-media"),
+            ("continuity", "ignore"),
+            ("create_host_path", True),
+        ):
+            changed = deepcopy(base)
+            changed["persistent_storage"][0][field] = value
+            mutations.append(changed)
+        changed = deepcopy(base)
+        changed["persistent_storage"][0]["continuity"] = "require-existing"
+        mutations.append(changed)
+        for restore in ([], ["config", "config"], ["unknown"]):
+            changed = deepcopy(base)
+            changed["recovery"]["restore_order"] = restore
+            mutations.append(changed)
+        changed = deepcopy(base)
+        changed["backup"]["artifacts"] = ["config"]
+        mutations.append(changed)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = write_project(root)
+            for document in mutations:
+                with self.subTest(document=document), self.assertRaises(ValidationError):
+                    ProjectMetadata.from_json(
+                        json.dumps(document), project, {HOST: {"example-app"}},
+                    )
+
+    def test_v2_rejects_unclassified_extra_read_write_or_read_only_bind(self):
+        base = v2_document()
+        extras = (
+            {"type": "bind", "source": "/srv/extra", "target": "/extra", "read_only": False, "bind": {"create_host_path": False}},
+            {"type": "bind", "source": "/srv/archive", "target": "/archive", "read_only": True, "bind": {"create_host_path": False}},
+        )
+        for extra in extras:
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                project = write_project(root)
+                model_path = project / "compose.rendered.json"
+                model = json.loads(model_path.read_text(encoding="utf-8"))
+                model["services"]["app"]["volumes"].append(extra)
+                model_path.write_text(json.dumps(model), encoding="utf-8")
+                with self.assertRaisesRegex(ValidationError, "catalog bind must use exact"):
+                    ProjectMetadata.from_json(
+                        json.dumps(base), project, {HOST: {"example-app"}},
+                    )
     def test_catalog_source_root_requires_exact_canonical_absolute_spelling(self):
         raw = json.dumps(
             {"schema_version": 1, "catalog_id": "wildstone-bundled", "catalog_version": "1", "projects": []}
@@ -936,10 +1037,10 @@ class SchemaNegativeTests(unittest.TestCase):
             model_path = project / "compose.rendered.json"
             model = json.loads(model_path.read_text(encoding="utf-8"))
             model["services"]["app"]["volumes"].append(
-                {"type": "bind", "source": "/srv/Example-Media", "target": "/MEDIA", "read_only": True}
+                {"type": "bind", "source": "/srv/Example-Media", "target": "/MEDIA", "read_only": True, "bind": {"create_host_path": False}}
             )
             model_path.write_text(json.dumps(model), encoding="utf-8")
-            with self.assertRaisesRegex(ValidationError, "case-colliding or overlapping rendered mount paths"):
+            with self.assertRaisesRegex(ValidationError, "catalog bind must use exact source and target"):
                 ProjectMetadata.from_json(fixture_text("project-managed.json"), project, {HOST: {"example-app"}})
 
     def test_rejects_symlinked_project_root(self):

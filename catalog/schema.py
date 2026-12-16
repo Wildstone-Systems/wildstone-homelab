@@ -1652,6 +1652,9 @@ class PersistentStorage:
     kind: str
     source: str
     target: str
+    role: str | None = None
+    create_host_path: bool | None = None
+    continuity: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1766,7 +1769,15 @@ class ProjectMetadata:
             "persistent_storage", "secret_references", "health_checks", "recovery",
             "backup", "evidence",
         }
-        document = _object(_load(raw, deadline), keys, "metadata")
+        loaded = _load(raw, deadline)
+        if (
+            type(loaded) is not dict
+            or type(loaded.get("schema_version")) is not int
+            or loaded["schema_version"] not in {1, 2}
+        ):
+            raise ValidationError("unsupported schema_version")
+        schema_version = loaded["schema_version"]
+        document = _object(loaded, keys, "metadata")
         catalog = document["catalog"]
         reference = None
         if catalog is not None:
@@ -1811,14 +1822,37 @@ class ProjectMetadata:
         storage = []
         for index, item in enumerate(_array(document["persistent_storage"], "metadata.persistent_storage")):
             _check_deadline(deadline)
-            entry = _object(item, {"id", "kind", "source", "target"}, f"persistent_storage[{index}]")
+            storage_keys = (
+                {"id", "kind", "source", "target"}
+                if schema_version == 1 else
+                {"id", "kind", "role", "source", "target", "create_host_path", "continuity"}
+            )
+            entry = _object(item, storage_keys, f"persistent_storage[{index}]")
             if entry["kind"] != "bind":
                 raise ValidationError("persistent storage kind must be bind")
+            role = None
+            create_host_path = None
+            continuity = None
+            if schema_version == 2:
+                role = _string(entry["role"], None, "storage.role")
+                continuity = _string(entry["continuity"], None, "storage.continuity")
+                create_host_path = _boolean(entry["create_host_path"], "storage.create_host_path")
+                if role not in {"application-state", "bulk-media"}:
+                    raise ValidationError("unsupported persistent storage role")
+                if continuity not in {"backup-restore", "require-existing"}:
+                    raise ValidationError("unsupported persistent storage continuity")
+                if create_host_path:
+                    raise ValidationError("create_host_path must be false")
+                if role == "application-state" and continuity != "backup-restore":
+                    raise ValidationError("application-state must use backup-restore continuity")
             storage.append(PersistentStorage(
                 _string(entry["id"], _ID, "storage.id"),
                 "bind",
                 _safe_absolute_path(entry["source"], "storage.source"),
                 _safe_absolute_path(entry["target"], "storage.target"),
+                role,
+                create_host_path,
+                continuity,
             ))
 
         secrets = []
@@ -1852,17 +1886,27 @@ class ProjectMetadata:
             single_writer,
         )
 
-        backup_value = _object(document["backup"], {"consistency", "encryption", "retention", "artifacts"}, "metadata.backup")
+        backup_keys = (
+            {"consistency", "encryption", "retention", "artifacts"}
+            if schema_version == 1 else
+            {"consistency", "encryption", "retention"}
+        )
+        backup_value = _object(document["backup"], backup_keys, "metadata.backup")
         consistency = _string(backup_value["consistency"], None, "backup.consistency")
         if consistency not in {"stop", "snapshot", "application-export"}:
             raise ValidationError("invalid backup consistency")
         if backup_value["encryption"] != "required":
             raise ValidationError("backup encryption must be required")
+        backup_artifacts = (
+            tuple(_string(item, None, "backup.artifact") for item in _array(backup_value["artifacts"], "backup.artifacts"))
+            if schema_version == 1 else
+            tuple(item.id for item in storage if item.continuity == "backup-restore")
+        )
         backup = Backup(
             consistency,
             "required",
             _bounded_text(backup_value["retention"], "backup.retention"),
-            tuple(_string(item, None, "backup.artifact") for item in _array(backup_value["artifacts"], "backup.artifacts")),
+            backup_artifacts,
         )
 
         evidence_value = _object(document["evidence"], {"service_id", "configuration_commit", "latest_restore_evidence"}, "metadata.evidence")
@@ -1974,8 +2018,18 @@ class ProjectMetadata:
             raise ValidationError("health check targets unknown Compose service")
 
         storage_ids = [item.id for item in storage]
-        if backup.artifacts != tuple(storage_ids) or recovery.restore_order != tuple(storage_ids):
-            raise ValidationError("backup artifacts and recovery order must reference every storage id exactly once")
+        if schema_version == 1:
+            if backup.artifacts != tuple(storage_ids) or recovery.restore_order != tuple(storage_ids):
+                raise ValidationError("backup artifacts and recovery order must reference every storage id exactly once")
+        else:
+            backup_ids = [item.id for item in storage if item.continuity == "backup-restore"]
+            restore_order = list(recovery.restore_order)
+            if len(restore_order) != len(set(restore_order)) or set(restore_order) != set(backup_ids):
+                raise ValidationError("recovery order must be an exact permutation of backup-restore storage ids")
+        bind_contract_error = (
+            "catalog bind must use exact source and target, long bind syntax, "
+            "and bind.create_host_path false"
+        )
         stateful_mounts: dict[str, str] = {}
         readonly_mounts: dict[str, str] = {}
         rendered_sources: list[str] = []
@@ -1996,23 +2050,24 @@ class ProjectMetadata:
                     or not isinstance(volume.get("source"), str)
                     or not isinstance(volume.get("target"), str)
                     or type(volume.get("read_only", False)) is not bool
-                    or ("bind" in volume and volume["bind"] != {})
                 ):
-                    raise ValidationError("invalid normalized Compose volume")
+                    raise ValidationError(bind_contract_error)
+                if volume.get("bind") != {"create_host_path": False}:
+                    raise ValidationError(bind_contract_error)
                 source = _safe_absolute_path(volume["source"], "rendered mount source")
                 target = _safe_absolute_path(volume["target"], "rendered mount target")
                 rendered_sources.append(source)
                 rendered_targets.append(target)
                 collection = readonly_mounts if volume.get("read_only", False) is True else stateful_mounts
                 if target in collection:
-                    raise ValidationError("duplicate Compose mount target")
+                    raise ValidationError(bind_contract_error)
                 collection[target] = source
         if _paths_casefold_overlap(rendered_sources) or _paths_casefold_overlap(rendered_targets):
-            raise ValidationError("case-colliding or overlapping rendered mount paths")
+            raise ValidationError(bind_contract_error)
         if {item.target: item.source for item in storage} != stateful_mounts:
-            raise ValidationError("persistent storage must exactly cover every stateful Compose mount")
+            raise ValidationError(bind_contract_error)
         if {item.target: item.source for item in mounts} != readonly_mounts:
-            raise ValidationError("required mounts must exactly cover read-only Compose mounts")
+            raise ValidationError(bind_contract_error)
 
         duplicate_sets = (
             ("route hostname", [item.hostname.casefold() for item in routes]),
@@ -2032,7 +2087,14 @@ class ProjectMetadata:
             try:
                 sibling_inventory = _inventory_project(root.parent / sibling_name, budget)
                 budget.charge_object()  # bounded sibling semantic dispatch
-                other = _object(_load(sibling_inventory["project.metadata.json"], deadline), keys, "sibling metadata")
+                sibling_loaded = _load(sibling_inventory["project.metadata.json"], deadline)
+                if (
+                    type(sibling_loaded) is not dict
+                    or type(sibling_loaded.get("schema_version")) is not int
+                    or sibling_loaded["schema_version"] not in {1, 2}
+                ):
+                    raise ValidationError("unsupported schema_version")
+                other = _object(sibling_loaded, keys, "sibling metadata")
                 other_service_id, other_project_name, other_hostnames = _validate_sibling_global_fields(
                     other, sibling_name, deadline
                 )
@@ -2054,7 +2116,7 @@ class ProjectMetadata:
         inventory.revalidate(budget)
         sibling_namespace.revalidate(budget)
         return cls(
-            _schema_version(document["schema_version"]),
+            schema_version,
             service_id,
             project_name,
             designated_host,

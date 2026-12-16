@@ -324,10 +324,16 @@ Starting, stopping, or recreating that application is a separate approved live
 change. The Caddy public root may be referenced where application TLS requires
 it; never copy, mount, publish, or reference the Caddy private key.
 
-Homarr remains platform-only in this branch. A later app issue may publish
-reviewed links and visibility metadata only, through conflict-preserving manual
-onboarding that preserves existing boards and user edits. The empty production
-catalog contains no application; do not add Homarr or a placeholder application.
-Configuration recovery restores reviewed definitions, ciphertext, evidence, and
-age custody. Application-data recovery restores private service payloads under a
-separate single-writer procedure and approval.
+The production bundled catalog is catalog version 3 and contains Audiobookshelf
+as its first reviewed application. Homarr remains a platform service rather
+than a catalog application. Catalog metadata declares each reviewed application
+link and visibility policy; the minimal application installer uses supported
+authenticated Homarr OpenAPI REST endpoints to create or reuse the exact app and
+add its tile without database access or full-board replacement. A durable
+receipt makes normal reruns conflict-preserving and idempotent. If an item POST
+has an unknown outcome, the installer retains prepared evidence and requires
+manual recovery rather than risking a duplicate. Future catalog browsing and
+installation UI in issue #390 uses the same supported behavior. Configuration
+recovery restores reviewed definitions, ciphertext, evidence, and age custody.
+Application-data recovery restores private service payloads under a separate
+single-writer procedure and approval.

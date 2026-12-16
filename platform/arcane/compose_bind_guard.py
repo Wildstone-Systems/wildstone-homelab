@@ -116,6 +116,64 @@ def _validate_compose_source(data: bytes) -> dict[str, Any]:
     return model
 
 
+def preserve_bind_create_host_path(
+    source_model: dict[str, Any], rendered_model: dict[str, Any],
+) -> dict[str, Any]:
+    """Restore explicit bind-creation policy omitted by Compose JSON output."""
+
+    source_services = source_model.get("services")
+    rendered_services = rendered_model.get("services")
+    if not isinstance(source_services, dict) or not isinstance(rendered_services, dict):
+        refuse()
+    policies: dict[tuple[str, str], bool] = {}
+    for service_name, service in source_services.items():
+        if not isinstance(service_name, str) or not isinstance(service, dict):
+            refuse()
+        volumes = service.get("volumes", [])
+        if not isinstance(volumes, list):
+            refuse()
+        for mount in volumes:
+            if not isinstance(mount, dict) or mount.get("type") != "bind":
+                continue
+            target = mount.get("target")
+            if not isinstance(target, str) or not target:
+                refuse()
+            identity = (service_name, target)
+            if identity in policies:
+                refuse()
+            bind = mount.get("bind")
+            if bind is None:
+                continue
+            if not isinstance(bind, dict):
+                refuse()
+            value = bind.get("create_host_path")
+            if not isinstance(value, str) or value not in {"true", "false"}:
+                continue
+            policies[identity] = value == "true"
+
+    result = json.loads(json.dumps(rendered_model))
+    for service_name, service in result["services"].items():
+        if not isinstance(service_name, str) or not isinstance(service, dict):
+            refuse()
+        volumes = service.get("volumes", [])
+        if not isinstance(volumes, list):
+            refuse()
+        for mount in volumes:
+            if not isinstance(mount, dict) or mount.get("type") != "bind":
+                continue
+            target = mount.get("target")
+            if not isinstance(target, str) or not target:
+                refuse()
+            identity = (service_name, target)
+            if identity not in policies:
+                continue
+            bind = mount.setdefault("bind", {})
+            if not isinstance(bind, dict):
+                refuse()
+            bind["create_host_path"] = policies[identity]
+    return result
+
+
 def _open_validated_file(
     root: Path, name: str, maximum: int, *, inspect_compose: bool,
     operation_budget: Any = None,
@@ -365,7 +423,13 @@ def _render_open_input(
         refuse()
     if not isinstance(model, dict) or not isinstance(model.get("services"), dict):
         refuse()
-    return model
+    try:
+        source = os.pread(compose_fd, MAX_COMPOSE_BYTES + 1, 0)
+    except OSError:
+        refuse()
+    if len(source) > MAX_COMPOSE_BYTES:
+        refuse()
+    return preserve_bind_create_host_path(_validate_compose_source(source), model)
 
 
 def render(

@@ -27,7 +27,7 @@ REPO = ARCANE.parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from catalog.render import RenderBindings, render_catalog_project
+from catalog.render import RenderBindings, compose_bind_guard, render_catalog_project
 from catalog.schema import CatalogProject
 
 COMPOSE = ARCANE / "compose.yaml"
@@ -334,6 +334,8 @@ services:
       - type: bind
         source: {state_root}
         target: /state
+        bind:
+          create_host_path: false
       - type: bind
         source: {project_root / 'www'}
         target: /www
@@ -435,6 +437,13 @@ def _write_rendered_model(project: Path) -> None:
         model = json.loads(raw.decode("utf-8", "strict"))
     except Exception:
         raise SmokeError("fixture Compose render failed") from None
+    try:
+        source = (project / "compose.yaml").read_bytes()
+        model = compose_bind_guard.preserve_bind_create_host_path(
+            compose_bind_guard._validate_compose_source(source), model,
+        )
+    except Exception:
+        raise SmokeError("fixture Compose bind policy failed") from None
     _write_json(project / "compose.rendered.json", model)
 
 
@@ -536,13 +545,19 @@ def prepare_layout(isolation: Isolation, root: Path, sabotage=None):
       - type: bind
         source: {root / 'data'}
         target: /app/data
+        bind:
+          create_host_path: false
       - type: bind
         source: /var/run/docker.sock
         target: /var/run/docker.sock
+        bind:
+          create_host_path: false
       - type: bind
         source: {root / 'projects'}
         target: {root / 'projects'}
         read_only: {"false" if sabotage == "custody" else "true"}
+        bind:
+          create_host_path: false
   caddy:
     image: {CADDY_IMAGE}
     platform: {PLATFORM}
@@ -552,7 +567,12 @@ def prepare_layout(isolation: Isolation, root: Path, sabotage=None):
     command: ["caddy","run","--config","/etc/caddy/Caddyfile","--adapter","caddyfile"]
     ports: ["127.0.0.1:0:80"]
     volumes:
-      - {caddyfile}:/etc/caddy/Caddyfile:ro
+      - type: bind
+        source: {caddyfile}
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       routing: {{aliases: [arcane.wildstone.home.arpa]}}
 networks:
@@ -563,7 +583,9 @@ networks:
     if sabotage == "persistence":
         persistent = f'''      - type: bind
         source: {root / 'data'}
-        target: /app/data'''
+        target: /app/data
+        bind:
+          create_host_path: false'''
         ephemeral = '''      - type: tmpfs
         target: /app/data'''
         if override.count(persistent) != 1:

@@ -3128,18 +3128,32 @@ def _derived_application_roots(inventory, project: str) -> tuple[Path, ...]:
             raise _action_refused()
         metadata = json.loads(metadata_items[0].content)
         compose = json.loads(compose_items[0].content)
+        schema_version = metadata["schema_version"]
+        if type(schema_version) is not int or schema_version not in {1, 2}:
+            raise _action_refused()
         storage = metadata["persistent_storage"]
-        artifacts = metadata["backup"]["artifacts"]
-        if type(storage) is not list or type(artifacts) is not list:
+        artifacts = metadata["backup"].get("artifacts")
+        if type(storage) is not list or (schema_version == 1 and type(artifacts) is not list):
             raise _action_refused()
         roots: set[Path] = set()
         ids: set[str] = set()
         for item in storage:
+            expected_fields = (
+                {"id", "kind", "source", "target"}
+                if schema_version == 1 else
+                {"id", "kind", "role", "source", "target", "create_host_path", "continuity"}
+            )
             if (
                 type(item) is not dict
-                or set(item) != {"id", "kind", "source", "target"}
+                or set(item) != expected_fields
                 or item["kind"] != "bind" or type(item["source"]) is not str
                 or not Path(item["source"]).is_absolute()
+            ):
+                raise _action_refused()
+            if schema_version == 2 and (
+                item["role"] not in {"application-state", "bulk-media"}
+                or item["continuity"] not in {"backup-restore", "require-existing"}
+                or item["create_host_path"] is not False
             ):
                 raise _action_refused()
             source_path = Path(item["source"])
@@ -3148,12 +3162,13 @@ def _derived_application_roots(inventory, project: str) -> tuple[Path, ...]:
                 if source_path.exists() else source_path.resolve(strict=False)
             )
             roots.add(source); ids.add(item["id"])
-        if set(artifacts) != ids:
+        if schema_version == 1 and set(artifacts) != ids:
             raise _action_refused()
         services = compose.get("services")
         if type(services) is not dict:
             raise _action_refused()
         observed: set[Path] = set()
+        observed_writable: set[Path] = set()
         for service in services.values():
             if type(service) is not dict:
                 raise _action_refused()
@@ -3170,16 +3185,26 @@ def _derived_application_roots(inventory, project: str) -> tuple[Path, ...]:
                     if not Path(source).is_absolute():
                         raise _action_refused()
                     source_path = Path(source)
-                    observed.add(
+                    canonical_source = (
                         _canonical_path(source_path, directory=True)
                         if source_path.exists() else source_path.resolve(strict=False)
                     )
+                    observed.add(canonical_source)
+                    if schema_version == 2:
+                        if type(volume.get("read_only", False)) is not bool:
+                            raise _action_refused()
+                        if volume.get("read_only", False) is False:
+                            observed_writable.add(canonical_source)
                 else:
                     # The daemon's volume root is mandatory below; this exact
                     # effective spelling additionally protects project-scoped names.
                     observed.add(Path("/var/lib/docker/volumes") / source / "_data")
         if not roots.issubset(observed):
             raise _action_refused()
+        if schema_version == 2:
+            if roots != observed_writable:
+                raise _action_refused()
+            return tuple(sorted(roots, key=str))
         return tuple(sorted(roots | observed, key=str))
     except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise _action_refused(exc)

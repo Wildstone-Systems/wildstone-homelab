@@ -1,10 +1,10 @@
 {
   "persistence": [
-    {"service": "app", "target": "/config"}
+    {"service": "app", "source": "/srv/wildstone/apps/render-project/config", "target": "/config"}
   ],
   "secrets": [],
   "media": [
-    {"service": "app", "target": "/media"}
+    {"service": "app", "source": "/srv/fixture-media", "target": "/media"}
   ],
   "published_ports": []
 }
