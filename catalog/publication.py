@@ -1329,6 +1329,7 @@ class _TransactionRoot:
     descriptor: int
     identity: tuple[int, int, int, int, int]
     closed: bool = False
+    borrowed: bool = False
 
     @staticmethod
     def _identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -1338,10 +1339,17 @@ class _TransactionRoot:
         )
 
     @classmethod
-    def open(cls, path: Path) -> "_TransactionRoot":
-        descriptor = os.open(path, _OPEN_DIRECTORY)
+    def open(cls, path: Path, authority: "_TransactionRoot | None" = None) -> "_TransactionRoot":
+        # Duplicate the backend's held lock description, never reacquire it.
+        # Standalone publication/recovery retain their existing locking.
+        if authority is not None:
+            authority.revalidate()
+            if authority.path != path:
+                raise PublicationError("publication preparation refused")
+        descriptor = os.open(path, _OPEN_DIRECTORY) if authority is None else os.dup(authority.descriptor)
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if authority is None:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             info = os.fstat(descriptor)
             identity = cls._identity(info)
             if (
@@ -1350,7 +1358,7 @@ class _TransactionRoot:
                 or identity[4] != os.geteuid()
             ):
                 raise PublicationError("publication preparation refused")
-            root = cls(path, descriptor, identity)
+            root = cls(path, descriptor, identity, borrowed=authority is not None)
             root.revalidate()
             return root
         except BaseException:
@@ -1970,6 +1978,7 @@ def _overlap(left: Path, right: Path) -> bool:
 
 def _validate_request(
     request: PublicationRequest, operation_budget: OperationBudget,
+    lock_authority: _TransactionRoot | None = None,
 ) -> tuple[Path, Path, _ProjectsNamespace, _TransactionRoot, Path]:
     if type(request) is not PublicationRequest:
         raise PublicationError("publication preparation refused")
@@ -1994,7 +2003,7 @@ def _validate_request(
     projects_namespace: _ProjectsNamespace | None = None
     transaction_root: _TransactionRoot | None = None
     try:
-        transaction_root = _TransactionRoot.open(transaction)
+        transaction_root = _TransactionRoot.open(transaction, lock_authority)
         projects_namespace = _ProjectsNamespace.open(repository, operation_budget)
         destination = repository / "projects" / request.project_name
         for left, right in (
@@ -2841,7 +2850,10 @@ def _clean_git_baseline(
     try:
         branch = _git_text(repository_fd, ("symbolic-ref", "-q", "HEAD"), budget)
         head = _git_text(repository_fd, ("rev-parse", "--verify", "HEAD^{commit}"), budget)
-        tree = _git_text(repository_fd, ("write-tree",), budget)
+        # A clean status/conflict check establishes index == HEAD. Reading the
+        # committed tree avoids write-tree's cache-tree/index/object mutation
+        # during preparation (including a dirty-index refusal).
+        tree = _git_text(repository_fd, ("rev-parse", "--verify", "HEAD^{tree}"), budget)
         status = _git_command(
             repository_fd,
             _STATUS_ARGUMENTS,
@@ -2852,7 +2864,7 @@ def _clean_git_baseline(
         again = (
             _git_text(repository_fd, ("symbolic-ref", "-q", "HEAD"), budget),
             _git_text(repository_fd, ("rev-parse", "--verify", "HEAD^{commit}"), budget),
-            _git_text(repository_fd, ("write-tree",), budget),
+            _git_text(repository_fd, ("rev-parse", "--verify", "HEAD^{tree}"), budget),
             _git_command(
                 repository_fd,
                 _STATUS_ARGUMENTS,
@@ -5050,8 +5062,9 @@ class Publication:
         lock_acquired = False
         try:
             try:
-                fcntl.flock(plan._session.root.descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                lock_acquired = True
+                if not plan._session.root.borrowed:
+                    fcntl.flock(plan._session.root.descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_acquired = True
             except OSError as exc:
                 raise PublicationError("publication refused") from exc
             plan._session.root.revalidate()
@@ -5401,6 +5414,7 @@ class Publication:
     def prepare(
         self, request: PublicationRequest, *,
         _operation_budget: OperationBudget | None = None,
+        _lock_authority: _TransactionRoot | None = None,
     ) -> PublicationPlan:
         try:
             request = _sanitize_request(request)
@@ -5434,7 +5448,7 @@ class Publication:
         candidate_parent_fd = -1
         try:
             source, allowlist, projects_namespace, transaction_root, destination = _validate_request(
-                request, operation_budget,
+                request, operation_budget, _lock_authority,
             )
             catalog_authority = _load_catalog_authority(request, operation_budget)
             catalog = catalog_authority.catalog
