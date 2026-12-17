@@ -80,12 +80,14 @@ direct Compose 1.034s, Docker-plugin Compose 1.826s, direct inherited-FD Compose
 0.882s, and plugin inherited-FD Compose 1.880s; every exit was 0, stdout 2325
 bytes and stderr empty. Thus neither an absent Compose executable nor a generally
 broken FD/plugin launch explains the publisher failure. Aggregate publication
-budget consumption under TCG remains a diagnosis to confirm, **not a claimed
-measured root cause**. No production time, subprocess, output or model check was
-widened to obtain a pass.
+budget consumption under TCG was still a hypothesis in that initial attempt. The later
+[bounded diagnosis](2026-12-17-issue-391-bounded-diagnosis.md) directly measured
+30-second aggregate elapsed exhaustion: final Compose succeeded, then the next
+Git reader was admitted with only 0.002582s and refused after the global deadline.
+No production time, subprocess, output or model check was widened to obtain a pass.
 
-Continuation requires an approved native disposable Docker endpoint/runner, or a
-bounded investigation of the inherited publication deadline in this guest. The
+Following that bounded diagnosis, continuation requires an explicitly approved
+faster isolated runner meeting the unchanged publisher elapsed ceiling. The
 full real ABS/Homarr qualification and exact pinned-image `board.getItems` GET
 remain blocking acceptance criteria.
 

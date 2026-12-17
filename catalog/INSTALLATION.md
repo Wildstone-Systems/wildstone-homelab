@@ -210,11 +210,14 @@ A real isolated driver is available as
 `PYTHONDONTWRITEBYTECODE=1 python3 -B -m catalog.tests.real_install_qualification`.
 It uses the existing checksum-pinned software-QEMU guest, real Docker/Compose,
 real required archive mounts, private fixture credentials and the public CLI.
-**The actual attempt is blocked at the inherited publisher's bounded Compose
-verification, before ABS/Homarr deployment.** No healthy ABS, real app/item GET,
-complete status or duplicate execution is claimed from that attempt. Its private
-ownership/evidence roots are preserved; production deadlines/checks were not
-widened and no shared-host Docker mutation was used as a fallback. Full real
-qualification remains required. See
-[the milestone-3 evidence and blocker](../docs/plans/2026-12-17-issue-391-milestone3-evidence.md)
-for exact outcomes, tests, cleanup and continuation requirements.
+**Real qualification remains blocked by the publisher's unchanged 30-second
+aggregate elapsed ceiling on the software-QEMU runner.** A bounded diagnostic
+follow-up measured final Compose verification succeeding, followed by a Git
+reader admitted with only 0.002582s and refused after the global deadline. This
+was elapsed exhaustion, not a measured launch, FD, output or natural-exit failure.
+No healthy ABS, real app/item GET, complete status or duplicate execution is
+claimed. The private ownership/evidence roots are preserved; production limits
+and model checks were not changed and no shared-host Docker fallback was used.
+A qualified faster isolated runner is required before full real qualification.
+See [the bounded measurements and exact cleanup](../docs/plans/2026-12-17-issue-391-bounded-diagnosis.md)
+and [the milestone-3 evidence](../docs/plans/2026-12-17-issue-391-milestone3-evidence.md).
