@@ -216,6 +216,10 @@ class RuntimeTransport:
         # above (and the validated Compose bridge below) builds fixed arguments.
         try:
             self._active()
+            # Require positive combined stdout/stderr capacity before launch,
+            # even for a silent command. Overflow cannot reset this budget.
+            if self._budget.subprocess_output_bytes >= self._budget.limits.subprocess_output_bytes:
+                raise TransportRefusal("runtime transport: command refused")
             executable = self._config.compose_executable if compose else self._config.docker_executable
             command = (executable, *arguments) if compose else (
                 executable, "--config", self._private, "--host", self._config.endpoint, *arguments)

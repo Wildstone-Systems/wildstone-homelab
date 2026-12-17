@@ -175,6 +175,96 @@ class RuntimeTransportTests(unittest.TestCase):
                 transport.read("info")
 
 
+    def test_zero_output_capacity_refuses_before_any_recorded_launch(self):
+        from dataclasses import replace
+        module = self.module()
+        self.fixture(self.docker, "pass")
+        self.fixture(self.compose, "pass")
+        limits = replace(module.DEFAULT_LIMITS, subprocess_output_bytes=0)
+        with module.RuntimeTransport(self.backend(), operation_limits=limits) as transport:
+            for operation in ("info", "compose_version"):
+                with self.subTest(operation=operation):
+                    with self.assertRaisesRegex(module.TransportRefusal, "^runtime transport: command refused$") as error:
+                        transport.read(operation)
+                    self.assertTrue(error.exception.__suppress_context__)
+                    self.assertIsNone(error.exception.__cause__)
+            self.assertEqual(0, transport._budget.subprocesses)
+            self.assertEqual(0, transport._budget.subprocess_output_bytes)
+        self.assertFalse(self.log.exists())
+
+    def test_exact_output_exhaustion_allows_only_the_first_recorded_launch(self):
+        from dataclasses import replace
+        module = self.module()
+        self.fixture(self.docker, "sys.stdout.write('x')")
+        self.fixture(self.compose, "pass")
+        limits = replace(module.DEFAULT_LIMITS, subprocess_output_bytes=1)
+        with module.RuntimeTransport(self.backend(), operation_limits=limits) as transport:
+            self.assertEqual(b"x", transport.read("info"))
+            for operation in ("compose_version", "info"):
+                with self.subTest(operation=operation):
+                    with self.assertRaisesRegex(module.TransportRefusal, "^runtime transport: command refused$"):
+                        transport.read(operation)
+            self.assertEqual(1, transport._budget.subprocesses)
+            self.assertEqual(1, transport._budget.subprocess_output_bytes)
+            self.assertIsNone(transport._budget._active_subprocess_started)
+        self.assertEqual(1, len(self.calls()))
+
+    def test_output_overflow_cannot_launch_again_even_if_next_command_is_silent(self):
+        from dataclasses import replace
+        module = self.module()
+        for body in ("sys.stdout.write('xx')", "sys.stderr.write('xx')",
+                     "sys.stdout.write('x'); sys.stderr.write('x')"):
+            with self.subTest(body=body):
+                self.log.unlink(missing_ok=True)
+                self.fixture(self.docker, body)
+                self.fixture(self.compose, "pass")
+                limits = replace(module.DEFAULT_LIMITS, subprocess_output_bytes=1)
+                with module.RuntimeTransport(self.backend(), operation_limits=limits) as transport:
+                    with self.assertRaises(module.TransportRefusal):
+                        transport.read("info")
+                    self.assertGreater(transport._budget.subprocess_output_bytes, 1)
+                    self.fixture(self.docker, "pass")
+                    for operation in ("info", "compose_version"):
+                        with self.assertRaisesRegex(module.TransportRefusal, "^runtime transport: command refused$") as error:
+                            transport.read(operation)
+                        self.assertIsNone(error.exception.__cause__)
+                        self.assertTrue(error.exception.__suppress_context__)
+                    self.assertEqual(1, transport._budget.subprocesses)
+                    self.assertIsNone(transport._budget._active_subprocess_started)
+                self.assertEqual(1, len(self.calls()))
+
+    def test_remaining_output_capacity_admits_silent_and_output_commands(self):
+        from dataclasses import replace
+        module = self.module()
+        self.fixture(self.docker, "sys.stdout.write('x')")
+        self.fixture(self.compose, "pass")
+        limits = replace(module.DEFAULT_LIMITS, subprocess_output_bytes=3)
+        with module.RuntimeTransport(self.backend(), operation_limits=limits) as transport:
+            self.assertEqual(b"x", transport.read("info"))
+            self.assertEqual(b"", transport.read("compose_version"))
+            self.assertEqual(b"x", transport.read("info"))
+            self.assertEqual(3, transport._budget.subprocesses)
+            self.assertEqual(2, transport._budget.subprocess_output_bytes)
+        self.assertEqual(3, len(self.calls()))
+
+    def test_output_admission_does_not_bypass_count_or_elapsed_time_limits(self):
+        import time
+        from dataclasses import replace
+        module = self.module()
+        self.fixture(self.docker, "pass")
+        limits = replace(module.DEFAULT_LIMITS, subprocesses=0, subprocess_output_bytes=1)
+        with module.RuntimeTransport(self.backend(), operation_limits=limits) as transport:
+            with self.assertRaises(module.TransportRefusal):
+                transport.read("info")
+        self.assertFalse(self.log.exists())
+        limits = replace(module.DEFAULT_LIMITS, elapsed_seconds=0.1, subprocess_output_bytes=1)
+        with module.RuntimeTransport(self.backend(), operation_limits=limits) as transport:
+            time.sleep(0.15)
+            with self.assertRaises(module.TransportRefusal):
+                transport.read("info")
+            self.assertEqual(0, transport._budget.subprocesses)
+        self.assertFalse(self.log.exists())
+
     def render_fixture(self, transport, files=None):
         from catalog.render import RenderBindings, render_catalog_project
         from catalog.tests.test_render import catalog_entry, inventory_digest, FIXTURE_ROOT, SERVICE_ID, HOST_ID
