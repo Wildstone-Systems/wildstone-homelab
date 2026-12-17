@@ -42,7 +42,57 @@ For every binding, planning records canonical path spelling, component identitie
 
 Application-owned paths allowed to be absent are represented by retained evidence for their exact existing parent and missing child name. `advance(stage=deploy)` reacquires the catalog lock, recomputes the canonical plan from authoritative catalog/Git/host observations, requires the exact approved digest, and revalidates every mutable identity immediately before the first directory, config, Docker, or Homarr mutation. Changed evidence refuses before application containers or networks are created.
 
-Planning does not create directories, files, Git state, containers, networks, or Homarr records.
+Planning does not create application directories or files, Git state, containers, networks, or Homarr records. Private disposable validation scratch is allowed; it is not deployment-repository or application state.
+
+### Implemented prerequisite slice 4b.1: trusted read transport
+
+`catalog.runtime_transport` supplies a backend-only, single-use `RuntimeTransport`
+context. Its exact `BackendConfig` contains installed trusted Docker and standalone
+Compose executable paths, a canonical local Unix socket endpoint, and an existing
+trusted scratch root. These are backend composition settings, never installation
+request fields. Remote/TLS/SSH endpoints and Docker contexts are unsupported here.
+The backend must protect executable installations and the scratch root from
+untrusted writers; configuring a pathname is not executable attestation.
+
+The closed read grammar provides Docker version/info, all-state container listing,
+container inspection by full immutable ID, image inspection by immutable reference
+or SHA-256 ID, and network listing/inspection by full ID. Compose exposes only
+version and the renderer's internal config bridge. There is no public arbitrary
+argv, shell, environment, executable callback, pull, install, or mutation operation.
+
+Each context creates a private mode-0700 Docker configuration/home with an empty
+mode-0600 auth configuration, no context or credential helpers, a fixed environment,
+and the explicit backend endpoint. Compose runs directly from its configured
+executable rather than ambient plugin discovery. Both output streams consume the
+same finite cumulative ceiling; any stderr or nonzero exit produces a fixed
+redacted refusal. The inherited publication process supervisor retires the owned
+process group before reaping, including on timeout, output overflow, interruption,
+and successful leaders with detached descendants. Reduce-only immutable ceilings
+are copied into a privately issued deadline and counters. Render inventory work
+and nested subprocesses consume that same session budget.
+
+`render_catalog_project(..., runtime_transport=transport)` preserves the existing
+default renderer for callers without this dependency. With it, the inherited
+no-follow inventory, YAML/source and bind validators still run, Compose must report
+pinned version 2.40.3 (packaging suffix permitted), and the entire canonical model
+must equal the reviewed artifact. Source/model digests are recomputed; no
+constructible `RenderedProject` is treated as evidence. Scratch source content,
+namespace and metadata are checked across config execution with the existing tree
+snapshot validator, followed by a final inventory comparison. Explicit
+contradictory bind-creation evidence refuses rather than being silently replaced.
+
+Qualification: `python3 -B -m unittest catalog.tests.test_runtime_transport -v`
+uses explicitly trusted executable fixtures that run through production process
+supervision. These are not live daemon observations. The new transport has also
+rendered both the generic fixture and Audiobookshelf with installed real Compose
+2.40.3 and a deliberately nonexistent socket endpoint: version/config only,
+no daemon interaction.
+
+Deferred to 4b.2: daemon capability/platform/host validation, complete runtime
+report parsing, container/image/network/port conflict classification, opaque
+runtime snapshots and revalidation. Raw transport stdout is backend parser input,
+not a plan/result/browser payload and not evidence that any runtime is managed.
+Planning, approvals, execution, CLI integration and Homarr changes remain deferred.
 
 ## Canonical plan and approvals
 

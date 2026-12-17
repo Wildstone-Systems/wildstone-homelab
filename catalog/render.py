@@ -572,6 +572,7 @@ def _materialize_validate_and_render(
     source: tuple[RenderedFile, ...], project_name: str,
     private_root: Path | None = None, private_root_fd: int | None = None,
     operation_budget: OperationBudget | None = None,
+    runtime_transport: object = None,
 ) -> tuple[tuple[RenderedFile, ...], bytes]:
     if not isinstance(project_name, str) or _COMPOSE_SERVICE.fullmatch(project_name) is None:
         raise ValidationError("unsafe Compose project name")
@@ -623,6 +624,7 @@ def _materialize_validate_and_render(
                     environment=fixture_environment,
                     directory_fds=() if private_root_fd is None else (private_root_fd,),
                     operation_budget=operation_budget,
+                    **({"read_transport": runtime_transport} if runtime_transport is not None else {}),
                 )
             except compose_bind_guard.GuardError as exc:
                 raise ValidationError("bounded local Compose render failed") from exc
@@ -630,6 +632,13 @@ def _materialize_validate_and_render(
                 json.dumps(model, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
                 + "\n"
             ).encode("utf-8")
+            if runtime_transport is not None:
+                final_inventory = tuple(
+                    RenderedFile(item.path, item.executable, item.content)
+                    for item in inventory_project_files(project, operation_budget=operation_budget)
+                )
+                if final_inventory != retained:
+                    raise ValidationError("catalog source changed during validation")
             return retained, canonical
     except ValidationError:
         raise
@@ -980,6 +989,7 @@ def render_catalog_project(
     private_root: str | Path | None = None,
     private_root_fd: int | None = None,
     operation_budget: OperationBudget | None = None,
+    runtime_transport: object = None,
 ) -> RenderedProject:
     """Render one reviewed template into a sorted in-memory inventory.
 
@@ -987,6 +997,14 @@ def render_catalog_project(
     prove rendering from an already-vendored inventory without any network API.
     """
 
+    if runtime_transport is not None:
+        from catalog.runtime_transport import RuntimeTransport
+        if type(runtime_transport) is not RuntimeTransport or operation_budget is not None:
+            raise ValidationError("invalid catalog runtime transport")
+        runtime_transport._active()
+        # Inventory, validation and every nested subprocess share its privately
+        # issued cumulative budget, never a caller-owned mutable budget.
+        operation_budget = runtime_transport._budget
     if type(entry) is not CatalogProject:
         raise ValidationError("invalid catalog project entry")
     entry_values = tuple(object.__getattribute__(entry, name) for name in (
@@ -1016,6 +1034,8 @@ def render_catalog_project(
         raise ValidationError("invalid catalog private root descriptor")
     root = _canonical_root(source_root)
     private = None if private_root is None else _canonical_root(private_root)
+    if runtime_transport is not None and private is None:
+        private = Path(runtime_transport._private)
     try:
         if operation_budget is not None:
             operation_budget.check()
@@ -1047,7 +1067,7 @@ def render_catalog_project(
     source = _render_binding_definitions(source, metadata_path, bindings)
     source, actual_model = _materialize_validate_and_render(
         source, entry.catalog_project_id, private, private_root_fd,
-        operation_budget,
+        operation_budget, runtime_transport,
     )
     templates = [item for item in source if item.path == metadata_path]
     models = [item for item in source if item.path == "compose.rendered.json"]

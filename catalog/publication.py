@@ -2260,7 +2260,23 @@ def _run_git_process(
     read_chunk: Callable[[int, int], bytes] | None = None,
     input_bytes: bytes | None = None,
 ) -> bytes:
-    """Stream one Git-compatible child under one deadline and output ceiling."""
+    """Compatibility wrapper retaining Git accounting and historical behavior."""
+    return _run_bounded_process(command, pass_fds, environment, budget,
+        read_chunk=read_chunk, input_bytes=input_bytes)
+
+
+def _run_bounded_process(
+    command: tuple[str, ...] | list[str], pass_fds: tuple[int, ...],
+    environment: dict[str, str], budget: OperationBudget, *,
+    read_chunk: Callable[[int, int], bytes] | None = None,
+    input_bytes: bytes | None = None,
+    account_git: bool = True, require_empty_stderr: bool = False,
+) -> bytes:
+    """Internal shared supervisor; callers own closed command grammars.
+
+    Runtime observation rejects even successful stderr without retaining or
+    exposing its contents. Both streams always consume the same output budget.
+    """
     if read_chunk is None:
         read_chunk = os.read
     if type(read_chunk) not in (types.FunctionType, types.BuiltinFunctionType):
@@ -2301,6 +2317,7 @@ def _run_git_process(
             else:
                 process.stdin.close()
         stdout = bytearray()
+        stderr_present = False
         total = 0
         while selector.get_map():
             remaining = deadline - budget.clock()
@@ -2338,6 +2355,8 @@ def _run_git_process(
                     raise PublicationError("publication refused")
                 if key.data == "stdout":
                     stdout.extend(chunk)
+                else:
+                    stderr_present = True
         child_status = None
         while child_status is None:
             if deadline - budget.clock() <= 0:
@@ -2347,8 +2366,10 @@ def _run_git_process(
             )
             if child_status is None:
                 time.sleep(0.001)
-        budget.charge_git(total)
-        if child_status.si_code != os.CLD_EXITED or child_status.si_status != 0:
+        if account_git:
+            budget.charge_git(total)
+        if (child_status.si_code != os.CLD_EXITED or child_status.si_status != 0
+                or (require_empty_stderr and stderr_present)):
             raise PublicationError("publication refused")
         return bytes(stdout)
     except BaseException as exc:

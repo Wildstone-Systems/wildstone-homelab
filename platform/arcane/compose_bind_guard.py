@@ -170,6 +170,10 @@ def preserve_bind_create_host_path(
             bind = mount.setdefault("bind", {})
             if not isinstance(bind, dict):
                 refuse()
+            if "create_host_path" in bind and (
+                    type(bind["create_host_path"]) is not bool
+                    or bind["create_host_path"] != policies[identity]):
+                refuse()
             bind["create_host_path"] = policies[identity]
     return result
 
@@ -397,6 +401,7 @@ def _render_open_input(
     environment: dict[str, str] | None = None,
     directory_fds: tuple[int, ...] = (),
     operation_budget: Any = None,
+    read_transport: Any = None,
 ) -> dict[str, Any]:
     command = ["docker", "compose"]
     if env_fd is not None:
@@ -411,12 +416,21 @@ def _render_open_input(
     descriptors = (compose_fd, *directory_fds) if env_fd is None else (
         compose_fd, env_fd, *directory_fds,
     )
-    output = _run_compose(
-        command,
-        descriptors,
-        environment=_compose_environment() if environment is None else environment,
-        operation_budget=operation_budget,
-    )
+    if read_transport is None:
+        output = _run_compose(
+            command,
+            descriptors,
+            environment=_compose_environment() if environment is None else environment,
+            operation_budget=operation_budget,
+        )
+    else:
+        # This optional backend seam changes only process invocation. Retain the
+        # existing source opening, YAML validation, normalization and bind policy.
+        from catalog.runtime_transport import RuntimeTransport
+        if type(read_transport) is not RuntimeTransport or operation_budget is not read_transport._budget:
+            refuse()
+        output = read_transport._compose_config(compose_fd, project_directory,
+            env_fd, environment, raw_paths=raw_paths)
     try:
         model = json.loads(output)
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -441,6 +455,7 @@ def render(
     environment: dict[str, str] | None = None,
     directory_fds: tuple[int, ...] = (),
     operation_budget: Any = None,
+    read_transport: Any = None,
 ) -> dict[str, Any]:
     compose_fd = _open_compose_input(
         compose, compose_root, operation_budget=operation_budget,
@@ -457,6 +472,7 @@ def render(
             environment=environment,
             directory_fds=directory_fds,
             operation_budget=operation_budget,
+            **({"read_transport": read_transport} if read_transport is not None else {}),
         )
     finally:
         os.close(compose_fd)
