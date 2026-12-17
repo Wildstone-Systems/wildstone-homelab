@@ -109,12 +109,23 @@ parsing/work and final checks: at most 32 subprocesses, 30 seconds and 16 MiB
 combined subprocess output by default; callers may only reduce these ceilings.
 Each complete report is at most 1 MiB, depth 32, collections/fleet at most 256.
 
-Support is deliberately narrow: Linux/amd64, enrolled local daemon identity,
-Docker server 28.x reporting API 1.51/minimum 1.24, standalone Compose 2.40.3,
+Support is capability-based: Linux/amd64, enrolled local daemon identity,
+stable Docker Engine >=26.0.0 (the existing bootstrap floor), an effective API
+>=1.45 with coherent daemon/client advertised ranges, standalone Compose 2.40.3,
 reviewed external local bridge networks, bind mounts and the closed Compose
-service option set implemented by the observer. Missing network/image, different
+service option set implemented by the observer. API1.45 is required for exact
+requested-alias inspection semantics, not because a synthetic fixture happened
+to report a particular Docker28/API1.51/minimum1.24 tuple. Required fields and
+API availability, known family ceilings, generated Compose aliases/Docker DNS
+names, full restart-policy matching, operational shape tables, stable evidence
+and explicit volatile exclusions are enumerated in
+[`2026-12-16-issue-391-runtime-field-matrix.md`](2026-12-16-issue-391-runtime-field-matrix.md),
+with official Docker API/specification and pinned Compose/Moby source citations.
+That matrix was established before the review-fix implementation. It is the
+whole-field review checklist; no operational field may be silently decorative.
+Missing network/image, different
 platform/host/capability, unknown report extensions or unsupported model options
-refuse; there is no pull, repair, network creation or runtime mutation. Docker-28
+refuse; there is no pull, repair, network creation or runtime mutation. Known Docker API
 decorative fields are explicitly allowlisted, bounded/parsed and discarded;
 required identity, labels, mount, network, state/health, digest and port fields
 have semantic shape checks. New Docker fields need a deliberate parser review.

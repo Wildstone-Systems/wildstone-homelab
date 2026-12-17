@@ -195,10 +195,25 @@ def _render(request, root, transport):
     return model, rendered.desired_configuration_sha256
 
 
+def _api_version(value):
+    if type(value) is not str or re.fullmatch(r'1\.[1-9][0-9]{0,2}',value) is None:
+        _refuse()
+    return int(value.split('.')[1])
+
+
+def _engine_version(value):
+    if type(value) is not str:
+        _refuse()
+    match = re.fullmatch(r'([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(?:\+[A-Za-z0-9._+-]{1,128})?',value)
+    if match is None:
+        _refuse()
+    return tuple(int(part) for part in match.groups())
+
+
 def _capabilities(transport, host):
     budget = transport._budget
     version = _json(transport.read('version'), budget)
-    # Docker 28's documented version/info extensions are bounded and parsed but
+    # Known Docker API version/info extensions are bounded and parsed but
     # excluded from evidence. Only the following capability fields are authority.
     if type(version) is not dict or type(version.get('Server')) is not dict:
         _refuse()
@@ -207,9 +222,22 @@ def _capabilities(transport, host):
         ('Platform','Components','KernelVersion','Experimental','BuildTime','GitCommit','GoVersion'))
     if 'Client' in version:
         _object(version['Client'], (), ('Version','ApiVersion','DefaultAPIVersion','GitCommit','GoVersion','Os','Arch','BuildTime','Context','Plugins','Experimental'))
-    if (type(server.get('Version')) is not str or re.fullmatch(r'28\.[0-9]{1,2}\.[0-9]{1,2}', server['Version']) is None
-            or server.get('ApiVersion') != '1.51' or server.get('MinAPIVersion') != '1.24'
-            or server.get('Os') != 'linux' or server.get('Arch') != 'amd64'):
+    # Engine >=26 follows bootstrap. API >=1.45 is needed for exact requested
+    # Aliases semantics (1.44 included an injected short ID) and includes all
+    # inspected fields. See official sources in the field matrix, not fixture
+    # version strings. CLI negotiation remains enabled; check its intersection.
+    engine = _engine_version(server['Version'])
+    maximum = _api_version(server['ApiVersion'])
+    minimum = _api_version(server['MinAPIVersion'])
+    ceiling = {26:45,27:47,28:51}.get(engine[0])
+    if (engine < (26,0,0) or maximum < 45 or minimum > maximum
+            or ceiling is not None and maximum > ceiling
+            or server['Os'] != 'linux' or server['Arch'] != 'amd64'):
+        _refuse()
+    client_api = maximum
+    if 'Client' in version and 'ApiVersion' in version['Client']:
+        client_api = _api_version(version['Client']['ApiVersion'])
+    if min(client_api,maximum) < max(45,minimum):
         _refuse()
     info = _json(transport.read('info'), budget)
     _object(info, ('ID','Name','OSType','Architecture'), (
@@ -225,7 +253,10 @@ def _capabilities(transport, host):
     if (type(info) is not dict or info.get('ID') != host.daemon_id or info.get('Name') != host.daemon_name
             or info.get('OSType') != 'linux' or info.get('Architecture') not in ('x86_64', 'amd64')):
         _refuse()
-    return (host.daemon_id, host.daemon_name, server['Version'], server['ApiVersion'], host.platform)
+    if 'ServerVersion' in info and info['ServerVersion'] != server['Version']:
+        _refuse()
+    return (host.daemon_id,host.daemon_name,server['Version'],server['ApiVersion'],server['MinAPIVersion'],
+        min(client_api,maximum),host.platform)
 
 
 _SERVICE_OPTIONS = {'image','platform','command','entrypoint','environment','user','volumes','networks','expose','ports',
@@ -299,6 +330,9 @@ def _pass(transport, host, model):
                     _labels(value)
                 else:
                     _text(value)
+        _field_shapes(record,_NETWORK_SHAPES)
+        if record.get('ConfigOnly',False) or record.get('ConfigFrom',{}).get('Network',''):
+            _refuse()
         endpoints = record['Containers']
         if type(endpoints) is not dict or len(endpoints) > 256:
             _refuse()
@@ -309,7 +343,7 @@ def _pass(transport, host, model):
             for key in ('MacAddress','IPv4Address','IPv6Address'):
                 if type(endpoint[key]) is not str:
                     _refuse()
-        net_evidence.append((record['Id'], record['Name'], _fingerprint({k:v for k,v in record.items() if k != 'Containers'})))
+        net_evidence.append((record['Id'], record['Name'], _fingerprint({k:v for k,v in record.items() if k not in ('Containers','Created')})))
     if len({n[0] for n in net_evidence}) != len(selected):
         _refuse()
     references = tuple(sorted({s['image'] for s in model['services'].values()}))
@@ -383,6 +417,7 @@ def _ports(value):
 
 
 def _state(value):
+    _field_shapes(value,_STATE_SHAPES)
     _object(value, ('Status','Running','Paused','Restarting','Dead','ExitCode'),
         ('Pid','OOMKilled','Error','StartedAt','FinishedAt','Health'))
     status = value['Status']
@@ -406,6 +441,20 @@ def _state(value):
     for key in ('Error','StartedAt','FinishedAt'):
         if key in value and type(value[key]) is not str:
             _refuse()
+    regular_running = status in ('running','paused')
+    if regular_running and (value.get('OOMKilled',False) or value['ExitCode'] != 0 or value.get('Error','')):
+        _refuse()
+    if 'Pid' in value:
+        if regular_running and value['Pid'] == 0 or not value['Running'] and value['Pid'] != 0:
+            _refuse()
+    started,finished = value.get('StartedAt'),value.get('FinishedAt')
+    if regular_running and (started is not None and started.startswith('0001-')
+            or finished is not None and not finished.startswith('0001-')):
+        _refuse()
+    if started and finished and not started.startswith('0001-') and not finished.startswith('0001-'):
+        from datetime import datetime
+        if datetime.fromisoformat(finished.replace('Z','+00:00')) < datetime.fromisoformat(started.replace('Z','+00:00')):
+            _refuse()
     health = value.get('Health')
     health_status = None
     if health is not None:
@@ -427,6 +476,7 @@ def _mounts(value):
     records = []
     targets = []
     for mount in _array(value):
+        _field_shapes(mount,_MOUNT_SHAPES)
         _object(mount, ('Type','Source','Destination','Mode','RW','Propagation'), ('Name','Driver','SubPath'))
         if mount['Type'] not in ('bind','volume','tmpfs','image') or type(mount['RW']) is not bool:
             _refuse()
@@ -466,7 +516,7 @@ def _desired_ports(service):
     return tuple(sorted(result))
 
 
-# Deliberate Docker-28 additive HostConfig defaults. Anything new or nondefault
+# Deliberate API-1.45+ HostConfig defaults for the reviewed profile. Anything new or nondefault
 # is configuration drift, not an ignored security option. These are runtime API
 # defaults, not another Compose representation.
 _HOST_DEFAULTS = {
@@ -499,6 +549,7 @@ def _host_mounts(value):
     result = []
     targets = set()
     for mount in _array(value):
+        _field_shapes(mount,_HOST_MOUNT_SHAPES)
         _object(mount, ('Type','Source','Target'), ('ReadOnly','Consistency','BindOptions','VolumeOptions','TmpfsOptions','ImageOptions'))
         if mount['Type'] not in ('bind','volume','tmpfs','image') or type(mount.get('ReadOnly',False)) is not bool:
             _refuse()
@@ -520,6 +571,8 @@ def _host_mounts(value):
 
 
 def _configuration(config, host):
+    _field_shapes(config,_CONFIG_SHAPES)
+    _field_shapes(host,_HOST_SHAPES)
     _object(config, ('Image','Labels'), ('Hostname','Domainname','User','AttachStdin','AttachStdout','AttachStderr',
         'ExposedPorts','Tty','OpenStdin','StdinOnce','Env','Cmd','Healthcheck','ArgsEscaped','Volumes','WorkingDir',
         'Entrypoint','NetworkDisabled','MacAddress','OnBuild','StopSignal','StopTimeout','Shell'))
@@ -574,6 +627,100 @@ def _configuration(config, host):
     _ports(host.get('PortBindings'))
 
 
+def _duration(value):
+    if type(value) is not str or re.fullmatch(r'[1-9][0-9]{0,5}s',value) is None:
+        _refuse()
+    return int(value[:-1])*1000000000
+
+
+def _desired_health(service, base):
+    check = service.get('healthcheck')
+    if check is None:
+        return base.get('Healthcheck')
+    if check.keys() - {'test','interval','timeout','start_period','start_interval','retries'}:
+        _refuse()
+    return {'Test':check['test'],**{runtime:_duration(check[key]) for key,runtime in
+        (('interval','Interval'),('timeout','Timeout'),('start_period','StartPeriod'),('start_interval','StartInterval'))
+        if key in check},'Retries':check.get('retries',0)}
+
+
+def _restart_policy(service):
+    value = service.get('restart','no')
+    match = re.fullmatch(r'on-failure:([1-9][0-9]{0,8})',value)
+    if match:
+        return {'Name':'on-failure','MaximumRetryCount':int(match[1])}
+    if value not in ('no','always','unless-stopped','on-failure'):
+        _refuse()
+    return {'Name':value,'MaximumRetryCount':0}
+
+
+def _effective_config_matches(container, service, image):
+    config = container['Config']
+    base = image.get('Config') or {}
+    expected = {key:base.get(key,default) for key,default in (
+        ('User',''),('WorkingDir',''),('StopSignal',''),('StopTimeout',None),
+        ('Shell',None),('OnBuild',None),('Volumes',None),('ArgsEscaped',False))}
+    expected.update(Image=service['image'],Hostname=container['Id'][:12],Domainname='',MacAddress='',
+        AttachStdin=False,AttachStdout=True,AttachStderr=True,Tty=False,OpenStdin=False,StdinOnce=False,NetworkDisabled=False)
+    if service.get('user'):
+        expected['User'] = service['user']
+    for key,source in (('Cmd','command'),('Entrypoint','entrypoint')):
+        expected[key] = service.get(source) if service.get(source) is not None else base.get(key)
+    exposed = dict(base.get('ExposedPorts') or {})
+    for port in service.get('expose',[]):
+        exposed[port if '/' in port else port+'/tcp'] = {}
+    for port in service.get('ports',[]):
+        exposed[str(port['target'])+'/'+port.get('protocol','tcp')] = {}
+    expected['ExposedPorts'] = exposed or None
+    for key,value in expected.items():
+        fallback = False if _CONFIG_SHAPES[key] == 'bool' else '' if _CONFIG_SHAPES[key] == 'string' else None
+        observed = config.get(key,fallback)
+        if key in ('ExposedPorts','Volumes'):
+            observed = observed or None
+            value = value or None
+        if not _same(observed,value):
+            return False
+    environment = _environment(_nullable_array(base.get('Env')))
+    environment.update(service.get('environment',{}))
+    if _environment(_nullable_array(config.get('Env'))) != environment:
+        return False
+    desired_health = _desired_health(service,base)
+    actual_health = config.get('Healthcheck')
+    if desired_health is None:
+        if actual_health not in (None,{}):
+            return False
+    elif (actual_health is None or actual_health.get('Test') != desired_health['Test']
+            or any(actual_health.get(key,0) != desired_health.get(key,0)
+                for key in ('Interval','Timeout','StartPeriod','StartInterval','Retries'))):
+        return False
+    labels = config['Labels']
+    reviewed_labels = dict(base.get('Labels') or {})
+    reviewed_labels.update(service.get('labels',{}))
+    if any(labels.get(key) != value for key,value in reviewed_labels.items()):
+        return False
+    generated_labels = {'com.docker.compose.'+key for key in ('project','service','oneoff','container-number',
+        'config-hash','version','project.working_dir','project.config_files','project.environment_file',
+        'depends_on','image','replace','slug')}
+    if set(labels) - generated_labels - set(reviewed_labels):
+        return False
+    if 'com.docker.compose.image' in labels and labels['com.docker.compose.image'] != image['Id']:
+        return False
+    command = (expected['Entrypoint'] or [])+(expected['Cmd'] or [])
+    if 'Path' in container and container['Path'] != (command[0] if command else ''):
+        return False
+    if 'Args' in container and container['Args'] != command[1:]:
+        return False
+    if container.get('AppArmorProfile','') not in ('','docker-default'):
+        return False
+    if container.get('MountLabel','') != '' or container.get('ProcessLabel','') != '':
+        return False
+    for mount in container['Mounts']:
+        if (mount['Mode'] not in ('','rw' if mount['RW'] else 'ro')
+                or any(mount.get(key,'') != '' for key in ('Name','Driver','SubPath'))):
+            return False
+    return True
+
+
 def _matches(container, service, image, networks):
     config, host = container['Config'], container['HostConfig']
     if host.keys() - _HOST_CHECKED - _HOST_DEFAULTS.keys():
@@ -612,25 +759,8 @@ def _matches(container, service, image, networks):
     reference = service['image']
     if config['Image'] != reference or container['Image'] != image['Id']:
         return False
-    base = image.get('Config', {})
-    for key, default in (('WorkingDir',''),('StopSignal',''),('StopTimeout',None),('Shell',None),
-            ('OnBuild',None),('Volumes',None)):
-        if not _same(config.get(key,default),base.get(key,default)):
-            return False
-    if any(config.get(key,False) is not False for key in ('Tty','OpenStdin','StdinOnce','NetworkDisabled')):
+    if not _effective_config_matches(container,service,image):
         return False
-    if config.get('Domainname','') != '' or config.get('MacAddress','') != '':
-        return False
-    desired_env = _environment(_nullable_array(base.get('Env')))
-    desired_env.update(service.get('environment', {}))
-    if _environment(_nullable_array(config.get('Env'))) != desired_env:
-        return False
-    for runtime_key, model_key, default in (('User','user',''),('Entrypoint','entrypoint',None),('Cmd','command',None)):
-        desired = service.get(model_key)
-        if desired is None:
-            desired = base.get(runtime_key, default)
-        if config.get(runtime_key,default) != desired:
-            return False
     for runtime_key, model_key, default in (('ReadonlyRootfs','read_only',False),('CapDrop','cap_drop',[]),
             ('CapAdd','cap_add',[]),('SecurityOpt','security_opt',[])):
         observed = host.get(runtime_key)
@@ -645,33 +775,244 @@ def _matches(container, service, image, networks):
     expected_tmpfs = dict(v.split(':',1) for v in service.get('tmpfs', []))
     if (host.get('Tmpfs') or {}) != expected_tmpfs:
         return False
-    if host.get('RestartPolicy',{}).get('Name','no') != service.get('restart','no'):
-        return False
-    desired_health = service.get('healthcheck')
-    healthcheck = config.get('Healthcheck')
-    if desired_health is not None:
-        def duration(text):
-            if type(text) is not str or re.fullmatch(r'[1-9][0-9]{0,5}s',text) is None:
-                _refuse()
-            return int(text[:-1])*1000000000
-        expected_health = {'Test':desired_health['test'],'Interval':duration(desired_health['interval']),
-            'Timeout':duration(desired_health['timeout']),'StartPeriod':duration(desired_health['start_period']), 'Retries':desired_health['retries']}
-        if healthcheck != expected_health:
-            return False
-    elif healthcheck not in (None, {}):
+    if not _same(host.get('RestartPolicy',{'Name':'no','MaximumRetryCount':0}),_restart_policy(service)):
         return False
     actual_networks = container['NetworkSettings']['Networks']
     required_networks = {networks[key]['name'] for key in service.get('networks', {})}
     if set(actual_networks) != required_networks or host.get('NetworkMode') not in required_networks:
         return False
-    for key, attachment in service.get('networks', {}).items():
-        aliases = set((attachment or {}).get('aliases', []))
-        if not aliases <= set(actual_networks[networks[key]['name']].get('Aliases') or []):
-            return False
+    if not _network_matches(container,service,networks):
+        return False
     if _ports(host.get('PortBindings')) != _desired_ports(service):
         return False
     if any(config['Labels'].get(k) != v for k,v in service.get('labels', {}).items()):
         return False
+    return True
+
+
+# Closed operational API grammar; see the pre-implementation field matrix.
+# These tables describe Docker read reports, never a second Compose model.
+_CONFIG_SHAPES = {
+    **{key:'string' for key in ('Image','Hostname','Domainname','User','WorkingDir','MacAddress','StopSignal')},
+    **{key:'bool' for key in ('AttachStdin','AttachStdout','AttachStderr','Tty','OpenStdin','StdinOnce','ArgsEscaped','NetworkDisabled')},
+    **{key:('nullable',('list','string')) for key in ('Cmd','Entrypoint','Shell','OnBuild')},
+    'Labels':('nullable',('map','string')),'Env':('nullable','environment'),
+    'ExposedPorts':('nullable','port-set'),'Volumes':('nullable','volume-set'),
+    'StopTimeout':('nullable','uint'),'Healthcheck':('nullable',('record',{
+        'Test':('list','string'),'Interval':'uint','Timeout':'uint','StartPeriod':'uint','StartInterval':'uint','Retries':'uint'})),
+}
+_STATE_SHAPES = {
+    'Status':'text','Running':'bool','Paused':'bool','Restarting':'bool','Dead':'bool','ExitCode':'uint',
+    'Pid':'uint','OOMKilled':'bool','Error':'string','StartedAt':'timestamp','FinishedAt':'timestamp',
+    'Health':('nullable',('record',{'Status':'text','FailingStreak':'uint','Log':('list',('record',{
+        'Start':'timestamp','End':'timestamp','ExitCode':'int','Output':'string'}))})),
+}
+_CONTAINER_SHAPES = {'Id':'id','Name':'text','Image':'image-id','Platform':'text','Path':'string',
+    'Args':('list','string'),'RestartCount':'uint','AppArmorProfile':'string','MountLabel':'string',
+    'ProcessLabel':'string','Created':'timestamp'}
+_MOUNT_SHAPES = {**{key:'string' for key in ('Type','Source','Destination','Mode','Propagation','Name','Driver','SubPath')},'RW':'bool'}
+_HOST_MOUNT_SHAPES = {
+    **{key:'string' for key in ('Type','Source','Target','Consistency')},'ReadOnly':'bool',
+    'BindOptions':('record',{'Propagation':'string','NonRecursive':'bool','CreateMountpoint':'bool',
+        'ReadOnlyNonRecursive':'bool','ReadOnlyForceRecursive':'bool'}),
+    'VolumeOptions':('record',{'NoCopy':'bool','Labels':('nullable',('map','string')),
+        'Subpath':'string','DriverConfig':('record',{'Name':'string','Options':('nullable',('map','string'))})}),
+    'TmpfsOptions':('record',{'SizeBytes':'uint','Mode':'uint','Options':('list',('list','string'))}),
+    'ImageOptions':('record',{'Subpath':'string'}),
+}
+_HOST_SHAPES = {key:('bool' if type(value) is bool else 'string' if type(value) is str
+    else 'int' if type(value) is int else ('list','string'))
+    for key,value in _HOST_DEFAULTS.items() if value is not None}
+_HOST_SHAPES.update({
+    **{key:('nullable',('list','string')) for key in ('VolumesFrom','ExtraHosts','GroupAdd','Links','DeviceCgroupRules','Ulimits','Binds','CapAdd','CapDrop','SecurityOpt')},
+    'Annotations':('nullable',('map','string')),'ConsoleSize':'pair',
+    'LogConfig':('record',{'Type':'string','Config':('map','string')}),
+    'MemorySwappiness':('nullable','swappiness'),'Init':('nullable','bool'),
+    'DeviceRequests':('nullable',('list',('record',{'Driver':'string','Count':'int','DeviceIDs':('nullable',('list','string')),
+        'Capabilities':('list',('list','string')),'Options':('nullable',('map','string'))}))),
+    'Ulimits':('nullable',('list',('record',{'Name':'text','Hard':'int','Soft':'int'}))),
+    'Devices':('list',('record',{'PathOnHost':'text','PathInContainer':'text','CgroupPermissions':'text'})),
+    'BlkioWeightDevice':('list',('record',{'Path':'text','Weight':'uint'})),
+    **{key:('list',('record',{'Path':'text','Rate':'uint'})) for key in ('BlkioDeviceReadBps','BlkioDeviceWriteBps','BlkioDeviceReadIOps','BlkioDeviceWriteIOps')},
+    'Mounts':('list',('record',_HOST_MOUNT_SHAPES)),'PortBindings':'ports',
+    'ReadonlyRootfs':'bool','Privileged':'bool','NetworkMode':'text','Tmpfs':('nullable',('map','string')),
+    'RestartPolicy':('record',{'Name':'text','MaximumRetryCount':'uint'}),
+    'Memory':'uint','NanoCpus':'uint','PidsLimit':('nullable','int'),'MemorySwap':'int',
+})
+
+
+_ATTACHMENT_SHAPES = {
+    'NetworkID':'id','EndpointID':'id0','IPAMConfig':('nullable',('record',{
+        'IPv4Address':'ip4','IPv6Address':'ip6','LinkLocalIPs':('nullable',('list','ip'))})),
+    'Links':('nullable',('list','text')),'Aliases':('nullable',('list','text')),
+    'DNSNames':('nullable',('unique','text')),'DriverOpts':('nullable',('map','string')),
+    'GwPriority':'int','MacAddress':'mac','Gateway':'ip4','IPAddress':'ip4',
+    'IPPrefixLen':'prefix4','IPv6Gateway':'ip6','GlobalIPv6Address':'ip6','GlobalIPv6PrefixLen':'prefix6',
+}
+_ASSIGNED = frozenset(('MacAddress','Gateway','IPAddress','IPPrefixLen','IPv6Gateway','GlobalIPv6Address','GlobalIPv6PrefixLen'))
+_SETTINGS_SHAPES = {
+    'Networks':('map',('record',_ATTACHMENT_SHAPES)),'Ports':'ports',
+    'SandboxID':'id0','SandboxKey':'string','Bridge':'string','HairpinMode':'bool',
+    'LinkLocalIPv6Address':'ip6','LinkLocalIPv6PrefixLen':'prefix6',
+    'SecondaryIPAddresses':('nullable',('list',('record',{'Addr':'ip4','PrefixLen':'prefix4'}))),
+    'SecondaryIPv6Addresses':('nullable',('list',('record',{'Addr':'ip6','PrefixLen':'prefix6'}))),
+    'EndpointID':'id0','Gateway':'ip4','GlobalIPv6Address':'ip6','GlobalIPv6PrefixLen':'prefix6',
+    'IPAddress':'ip4','IPPrefixLen':'prefix4','IPv6Gateway':'ip6','MacAddress':'mac',
+}
+_NETWORK_SHAPES = {
+    'Id':'id','Name':'text','Driver':'text','Scope':'text','Internal':'bool','Ingress':'bool',
+    'EnableIPv4':'bool','EnableIPv6':'bool','Attachable':'bool','ConfigOnly':'bool',
+    'Labels':('nullable',('map','string')),'Options':('nullable',('map','string')),
+    'IPAM':('record',{'Driver':'text','Options':('nullable',('map','string')),
+        'Config':('nullable',('list',('record',{'Subnet':'cidr','IPRange':'cidr','Gateway':'ip',
+            'AuxiliaryAddresses':('map','ip')})))}),
+    'ConfigFrom':('record',{'Network':'string'}),'Created':'timestamp',
+    'Containers':('map',('record',{'Name':'text','EndpointID':'id','MacAddress':'mac',
+        'IPv4Address':'cidr4','IPv6Address':'cidr6'})),
+    'Peers':'unsupported','Services':'unsupported','Status':'unsupported',
+}
+
+
+def _shape(value, specification):
+    import ipaddress
+    from datetime import datetime
+    if type(specification) is tuple:
+        kind, child = specification
+        if kind == 'nullable':
+            if value is not None:
+                _shape(value,child)
+        elif kind in ('list','unique'):
+            for item in _array(value):
+                _shape(item,child)
+            if kind == 'unique' and len(value) != len(set(value)):
+                _refuse()
+        elif kind == 'map':
+            if type(value) is not dict or len(value) > 256:
+                _refuse()
+            for key,item in value.items():
+                _text(key)
+                _shape(item,child)
+        elif kind == 'record':
+            _field_shapes(value,child)
+        else:
+            _refuse()
+        return
+    if specification in ('string','text','timestamp','mac','ip','ip4','ip6','cidr','cidr4','cidr6','id','id0'):
+        if type(value) is not str or len(value) > 4096 or '\0' in value:
+            _refuse()
+        if specification == 'text':
+            _text(value)
+        elif specification in ('id','id0'):
+            if value or specification == 'id':
+                _identity(value)
+        elif specification == 'timestamp':
+            if re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})',value) is None:
+                _refuse()
+            datetime.fromisoformat(value.replace('Z','+00:00'))
+        elif specification == 'mac' and value:
+            if re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}',value) is None:
+                _refuse()
+        elif specification.startswith(('ip','cidr')) and value:
+            address = ipaddress.ip_interface(value) if specification.startswith('cidr') else ipaddress.ip_address(value)
+            if specification[-1:] in ('4','6') and address.version != int(specification[-1]):
+                _refuse()
+            if not specification.startswith('cidr') and '/' in value:
+                _refuse()
+        return
+    if specification == 'image-id':
+        _identity(value,True)
+    elif specification in ('port-set','volume-set'):
+        if type(value) is not dict or len(value) > 256:
+            _refuse()
+        for key,item in value.items():
+            if type(item) is not dict or item:
+                _refuse()
+            if specification == 'port-set':
+                _ports({key:None})
+            else:
+                installation._canonical_absolute_path(key)
+    elif specification == 'environment':
+        _environment(value)
+    elif specification == 'pair':
+        if len(_array(value)) != 2:
+            _refuse()
+        for item in value:
+            _shape(item,'uint')
+    elif specification == 'swappiness':
+        if type(value) is not int or not 0 <= value <= 100:
+            _refuse()
+    elif specification in ('int','uint','prefix4','prefix6'):
+        maximum = 32 if specification == 'prefix4' else 128 if specification == 'prefix6' else 9223372036854775807
+        minimum = -9223372036854775808 if specification == 'int' else 0
+        if type(value) is not int or not minimum <= value <= maximum:
+            _refuse()
+    elif specification == 'bool':
+        if type(value) is not bool:
+            _refuse()
+    elif specification == 'ports':
+        _ports(value)
+    elif specification == 'unsupported':
+        if value is not None and value != {} and value != []:
+            _refuse()
+    else:
+        _refuse()
+
+
+def _field_shapes(value, shapes):
+    if type(value) is not dict or len(value) > 256 or value.keys() - shapes.keys():
+        _refuse()
+    for key,item in value.items():
+        _shape(item,shapes[key])
+
+
+def _attachment_evidence(value):
+    # Requested IPAM/links/options/aliases are stable config. The engine's
+    # assigned addresses are explicitly volatile; endpoint identity is not.
+    return {key:item for key,item in value.items() if key not in _ASSIGNED}
+
+
+def _settings_evidence(settings):
+    return (settings.get('SandboxID'),settings.get('SandboxKey'),settings['Ports'],
+        {key:_attachment_evidence(value) for key,value in settings['Networks'].items()})
+
+
+def _container_evidence(container):
+    state = {key:value for key,value in container['State'].items() if key not in ('Health','Error')}
+    if container['State'].get('Health') is not None:
+        state['Health'] = {key:value for key,value in container['State']['Health'].items() if key != 'Log'}
+    return ({key:value for key,value in container.items() if key in _CONTAINER_SHAPES},
+        container['Config'],container['HostConfig'],container['Mounts'],state,
+        _settings_evidence(container['NetworkSettings']))
+
+
+def _network_matches(container, service, networks):
+    actual = container['NetworkSettings']['Networks']
+    project = container['Config']['Labels']['com.docker.compose.project']
+    service_name = container['Config']['Labels']['com.docker.compose.service']
+    generated = project+'-'+service_name+'-1'
+    if container['Name'] != '/'+generated:
+        return False
+    for key, configuration in service.get('networks', {}).items():
+        configuration = configuration or {}
+        if configuration.keys() - {'aliases'}:
+            _refuse()  # Static addresses, driver options and links not reviewed here.
+        attachment = actual[networks[key]['name']]
+        aliases = [generated,service_name,*configuration.get('aliases',[])]
+        unique_aliases = list(dict.fromkeys(aliases))
+        # Docker reports may preserve explicitly requested duplicate aliases.
+        # Only these exact generated lists are accepted, never a subset/superset.
+        if attachment.get('Aliases') not in (aliases,unique_aliases):
+            return False
+        expected_dns = list(dict.fromkeys([generated,*aliases,container['Id'][:12],
+            container['Config'].get('Hostname',container['Id'][:12])]))
+        if 'DNSNames' in attachment and attachment['DNSNames'] != expected_dns:
+            return False
+        if attachment.get('Links') not in (None,[]) or attachment.get('DriverOpts') not in (None,{}):
+            return False
+        ipam = attachment.get('IPAMConfig') or {}
+        if (ipam.get('IPv4Address','') != '' or ipam.get('IPv6Address','') != ''
+                or ipam.get('LinkLocalIPs') not in (None,[]) or attachment.get('GwPriority',0) != 0):
+            return False
     return True
 
 
@@ -708,6 +1049,7 @@ def _containers(transport, model, networks, images):
     for container in inspected:
         _object(container, ('Id','Name','Image','Config','HostConfig','State','Mounts','NetworkSettings'),
             ('Created','Path','Args','ResolvConfPath','HostnamePath','HostsPath','LogPath','RestartCount','Driver','Platform','MountLabel','ProcessLabel','AppArmorProfile','ExecIDs','GraphDriver','SizeRw','SizeRootFs','Storage'))
+        _field_shapes({key:value for key,value in container.items() if key in _CONTAINER_SHAPES},_CONTAINER_SHAPES)
         if 'Platform' in container and container['Platform'] != 'linux':
             _refuse()
         identity = _identity(container['Id'])
@@ -736,6 +1078,7 @@ def _containers(transport, model, networks, images):
         _object(settings, ('Networks','Ports'), ('Bridge','SandboxID','SandboxKey','HairpinMode',
             'LinkLocalIPv6Address','LinkLocalIPv6PrefixLen','SecondaryIPAddresses','SecondaryIPv6Addresses',
             'EndpointID','Gateway','GlobalIPv6Address','GlobalIPv6PrefixLen','IPAddress','IPPrefixLen','IPv6Gateway','MacAddress'))
+        _field_shapes(settings,_SETTINGS_SHAPES)
         if len(settings['Networks']) > 256:
             _refuse()
         for net_name, attachment in settings['Networks'].items():
@@ -758,8 +1101,8 @@ def _containers(transport, model, networks, images):
             aliases = _nullable_array(attachment.get('Aliases'))
             for alias in _array(aliases):
                 _text(alias)
-            if len(aliases) != len(set(aliases)):
-                _refuse()
+            # Alias multiplicity is checked against exact generated Compose
+            # values for targets; unrelated valid API aliases are not guessed.
         ports = _ports(host.get('PortBindings'))
         live_ports = _ports(settings['Ports'])
         if status == 'running' and live_ports != ports:
@@ -801,7 +1144,7 @@ def _containers(transport, model, networks, images):
                         relevant = True
             if relevant:
                 foreign_conflicts.append((container['Id'], container['Image'], status, health, ports,
-                    _fingerprint((container['Config'],container['HostConfig']))))
+                    _fingerprint(_container_evidence(container))))
             continue
         service_name = labels.get('com.docker.compose.service')
         service = model['services'].get(service_name)
@@ -812,14 +1155,10 @@ def _containers(transport, model, networks, images):
             exact = _matches(container, service, image, model.get('networks', {}))
         if not exact or status in ('created','paused','restarting','removing','dead') or health == 'starting':
             conflict = True
-        attachments = tuple(sorted((name, value['NetworkID'], value.get('EndpointID'),
-            tuple(sorted(value.get('Aliases') or []))) for name,value in container['NetworkSettings']['Networks'].items()))
+        attachments = _fingerprint(_settings_evidence(container['NetworkSettings']))
         # Only target configuration contributes opaque equality evidence. Never
         # retain fleet Config/Env, daemon errors, health logs or raw stdout.
-        stable_state = {k:v for k,v in container['State'].items() if k not in ('Health','Error')}
-        stable_state['Health'] = health
-        fingerprint = _fingerprint((container['Config'],container['HostConfig'],stable_state,
-            container.get('RestartCount'),attachments))
+        fingerprint = _fingerprint(_container_evidence(container))
         targets.append((service_name if service_name in model['services'] else None,
             container['Id'],container['Image'],status,health,mounts,ports,exact,attachments,fingerprint))
     service_names = [t[0] for t in targets]

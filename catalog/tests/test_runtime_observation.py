@@ -71,6 +71,9 @@ class RuntimeObservationTests(unittest.TestCase):
         mounts = [dict(Type='bind',Source=v['source'],Destination=v['target'],RW=not v.get('read_only',False),Mode='ro' if v.get('read_only') else 'rw',Propagation='rprivate') for v in service['volumes']]
         host_mounts = [dict(Type='bind',Source=v['source'],Target=v['target'],ReadOnly=v.get('read_only',False),BindOptions={'CreateMountpoint':False}) for v in service['volumes']]
         config = dict(Image=service['image'],Labels=labels,Env=['TZ=America/Chicago'], User=service['user'],
+            Hostname='d'*12,Domainname='',AttachStdin=False,AttachStdout=True,AttachStderr=True,
+            Tty=False,OpenStdin=False,StdinOnce=False,NetworkDisabled=False,ArgsEscaped=False,
+            ExposedPorts={'80/tcp':{}},Volumes=None,WorkingDir='',StopSignal='',
             Entrypoint=None,Cmd=None,Healthcheck={'Test':service['healthcheck']['test'], 'Interval':30000000000,'Timeout':5000000000,'StartPeriod':30000000000,'Retries':5})
         host = dict(Mounts=host_mounts,Binds=None,PortBindings={},ReadonlyRootfs=True,CapDrop=['ALL'],CapAdd=None,
             Privileged=False,SecurityOpt=['no-new-privileges:true'],NetworkMode='wildstone-routing',
@@ -79,12 +82,366 @@ class RuntimeObservationTests(unittest.TestCase):
         container = dict(Id='d'*64,Name='/audiobookshelf-audiobookshelf-1',Image='sha256:'+'c'*64,
             Config=config,HostConfig=host,Mounts=mounts,
             State=dict(Status='running',Running=True,Paused=False,Restarting=False,Dead=False,ExitCode=0,Health={'Status':'healthy','FailingStreak':0,'Log':[]}),
-            NetworkSettings={'Networks':{'wildstone-routing':{'NetworkID':'b'*64,'EndpointID':'e'*64,'Aliases':['audiobookshelf']}},'Ports':{'80/tcp':None}})
+            NetworkSettings={'Networks':{'wildstone-routing':{'NetworkID':'b'*64,'EndpointID':'e'*64,
+                'Aliases':['audiobookshelf-audiobookshelf-1','audiobookshelf'],
+                'DNSNames':['audiobookshelf-audiobookshelf-1','audiobookshelf','d'*12],
+                'IPAddress':'','Gateway':'','IPv6Gateway':'','GlobalIPv6Address':'','MacAddress':'',
+                'IPPrefixLen':0,'GlobalIPv6PrefixLen':0,'IPAMConfig':None,'Links':None,'DriverOpts':None}},'Ports':{'80/tcp':None}})
         reports['container_list'] = [dict(ID='d'*64,Names='audiobookshelf-audiobookshelf-1',State='running',Labels=','.join(k+'='+v for k,v in labels.items()))]
         reports['container_inspect'] = [container]
         reports['network_inspect'][0]['Containers'] = {'d'*64:dict(Name='audiobookshelf-audiobookshelf-1',EndpointID='e'*64,MacAddress='',IPv4Address='',IPv6Address='')}
         reports['image_inspect'][0]['Config'] = dict(Env=[],User='',Entrypoint=None,Cmd=None)
         return container
+
+    def test_review_every_hostconfig_field_has_matching_semantics(self):
+        from copy import deepcopy
+        mod = self.observer()
+        reports = self.reports()
+        container = self.target(reports)
+        model = json.loads((PROJECT_ROOT / 'compose.rendered.json').read_text())
+        service,image = model['services']['audiobookshelf'],reports['image_inspect'][0]
+        alternatives = {
+            'Annotations':{'foreign':'value'},'ConsoleSize':[1,1],
+            'LogConfig':{'Type':'local','Config':{}},'MemorySwappiness':1,'Init':True,
+            'Devices':[{'PathOnHost':'/dev/x','PathInContainer':'/dev/x','CgroupPermissions':'rwm'}],
+            'DeviceRequests':[{'Driver':'foreign','Count':1,'DeviceIDs':[],'Capabilities':[['gpu']],'Options':{}}],
+            'Ulimits':[{'Name':'nofile','Hard':128,'Soft':64}],
+            'BlkioWeightDevice':[{'Path':'/dev/x','Weight':1}],
+            **{key:[{'Path':'/dev/x','Rate':1}] for key in ('BlkioDeviceReadBps','BlkioDeviceWriteBps','BlkioDeviceReadIOps','BlkioDeviceWriteIOps')},
+            'Mounts':[dict(container['HostConfig']['Mounts'][0],Source='/foreign')],
+            'Binds':['/x:/y'],'PortBindings':{'80/tcp':[{'HostIp':'127.0.0.1','HostPort':'18080'}]},
+            'ReadonlyRootfs':False,'CapDrop':[],'CapAdd':['ALL'],'Privileged':True,'SecurityOpt':['foreign'],
+            'NetworkMode':'foreign','Tmpfs':{'/tmp':'size=1m'},
+            'RestartPolicy':{'Name':'unless-stopped','MaximumRetryCount':7},
+            'Memory':1,'NanoCpus':1,'PidsLimit':1,'MemorySwap':1,
+        }
+        required,executed = set(mod._HOST_SHAPES),set()
+        for field in required:
+            changed = deepcopy(container)
+            if field in alternatives:
+                value = alternatives[field]
+            else:
+                default = mod._HOST_DEFAULTS[field]
+                if type(default) is bool: value = not default
+                elif type(default) is int: value = default+1
+                elif type(default) is str: value = 'foreign'
+                elif type(default) is list: value = [] if default else ['foreign']
+                else: value = ['foreign']
+            changed['HostConfig'][field] = value
+            mod._configuration(changed['Config'],changed['HostConfig'])
+            with self.subTest(field=field):
+                self.assertFalse(mod._matches(changed,service,image,model['networks']))
+            executed.add(field)
+        self.assertEqual(required,executed)
+
+    def test_review_every_config_field_has_matching_semantics(self):
+        from copy import deepcopy
+        mod = self.observer()
+        reports = self.reports()
+        container = self.target(reports)
+        service = json.loads((PROJECT_ROOT / 'compose.rendered.json').read_text())['services']['audiobookshelf']
+        image = reports['image_inspect'][0]
+        self.assertTrue(mod._effective_config_matches(container,service,image))
+        alternatives = {
+            'Image':'foreign','Labels':dict(container['Config']['Labels'],foreign='label'),
+            'ExposedPorts':{'81/tcp':{}},'Volumes':{'/foreign':{}},'Env':['TZ=UTC'],
+            'StopTimeout':3,'Healthcheck':dict(container['Config']['Healthcheck'],Retries=1),
+        }
+        required,executed = set(mod._CONFIG_SHAPES),set()
+        for field in required:
+            changed = deepcopy(container)
+            if field in alternatives:
+                value = alternatives[field]
+            elif mod._CONFIG_SHAPES[field] == 'bool':
+                value = not changed['Config'].get(field,False)
+            elif mod._CONFIG_SHAPES[field] == 'string':
+                value = '02:00:00:00:00:01' if field == 'MacAddress' else 'foreign'
+            else:
+                value = ['foreign']
+            changed['Config'][field] = value
+            mod._configuration(changed['Config'],changed['HostConfig'])
+            with self.subTest(field=field):
+                self.assertFalse(mod._effective_config_matches(changed,service,image))
+            executed.add(field)
+        self.assertEqual(required,executed)
+
+    def test_review_shape_dispatch_reaches_real_inventory_parsers(self):
+        from copy import deepcopy
+        mod = self.observer()
+        reports = self.reports()
+        container = self.target(reports)
+        dispatch = (
+            ('Config',mod._CONFIG_SHAPES,lambda c:mod._configuration(c['Config'],c['HostConfig'])),
+            ('HostConfig',mod._HOST_SHAPES,lambda c:mod._configuration(c['Config'],c['HostConfig'])),
+            ('State',mod._STATE_SHAPES,lambda c:mod._state(c['State'])),
+        )
+        for scope,shapes,parse in dispatch:
+            for field,spec in shapes.items():
+                unwrapped = spec
+                while type(unwrapped) is tuple and unwrapped[0] == 'nullable':
+                    unwrapped = unwrapped[1]
+                changed = deepcopy(container)
+                changed[scope][field] = [] if unwrapped == 'bool' else False
+                with self.subTest(scope=scope,field=field),self.assertRaises(ValueError):
+                    parse(changed)
+        for field,spec in mod._MOUNT_SHAPES.items():
+            mount = dict(container['Mounts'][0])
+            mount[field] = [] if spec == 'bool' else False
+            with self.subTest(scope='Mounts',field=field),self.assertRaises(ValueError):
+                mod._mounts([mount])
+        for field,spec in mod._HOST_MOUNT_SHAPES.items():
+            mount = dict(container['HostConfig']['Mounts'][0])
+            mount[field] = [] if spec == 'bool' else False
+            with self.subTest(scope='HostMounts',field=field),self.assertRaises(ValueError):
+                mod._host_mounts([mount])
+
+    def test_review_evidence_matrix_has_no_silent_operational_fields(self):
+        from copy import deepcopy
+        mod = self.observer()
+        reports = self.reports()
+        container = self.target(reports)
+        baseline = mod._fingerprint(mod._container_evidence(container))
+        required,executed = set(),set()
+        for scope,fields in (('Config',mod._CONFIG_SHAPES),('HostConfig',mod._HOST_SHAPES),
+                ('Container',mod._CONTAINER_SHAPES),('Mounts',mod._MOUNT_SHAPES)):
+            for field in fields:
+                case = scope+'.'+field
+                required.add(case)
+                changed = deepcopy(container)
+                target = changed if scope == 'Container' else changed['Mounts'][0] if scope == 'Mounts' else changed[scope]
+                target[field] = '__evidence_change__'
+                with self.subTest(case=case):
+                    self.assertNotEqual(baseline,mod._fingerprint(mod._container_evidence(changed)))
+                executed.add(case)
+        for field in mod._STATE_SHAPES:
+            if field in ('Error','Health'):
+                continue  # Explicit diagnostic/probe-history exclusions tested separately.
+            case = 'State.'+field
+            required.add(case)
+            changed = deepcopy(container)
+            changed['State'][field] = '__evidence_change__'
+            with self.subTest(case=case):
+                self.assertNotEqual(baseline,mod._fingerprint(mod._container_evidence(changed)))
+            executed.add(case)
+        for field in mod._ATTACHMENT_SHAPES:
+            case = 'Attachment.'+field
+            required.add(case)
+            changed = deepcopy(container)
+            changed['NetworkSettings']['Networks']['wildstone-routing'][field] = '__evidence_change__'
+            with self.subTest(case=case):
+                actual = mod._fingerprint(mod._container_evidence(changed))
+                if field in mod._ASSIGNED:
+                    self.assertEqual(baseline,actual)
+                else:
+                    self.assertNotEqual(baseline,actual)
+            executed.add(case)
+        self.assertEqual(required,executed)
+        # Stable versus volatile NetworkSettings fields are an explicit partition.
+        stable = {'Networks','Ports','SandboxID','SandboxKey'}
+        self.assertTrue(stable <= mod._SETTINGS_SHAPES.keys())
+        for field in mod._SETTINGS_SHAPES.keys()-stable:
+            changed = deepcopy(container)
+            changed['NetworkSettings'][field] = '__volatile_change__'
+            with self.subTest(volatile=field):
+                self.assertEqual(baseline,mod._fingerprint(mod._container_evidence(changed)))
+
+    def test_review_stable_attachment_mutation_and_assigned_address_limit(self):
+        reports = self.reports()
+        self.target(reports)
+        after = ("if key == 'container_inspect':\n"
+            "    reports['container_inspect'][0]['NetworkSettings']['Networks']['wildstone-routing']['IPAddress'] = '192.0.2.7'\n"
+            "    reports['network_inspect'][0]['Containers']['d'*64]['IPv4Address'] = '192.0.2.7/24'\n"
+            f"    json.dump(reports,open({str(self.root / 'reports.json')!r},'w'))")
+        self.install_reports(reports,after)
+        self.assertEqual('healthy',self.observe().outcome)  # Assigned addresses are explicitly not configuration authority.
+        reports = self.reports()
+        self.target(reports)
+        after = ("if key == 'container_inspect':\n"
+            "    reports['container_inspect'][0]['NetworkSettings']['Networks']['wildstone-routing']['GwPriority'] = 1\n"
+            f"    json.dump(reports,open({str(self.root / 'reports.json')!r},'w'))")
+        self.install_reports(reports,after)
+        self.assertEqual('refused',self.observe().outcome)
+
+    def test_review_engine_capability_ranges_not_fixture_conjunction(self):
+        supported = (('26.0.0','1.45','1.24'),('26.1.4+vendor.1','1.45','1.30'),
+            ('27.5.1','1.47','1.24'),('28.0.0','1.48','1.24'),('28.5.1','1.51','1.40'),
+            ('29.0.0','1.52','1.44'))
+        for version,api,minimum in supported:
+            reports = self.reports()
+            self.target(reports)
+            reports['version']['Server'].update(Version=version,ApiVersion=api,MinAPIVersion=minimum)
+            reports['info']['ServerVersion'] = version
+            self.install_reports(reports)
+            with self.subTest(version=version,api=api):
+                self.assertEqual('healthy',self.observe().outcome)
+
+    def test_review_inconsistent_or_insufficient_capabilities_refuse(self):
+        cases = {
+            'engine-below-bootstrap':lambda r:r['version']['Server'].update(Version='25.0.5',ApiVersion='1.45'),
+            'api-below-alias-contract':lambda r:r['version']['Server'].update(Version='26.0.0',ApiVersion='1.44'),
+            'impossible-minimum':lambda r:r['version']['Server'].update(ApiVersion='1.48',MinAPIVersion='1.51'),
+            'impossible-engine-family-api':lambda r:r['version']['Server'].update(Version='26.0.0',ApiVersion='1.51'),
+            'prerelease':lambda r:r['version']['Server'].update(Version='26.0.0-rc.1',ApiVersion='1.45'),
+            'info-server-inconsistent':lambda r:r['info'].update(ServerVersion='26.0.0'),
+            'client-too-old':lambda r:r['version'].update(Client={'ApiVersion':'1.44'}),
+            'client-below-server-min':lambda r:(r['version'].update(Client={'ApiVersion':'1.45'}),r['version']['Server'].update(MinAPIVersion='1.48')),
+        }
+        for case,mutate in cases.items():
+            reports = self.reports()
+            self.target(reports)
+            mutate(reports)
+            self.install_reports(reports)
+            with self.subTest(case=case):
+                self.assertEqual('refused',self.observe().outcome)
+
+    def test_review_full_configuration_matching_and_lifecycle(self):
+        cases = {
+            'oom-running':lambda c:c['State'].update(OOMKilled=True),
+            'running-exit':lambda c:c['State'].update(ExitCode=7),
+            'running-zero-pid':lambda c:c['State'].update(Pid=0),
+            'running-finished':lambda c:c['State'].update(FinishedAt='2026-12-16T01:00:00Z'),
+            'restart-retries':lambda c:c['HostConfig']['RestartPolicy'].update(MaximumRetryCount=7),
+            'exposed-extra':lambda c:c['Config'].update(ExposedPorts={'81/tcp':{}}),
+            'hostname':lambda c:c['Config'].update(Hostname='foreign'),
+            'attach-stdin':lambda c:c['Config'].update(AttachStdin=True),
+            'attach-stdout':lambda c:c['Config'].update(AttachStdout=False),
+            'args-escaped':lambda c:c['Config'].update(ArgsEscaped=True),
+            'path':lambda c:c.update(Path='/foreign'),
+            'args':lambda c:c.update(Args=['foreign']),
+            'apparmor':lambda c:c.update(AppArmorProfile='unconfined'),
+            'mount-label':lambda c:c.update(MountLabel='foreign'),
+            'process-label':lambda c:c.update(ProcessLabel='foreign'),
+            'mount-mode':lambda c:c['Mounts'][0].update(Mode='z'),
+        }
+        for case,mutate in cases.items():
+            reports = self.reports()
+            container = self.target(reports)
+            mutate(container)
+            self.install_reports(reports)
+            with self.subTest(case=case):
+                self.assertIn(self.observe().outcome,('conflict','refused'))
+
+    def test_review_operational_evidence_includes_stable_excludes_volatile(self):
+        from copy import deepcopy
+        mod = self.observer()
+        reports = self.reports()
+        container = self.target(reports)
+        self.assertTrue(hasattr(mod,'_container_evidence'),'missing complete operational evidence projection')
+        original = mod._fingerprint(mod._container_evidence(container))
+        stable_mutations = {
+            'created':lambda c:c.update(Created='2026-12-16T00:00:00Z'),
+            'path':lambda c:c.update(Path='foreign'),
+            'apparmor':lambda c:c.update(AppArmorProfile='foreign'),
+            'health-streak':lambda c:c['State']['Health'].update(FailingStreak=9),
+            'links':lambda c:c['NetworkSettings']['Networks']['wildstone-routing'].update(Links=['foreign:alias']),
+            'driver-options':lambda c:c['NetworkSettings']['Networks']['wildstone-routing'].update(DriverOpts={'x':'y'}),
+            'ipam':lambda c:c['NetworkSettings']['Networks']['wildstone-routing'].update(IPAMConfig={'IPv4Address':'192.0.2.7'}),
+            'sandbox':lambda c:c['NetworkSettings'].update(SandboxKey='/var/run/docker/netns/new'),
+            'mount-mode':lambda c:c['Mounts'][0].update(Mode='z'),
+        }
+        for case,mutate in stable_mutations.items():
+            changed = deepcopy(container)
+            mutate(changed)
+            with self.subTest(case=case):
+                self.assertNotEqual(original,mod._fingerprint(mod._container_evidence(changed)))
+        changed = deepcopy(container)
+        changed['NetworkSettings']['Networks']['wildstone-routing'].update(IPAddress='192.0.2.9',MacAddress='02:00:00:00:00:01')
+        changed['State']['Health']['Log'] = [{'Start':'2026-12-16T00:00:00Z','End':'2026-12-16T00:00:01Z','ExitCode':0,'Output':'never retain this diagnostic'}]
+        self.assertEqual(original,mod._fingerprint(mod._container_evidence(changed)))
+        self.assertNotIn('never retain',str(mod._container_evidence(changed)))
+
+    def test_review_operational_shape_tables_are_complete_and_executable(self):
+        mod = self.observer()
+        expected = {
+            '_CONFIG_SHAPES':'Image Labels Hostname Domainname User AttachStdin AttachStdout AttachStderr ExposedPorts Tty OpenStdin StdinOnce Env Cmd Healthcheck ArgsEscaped Volumes WorkingDir Entrypoint NetworkDisabled MacAddress OnBuild StopSignal StopTimeout Shell',
+            '_STATE_SHAPES':'Status Running Paused Restarting Dead ExitCode Pid OOMKilled Error StartedAt FinishedAt Health',
+            '_CONTAINER_SHAPES':'Id Name Image Platform Path Args RestartCount AppArmorProfile MountLabel ProcessLabel Created',
+            '_MOUNT_SHAPES':'Type Source Destination Mode RW Propagation Name Driver SubPath',
+            '_HOST_MOUNT_SHAPES':'Type Source Target ReadOnly Consistency BindOptions VolumeOptions TmpfsOptions ImageOptions',
+            '_ATTACHMENT_SHAPES':'NetworkID EndpointID IPAMConfig Links Aliases MacAddress Gateway IPAddress IPPrefixLen IPv6Gateway GlobalIPv6Address GlobalIPv6PrefixLen DriverOpts DNSNames GwPriority',
+            '_SETTINGS_SHAPES':'Networks Ports Bridge SandboxID SandboxKey HairpinMode LinkLocalIPv6Address LinkLocalIPv6PrefixLen SecondaryIPAddresses SecondaryIPv6Addresses EndpointID Gateway GlobalIPv6Address GlobalIPv6PrefixLen IPAddress IPPrefixLen IPv6Gateway MacAddress',
+        }
+        for scope,names in expected.items():
+            with self.subTest(scope=scope):
+                self.assertTrue(hasattr(mod,scope),'missing whole-scope shape matrix '+scope)
+                shapes = getattr(mod,scope)
+                self.assertEqual(set(names.split()),set(shapes))
+        self.assertTrue(hasattr(mod,'_HOST_SHAPES'),'missing complete HostConfig matrix')
+        self.assertEqual(set(mod._HOST_DEFAULTS)|mod._HOST_CHECKED,set(mod._HOST_SHAPES))
+        executed = set()
+        required = set()
+        def walk(scope, shapes):
+            for field,spec in shapes.items():
+                case = scope+'.'+field
+                required.add(case)
+                unwrapped = spec
+                while type(unwrapped) is tuple and unwrapped[0] == 'nullable':
+                    unwrapped = unwrapped[1]
+                bad = [] if unwrapped == 'bool' else False
+                with self.subTest(case=case),self.assertRaises(ValueError):
+                    mod._field_shapes({field:bad},shapes)
+                executed.add(case)
+                current = spec
+                while type(current) is tuple:
+                    kind,current = current
+                    if kind == 'record':
+                        walk(case,current)
+                        break
+        for scope in (*expected,'_HOST_SHAPES','_NETWORK_SHAPES'):
+            walk(scope,getattr(mod,scope))
+        self.assertEqual(required,executed)
+        self.assertGreater(len(executed),200)
+
+    def test_review_config_and_unrelated_inventory_shape_reproductions(self):
+        for unrelated in (False,True):
+            for field in ('ExposedPorts','IPAddress'):
+                reports = self.reports()
+                container = self.target(reports)
+                if unrelated:
+                    container['Config']['Labels'] = {}
+                    container['Name'] = '/unrelated-app'
+                    reports['container_list'][0].update(Names='unrelated-app',Labels='')
+                    reports['network_inspect'][0]['Containers']['d'*64]['Name'] = 'unrelated-app'
+                if field == 'ExposedPorts':
+                    container['Config'][field] = False
+                else:
+                    container['NetworkSettings']['Networks']['wildstone-routing'][field] = []
+                self.install_reports(reports)
+                with self.subTest(unrelated=unrelated,field=field):
+                    self.assertEqual('refused',self.observe().outcome)
+
+    def test_review_network_operational_matrix(self):
+        cases = {
+            'foreign-alias':('Aliases',['audiobookshelf-audiobookshelf-1','audiobookshelf','foreign']),
+            'missing-generated-alias':('Aliases',['audiobookshelf']),
+            'links':('Links',['foreign:alias']),
+            'driver-options':('DriverOpts',{'foreign':'option'}),
+            'static-ipam':('IPAMConfig',{'IPv4Address':'192.0.2.9'}),
+            'gateway-priority':('GwPriority',7),
+            'foreign-dns':('DNSNames',['audiobookshelf-audiobookshelf-1','audiobookshelf','d'*12,'foreign']),
+            'invalid-address-shape':('IPAddress',[]),
+            'invalid-prefix':('IPPrefixLen',True),
+        }
+        for case,(key,value) in cases.items():
+            reports = self.reports()
+            container = self.target(reports)
+            container['NetworkSettings']['Networks']['wildstone-routing'][key] = value
+            self.install_reports(reports)
+            with self.subTest(case=case):
+                self.assertIn(self.observe().outcome,('conflict','refused'))
+
+    def test_review_changed_links_cannot_revalidate_healthy(self):
+        mod = self.observer()
+        reports = self.reports()
+        self.target(reports)
+        self.install_reports(reports)
+        snapshot = self.observe()
+        self.assertEqual('healthy',snapshot.outcome)
+        reports['container_inspect'][0]['NetworkSettings']['Networks']['wildstone-routing']['Links'] = ['foreign:alias']
+        self.reports_path.write_text(json.dumps(reports))
+        current = mod.revalidate(snapshot,self.request(),catalog_root=str(CATALOG_ROOT),backend=self.backend(),
+            local_host=mod.LocalHost(HOST_ID,'synthetic-daemon','synthetic-host','linux/amd64'))
+        self.assertEqual(('refused','stale'),(current.outcome,current.reason))
 
     def test_exact_healthy_abs_through_production_transport(self):
         reports = self.reports()
@@ -302,8 +659,8 @@ class RuntimeObservationTests(unittest.TestCase):
 
     def test_missing_or_unsupported_prerequisites_are_closed_refusals(self):
         mutations = {
-            'daemon-version':lambda r:r['version']['Server'].update(Version='29.0.0'),
-            'api':lambda r:r['version']['Server'].update(ApiVersion='1.50'),
+            'daemon-version':lambda r:r['version']['Server'].update(Version='25.0.0'),
+            'api':lambda r:r['version']['Server'].update(ApiVersion='1.44'),
             'platform':lambda r:r['version']['Server'].update(Arch='arm64'),
             'host':lambda r:r['info'].update(ID='foreign'),
             'network-absent':lambda r:r.update(network_list=[]),
