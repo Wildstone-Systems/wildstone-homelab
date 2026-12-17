@@ -17,7 +17,6 @@ import math
 import os
 import re
 import stat
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -302,10 +301,32 @@ def _report_target(report, code, *, name, service, host):
     return targets[0] if targets else None
 
 
+def _reduced_limits(value: object) -> OperationLimits:
+    """Copy only finite primitive ceilings; never accept caller execution state.
+
+    Deadline, clock, counters and lock are issued privately by OperationBudget.
+    Even a frozen limits DTO is read once and copied before later consumers run.
+    """
+    source = _LIMITS if value is None else value
+    if type(source) is not OperationLimits:
+        raise ObservationError('Git observation refused')
+    fields = tuple(OperationLimits.__dataclass_fields__)
+    values = tuple(object.__getattribute__(source, field) for field in fields)
+    for field, item in zip(fields, values):
+        maximum = getattr(_LIMITS, field)
+        if field.endswith('_seconds'):
+            if (type(item) not in (int, float) or not 0 < item <= maximum
+                    or not math.isfinite(item)):
+                raise ObservationError('Git observation refused')
+        elif type(item) is not int or not 0 <= item <= maximum:
+            raise ObservationError('Git observation refused')
+    return OperationLimits(**dict(zip(fields, values)))
+
+
 def observe_project(*, repository_root: str, catalog_path: str, catalog_source_root: str,
         known_hosts_path: str, transaction_root: str, project_name: str,
         service_id: str, observing_host: str,
-        operation_budget: OperationBudget | None = None) -> ProjectObservation:
+        operation_limits: OperationLimits | None = None) -> ProjectObservation:
     """Read authoritative evidence, refusing unavailable/invalid/racing authority.
 
     transaction_root must be the existing private publication root. Any child is
@@ -316,18 +337,7 @@ def observe_project(*, repository_root: str, catalog_path: str, catalog_source_r
     trees = []
     namespace = None
     try:
-        if operation_budget is not None and type(operation_budget) is not OperationBudget:
-            raise ObservationError('Git observation refused')
-        budget = operation_budget or OperationBudget.start(_LIMITS)
-        if type(budget.limits) is not OperationLimits or budget.clock is not time.monotonic:
-            raise ObservationError('Git observation refused')
-        for field in OperationLimits.__dataclass_fields__:
-            value, maximum = getattr(budget.limits, field), getattr(_LIMITS, field)
-            if (type(value) not in (int, float) or not math.isfinite(value)
-                    or not 0 <= value <= maximum):
-                raise ObservationError('Git observation refused')
-        if not math.isfinite(budget.deadline) or budget.deadline > time.monotonic() + _LIMITS.elapsed_seconds:
-            raise ObservationError('Git observation refused')
+        budget = OperationBudget.start(_reduced_limits(operation_limits))
         name = validate_project_name(project_name)
         service = validate_service_id(service_id)
         host = validate_host_id(observing_host)
@@ -349,12 +359,20 @@ def observe_project(*, repository_root: str, catalog_path: str, catalog_source_r
             # All forms are closed read operations; object IDs/paths are parsed
             # before they become operands. No status, diff-files, config or writes.
             _read_arguments(arguments)
+            # The supervisor accounts completed Git work. Refuse before launch
+            # as well, so an exhausted call ceiling never executes one extra child.
+            budget.check()
+            if budget.git_calls >= budget.limits.git_calls:
+                raise ObservationError('Git observation refused')
             command = ['/usr/bin/git', '--no-optional-locks', '--no-replace-objects', '--literal-pathspecs',
                 f'--git-dir=/proc/self/fd/{git_fd}', f'--work-tree=/proc/self/fd/{repo_fd}',
                 '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
                 '-c', 'core.attributesFile=/dev/null', '-c', 'maintenance.auto=false',
                 '-c', 'gc.auto=0', '-c', 'core.filemode=true', '-c', 'core.autocrlf=false',
-                '-c', 'credential.helper=', '-c', 'protocol.allow=never', *arguments]
+                '-c', 'credential.helper=', '-c', 'protocol.allow=never',
+                '-c', 'log.showSignature=false', '-c', 'gpg.program=/bin/false',
+                '-c', 'gpg.openpgp.program=/bin/false', '-c', 'gpg.ssh.program=/bin/false',
+                '-c', 'gpg.x509.program=/bin/false', *arguments]
             return _checked_output(arguments, custody._run_git_process(
                 command, (repo_fd, git_fd), dict(_ENV), budget))
 

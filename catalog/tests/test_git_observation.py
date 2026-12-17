@@ -238,6 +238,61 @@ class GitObservationTests(unittest.TestCase):
         self.assertFalse(result.worktree_clean)
         self.assertFalse(sentinel.exists())
 
+    def test_signed_history_never_invokes_configured_verifiers_in_shared_transports(self):
+        import sys
+        import time
+        from catalog.schema import OperationBudget
+        self.install()
+        key = self.fixture.root / 'qualification-key'
+        subprocess.run(['/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+        self.fixture._git('-c', 'gpg.format=ssh', '-c', 'gpg.ssh.program=/usr/bin/ssh-keygen',
+            '-c', f'user.signingKey={key}', 'commit', '--amend', '--no-edit', '-q', '-S')
+        head = self.fixture._git('rev-parse', 'HEAD').strip()
+        self.assertIn('gpgsig -----BEGIN SSH SIGNATURE-----', self.fixture._git('cat-file', 'commit', head))
+        allowed = self.fixture.root / 'allowed-signers'
+        allowed.write_text('fixture@example.invalid ' + key.with_suffix('.pub').read_text())
+        called = self.fixture.root / 'verifier-invocations'
+        recorder = self.fixture.root / 'record-verifier'
+        # Trusted qualification-only recorder: no dispatch of argv, no verifier,
+        # network, shell or external effects; a fixed private marker is its only effect.
+        recorder.write_text('#!' + sys.executable + '\n'
+            + 'with open(' + repr(str(called)) + ', "a") as output: output.write("called\\n")\n'
+            + 'raise SystemExit(1)\n')
+        recorder.chmod(0o700)
+        for option, value in (('log.showSignature', 'true'), ('gpg.format', 'ssh'),
+                ('gpg.ssh.allowedSignersFile', str(allowed)), ('gpg.program', str(recorder)),
+                ('gpg.openpgp.program', str(recorder)), ('gpg.ssh.program', str(recorder)),
+                ('gpg.x509.program', str(recorder))):
+            self.fixture._git('config', option, value)
+        descriptor = os.open(self.fixture.repo, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.addCleanup(os.close, descriptor)
+        for transport in ('observer', 'publication', 'arcane'):
+            with self.subTest(transport=transport):
+                called.unlink(missing_ok=True)
+                before = self.repository_snapshot()
+                if transport == 'observer':
+                    try:
+                        result = self.observe()
+                    except observation.ObservationError:
+                        result = None
+                    self.assertFalse(called.exists(), 'configured verifier was invoked')
+                    self.assertIsNotNone(result, 'signed history observation must succeed')
+                    self.assertEqual((result.state, result.head, result.project_commit), ('managed', head, head))
+                else:
+                    for arguments in (('show', '-s', '--format=%H', head),
+                            ('log', '-1', '--format=%H', head, '--', 'projects/render-project')):
+                        if transport == 'publication':
+                            output = observation.custody._git_command(descriptor, arguments,
+                                OperationBudget.start(observation._LIMITS))
+                        else:
+                            output = observation.ownership._git(
+                                observation.ownership.GitRepository(self.fixture.repo, descriptor), list(arguments),
+                                observation.ownership.GitBudget(time.monotonic() + 10))
+                        self.assertFalse(called.exists(), 'configured verifier was invoked')
+                        self.assertEqual(output, (head + '\n').encode())
+                self.assertEqual(before, self.repository_snapshot())
+
     def test_malformed_git_output_redacted(self):
         real = observation.custody._run_git_process
         for raw in (b'private-value', b'f' * 40 + b'\nextra\n', b'--help\n', b'\xff\n'):
@@ -250,8 +305,76 @@ class GitObservationTests(unittest.TestCase):
                         self.observe()
                     self.assertIsNone(caught.exception.__cause__)
 
+    def test_mutable_budgets_are_refused_without_subprocesses(self):
+        from catalog.schema import OperationBudget
+        limits = dataclasses.replace(observation._LIMITS, git_calls=1)
+        for forged in (False, True):
+            with self.subTest(forged=forged):
+                budget = OperationBudget.start(limits)
+                if forged:
+                    budget.git_calls = -100
+                with mock.patch.object(observation.custody, '_run_git_process',
+                        wraps=observation.custody._run_git_process) as git:
+                    with self.assertRaisesRegex(TypeError, "unexpected keyword argument 'operation_budget'"):
+                        self.observe(operation_budget=budget)
+                    with self.assertRaises(observation.ObservationError):
+                        self.observe(operation_limits=budget)
+                self.assertEqual(git.call_count, 0, 'caller-owned mutable budget reached Git')
+
+    def test_custom_deadline_is_refused_without_callbacks_or_subprocesses(self):
+        import time
+        from catalog.schema import OperationBudget
+        callbacks = []
+        class Deadline:
+            def __float__(self):
+                callbacks.append('float')
+                return time.monotonic()
+        budget = OperationBudget.start(observation._LIMITS)
+        budget.deadline = Deadline()
+        with mock.patch.object(observation.custody, '_run_git_process') as git:
+            with self.assertRaisesRegex(TypeError, "unexpected keyword argument 'operation_budget'"):
+                self.observe(operation_budget=budget)
+            with self.assertRaises(observation.ObservationError):
+                self.observe(operation_limits=budget)
+        self.assertEqual(callbacks, [])
+        git.assert_not_called()
+
+    def test_reduced_limits_expire_before_excess_subprocess_and_do_not_alias_caller(self):
+        limits = dataclasses.replace(observation._LIMITS, git_calls=1)
+        original = observation.custody._run_git_process
+        def mutate_caller_limits(*args, **kwargs):
+            object.__setattr__(limits, 'git_calls', 100)
+            return original(*args, **kwargs)
+        baseline = len(os.listdir('/proc/self/fd'))
+        with mock.patch.object(observation.custody, '_run_git_process', side_effect=mutate_caller_limits) as git:
+            with self.assertRaisesRegex(observation.ObservationError, '^Git observation refused$'):
+                self.observe(operation_limits=limits)
+        self.assertEqual(git.call_count, 1)
+        self.assertEqual(baseline, len(os.listdir('/proc/self/fd')))
+
+    def test_reduced_limits_reject_nonprimitive_or_inconsistent_values_before_behavior(self):
+        callbacks = []
+        class Numeric:
+            def __float__(self):
+                callbacks.append('float')
+                return 1.0
+            def __lt__(self, other):
+                callbacks.append('compare')
+                return True
+        for field, value in (('git_calls', -1), ('git_calls', True), ('git_calls', 1.0),
+                ('git_calls', 1025), ('elapsed_seconds', Numeric()),
+                ('elapsed_seconds', float('nan')), ('elapsed_seconds', float('inf')),
+                ('elapsed_seconds', 91), ('subprocess_seconds', 0)):
+            with self.subTest(field=field, value_type=type(value).__name__):
+                limits = dataclasses.replace(observation._LIMITS, **{field: value})
+                with mock.patch.object(observation.custody, '_run_git_process') as git:
+                    with self.assertRaisesRegex(observation.ObservationError, '^Git observation refused$'):
+                        self.observe(operation_limits=limits)
+                git.assert_not_called()
+        self.assertEqual(callbacks, [])
+
     def test_aggregate_bounds_and_descriptor_cleanup(self):
-        from catalog.schema import OperationBudget, OperationLimits
+        from catalog.schema import OperationLimits
         baseline = len(os.listdir('/proc/self/fd'))
         for limits in (OperationLimits(git_calls=1, git_output_bytes=4096),
                 OperationLimits(git_calls=100, git_output_bytes=1),
@@ -259,7 +382,7 @@ class GitObservationTests(unittest.TestCase):
                 OperationLimits(elapsed_seconds=0.00001)):
             for _ in range(2):
                 with self.assertRaises(observation.ObservationError):
-                    self.observe(operation_budget=OperationBudget.start(limits))
+                    self.observe(operation_limits=limits)
         self.assertEqual(baseline, len(os.listdir('/proc/self/fd')))
 
     def test_final_git_phase_same_inode_project_rewrite_is_refused(self):
@@ -339,11 +462,10 @@ class GitObservationTests(unittest.TestCase):
             self.observe()
         self.assertEqual(before, self.repository_snapshot())
 
-    def test_caller_budget_cannot_enlarge_observer_limits(self):
-        from catalog.schema import OperationBudget
+    def test_caller_limits_cannot_enlarge_observer_limits(self):
         limits = dataclasses.replace(observation._LIMITS, elapsed_seconds=1000)
         with self.assertRaises(observation.ObservationError):
-            self.observe(operation_budget=OperationBudget.start(limits))
+            self.observe(operation_limits=limits)
 
     def test_shallow_history_cannot_hide_exact_parent(self):
         self.install()
@@ -383,7 +505,7 @@ class GitObservationTests(unittest.TestCase):
     def test_git_timeout_output_bounds_and_process_group_cleanup(self):
         import sys
         import time
-        from catalog.schema import OperationBudget, OperationLimits
+        from catalog.schema import OperationLimits
         original = subprocess.Popen
         script = self.fixture.root / 'fault.py'
         pid_file = self.fixture.root / 'child.pid'
@@ -403,7 +525,7 @@ class GitObservationTests(unittest.TestCase):
                 start = time.monotonic()
                 with mock.patch.object(observation.custody.subprocess, 'Popen', side_effect=executable_fixture):
                     with self.assertRaisesRegex(observation.ObservationError, '^Git observation refused$'):
-                        self.observe(operation_budget=OperationBudget.start(limits))
+                        self.observe(operation_limits=limits)
                 self.assertLess(time.monotonic() - start, 3)
                 if action == 'descendant':
                     child = int(pid_file.read_text())

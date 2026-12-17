@@ -2394,7 +2394,10 @@ def _git_command(
         "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
         "-c", "tag.gpgSign=false", "-c", "credential.helper=",
         "-c", "credential.interactive=false", "-c", "core.askPass=/bin/false",
-        "-c", "protocol.allow=never", *arguments,
+        "-c", "protocol.allow=never", "-c", "log.showSignature=false",
+        "-c", "gpg.program=/bin/false", "-c", "gpg.openpgp.program=/bin/false",
+        "-c", "gpg.ssh.program=/bin/false", "-c", "gpg.x509.program=/bin/false",
+        *arguments,
     ]
     environment = {
         "PATH": "/usr/bin:/bin",

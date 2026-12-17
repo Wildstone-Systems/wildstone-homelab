@@ -131,8 +131,14 @@ must do so and refuse pending evidence or unsuitable states.
 Git runs only a closed read-command grammar through the existing bounded process
 supervisor, with fixed executable, sanitized environment, no optional locks,
 replacement refs, lazy promisor fetching, hooks, maintenance, credentials, shell
-or ambient Git variables. Missing promised objects refuse without fetching or
-writing the object database; the real partial-clone sabotage test exercises this.
+or ambient Git variables. Signature display is fixed off (`log.showSignature=false`)
+and OpenPGP/SSH/X.509 verifier programs are pinned to `/bin/false` in the observer,
+Publication and Arcane Git transports. Signed history remains observable without
+running configured verifiers; the snapshot makes no signature-authenticity claim.
+Qualification uses a real scratch SSH-signed commit and a trusted private
+invocation-only recorder, not an untrusted verifier or external service.
+Missing promised objects refuse without fetching or writing the object database;
+the real partial-clone sabotage test exercises this.
 Both Git directory and worktree are bound to retained no-follow descriptor chains;
 only those descriptors are inherited. Shallow/grafted history refuses exact-parent
 claims. No `Publication.prepare`, `write-tree`, staging, commit, refresh, `status`
@@ -150,9 +156,17 @@ inherited finite filesystem/object budgets (65,536 entries, 4,096 file reads,
 64 MiB read bytes). Each Git child additionally retains the supervisor's local
 10-second/4-MiB output ceiling and whole-group cleanup on success and failure.
 The whole tracked tree/index caps at 4,096 regular entries; committed target
-files retain the schema's per-project bounds. Each shared caller budget may only
-reduce these ceilings and must use the real monotonic clock. Large repositories
-or many projects can exhaust aggregate work before individual project ceilings;
+files retain the schema's per-project bounds. Callers may supply only an exact
+`OperationLimits` record through `operation_limits`, with nonnegative built-in
+integer count/byte ceilings and finite positive built-in numeric time ceilings
+that only reduce these limits. Fields are copied once into a private record before use.
+The mutable `operation_budget` argument has been removed: caller deadlines,
+clocks, counters, locks and active-subprocess state are never accepted or read.
+Each call issues its own fresh zero-counter budget and monotonic deadline;
+exhausted Git-call limits refuse before launching another subprocess. Later
+caller mutation of the original limits record cannot extend the private budget.
+Large repositories or many projects can exhaust aggregate work before individual
+project ceilings;
 this is a refusal, not partial evidence. Kernel filesystem calls cannot be
 preempted; deadlines are checked when calls return and cleanup is finite but may
 extend past the observation deadline.

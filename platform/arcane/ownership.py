@@ -276,6 +276,9 @@ def _git(
         "--no-optional-locks", "--literal-pathspecs",
         "-c", "core.quotepath=false", "-c", "core.autocrlf=false",
         "-c", "core.filemode=true", "-c", "core.fsmonitor=false",
+        "-c", "log.showSignature=false", "-c", "gpg.program=/bin/false",
+        "-c", "gpg.openpgp.program=/bin/false", "-c", "gpg.ssh.program=/bin/false",
+        "-c", "gpg.x509.program=/bin/false",
         *arguments,
     ]
     environment = {
