@@ -448,6 +448,51 @@ services:
         self.assertEqual(result, module.status(self.raw(), config))
         self.assertEqual(before[1], snapshot(other))
 
+    def test_publication_compose_guard_failure_is_closed_recovery_not_traceback(self):
+        from unittest.mock import patch
+        from catalog import publication
+        module = self.module()
+        plan = module.plan(self.raw(), self.config())
+        self.assertEqual('planned', plan['result'], plan)
+        real = publication.Publication
+        def fail(name, candidate):
+            if name == 'after_preparation_baseline':
+                raise publication.compose_bind_guard.GuardError('refused')
+        with patch.object(publication, 'Publication', lambda: real(_fault_injector=fail)):
+            result = module.execute(self.raw(), self.approval(plan), self.config())
+        self.assertEqual('recovery_required', result['result'], result)
+        self.assertEqual('unknown', result['state'])
+        self.assertIsNone(result['commit'])
+        self.assertFalse((self.repo/'projects/audiobookshelf').exists())
+        self.assertEqual(2,len(list(self.paths.iterdir())))
+
+    def test_publication_preparation_does_not_expire_final_runtime_readback(self):
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        from catalog import publication
+        module = self.module()
+        plan = module.plan(self.raw(), self.config())
+        self.assertEqual('planned', plan['result'], plan)
+        sessions = []
+        original_runtime = module._runtime
+        original_prepare = publication.Publication.prepare
+        @contextmanager
+        def runtime(config):
+            with original_runtime(config) as session:
+                sessions.append(session)
+                yield session
+        def prepare(publisher, *args, **kwargs):
+            candidate = original_prepare(publisher, *args, **kwargs)
+            # Real Git/full-model preparation can outlive the independent
+            # read-only runtime session. No wall-clock sleep or fake publish.
+            sessions[0]._budget.deadline = 0
+            return candidate
+        with patch.object(module, '_runtime', runtime), patch.object(publication.Publication, 'prepare', prepare):
+            result = module.execute(self.raw(), self.approval(plan), self.config())
+        self.assertEqual('published', result['result'], result)
+        self.assertGreaterEqual(len(sessions), 2)
+        self.assertEqual(result, module.status(self.raw(), self.config()))
+
     def test_selected_abs_plan_explicit_approval_publication_and_status(self):
         module = self.module()
         before = self.git('rev-parse', 'HEAD')

@@ -287,12 +287,23 @@ def execute(request_json: str | bytes, approval_json: str | bytes, config: Backe
                 raise ValidationError('installation: stale approval')
             # Last relevant observation under the same writer authority.
             model = load_bounded_json(next(i.content for i in candidate.inventory if i.path == 'compose.rendered.json'))
-            if (_storage_evidence(policy, bindings) != document['storage'] or
-                _runtime_evidence(transport, request.project_name, model) != document['runtime']):
+            if _storage_evidence(policy, bindings) != document['storage']:
                 raise ValidationError('installation: changed prerequisites')
+            # Git/full-model preparation can legitimately outlive the original
+            # 30-second read session. Revalidate through a fresh bounded reader
+            # under the SAME writer authority, as deployment read-back does.
+            with _runtime(config) as readback:
+                if _runtime_evidence(readback, request.project_name, model) != document['runtime']:
+                    raise ValidationError('installation: changed prerequisites')
             result = publication.publish(candidate)
             return {'result': 'published', 'commit': result.commit, 'parent': result.parent_commit,
                     'state': result.state, 'project': result.project_name}
+    except pub.compose_bind_guard.GuardError:
+        # The inherited publisher can surface a bounded Compose refusal after
+        # entering execution. Do not expose a traceback or assert unchanged:
+        # retain its existing evidence/cleanup policy for manual review.
+        return {'result': 'recovery_required', 'state': 'unknown', 'commit': None,
+                'reason': 'publication verification refused; manual review required'}
     except (ValidationError, pub.PublicationError, pub.ownership.OwnershipError, OSError, ValueError) as error:
         return _failure(error)
 

@@ -193,7 +193,28 @@ exit at directory/config/Compose/Homarr/completion boundaries without replay.
 
 Run focused owning suites in bounded batches; see milestone-2 evidence in
 `docs/plans/2026-12-17-issue-391-milestone2-evidence.md`.
-Remaining milestone 3: isolated real ABS/Homarr qualification of this shared
-published-project path and new GET read-back, plus full second-entry deployment
-adapter qualification. The milestone-1 independent fixture already proves generic
-publication; this milestone does not claim a second deployed application.
+Final publication runtime revalidation uses a fresh bounded read session after
+Git/full-model preparation, under the same writer lock; preparation time does not
+consume the final reader's independent deadline. An inherited publisher Compose
+`GuardError` during execution returns conservative `recovery_required` with
+unknown state and no invented commit, rather than a traceback or automatic retry.
+
+The test-only independent clock adapter now exercises plan → approved publish →
+fresh deploy plan → separate deployment approval → fresh status → duplicate in
+separate CLI processes, with its own single state root and controlled executable.
+It does not add a household catalog entry, client-selectable plugin or production
+registry entry. Its runtime is explicitly synthetic, not a real application or
+Homarr qualification.
+
+A real isolated driver is available as
+`PYTHONDONTWRITEBYTECODE=1 python3 -B -m catalog.tests.real_install_qualification`.
+It uses the existing checksum-pinned software-QEMU guest, real Docker/Compose,
+real required archive mounts, private fixture credentials and the public CLI.
+**The actual attempt is blocked at the inherited publisher's bounded Compose
+verification, before ABS/Homarr deployment.** No healthy ABS, real app/item GET,
+complete status or duplicate execution is claimed from that attempt. Its private
+ownership/evidence roots are preserved; production deadlines/checks were not
+widened and no shared-host Docker mutation was used as a fallback. Full real
+qualification remains required. See
+[the milestone-3 evidence and blocker](../docs/plans/2026-12-17-issue-391-milestone3-evidence.md)
+for exact outcomes, tests, cleanup and continuation requirements.

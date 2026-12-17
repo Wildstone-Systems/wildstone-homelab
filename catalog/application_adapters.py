@@ -31,8 +31,13 @@ class Adapter:
         provider = config.credential_provider
         if provider is None:
             if config.homarr_key_file is None:
-                raise ValidationError('installation: credential provider not configured')
-            provider = lambda: module.read_api_key(config.homarr_key_file)
+                # Credentials are an adapter requirement, not a coordinator
+                # prerequisite for every future application. ABS consumes this
+                # provider during read-only review and still fails closed.
+                def provider():
+                    raise ValidationError('installation: credential provider not configured')
+            else:
+                provider = lambda: module.read_api_key(config.homarr_key_file)
         try:
             self._implementation = module.PublishedAdapter(
                 Path(config.repository_root) / 'projects' / request.project_name,
