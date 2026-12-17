@@ -169,10 +169,24 @@ def _storage_evidence(policy, bindings):
     return paths
 
 
+def _validate_storage_targets(request, config):
+    # Storage must not include or live under deployment/publication authority.
+    # Ordinary canonical path separation only; no filesystem attestation engine.
+    directories = [config.repository_root, config.transaction_root, config.catalog_source_root]
+    if config.install_state_root is not None: directories.append(config.install_state_root)
+    protected = [pub._canonical_path(Path(p), directory=True) for p in directories]
+    protected += [pub._canonical_path(Path(p), directory=False)
+                  for p in (config.catalog_path, config.known_hosts_path)]
+    if any(pub._overlap(Path(binding.path), root)
+           for binding in request.bindings for root in protected):
+        raise ValidationError('installation: storage overlaps protected authority')
+
+
 @contextmanager
 def _prepared(raw, config, authority):
     plan = None
     try:
+        _validate_storage_targets(InstallRequestV1.from_json(raw), config)
         with _runtime(config) as transport:
             request, hosts, bindings, rendered, metadata = _selection(raw, config, transport)
             model = load_bounded_json(rendered.file_bytes('compose.rendered.json'))
@@ -397,10 +411,11 @@ def _verify_complete(config, request, rendered, metadata, bindings, transport):
     Adapter(request.catalog.id, config, request, model, transport).verify()
 
 
-def _deployment_document(raw, config, transport):
+def _deployment_document(config, transport, selection, publication):
     from catalog.application_adapters import Adapter
-    request, hosts, bindings, rendered, metadata = _selection(raw, config, transport)
-    published, identity = _published(config, request, rendered)
+    request, hosts, bindings, rendered, metadata = selection
+    published, identity = publication
+    _validate_storage_targets(request, config)
     if config.install_state_root is None:
         raise ValidationError('installation: install state root required')
     _receipt_path(config, request)
@@ -434,13 +449,18 @@ def _deployment_document(raw, config, transport):
 
 
 def _deploy_plan(raw, config):
+    published = None
     try:
         with _authority(config), _runtime(config) as transport:
-            request = InstallRequestV1.from_json(raw)
+            selection = _selection(raw, config, transport)
+            request = selection[0]
+            publication = _published(config, request, selection[3])
+            published = publication[0]
             if _has_install_evidence(config, request):
                 return _deployment_status_locked(raw, config, transport)
-            return _deployment_document(raw, config, transport)[0]
+            return _deployment_document(config, transport, selection, publication)[0]
     except (ValidationError, pub.PublicationError, pub.ownership.OwnershipError, OSError, ValueError) as error:
+        if published is not None: return dict(published, result='refused', published=True)
         return _failure(error)
 
 
@@ -448,6 +468,7 @@ def _deployment_status_locked(raw, config, transport, approval=None):
     request, hosts, bindings, rendered, metadata = _selection(raw, config, transport)
     published, identity = _published(config, request, rendered)
     try:
+        _validate_storage_targets(request, config)
         receipt = _read_install_receipt(config, request)
         if receipt is None: return published
         _match_receipt(receipt, request, identity)
@@ -467,10 +488,14 @@ def _deploy_execute(raw, approval, config):
     started = False
     try:
         with _authority(config), _runtime(config) as transport:
-            request = InstallRequestV1.from_json(raw)
+            selection = _selection(raw, config, transport)
+            request = selection[0]
+            publication = _published(config, request, selection[3])
+            published = publication[0]
             if _has_install_evidence(config, request):
                 return _deployment_status_locked(raw, config, transport, approval)
-            document, published, request, adapter, policy, bindings, rendered = _deployment_document(raw, config, transport)
+            document, published, request, adapter, policy, bindings, rendered = _deployment_document(
+                config, transport, selection, publication)
             if approval != {'schema_version': 1, 'stage': 'deploy', 'request_id': request.request_id,
                     'request_digest': request.request_sha256, 'plan_digest': document['digest']}:
                 return dict(published, result='refused', published=True)

@@ -100,6 +100,81 @@ else: sys.exit(9)
         self.assertEqual(2, len(list(self.paths.iterdir())))
         return result
 
+    def test_storage_inside_repository_refuses_publication_before_any_effect(self):
+        import copy
+        self.fixture()
+        original = copy.deepcopy(self.request)
+        head = self.git('rev-parse', 'HEAD')
+        cases = [(binding['id'], self.repo / ('abs-' + binding['id']))
+                 for binding in original['bindings']]
+        cases += [('config', path) for path in (self.repo, self.repo.parent,
+                  self.transactions / 'abs-config', self.catalog_root / 'abs-config',
+                  self.root / 'install-state/abs-config')]
+        for identifier, target in cases:
+            with self.subTest(binding=identifier, target=str(target)):
+                self.request = copy.deepcopy(original)
+                next(b for b in self.request['bindings'] if b['id'] == identifier)['path'] = str(target)
+                code, result = self.cli('install-plan')
+                self.assertEqual((2, 'refused'), (code, result['result']))
+                self.assertEqual(head, self.git('rev-parse', 'HEAD'))
+                self.assertEqual('', self.git('status', '--porcelain'))
+                self.assertFalse((self.repo / 'projects/audiobookshelf').exists())
+                self.assertEqual([], list(self.transactions.iterdir()))
+                self.assert_no_deployment()
+                self.assertFalse(self.compose_log.exists())
+                self.assertFalse(self.runtime_log.exists())
+                if target not in (self.repo, self.repo.parent): self.assertFalse(target.exists())
+        self.request = original
+
+    def test_published_adapter_directly_refuses_repository_storage(self):
+        from catalog.tests.test_audiobookshelf_installer import load_installer
+        self.fixture()
+        self.publish()
+        installer = load_installer()
+        roots = {binding['id']: binding['path'] for binding in self.request['bindings']}
+        project = self.repo / 'projects/audiobookshelf'
+        model = json.loads((project / 'compose.rendered.json').read_bytes())
+        cases = [(identifier, self.repo / ('abs-' + identifier)) for identifier in roots]
+        cases += [('config', path) for path in (self.repo, self.repo.parent,
+                  installer.PROJECT_ROOT / 'abs-config')]
+        for identifier, target in cases:
+            with self.subTest(binding=identifier, target=str(target)):
+                selected = dict(roots, **{identifier: str(target)})
+                with self.assertRaisesRegex(installer.InstallerError, 'outside.*repository'):
+                    installer.PublishedAdapter(project, selected, self.request['options'],
+                        self.request['designated_host'], model, [], '/unused-compose', {}, lambda: TEST_API_KEY)
+        self.assertFalse((self.repo / 'abs-config').exists())
+        self.assertEqual('', self.git('status', '--porcelain'))
+        self.assertEqual([], self.homarr.posts)
+
+    def test_changed_catalog_location_refuses_deploy_but_preserves_publication(self):
+        import shutil
+        self.fixture()
+        published = self.publish()
+        code, plan = self.cli('install-plan', stage='deploy')
+        self.assertEqual(0, code, plan)
+        approval = self.approval(plan, stage='deploy')
+        # Same reviewed catalog bytes, now under the selected config root.
+        # A valid historical publication must remain known, but not deploy.
+        relocated = self.paths / 'config'
+        shutil.copytree(self.catalog_root, relocated); relocated.chmod(0o750)
+        self.config_values.update(catalog_source_root=str(relocated),
+                                  catalog_path=str(relocated / 'catalog-v1.json'))
+        code, result = self.cli('install-plan', stage='deploy')
+        self.assertEqual((2, 'refused'), (code, result['result']))
+        self.assertEqual(published['commit'], result['commit'])
+        self.assertTrue(result['published'])
+        code, execution = self.cli('install-execute', approval)
+        self.assertEqual((2, 'refused'), (code, execution['result']))
+        self.assertEqual(published['commit'], execution['commit'])
+        self.assertEqual(published['commit'], self.cli('install-status')[1]['commit'])
+        self.assertEqual('', self.git('status', '--porcelain'))
+        self.assertEqual([], self.homarr.posts)
+        self.assertFalse((self.paths / 'metadata').exists())
+        self.assertFalse((relocated / '.wildstone-audiobookshelf.env').exists())
+        self.assertEqual([], list((self.root / 'install-state').iterdir()))
+        self.assertFalse(any('up' in json.loads(line) for line in self.compose_log.read_text().splitlines()))
+
     def test_publication_then_separate_deploy_approval_and_fresh_complete_status(self):
         self.fixture()
         published = self.publish()
@@ -138,7 +213,7 @@ else: sys.exit(9)
         self.assertEqual([], json.loads(self.runtime_state.read_bytes())['containers'])
         self.assertFalse((self.paths / 'config').exists())
         self.assertEqual([], list((self.root / 'install-state').iterdir()))
-        for line in self.runtime_log.read_text().splitlines():
+        for line in (self.runtime_log.read_text() if self.runtime_log.exists() else '').splitlines():
             self.assertNotIn('create', json.loads(line))
 
     def test_disjoint_missing_roots_and_accepted_comma_are_used_verbatim(self):

@@ -567,6 +567,11 @@ class PublishedAdapter:
         if set(self.roots) != {*APP_DIRECTORIES, "audiobook-archive", "podcast-archive"}:
             raise InstallerError("storage selection differs")
         values = list(self.roots.values())
+        # Published projects are canonical <repository>/projects/<application>.
+        # Retain standalone repository separation for every explicit root too.
+        if any(_overlap(path, repository) for path in values
+               for repository in (self.project.parent.parent, PROJECT_ROOT.parents[3])):
+            raise InstallerError("application and archive roots must be outside the project repository")
         if any(_overlap(a, b) for i, a in enumerate(values) for b in values[i + 1:]):
             raise InstallerError("storage roots overlap")
         for name, path in self.roots.items():

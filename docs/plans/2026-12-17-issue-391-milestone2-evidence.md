@@ -140,3 +140,41 @@ qualification for a second independent registry adapter, and independent review/
 current-head PR gates. The initial deployment seam refuses already-present runtime
 rather than adopting it. Incomplete stages conservatively require manual review;
 there is no automatic install recovery/repair/rollback or data cleanup command.
+
+## Important review correction: repository/storage separation
+
+Review of `55a0cbcd0f16c46265f1b59e91abb6ec6a8c7337` found that the explicit-root
+adapter had dropped the standalone installer's repository/storage guard. Strict
+RED → GREEN was observed before the corresponding production edits:
+
+- `test_storage_inside_repository_refuses_publication_before_any_effect`: RED
+  expected exit 2/refused, observed exit 0/planned with `config = repo/abs-config`.
+  GREEN refuses before renderer/runtime calls, publication preparation, directory
+  creation or Homarr writes. The public regression now also covers all six bind
+  IDs, repository equality/ancestor, publisher/catalog/install-state overlap.
+- `test_published_adapter_directly_refuses_repository_storage`: RED expected
+  `InstallerError`, but the direct constructor accepted repository storage.
+  GREEN independently rejects all six roots and equality/ancestor/project cases.
+- `test_changed_catalog_location_refuses_deploy_but_preserves_publication`: RED
+  accepted a fresh deploy plan after the same catalog bytes were relocated under
+  selected config. GREEN refuses both plan and old approval, preserves the known
+  managed publication commit in fresh results/status, and creates no config,
+  application leaf, runtime or Homarr effect. Existing disjoint-root deployment
+  still passes through the public CLI.
+
+The fix adds one explicit shared canonical-path separation helper using existing
+publication utilities, plus the ABS adapter guard. It adds no generalized path
+policy framework, observer, repair, deletion or hostile-root attestation. Deployment
+callers retain verified publication facts before checking changed backend context.
+The bundled digest was recomputed for the small installer change.
+
+Completed verification after the fix: full shared operation suite **13 passed**;
+full deployment suite **22 passed** in five disjoint completed batches;
+ABS catalog/installer/Homarr suites **29 passed**; affected architecture, render,
+binding and storage suites **124 passed**. Both architecture checkers report
+zero violations (Compose checks seven projects). An initial concurrent deployment
+batch had one pre-effect refusal instead of reaching its lost-response fixture;
+the case passed standalone and its entire five-test batch then passed isolated.
+No production deadline was widened. Compilation, diff and exact parked-file
+preservation checks are repeated before the scoped corrective commit. All runtime
+mutation remains synthetic; real qualification remains milestone 3.

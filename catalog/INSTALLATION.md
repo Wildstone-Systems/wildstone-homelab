@@ -95,7 +95,17 @@ and uses `Publication.prepare/publish`, including exact committed custody read-b
 Inherited clean-index/worktree restrictions include unrelated dirty Git files.
 No custom index observer or exhaustive runtime observer is used.
 
-Only v3 installation policies are accepted. Durable dotenv values are restricted
+Only v3 installation policies are accepted. Every selected app-owned or external
+storage root must be disjoint from the canonical deployment repository (including
+an ancestor containing it), publisher transaction root, catalog source, install
+receipt root and catalog/host authority files. This is checked before publication
+rendering/preparation and again before deployment effects; explicit disjoint roots
+remain supported. The ABS adapter also independently retains repository separation.
+If changed backend configuration makes a historical publication unsafe, refuse
+deployment while retaining its verified commit/classification where observable;
+never repair or delete the overlapping paths.
+
+Durable dotenv values are restricted
 to ASCII letters/digits and `_./:@+,-`; whitespace, quotes, `$`, backslashes and
 other unimplemented escaping refuse before publication. Application origin must
 exactly match the single declared HTTPS route; this operation does not install
