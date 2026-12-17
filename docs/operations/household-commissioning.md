@@ -126,6 +126,46 @@ is by hostname, not port: use distinct cookie names for applications sharing a
 host and inspect exact callbacks and forwarded scheme/host through trusted
 proxies. Do not announce a URL ready before remote page and asset checks pass.
 
+## Future per-application names and split DNS
+
+Port-based HTTPS on a single Tailscale device name is a useful bootstrap, not the
+preferred final address scheme. Plan distinct canonical HTTPS hostnames per
+application, without visible nonstandard ports. Password managers may suggest
+credentials across ports on the same hostname, and cookies are not isolated by
+port. Separate hostnames improve separation, but related-domain password matching
+and broadly scoped cookies still need deliberate configuration.
+
+For an owned domain, fictional names such as `home.example.com`,
+`watch.example.com`, `books.example.com` and `auth.example.com` can route through
+Caddy on standard HTTPS. Keep one canonical hostname per application for both LAN
+and remote clients. Plan split DNS so home clients resolve the private LAN ingress
+and remote Tailscale clients resolve a reachable tailnet ingress. DNS only selects
+an address: routing, firewall policy, tailnet access controls and proxy listeners
+must also permit the intended path. Account for a phone using Tailscale while at
+home, DNS precedence, resolver reachability and failure behavior; qualify both
+paths rather than assuming network location chooses the correct answer.
+
+MagicDNS automatically names tailnet devices, not arbitrary application aliases
+beneath one device name. A new alias or CNAME does not extend the existing device
+certificate to another hostname. Select DNS ownership, certificate issuance and
+renewal, and private ingress together. DNS-based certificate validation can enable
+publicly trusted certificates without public inbound application access; protect
+the DNS credentials and account for certificate-transparency disclosure of issued
+names. Never enable Funnel or publish applications merely to obtain certificates.
+
+Choose stable names before OIDC client configuration where practical. An approved
+later transition must update application public URLs, exact OIDC issuer/callbacks,
+proxy headers/cookie settings and Homarr links/checks coherently. Keep the old
+routes during the approved transition where safe, but do not assume redirects
+preserve issuer identity or registered callbacks. Test trusted HTTPS, real login,
+mobile/native clients, dashboard health and rollback on LAN and over Tailscale
+before withdrawing old access.
+
+This is future planning, not an implemented DNS configuration or an expansion of
+the accepted networking support contract. Do not deploy a resolver, change router
+DNS, register a domain, replace the issuer, or remove working port-based routes
+without a separately reviewed plan and approval.
+
 ## Household navigation and calendar commissioning
 
 Separate household navigation from infrastructure administration. A household
