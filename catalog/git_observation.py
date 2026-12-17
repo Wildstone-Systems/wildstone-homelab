@@ -12,6 +12,7 @@ In particular status/diff-files are avoided: Git clean filters can execute code.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import math
 import os
@@ -32,6 +33,10 @@ from catalog.schema import (
 ownership = custody.ownership
 _OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+# Linux UAPI (linux/fcntl.h); some supported Python builds omit these names.
+_F_ADD_SEALS = getattr(fcntl, 'F_ADD_SEALS', 1024 + 9)
+_F_GET_SEALS = getattr(fcntl, 'F_GET_SEALS', 1024 + 10)
+_INDEX_SEALS = 0x0001 | 0x0002 | 0x0004 | 0x0008
 _LIMITS = OperationLimits(elapsed_seconds=90, git_calls=1024,
     git_output_bytes=32 * 1024 * 1024, subprocesses=1032,
     subprocess_output_bytes=48 * 1024 * 1024, subprocess_seconds=90)
@@ -211,6 +216,175 @@ def _read_file(root_fd: int, path: str, budget: OperationBudget):
         os.close(fd)
 
 
+def _validate_index(raw: bytes, budget: OperationBudget) -> int:
+    """Accept the bounded v2/v3 regular-file index subset before invoking Git.
+
+    https://git-scm.com/docs/index-format defines entry padding and extensions.
+    Only TREE is supported; notably the mandatory split-index `link` extension
+    is refused, regardless of config or sharedindex.* directory entries.
+    """
+    hashes = [algorithm().digest_size for algorithm in (hashlib.sha1, hashlib.sha256)
+        if len(raw) >= 12 + algorithm().digest_size and
+        algorithm(raw[:-algorithm().digest_size]).digest() == raw[-algorithm().digest_size:]]
+    if len(hashes) != 1 or raw[:4] != b'DIRC':
+        raise ObservationError('Git observation refused')
+    hash_size = hashes[0]
+    end = len(raw) - hash_size
+    version = int.from_bytes(raw[4:8], 'big')
+    count = int.from_bytes(raw[8:12], 'big')
+    if version not in (2, 3) or count > 4096:
+        raise ObservationError('Git observation refused')
+    offset = 12
+    previous = b''
+    seen = set()
+    for _ in range(count):
+        budget.charge_validation_object()
+        start = offset
+        fixed = 40 + hash_size + 2
+        if offset + fixed > end:
+            raise ObservationError('Git observation refused')
+        mode = int.from_bytes(raw[offset + 24:offset + 28], 'big')
+        flags = int.from_bytes(raw[offset + fixed - 2:offset + fixed], 'big')
+        offset += fixed
+        if mode not in (0o100644, 0o100755) or flags & 0x3000:
+            raise ObservationError('Git observation refused')
+        if flags & 0x4000:
+            if version != 3 or offset + 2 > end or int.from_bytes(raw[offset:offset + 2], 'big') & ~0x6000:
+                raise ObservationError('Git observation refused')
+            offset += 2
+        terminator = raw.find(b'\0', offset, min(end, offset + MAX_PROJECT_PATH_BYTES + 1))
+        if terminator < 0:
+            raise ObservationError('Git observation refused')
+        encoded = raw[offset:terminator]
+        path = encoded.decode('utf-8')
+        validate_project_relative_path(path)
+        if (flags & 0xfff) != min(len(encoded), 0xfff) or encoded <= previous or path.casefold() in seen:
+            raise ObservationError('Git observation refused')
+        previous = encoded
+        seen.add(path.casefold())
+        offset = start + ((terminator + 1 - start + 7) // 8) * 8
+        if offset > end or any(raw[terminator:offset]):
+            raise ObservationError('Git observation refused')
+    extensions = set()
+    while offset < end:
+        budget.charge_validation_object()
+        if offset + 8 > end:
+            raise ObservationError('Git observation refused')
+        signature = raw[offset:offset + 4]
+        size = int.from_bytes(raw[offset + 4:offset + 8], 'big')
+        offset += 8
+        if signature != b'TREE' or signature in extensions or size > end - offset:
+            raise ObservationError('Git observation refused')
+        extensions.add(signature)
+        _validate_cache_tree(raw[offset:offset + size], hash_size, budget)
+        offset += size
+    return hash_size
+
+
+def _validate_cache_tree(raw: bytes, hash_size: int, budget: OperationBudget) -> None:
+    offset = 0
+    nodes = 0
+    def node(depth):
+        nonlocal offset, nodes
+        budget.charge_validation_object()
+        nodes += 1
+        if depth > 16 or nodes > 65536:
+            raise ObservationError('Git observation refused')
+        terminator = raw.find(b'\0', offset, min(len(raw), offset + 256))
+        if terminator < 0:
+            raise ObservationError('Git observation refused')
+        component = raw[offset:terminator].decode('utf-8')
+        if depth == 0:
+            if component:
+                raise ObservationError('Git observation refused')
+        else:
+            validate_project_relative_path(component)
+            if '/' in component:
+                raise ObservationError('Git observation refused')
+        offset = terminator + 1
+        newline = raw.find(b'\n', offset, min(len(raw), offset + 32))
+        if newline < 0 or re.fullmatch(rb'(-1|0|[1-9][0-9]{0,3}) (0|[1-9][0-9]{0,3})', raw[offset:newline]) is None:
+            raise ObservationError('Git observation refused')
+        entries, children = map(int, raw[offset:newline].split(b' '))
+        if entries > 4096 or children > 4096:
+            raise ObservationError('Git observation refused')
+        offset = newline + 1 + (hash_size if entries >= 0 else 0)
+        if offset > len(raw):
+            raise ObservationError('Git observation refused')
+        names = set()
+        for _ in range(children):
+            name = node(depth + 1)
+            if name in names:
+                raise ObservationError('Git observation refused')
+            names.add(name)
+        return component
+    node(0)
+    if offset != len(raw):
+        raise ObservationError('Git observation refused')
+
+
+@dataclass
+class _IndexSnapshot:
+    source_fd: int
+    sealed_fd: int
+    identity: tuple[int, ...]
+    content: bytes
+    hash_size: int
+
+    @classmethod
+    def capture(cls, git_fd: int, budget: OperationBudget) -> '_IndexSnapshot':
+        source_fd = sealed_fd = -1
+        try:
+            budget.charge_filesystem_entry()
+            source_fd = os.open('index', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=git_fd)
+            identity, raw = _read_file(git_fd, 'index', budget)
+            if custody._object_identity(os.fstat(source_fd)) != identity:
+                raise ObservationError('Git observation refused')
+            hash_size = _validate_index(raw, budget)
+            # Git reads an exact sealed byte copy, never the mutable named index.
+            # A swap or in-place rewrite at child launch cannot introduce `link`
+            # after validation and freshen a shared index before our next check.
+            budget.ensure_filesystem_bytes(len(raw))
+            sealed_fd = os.memfd_create('catalog-read-only-index', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+            position = 0
+            while position < len(raw):
+                budget.check()
+                written = os.write(sealed_fd, raw[position:position + 65536])
+                if written <= 0:
+                    raise ObservationError('Git observation refused')
+                budget.charge_filesystem_bytes(written)
+                position += written
+            fcntl.fcntl(sealed_fd, _F_ADD_SEALS, _INDEX_SEALS)
+            if fcntl.fcntl(sealed_fd, _F_GET_SEALS) & _INDEX_SEALS != _INDEX_SEALS:
+                raise ObservationError('Git observation refused')
+            result = cls(source_fd, sealed_fd, identity, raw, hash_size)
+            result.revalidate(git_fd, budget)
+            return result
+        except BaseException:
+            for descriptor in (sealed_fd, source_fd):
+                if descriptor >= 0:
+                    os.close(descriptor)
+            raise
+
+    def revalidate(self, git_fd: int, budget: OperationBudget, *, content: bool = False) -> None:
+        budget.charge_durable_inspection()
+        if custody._object_identity(os.fstat(self.source_fd)) != self.identity:
+            raise ObservationError('Git observation refused')
+        budget.charge_durable_inspection()
+        if custody._object_identity(os.stat('index', dir_fd=git_fd, follow_symlinks=False)) != self.identity:
+            raise ObservationError('Git observation refused')
+        if content:
+            if _read_file(git_fd, 'index', budget) != (self.identity, self.content):
+                raise ObservationError('Git observation refused')
+            # A replacement can land after the content descriptor was opened.
+            # Close this same boundary with retained and named metadata again.
+            self.revalidate(git_fd, budget)
+
+    def close(self):
+        os.close(self.sealed_fd)
+        os.close(self.source_fd)
+
+
 def _worktree(fd, entries, budget):
     result = {}
     for path, (_mode, blob) in entries.items():
@@ -336,6 +510,7 @@ def observe_project(*, repository_root: str, catalog_path: str, catalog_source_r
     chains = []
     trees = []
     namespace = None
+    index_snapshot = None
     try:
         budget = OperationBudget.start(_reduced_limits(operation_limits))
         name = validate_project_name(project_name)
@@ -354,6 +529,8 @@ def observe_project(*, repository_root: str, catalog_path: str, catalog_source_r
         private_info = os.fstat(private_fd)
         if stat.S_IMODE(private_info.st_mode) != 0o700 or private_info.st_uid != os.geteuid():
             raise ObservationError('Git observation refused')
+        index_snapshot = _IndexSnapshot.capture(git_fd, budget)
+        git_environment = dict(_ENV, GIT_INDEX_FILE=f'/proc/self/fd/{index_snapshot.sealed_fd}')
 
         def git(arguments):
             # All forms are closed read operations; object IDs/paths are parsed
@@ -364,6 +541,7 @@ def observe_project(*, repository_root: str, catalog_path: str, catalog_source_r
             budget.check()
             if budget.git_calls >= budget.limits.git_calls:
                 raise ObservationError('Git observation refused')
+            index_snapshot.revalidate(git_fd, budget)
             command = ['/usr/bin/git', '--no-optional-locks', '--no-replace-objects', '--literal-pathspecs',
                 f'--git-dir=/proc/self/fd/{git_fd}', f'--work-tree=/proc/self/fd/{repo_fd}',
                 '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
@@ -373,8 +551,10 @@ def observe_project(*, repository_root: str, catalog_path: str, catalog_source_r
                 '-c', 'log.showSignature=false', '-c', 'gpg.program=/bin/false',
                 '-c', 'gpg.openpgp.program=/bin/false', '-c', 'gpg.ssh.program=/bin/false',
                 '-c', 'gpg.x509.program=/bin/false', *arguments]
-            return _checked_output(arguments, custody._run_git_process(
-                command, (repo_fd, git_fd), dict(_ENV), budget))
+            output = custody._run_git_process(command,
+                (repo_fd, git_fd, index_snapshot.sealed_fd), dict(git_environment), budget)
+            index_snapshot.revalidate(git_fd, budget)
+            return _checked_output(arguments, output)
 
         def baseline():
             # Shallow boundaries and grafts can manufacture parent/history
@@ -387,6 +567,8 @@ def observe_project(*, repository_root: str, catalog_path: str, catalog_source_r
                 else:
                     raise ObservationError('Git observation refused')
             head = _oid(git(('rev-parse', '--verify', 'HEAD^{commit}')))
+            if len(head) != 2 * index_snapshot.hash_size:
+                raise ObservationError('Git observation refused')
             raw = git(('show', '-s', '--format=%T%n%P', head))
             tree_raw, parent_raw, end = raw.split(b'\n')
             tree = _oid(tree_raw + b'\n')
@@ -399,7 +581,8 @@ def observe_project(*, repository_root: str, catalog_path: str, catalog_source_r
             untracked = git(('ls-files', '--others', '-z'))
             for path in _records(untracked):
                 validate_project_relative_path(path.decode('utf-8'))
-            physical_index = _read_file(git_fd, 'index', budget)
+            index_snapshot.revalidate(git_fd, budget, content=True)
+            physical_index = (index_snapshot.identity, index_snapshot.content)
             return head, tree, parents, index, entries, committed, untracked, physical_index
 
         before = baseline()
@@ -462,6 +645,7 @@ def observe_project(*, repository_root: str, catalog_path: str, catalog_source_r
         namespace.revalidate()
         for chain in reversed(chains):
             chain.revalidate(budget)
+        index_snapshot.revalidate(git_fd, budget, content=True)
         budget.check()
         reference = target['catalog'] if target else None
         return ProjectObservation(head, parents, tree, hashlib.sha256(index).hexdigest(),
@@ -479,6 +663,8 @@ def observe_project(*, repository_root: str, catalog_path: str, catalog_source_r
     except Exception:
         raise ObservationError('Git observation refused') from None
     finally:
+        if index_snapshot is not None:
+            index_snapshot.close()
         for snapshot in reversed(trees):
             snapshot.close()
         if namespace is not None:

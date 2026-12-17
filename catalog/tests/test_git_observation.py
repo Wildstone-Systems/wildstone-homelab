@@ -42,6 +42,269 @@ class GitObservationTests(unittest.TestCase):
         return {str(p.relative_to(self.fixture.repo)): (p.stat().st_mode, p.read_bytes())
                 for p in self.fixture.repo.rglob('*') if p.is_file()}
 
+    def index_metadata_snapshot(self):
+        git_dir = self.fixture.repo / '.git'
+        files = (git_dir / 'index', *sorted(git_dir.glob('sharedindex.*')))
+        result = {}
+        for path in files:
+            content = path.read_bytes()
+            info = path.stat(follow_symlinks=False)
+            result[path.name] = (content, info.st_mode, info.st_mtime_ns, info.st_ctime_ns)
+        return result
+
+    def test_split_index_refuses_before_consumers_and_preserves_index_metadata(self):
+        self.install()
+        self.fixture._git('update-index', '--split-index')
+        shared = tuple((self.fixture.repo / '.git').glob('sharedindex.*'))
+        self.assertTrue(shared)
+        original = observation.custody._run_git_process
+        for configured in ('true', 'false'):
+            with self.subTest(core_split_index=configured):
+                self.fixture._git('config', 'core.splitIndex', configured)
+                for path in shared:
+                    os.utime(path, ns=(1, 1))
+                before = self.index_metadata_snapshot()
+                consumers = []
+                def record(command, *args, **kwargs):
+                    if 'ls-files' in command:
+                        consumers.append('ls-files')
+                    return original(command, *args, **kwargs)
+                refused = False
+                with mock.patch.object(observation.custody, '_run_git_process', side_effect=record):
+                    try:
+                        self.observe()
+                    except observation.ObservationError:
+                        refused = True
+                with self.subTest(check='metadata'):
+                    self.assertTrue(before == self.index_metadata_snapshot(), 'index metadata changed')
+                with self.subTest(check='refusal'):
+                    self.assertTrue(refused, 'actual split index must refuse even when config says false')
+                with self.subTest(check='consumers'):
+                    self.assertEqual(consumers, [], 'an index consumer ran before split-index refusal')
+
+    def prepare_split_index_race(self):
+        self.install()
+        index = self.fixture.repo / '.git/index'
+        ordinary = index.read_bytes()
+        self.fixture._git('update-index', '--split-index')
+        split = index.read_bytes()
+        # Fixture setup only: restore the exact saved ordinary bytes; the
+        # production observer never repairs/converts an index or invokes a writer.
+        index.write_bytes(ordinary)
+        for path in (self.fixture.repo / '.git').glob('sharedindex.*'):
+            os.utime(path, ns=(1, 1))
+        return index, split
+
+    def test_final_index_read_replacement_refuses_at_the_same_observation_boundary(self):
+        index, split = self.prepare_split_index_race()
+        replacement = self.fixture.root / 'replacement-index'
+        replacement.write_bytes(split)
+        replacement.chmod(0o600)
+        original = observation._read_file
+        reads = 0
+        swapped = False
+        after_swap = None
+        def replace_after_read(root_fd, path, budget):
+            nonlocal reads, swapped, after_swap
+            result = original(root_fd, path, budget)
+            if path == 'index':
+                reads += 1
+                if reads == 4:
+                    os.replace(replacement, index)
+                    swapped = True
+                    after_swap = self.index_metadata_snapshot()
+            return result
+        with mock.patch.object(observation, '_read_file', side_effect=replace_after_read):
+            with self.assertRaises(observation.ObservationError):
+                self.observe()
+        self.assertTrue(swapped, 'the final content-read boundary was not exercised')
+        self.assertTrue(after_swap == self.index_metadata_snapshot(), 'observer changed the swapped split index')
+
+    def test_ordinary_index_with_unreferenced_shared_files_and_link_path_is_read_only(self):
+        self.install()
+        (self.fixture.repo / 'link').write_bytes(b'not an index extension\n')
+        self.fixture._git('add', 'link'); self.fixture._git('commit', '-qm', 'ordinary link path')
+        index = self.fixture.repo / '.git/index'
+        ordinary = index.read_bytes()
+        self.fixture._git('update-index', '--split-index')
+        index.write_bytes(ordinary)
+        self.fixture._git('config', 'core.splitIndex', 'true')
+        for path in (self.fixture.repo / '.git').glob('sharedindex.*'):
+            os.utime(path, ns=(1, 1))
+        before = self.index_metadata_snapshot()
+        self.assertIn(b'link', ordinary)
+        result = self.observe()
+        self.assertEqual(result.state, 'managed')
+        self.assertTrue(result.index_clean and result.worktree_clean)
+        self.assertTrue(before == self.index_metadata_snapshot())
+
+    def test_real_v3_and_sha256_ordinary_indexes_remain_supported(self):
+        self.install()
+        self.fixture._git('update-index', '--skip-worktree', 'README')
+        self.assertEqual(int.from_bytes((self.fixture.repo / '.git/index').read_bytes()[4:8], 'big'), 3)
+        before = self.index_metadata_snapshot()
+        self.assertEqual(self.observe().state, 'managed')
+        self.assertTrue(before == self.index_metadata_snapshot())
+        # A separate real object-format initialization, never synthetic positive evidence.
+        shutil.rmtree(self.fixture.repo / '.git')
+        self.fixture._git('init', '-q', '--object-format=sha256', '-b', 'main')
+        self.fixture._git('config', 'user.name', 'Qualification')
+        self.fixture._git('config', 'user.email', 'fixture@example.invalid')
+        self.fixture._git('add', 'README', 'projects'); self.fixture._git('commit', '-qm', 'sha256 project')
+        before = self.index_metadata_snapshot()
+        result = self.observe()
+        self.assertEqual(result.state, 'managed')
+        self.assertEqual(len(result.head), 64)
+        self.assertTrue(before == self.index_metadata_snapshot())
+
+    def test_swapped_split_index_at_git_launch_never_reaches_the_child(self):
+        index, split = self.prepare_split_index_race()
+        ordinary = index.read_bytes()
+        original = subprocess.Popen
+        for change in ('replace', 'rewrite', 'rewrite-restore'):
+            with self.subTest(change=change):
+                index.write_bytes(ordinary)
+                triggered = False
+                after_change = None
+                def swap_at_launch(command, **kwargs):
+                    nonlocal triggered, after_change
+                    if 'ls-files' in command and not triggered:
+                        if change == 'replace':
+                            candidate = self.fixture.root / 'split-replacement'
+                            candidate.write_bytes(split); candidate.chmod(0o600)
+                            os.replace(candidate, index)
+                        else:
+                            index.write_bytes(split)
+                            if change == 'rewrite-restore':
+                                index.write_bytes(ordinary)
+                        triggered = True
+                        after_change = self.index_metadata_snapshot()
+                        sealed = kwargs['env']['GIT_INDEX_FILE']
+                        descriptor = int(sealed.rsplit('/', 1)[1])
+                        self.assertIn(descriptor, kwargs['pass_fds'])
+                        self.assertEqual(os.pread(descriptor, len(ordinary) + 1, 0), ordinary)
+                        self.assertEqual(observation.fcntl.fcntl(descriptor, observation._F_GET_SEALS)
+                            & observation._INDEX_SEALS, observation._INDEX_SEALS)
+                    return original(command, **kwargs)
+                with mock.patch.object(observation.custody.subprocess, 'Popen', side_effect=swap_at_launch):
+                    with self.assertRaises(observation.ObservationError):
+                        self.observe()
+                self.assertTrue(triggered, 'actual child-launch race was not exercised')
+                self.assertTrue(after_change == self.index_metadata_snapshot(), 'Git touched the swapped/shared index')
+
+    def test_observer_arcane_transport_rechecks_index_before_its_consumers(self):
+        index, split = self.prepare_split_index_race()
+        original_report = observation.ownership.build_report
+        original_process = observation.custody._run_git_process
+        in_report = False
+        observed = None
+        consumers = []
+        def enter_arcane(*args, **kwargs):
+            nonlocal in_report, observed
+            index.write_bytes(split)
+            in_report = True
+            observed = self.index_metadata_snapshot()
+            return original_report(*args, **kwargs)
+        def record(command, *args, **kwargs):
+            if in_report and 'ls-files' in command:
+                consumers.append('ls-files')
+            return original_process(command, *args, **kwargs)
+        with mock.patch.object(observation.ownership, 'build_report', side_effect=enter_arcane), \
+                mock.patch.object(observation.custody, '_run_git_process', side_effect=record):
+            with self.assertRaises(observation.ObservationError):
+                self.observe()
+        self.assertTrue(in_report)
+        self.assertEqual(consumers, [])
+        self.assertTrue(observed == self.index_metadata_snapshot())
+
+    def test_malformed_unsupported_and_oversized_indexes_refuse_before_git_without_leaks(self):
+        self.install()
+        path = self.fixture.repo / '.git/index'
+        ordinary = path.read_bytes()
+        def checksummed(body):
+            return body + hashlib.sha1(body).digest()
+        header = b'DIRC' + (2).to_bytes(4, 'big') + bytes(4)
+        cases = {
+            'signature': checksummed(b'FAIL' + ordinary[4:-20]),
+            'version': checksummed(b'DIRC' + (4).to_bytes(4, 'big') + ordinary[8:-20]),
+            'entry-count': checksummed(b'DIRC' + (2).to_bytes(4, 'big') + (4097).to_bytes(4, 'big')),
+            'truncated-entry': checksummed(b'DIRC' + (2).to_bytes(4, 'big') + (1).to_bytes(4, 'big')),
+            'entry-mode': checksummed(ordinary[:36] + (0o120000).to_bytes(4, 'big') + ordinary[40:-20]),
+            'entry-length': checksummed(ordinary[:72] + bytes(2) + ordinary[74:-20]),
+            'extension-header': checksummed(header + b'TREE\0'),
+            'extension-length': checksummed(header + b'TREE' + (999).to_bytes(4, 'big') + b'\0'),
+            'cache-tree': checksummed(header + b'TREE' + (1).to_bytes(4, 'big') + b'\0'),
+            'unknown-optional': checksummed(header + b'ABCD' + bytes(4)),
+            'mandatory-link': checksummed(header + b'link' + bytes(4)),
+            'checksum': ordinary[:-1] + bytes([ordinary[-1] ^ 1]),
+            'oversized': None,
+        }
+        descriptors = len(os.listdir('/proc/self/fd'))
+        for case, content in cases.items():
+            with self.subTest(case=case):
+                for _ in range(2):
+                    if content is None:
+                        with path.open('wb') as output:
+                            output.truncate(observation.MAX_PROJECT_FILE_BYTES + 1)
+                    else:
+                        path.write_bytes(content)
+                    before = self.index_metadata_snapshot()
+                    with mock.patch.object(observation.custody, '_run_git_process') as git:
+                        with self.assertRaises(observation.ObservationError):
+                            self.observe()
+                    git.assert_not_called()
+                    self.assertTrue(before == self.index_metadata_snapshot())
+        self.assertEqual(descriptors, len(os.listdir('/proc/self/fd')))
+
+    def test_index_checksum_object_format_must_match_head_before_index_consumers(self):
+        self.install()
+        header = b'DIRC' + (2).to_bytes(4, 'big') + bytes(4)
+        (self.fixture.repo / '.git/index').write_bytes(header + hashlib.sha256(header).digest())
+        original = observation.custody._run_git_process
+        consumers = []
+        def record(command, *args, **kwargs):
+            if 'ls-files' in command:
+                consumers.append('ls-files')
+            return original(command, *args, **kwargs)
+        before = self.index_metadata_snapshot()
+        with mock.patch.object(observation.custody, '_run_git_process', side_effect=record):
+            with self.assertRaises(observation.ObservationError):
+                self.observe()
+        self.assertEqual(consumers, [])
+        self.assertTrue(before == self.index_metadata_snapshot())
+
+    def test_index_copy_byte_budget_refuses_before_memfd_allocation(self):
+        size = (self.fixture.repo / '.git/index').stat().st_size
+        limits = dataclasses.replace(observation._LIMITS, filesystem_bytes=size)
+        original = observation.os.memfd_create
+        with mock.patch.object(observation.os, 'memfd_create', wraps=original) as allocate, \
+                mock.patch.object(observation.custody, '_run_git_process') as git:
+            with self.assertRaises(observation.ObservationError):
+                self.observe(operation_limits=limits)
+        allocate.assert_not_called()
+        git.assert_not_called()
+
+    def test_index_capture_and_sealing_failures_close_all_descriptors(self):
+        self.install()
+        before = self.index_metadata_snapshot()
+        descriptors = len(os.listdir('/proc/self/fd'))
+        original = observation.fcntl.fcntl
+        def refuse_seal(fd, command, *args):
+            if command == observation._F_ADD_SEALS:
+                raise OSError('injected seal failure')
+            return original(fd, command, *args)
+        for failure in ('memfd', 'seals'):
+            for _ in range(3):
+                with self.subTest(failure=failure), \
+                        mock.patch.object(observation.custody, '_run_git_process') as git:
+                    patcher = (mock.patch.object(observation.os, 'memfd_create', side_effect=OSError('injected'))
+                        if failure == 'memfd' else mock.patch.object(observation.fcntl, 'fcntl', side_effect=refuse_seal))
+                    with patcher, self.assertRaises(observation.ObservationError):
+                        self.observe()
+                    git.assert_not_called()
+        self.assertEqual(descriptors, len(os.listdir('/proc/self/fd')))
+        self.assertTrue(before == self.index_metadata_snapshot())
+
     def test_clean_absent_is_distinct_and_read_only(self):
         before = self.repository_snapshot()
         result = self.observe()

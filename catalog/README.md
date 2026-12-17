@@ -140,20 +140,52 @@ invocation-only recorder, not an untrusted verifier or external service.
 Missing promised objects refuse without fetching or writing the object database;
 the real partial-clone sabotage test exercises this.
 Both Git directory and worktree are bound to retained no-follow descriptor chains;
-only those descriptors are inherited. Shallow/grafted history refuses exact-parent
+only those descriptors and the sealed index copy described below are inherited.
+Shallow/grafted history refuses exact-parent
 claims. No `Publication.prepare`, `write-tree`, staging, commit, refresh, `status`
 or `diff-files` is used. In particular Git status/diff-files can run repository
 clean filters, so cleanliness instead compares parsed HEAD/index entries and
 bounded descriptor-read file bytes/modes. Untracked content, including ignored
 content, conservatively makes the whole worktree unclean. Unsupported objects,
 unmerged indexes and noncanonical names refuse rather than being silently omitted.
+
+Before **any** Git subprocess, the observer opens and retains `.git/index`
+without following links, reads it descriptor-relatively under the existing
+4-MiB file ceiling, verifies its checksum and parses entries, padding and exact
+extension boundaries. Its checksum/object-ID width must also match the pinned
+HEAD before any index consumer. The supported subset is SHA-1/SHA-256 index versions 2/3,
+regular stage-zero entries and a structurally validated `TREE` cache extension.
+Split-index `link`, version 4, sparse indexes, unknown extensions and malformed
+structures refuse without invoking an index consumer. `core.splitIndex` is not
+authority, nor is the presence of `sharedindex.*`: unreferenced shared files do
+not prevent a supported ordinary index observation. No conversion or repair runs.
+
+Git `ls-files` can freshen a referenced shared index's mtime/ctime even with
+optional locks disabled. Therefore validation alone is insufficient: all observer
+Git calls, including those delegated by Arcane classification, receive an exact
+byte-for-byte **sealed anonymous memfd** index through a controlled
+`GIT_INDEX_FILE=/proc/self/fd/<fd>`. The original source descriptor is retained but
+never inherited. Kernel write/grow/shrink/seal seals are verified before Git can
+run; unavailable memfd/sealing support refuses without an unsafe fallback. This
+private copy is not an index rewrite, and its bounded copy bytes are charged to
+the operation budget. A named-index swap or same-inode rewrite at child launch
+cannot redirect a reader to a split index and touch its shared file.
+
+The retained original and its named entry are checked before and after every Git
+call. Initial/final baselines and the final observation boundary reread original
+content and finish with another retained/named metadata check after the read.
+Device/inode, type/mode, link count, size, mtime and ctime must match the original
+evidence; races refuse without repairing either index. These checks use the same
+bounded operation and point-in-time boundary described below, not a later
+independent observation or a writer fence.
+
 The existing Compose renderer may materialize private disposable scratch for
 validation; no replacement renderer or no-materialization requirement is added.
 
 One operation shares 90 seconds, 1,024 Git calls/32 MiB Git output, 1,032 total
 subprocesses/48 MiB combined output, 90 seconds aggregate subprocess time and the
 inherited finite filesystem/object budgets (65,536 entries, 4,096 file reads,
-64 MiB read bytes). Each Git child additionally retains the supervisor's local
+64 MiB charged filesystem bytes). Each Git child additionally retains the supervisor's local
 10-second/4-MiB output ceiling and whole-group cleanup on success and failure.
 The whole tracked tree/index caps at 4,096 regular entries; committed target
 files retain the schema's per-project bounds. Callers may supply only an exact
@@ -175,7 +207,8 @@ The explicit final boundary checks retained project/template content in forward
 and reverse passes, metadata and namespace, catalog/host authority, private entry
 identity, whole tracked worktree, HEAD/tree/parents and logical/physical index,
 then performs a final project/template metadata/namespace and caller-visible
-ancestry sweep. Same-inode rewrites/restorations are checked with ctime as well as
+ancestry sweep followed by the final index content/retained-and-named metadata
+check in that same boundary. Same-inode rewrites/restorations are checked with ctime as well as
 content. This is bounded **point-in-time evidence, not atomic multi-object
 isolation or post-return immutability**. A mutation after an object's last check,
 or a change that restores all observed kernel evidence, is outside that claim.
