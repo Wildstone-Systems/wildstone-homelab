@@ -143,6 +143,8 @@ class IndexEntry:
 class GitRepository:
     path: Path
     fd: int
+    # Explicit read-only observation transport; never a module-global patch.
+    read_command: object | None = None
 
 
 def canonical_project_digest(files: Iterable[tuple[str, bool, bytes]]) -> str:
@@ -258,6 +260,9 @@ def _git(
     arguments: list[str],
     budget: GitBudget,
 ) -> bytes:
+    if isinstance(repo, GitRepository) and repo.read_command is not None:
+        budget.remaining()
+        return repo.read_command(tuple(arguments))
     owned_fd: int | None = None
     repo_path = repo.path if isinstance(repo, GitRepository) else repo
     if isinstance(repo, GitRepository):

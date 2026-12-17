@@ -696,10 +696,11 @@ class _PathChainSnapshot:
     descriptors: tuple[int, ...]
     records: tuple[tuple[int, int, int, int, int], ...]
     closed: bool = False
+    directory: bool = False
 
     @classmethod
     def capture(
-        cls, path: Path, budget: OperationBudget | None = None,
+        cls, path: Path, budget: OperationBudget | None = None, *, directory: bool = False,
     ) -> "_PathChainSnapshot":
         if type(path) is not _CONCRETE_PATH_TYPE or not path.is_absolute():
             raise _action_refused()
@@ -714,7 +715,7 @@ class _PathChainSnapshot:
                 if budget is not None:
                     budget.charge_filesystem_entry()
                 flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
-                if index < len(parts) - 1:
+                if directory or index < len(parts) - 1:
                     flags |= os.O_DIRECTORY
                 current = os.open(component, flags, dir_fd=current)
                 descriptors.append(current)
@@ -727,7 +728,7 @@ class _PathChainSnapshot:
             canonical = Path("/").joinpath(*parts)
             if path != canonical or path.resolve(strict=True) != path:
                 raise _action_refused()
-            return cls(path, tuple(descriptors), records)
+            return cls(path, tuple(descriptors), records, directory=directory)
         except BaseException:
             for descriptor in reversed(descriptors):
                 try:
@@ -750,7 +751,7 @@ class _PathChainSnapshot:
                 retained.append(_ancestry_identity(os.fstat(descriptor)))
             if self.closed or tuple(retained) != self.records:
                 raise _action_refused()
-            fresh = self.capture(self.path, budget)
+            fresh = self.capture(self.path, budget, directory=self.directory)
             try:
                 if fresh.records != self.records:
                     raise _action_refused()

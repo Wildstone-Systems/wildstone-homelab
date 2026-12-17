@@ -101,6 +101,80 @@ and checks descriptor cleanup on success, refusal and interruption. Every case
 runs under process, network and publication-mutation tripwires. The reviewed
 Audiobookshelf policy and future source/filesystem-policy fixture are included.
 
+## Read-only installation Git evidence (issue #391 slice 4a)
+
+`catalog.git_observation.observe_project(...)` is an internal backend prerequisite,
+not the installation plan/approval API. It observes an existing canonical absolute
+repository, catalog/source authority, known-host registry and private publication
+transaction root. It returns frozen slot-only records containing exact HEAD,
+parents and tree, logical/physical index digests, retained repository/project
+namespace identities, index/worktree cleanliness, target
+custody state, last project commit, committed file paths/blob IDs/Git modes/byte
+counts/SHA-256 digests, catalog tuple and desired/observed configuration digests.
+No file contents, raw Git output, credential references or application data are
+returned. `absent` means no target in HEAD, index, filesystem or classifier
+report; it is distinct from `managed` and an uncommitted `pending` project.
+`dirty`, `modified` and `custom` remain observations, not permission to publish.
+Invalid authoritative metadata, wrong-host authority, malformed or contradictory **any-project**
+classification, duplicate identities and unavailable evidence raise the same
+fixed redacted `ObservationError`. The existing Arcane observer, catalog parser,
+project validator, renderer and pure state classifier remain semantic authority.
+
+Any child of the configured private transaction root sets `publication_pending`,
+including a malformed journal, orphan session or unknown entry. This deliberately
+conservative signal blocks later automatic planning approval; it does not parse,
+retire, recover or clean pending evidence. The root must already exist with the
+publication contract's owner and mode 0700. This observer neither acquires the
+installation lock nor fences external writers; its eventual canonical-plan caller
+must do so and refuse pending evidence or unsuitable states.
+
+Git runs only a closed read-command grammar through the existing bounded process
+supervisor, with fixed executable, sanitized environment, no optional locks,
+replacement refs, lazy promisor fetching, hooks, maintenance, credentials, shell
+or ambient Git variables. Missing promised objects refuse without fetching or
+writing the object database; the real partial-clone sabotage test exercises this.
+Both Git directory and worktree are bound to retained no-follow descriptor chains;
+only those descriptors are inherited. Shallow/grafted history refuses exact-parent
+claims. No `Publication.prepare`, `write-tree`, staging, commit, refresh, `status`
+or `diff-files` is used. In particular Git status/diff-files can run repository
+clean filters, so cleanliness instead compares parsed HEAD/index entries and
+bounded descriptor-read file bytes/modes. Untracked content, including ignored
+content, conservatively makes the whole worktree unclean. Unsupported objects,
+unmerged indexes and noncanonical names refuse rather than being silently omitted.
+The existing Compose renderer may materialize private disposable scratch for
+validation; no replacement renderer or no-materialization requirement is added.
+
+One operation shares 90 seconds, 1,024 Git calls/32 MiB Git output, 1,032 total
+subprocesses/48 MiB combined output, 90 seconds aggregate subprocess time and the
+inherited finite filesystem/object budgets (65,536 entries, 4,096 file reads,
+64 MiB read bytes). Each Git child additionally retains the supervisor's local
+10-second/4-MiB output ceiling and whole-group cleanup on success and failure.
+The whole tracked tree/index caps at 4,096 regular entries; committed target
+files retain the schema's per-project bounds. Each shared caller budget may only
+reduce these ceilings and must use the real monotonic clock. Large repositories
+or many projects can exhaust aggregate work before individual project ceilings;
+this is a refusal, not partial evidence. Kernel filesystem calls cannot be
+preempted; deadlines are checked when calls return and cleanup is finite but may
+extend past the observation deadline.
+
+The explicit final boundary checks retained project/template content in forward
+and reverse passes, metadata and namespace, catalog/host authority, private entry
+identity, whole tracked worktree, HEAD/tree/parents and logical/physical index,
+then performs a final project/template metadata/namespace and caller-visible
+ancestry sweep. Same-inode rewrites/restorations are checked with ctime as well as
+content. This is bounded **point-in-time evidence, not atomic multi-object
+isolation or post-return immutability**. A mutation after an object's last check,
+or a change that restores all observed kernel evidence, is outside that claim.
+Fresh approved publication/deployment must observe again under its writer fence.
+No canonical plan, approval, publication/recovery, bindings, runtime, Homarr or
+application-state mutation is added here.
+
+Qualification uses real disposable repositories and the production observer:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest catalog.tests.test_git_observation -v
+```
+
 ## One project root and one classifier
 
 Every durable project definition has exactly one canonical path:
