@@ -66,7 +66,10 @@ Unicode. It binds the full canonical request/catalog tuple/host, exact candidate
 file contents/digests/modes, desired configuration, image pins, selected storage,
 route, backups/restore limitations, deferred Homarr intent and Arcane descriptor,
 Git parent/index/absent target, relevant mount/permissions and required network
-identities. Free-space thresholds are rechecked, not exact volatile free bytes.
+identities. The human-readable `publication` object also binds the canonical
+absolute repository root, `projects/` namespace and target destination: identical
+Git histories in different repositories require different approvals.
+Free-space thresholds are rechecked, not exact volatile free bytes.
 Shared ancestor ctime and unrelated containers are not approval evidence.
 
 Planning materializes only disposable private validation/source/publisher
@@ -94,8 +97,9 @@ Existing project update/adoption/reset is not exposed by this new-install seam.
 `published` means exact rendered files, clean committed Git state and `managed`
 custody, with the target's exact publication commit and parent. Status is a fresh
 observation, not an installer receipt. It is not `complete`, health evidence or
-Homarr evidence. Any request/catalog/configuration divergence refuses. An absent
-or changed app storage path is not itself a claim that publication disappeared.
+Homarr evidence. Published-artifact or custody divergence refuses; changing a
+deferred Homarr selection does not establish or invalidate deployed Homarr state.
+An absent or changed app storage path is not itself a claim that publication disappeared.
 
 Pending publisher sessions or ambiguous writes return `recovery_required`, keep
 journal/candidate evidence, close retained descriptors and release the lock.

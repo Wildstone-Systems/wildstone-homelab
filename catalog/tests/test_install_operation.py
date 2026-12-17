@@ -413,6 +413,41 @@ services:
         self.assertEqual('refused', module.plan(self.raw(), self.config())['result'])
         self.assert_unchanged(head)
 
+    def test_approval_binds_repository_and_canonical_destination(self):
+        from dataclasses import replace
+        module = self.module()
+        other = self.root / 'other-repository'
+        shutil.copytree(self.repo, other)
+        config = self.config()
+        other_config = replace(config, repository_root=str(other))
+
+        def snapshot(repository):
+            return [(str(p.relative_to(repository)), p.stat().st_mode & 0o7777,
+                     p.read_bytes() if p.is_file() else None)
+                    for p in sorted(repository.rglob('*'))]
+
+        before = snapshot(self.repo), snapshot(other)
+        first = module.plan(self.raw(), config)
+        second = module.plan(self.raw(), other_config)
+        self.assertEqual('planned', first['result'], first)
+        self.assertEqual('planned', second['result'], second)
+        self.assertEqual(first['git']['parent'], second['git']['parent'])
+        approval = self.approval(first)
+        refused = module.execute(self.raw(), approval, other_config)
+        self.assertEqual('refused', refused['result'], refused)
+        self.assertEqual(before, (snapshot(self.repo), snapshot(other)))
+        self.assertEqual([], list(self.transactions.iterdir()))
+        self.assertEqual(2, len(list(self.paths.iterdir())))
+        self.assertNotEqual(first['digest'], second['digest'])
+        for reviewed, repository in [(first, self.repo), (second, other)]:
+            self.assertEqual(str(repository), reviewed['publication']['repository_root'])
+            self.assertEqual(str(repository / 'projects'), reviewed['publication']['namespace'])
+            self.assertEqual(str(repository / 'projects/audiobookshelf'), reviewed['publication']['destination'])
+        result = module.execute(self.raw(), approval, config)
+        self.assertEqual('published', result['result'], result)
+        self.assertEqual(result, module.status(self.raw(), config))
+        self.assertEqual(before[1], snapshot(other))
+
     def test_selected_abs_plan_explicit_approval_publication_and_status(self):
         module = self.module()
         before = self.git('rev-parse', 'HEAD')

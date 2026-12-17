@@ -186,6 +186,9 @@ def _prepared(raw, config, authority):
                     raise ValidationError('installation: existing target refused')
                 document = {'schema_version': 1, 'result': 'planned', 'stage': 'publish',
                     'request': request.as_dict(), 'request_digest': request.request_sha256,
+                    'publication': {'repository_root': str(plan._projects_namespace.repository),
+                                    'namespace': str(plan.destination.parent),
+                                    'destination': str(plan.destination)},
                     'git': {'parent': plan._prepared_head, 'index_tree': plan._prepared_index_tree,
                             'target': 'absent', 'expected_state': plan.expected_state},
                     'files': [{'path': 'projects/' + request.project_name + '/' + i.path,
