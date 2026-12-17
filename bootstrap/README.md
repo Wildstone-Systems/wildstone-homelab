@@ -206,3 +206,38 @@ not cryptographically bind a key to a machine. Each host therefore receives a
 distinct identity, ciphertext is restricted to exactly that recipient, and the
 identity is separately escrowed using the recovery procedure in
 [`recovery/README.md`](../recovery/README.md).
+
+## Foundation scope preview (not an installer release)
+
+```bash
+python3 -B -m bootstrap.install --help
+python3 -B -m bootstrap.install --plan
+```
+
+This executable first tracer prints the fixed five-service foundation scope,
+logical dependency order, existing canonical Compose paths and outstanding
+prerequisites. It takes no household inputs or credentials. No fixture or policy
+is needed to preview scope; fictional qualification inputs remain the concern of
+`bootstrap.preflight`. The preview does **not** run preflight, inspect the host,
+install prerequisites, render another Compose model, or change host state.
+`-B` also suppresses Python bytecode cache writes. Missing Docker is not treated
+as success. Run the existing preflight separately with qualified policy when
+ready to inspect a host; the example fixture is not qualification authority.
+
+Exit `0` means only that help/scope was printed, never that installation or host
+qualification succeeded. Missing `--plan`, unknown arguments, abbreviated flags,
+credentials and `--apply`/`--yes` are refused with exit `2` and no plan output.
+Argument diagnostics do not repeat supplied values. Do not put credentials in
+arguments even when testing refusal: the operating system can expose them.
+There is no approval receipt or apply path, including no no-op apply.
+
+The ordering is a logical prerequisite overview, not commands for deploying the
+shared identity project twice. Current Compose definitions remain authoritative
+for image digests, mounts, secrets and per-service dependencies. This is not yet
+the exact host-specific deployment plan that a later installer must present for
+explicit approval. Clean-host package installation, complete secret generation
+and reboot projection, private first-account provisioning, supported Homarr
+onboarding/private administration board ACLs, safe resume, final read-back,
+archive packaging and disposable-VM qualification remain release work. No usable
+homepage or successful release is claimed by this slice. Recovery remains
+incomplete until off-host backups and a demonstrated restore exist.
