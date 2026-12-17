@@ -1,4 +1,4 @@
-"""Shared terminal/admin publication operation. Deployment is a separate gate.
+"""Shared terminal/admin publication and separately approved deployment.
 
 Trust local backend configuration, tools and catalog. Public inputs are closed
 JSON requests and approvals, never executable paths or credential references.
@@ -7,13 +7,14 @@ No live objects or locks survive a human review interval.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
+import stat
 
 from catalog.installation import InstallRequestV1
 from catalog import publication as pub, storage_preflight as storage
@@ -36,6 +37,9 @@ class BackendConfig:
     docker_executable: str
     compose_executable: str
     arcane_origin: str
+    install_state_root: str | None = None
+    homarr_key_file: str | None = field(default=None, repr=False)
+    credential_provider: object = field(default=None, repr=False, compare=False)
 
 
 def _canonical(value):
@@ -101,7 +105,7 @@ def _runtime(config):
                                         config.compose_executable, config.scratch_root))
 
 
-def _runtime_evidence(transport, project, model):
+def _runtime_evidence(transport, project, model, *, allow_target=False):
     version = load_bounded_json(transport.read('version'))
     info = load_bounded_json(transport.read('info'))
     compose = transport.read('compose_version').decode().strip()
@@ -111,6 +115,7 @@ def _runtime_evidence(transport, project, model):
         raise ValidationError('installation: runtime prerequisites refused')
     # All states, not just running. List is ordinary trusted daemon output;
     # unrelated containers are deliberately not inspected or digest-bound.
+    targets = []
     for line in transport.read('container_list').splitlines():
         row = load_bounded_json(line)
         if (type(row) is not dict or type(row.get('Labels')) is not str
@@ -121,7 +126,14 @@ def _runtime_evidence(transport, project, model):
         if labels.get('com.docker.compose.project') == project or any(
                 name == project or name.startswith(project + '-') or name.startswith(project + '_')
                 for name in names):
-            raise ValidationError('installation: target project conflict')
+            if not allow_target:
+                raise ValidationError('installation: target project conflict')
+            if (labels.get('com.docker.compose.project') != project or
+                labels.get('com.docker.compose.service') not in model['services'] or
+                row.get('State') != 'running' or type(row.get('ID')) is not str or
+                not re.fullmatch(r'[0-9a-f]{64}', row['ID'])):
+                raise ValidationError('installation: target project conflict')
+            targets.append({'id': row['ID'], 'service': labels['com.docker.compose.service']})
     required = sorted({n.get('name', key) for key, n in model.get('networks', {}).items()
                        if n.get('external') is True})
     found = {}
@@ -136,8 +148,12 @@ def _runtime_evidence(transport, project, model):
             found[row['Name']] = row['ID']
     if sorted(found) != required:
         raise ValidationError('installation: required external network missing')
+    if allow_target and (len(targets) != len(model['services']) or
+            {t['service'] for t in targets} != set(model['services'])):
+        raise ValidationError('installation: target runtime incomplete')
     return {'daemon': 'available', 'compose': compose, 'networks': found,
-            'target_containers': [], 'images': 'pinned pulls allowed only by later deployment approval'}
+            'target_containers': sorted(targets, key=lambda t: t['id']),
+            'images': 'pinned pulls allowed only by separate deployment approval'}
 
 
 def _storage_evidence(policy, bindings):
@@ -203,7 +219,7 @@ def _prepared(raw, config, authority):
                     'arcane': {'origin': config.arcane_origin, 'project': request.project_name,
                                'host': request.designated_host, 'action': 'admin navigation only; no mutation'},
                     'storage': storage_evidence, 'runtime': runtime,
-                    'deployment': 'unimplemented; separate fresh approval required'}
+                    'deployment': 'not performed; separate fresh deploy plan and approval required'}
                 document['digest'] = _sha(_canonical(document))
                 yield document, publication, plan, request, transport, policy, bindings
     except pub.PublicationRecoveryRequired:
@@ -231,7 +247,9 @@ def _failure(error):
             'reason': 'installation precondition or approval refused'}
 
 
-def plan(request_json: str | bytes, config: BackendConfig) -> dict:
+def plan(request_json: str | bytes, config: BackendConfig, *, stage="publish") -> dict:
+    if stage == "deploy": return _deploy_plan(request_json, config)
+    if stage != "publish": return _failure(ValueError())
     try:
         with _authority(config) as authority, _prepared(request_json, config, authority) as prepared:
             return prepared[0]
@@ -245,8 +263,9 @@ def execute(request_json: str | bytes, approval_json: str | bytes, config: Backe
         if (type(approval) is not dict or set(approval) !=
             {'schema_version', 'stage', 'request_id', 'request_digest', 'plan_digest'}
             or type(approval['schema_version']) is not int or approval['schema_version'] != 1
-            or approval['stage'] != 'publish'):
+            or type(approval['stage']) is not str or approval['stage'] not in {'publish', 'deploy'}):
             raise ValidationError('installation: approval refused')
+        if approval['stage'] == 'deploy': return _deploy_execute(request_json, approval, config)
         with _authority(config) as authority, _prepared(request_json, config, authority) as prepared:
             document, publication, candidate, request, transport, policy, bindings = prepared
             if approval != {'schema_version': 1, 'stage': 'publish', 'request_id': request.request_id,
@@ -264,30 +283,230 @@ def execute(request_json: str | bytes, approval_json: str | bytes, config: Backe
         return _failure(error)
 
 
+def _published(config, request, rendered):
+    report, code = pub.ownership.build_report(Path(config.repository_root), Path(config.catalog_path),
+        Path(config.known_hosts_path), config.observing_host)
+    records = [r for r in report['projects'] if r['name'] == request.project_name]
+    if len(records) != 1 or records[0]['state'] != 'managed':
+        raise ValidationError('installation: target not published')
+    repository = pub._canonical_path(Path(config.repository_root), directory=True)
+    destination = repository / 'projects' / request.project_name
+    inventory = pub.inventory_project_files(destination)
+    if [(i.path, i.executable, i.content) for i in inventory] != [
+            (i.path, i.executable, i.content) for i in rendered.inventory]:
+        raise ValidationError('installation: published target mismatch')
+    fd = os.open(repository, pub._OPEN_DIRECTORY)
+    try:
+        budget = pub.OperationBudget.start(pub.PUBLICATION_OPERATION_LIMITS)
+        head, index, clean = pub._clean_git_baseline(fd, budget)
+        commit = pub._git_text(fd, ('log', '-1', '--format=%H', '--',
+                                     'projects/' + request.project_name), budget)
+        parent = pub._git_text(fd, ('rev-parse', commit + '^'), budget)
+    finally:
+        os.close(fd)
+    return ({'result': 'published', 'commit': commit, 'parent': parent,
+             'state': 'managed', 'project': request.project_name},
+            {'repository_root': str(repository), 'destination': str(destination),
+             'commit': commit, 'head': head, 'index_tree': index})
+
+
 def status(request_json: str | bytes, config: BackendConfig) -> dict:
     try:
         with _authority(config), _runtime(config) as transport:
-            request, hosts, bindings, rendered, metadata = _selection(request_json, config, transport)
-            report, code = pub.ownership.build_report(Path(config.repository_root), Path(config.catalog_path),
-                Path(config.known_hosts_path), config.observing_host)
-            records = [r for r in report['projects'] if r['name'] == request.project_name]
-            if len(records) != 1 or records[0]['state'] != 'managed':
-                raise ValidationError('installation: target not published')
-            destination = Path(config.repository_root) / 'projects' / request.project_name
-            inventory = pub.inventory_project_files(destination)
-            if [(i.path, i.executable, i.content) for i in inventory] != [
-                    (i.path, i.executable, i.content) for i in rendered.inventory]:
-                raise ValidationError('installation: published target mismatch')
-            fd = os.open(config.repository_root, pub._OPEN_DIRECTORY)
-            try:
-                budget = pub.OperationBudget.start(pub.PUBLICATION_OPERATION_LIMITS)
-                pub._clean_git_baseline(fd, budget)
-                commit = pub._git_text(fd, ('log', '-1', '--format=%H', '--',
-                                             'projects/' + request.project_name), budget)
-                parent = pub._git_text(fd, ('rev-parse', commit + '^'), budget)
-            finally:
-                os.close(fd)
-            return {'result': 'published', 'commit': commit, 'parent': parent,
-                    'state': 'managed', 'project': request.project_name}
+            return _deployment_status_locked(request_json, config, transport)
     except (ValidationError, pub.PublicationError, pub.ownership.OwnershipError, OSError, ValueError) as error:
+        return _failure(error)
+
+
+_INSTALL_PHASES = {'approved', 'directories', 'configuration', 'compose', 'homarr', 'verification', 'complete'}
+
+
+def _receipt_path(config, request):
+    root = pub._canonical_path(Path(config.install_state_root), directory=True)
+    info = root.lstat()
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValidationError('installation: private install state root refused')
+    protected = [Path(config.repository_root), Path(config.transaction_root)] + [Path(b.path) for b in request.bindings]
+    if any(root == p or root in p.parents or p in root.parents for p in protected):
+        raise ValidationError('installation: overlapping install state root refused')
+    name = _sha(_canonical([config.repository_root, request.designated_host, request.project_name]))
+    return root / (name + '.json')
+
+
+def _has_install_evidence(config, request):
+    if config.install_state_root is None: return False
+    path = _receipt_path(config, request)
+    return any(p.exists() or p.is_symlink() for p in (path, path.with_suffix('.new')))
+
+
+def _read_install_receipt(config, request):
+    if config.install_state_root is None: return None
+    path = _receipt_path(config, request)
+    if path.with_suffix('.new').exists() or path.with_suffix('.new').is_symlink():
+        raise ValidationError('installation: incomplete receipt write')
+    if not path.exists() and not path.is_symlink(): return None
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600):
+        raise ValidationError('installation: receipt refused')
+    value = load_bounded_json(_read(path))
+    if (type(value) is not dict or set(value) !=
+            {'schema_version', 'request_digest', 'publication', 'plan_digest', 'phase'}
+            or type(value['schema_version']) is not int or value['schema_version'] != 1
+            or type(value['phase']) is not str or value['phase'] not in _INSTALL_PHASES
+            or type(value['publication']) is not dict
+            or set(value['publication']) != {'repository_root', 'destination', 'commit', 'head', 'index_tree'}
+            or any(type(v) is not str for v in value['publication'].values())
+            or any(type(value[k]) is not str or re.fullmatch(r'[0-9a-f]{64}', value[k]) is None
+                   for k in ('request_digest', 'plan_digest'))):
+        raise ValidationError('installation: receipt refused')
+    return value
+
+
+def _write_install_receipt(config, request, receipt):
+    # Small durable stage marker, not a second transaction engine. Never holds
+    # publisher session names. Preserve interrupted .new files for manual review.
+    path = _receipt_path(config, request)
+    temporary = path.with_suffix('.new')
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        raw = _canonical(receipt) + b'\n'
+        if os.write(fd, raw) != len(raw): raise OSError('receipt write failed')
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(temporary, path)
+    fd = os.open(path.parent, pub._OPEN_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+
+def _match_receipt(receipt, request, identity):
+    # An unrelated later Git commit does not erase a deployed publication fact.
+    # Deployment approvals still bind exact HEAD/index; status binds target commit.
+    if (receipt['request_digest'] != request.request_sha256 or
+        any(receipt['publication'].get(k) != identity[k] for k in ('repository_root', 'destination', 'commit'))):
+        raise ValidationError('installation: receipt intent differs')
+
+
+def _verify_complete(config, request, rendered, metadata, bindings, transport):
+    from catalog.application_adapters import Adapter
+    model = load_bounded_json(rendered.file_bytes('compose.rendered.json'))
+    _storage_evidence(_parse_installation_policy(metadata['installation']), bindings)
+    _runtime_evidence(transport, request.project_name, model, allow_target=True)
+    Adapter(request.catalog.id, config, request, model, transport).verify()
+
+
+def _deployment_document(raw, config, transport):
+    from catalog.application_adapters import Adapter
+    request, hosts, bindings, rendered, metadata = _selection(raw, config, transport)
+    published, identity = _published(config, request, rendered)
+    if config.install_state_root is None:
+        raise ValidationError('installation: install state root required')
+    _receipt_path(config, request)
+    receipt = _read_install_receipt(config, request)
+    if receipt is not None:
+        raise ValidationError('installation: prior deployment requires status or manual recovery')
+    model = load_bounded_json(rendered.file_bytes('compose.rendered.json'))
+    runtime = _runtime_evidence(transport, request.project_name, model)
+    policy = _parse_installation_policy(metadata['installation'])
+    paths = _storage_evidence(policy, bindings)
+    adapter = Adapter(request.catalog.id, config, request, model, transport)
+    effects = adapter.review()
+    document = {'schema_version': 1, 'result': 'planned', 'stage': 'deploy',
+        'request': request.as_dict(), 'request_digest': request.request_sha256,
+        'publication': identity, 'desired_configuration_sha256': metadata['desired_configuration_sha256'],
+        'model_sha256': _sha(rendered.file_bytes('compose.rendered.json')),
+        'images': {key: value['image'] for key, value in model['services'].items()},
+        'storage': paths, 'directories': [dict(p,
+            action='retain' if p['exists'] else 'create-reviewed-leaf',
+            uid=rule.uid, gid=rule.gid, mode=rule.mode, kind=rule.kind,
+            create_policy=rule.create_policy)
+            for p in paths for rule in policy.bindings if rule.id == p['id']],
+        'runtime': runtime, 'application': effects, 'route': metadata['routes'][0],
+        'backup': metadata['backup'], 'recovery': metadata['recovery'],
+        'restore_evidence': metadata['evidence']['latest_restore_evidence'],
+        'homarr': {'origin': request.options.homarr_origin, 'board': request.options.homarr_board},
+        'arcane': {'origin': config.arcane_origin, 'project': request.project_name,
+                   'host': request.designated_host, 'action': 'admin navigation only; no mutation'}}
+    document['digest'] = _sha(_canonical(document))
+    return document, published, request, adapter, policy, bindings, rendered
+
+
+def _deploy_plan(raw, config):
+    try:
+        with _authority(config), _runtime(config) as transport:
+            request = InstallRequestV1.from_json(raw)
+            if _has_install_evidence(config, request):
+                return _deployment_status_locked(raw, config, transport)
+            return _deployment_document(raw, config, transport)[0]
+    except (ValidationError, pub.PublicationError, pub.ownership.OwnershipError, OSError, ValueError) as error:
+        return _failure(error)
+
+
+def _deployment_status_locked(raw, config, transport, approval=None):
+    request, hosts, bindings, rendered, metadata = _selection(raw, config, transport)
+    published, identity = _published(config, request, rendered)
+    try:
+        receipt = _read_install_receipt(config, request)
+        if receipt is None: return published
+        _match_receipt(receipt, request, identity)
+        if approval is not None and (approval['plan_digest'] != receipt['plan_digest'] or
+                approval['request_digest'] != request.request_sha256 or approval['request_id'] != request.request_id):
+            return dict(published, result='refused', published=True)
+        if receipt['phase'] != 'complete':
+            return dict(published, result='recovery_required', published=True, install_phase=receipt['phase'])
+        _verify_complete(config, request, rendered, metadata, bindings, transport)
+        return dict(published, result='complete', published=True, install_phase='complete')
+    except (ValidationError, OSError, ValueError):
+        return dict(published, result='recovery_required', published=True, install_phase='unknown')
+
+
+def _deploy_execute(raw, approval, config):
+    published = None
+    started = False
+    try:
+        with _authority(config), _runtime(config) as transport:
+            request = InstallRequestV1.from_json(raw)
+            if _has_install_evidence(config, request):
+                return _deployment_status_locked(raw, config, transport, approval)
+            document, published, request, adapter, policy, bindings, rendered = _deployment_document(raw, config, transport)
+            if approval != {'schema_version': 1, 'stage': 'deploy', 'request_id': request.request_id,
+                    'request_digest': request.request_sha256, 'plan_digest': document['digest']}:
+                return dict(published, result='refused', published=True)
+            # Recheck under the SAME publisher authority immediately before effects.
+            if (_storage_evidence(policy, bindings) != document['storage'] or
+                _runtime_evidence(transport, request.project_name,
+                    load_bounded_json(rendered.file_bytes('compose.rendered.json'))) != document['runtime'] or
+                _published(config, request, rendered)[1] != document['publication'] or
+                adapter.review() != document['application']):
+                return dict(published, result='refused', published=True)
+            receipt = {'schema_version': 1, 'phase': 'approved', 'request_digest': request.request_sha256,
+                       'publication': document['publication'], 'plan_digest': document['digest']}
+            started = True
+            def checkpoint(phase):
+                receipt['phase'] = phase
+                _write_install_receipt(config, request, receipt)
+            checkpoint('approved')
+            adapter.deploy(checkpoint)
+            _storage_evidence(policy, bindings)
+            # The approved --wait may take 180s; its bounded action timeout
+            # must not consume a read-only transport's independent 30s budget.
+            # Keep writer authority held, but issue fresh bounded read-back.
+            with _runtime(config) as readback:
+                final_runtime = _runtime_evidence(readback, request.project_name,
+                    load_bounded_json(rendered.file_bytes('compose.rendered.json')), allow_target=True)
+            if final_runtime['networks'] != document['runtime']['networks']:
+                raise ValidationError('installation: routing network changed during deployment')
+            _published(config, request, rendered)
+            checkpoint('complete')
+            # Exact durable marker read-back; all external app writes were read
+            # back by the adapter before marking complete.
+            if _read_install_receipt(config, request) != receipt: raise ValueError('receipt read-back differs')
+            return dict(published, result='complete', published=True, install_phase='complete')
+    except BaseException as error:
+        if not isinstance(error, Exception): raise
+        if published is not None:
+            return dict(published, result='recovery_required' if started else 'refused', published=True,
+                        install_phase='unknown' if started else 'not_started')
         return _failure(error)

@@ -100,8 +100,9 @@ def homarr_cli(key="/private/homarr.key"):
 
 
 class HomarrFixture:
-    def __init__(self, *, apps=None, items=None, authorized=True, fail_item=False, item_hook=None):
+    def __init__(self, *, apps=None, items=None, authorized=True, fail_item=False, item_hook=None, lose_app_response=False):
         self.apps = list(apps or []); self.items = list(items or [])
+        self.lose_app_response = lose_app_response
         self.board_id = "board-1"
         self.authorized = authorized; self.fail_item = fail_item; self.item_hook = item_hook; self.posts = []
 
@@ -120,17 +121,26 @@ class HomarrFixture:
                 if not self._authorized(): return
                 if self.path == "/api/boards": return self._send(200, [{"id": fixture.board_id, "name": "Home"}])
                 if self.path == "/api/apps": return self._send(200, fixture.apps)
+                if self.path.startswith("/api/trpc/board.getItems?input="):
+                    from urllib.parse import parse_qs, urlsplit
+                    query = json.loads(parse_qs(urlsplit(self.path).query)["input"][0])["json"]
+                    items = [i for i in fixture.items if i.get("boardId") == query["boardId"] and i.get("id") == query["itemId"]]
+                    return self._send(200, {"result": {"data": {"json": {"items": items, "nextCursor": None}}}})
                 self._send(404, {})
             def do_POST(self):
                 if not self._authorized(): return
                 length = int(self.headers.get("Content-Length", "0")); value = json.loads(self.rfile.read(length))
                 fixture.posts.append((self.path, value))
                 if self.path == "/api/apps":
-                    app = dict(value); app["id"] = "app-1"; fixture.apps.append(app); return self._send(201, app)
+                    app = dict(value); app["id"] = "app-1"; fixture.apps.append(app)
+                    if fixture.lose_app_response:
+                        self.close_connection = True
+                        return
+                    return self._send(201, app)
                 if self.path == "/api/boards/items":
                     if fixture.item_hook is not None: fixture.item_hook()
                     if fixture.fail_item: return self._send(500, {"error": "failed"})
-                    item = {"id": "item-1", "kind": "app", "options": value["options"]}; fixture.items.append(item)
+                    item = {"id": "item-1", "boardId": value["boardId"], "kind": "app", "options": value["options"]}; fixture.items.append(item)
                     return self._send(201, item)
                 self._send(404, {})
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -161,6 +171,26 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
         path.mkdir(mode=0o750)
         os.chown(path, 1000, 1000)
         os.chmod(path, 0o750)
+
+    def test_missing_network_refuses_before_direct_cli_storage_writes(self):
+        installer = load_installer()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            app = root / "app"; app.mkdir()
+            books = root / "books"; books.mkdir()
+            podcasts = root / "podcasts"; podcasts.mkdir()
+            calls = []
+            def run(argv, **kwargs):
+                calls.append(argv)
+                if argv[1:3] == ["network", "inspect"]:
+                    return installer.Result(1, "", "")
+                return installer.Result(0, "", "")
+            with mock.patch.object(installer, "run_checked", side_effect=run), mock.patch.object(installer.os, "geteuid", return_value=0), mock.patch("builtins.print"):
+                code = installer.main(["--app-root", str(app), "--audiobook-archive", str(books),
+                    "--podcast-archive", str(podcasts), "--url", "https://audiobooks.example", *homarr_cli()])
+            self.assertEqual(1, code)
+            self.assertEqual([], list(app.iterdir()))
+            self.assertNotIn(["docker", "network", "create", installer.NETWORK], calls)
 
     def test_loader_never_writes_bytecode_cache(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -364,7 +394,7 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
                 "--podcast-archive", "/srv/p", "--url", "http://a.example", *homarr_cli(),
             ])
 
-    def test_subprocess_order_is_config_then_network_then_up_then_health(self):
+    def test_subprocess_order_is_existing_network_then_config_then_up_then_health(self):
         installer = load_installer()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary); app = root / "app"; app.mkdir()
@@ -381,7 +411,7 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
                     return installer.Result(0, "cid\n", "")
                 if argv[:2] == ["docker", "inspect"]:
                     return installer.Result(0, inspect_json(app, archives), "")
-                return installer.Result(1 if argv[1:3] == ["network", "inspect"] else 0, "", "")
+                return installer.Result(0, "", "")
             with mock.patch.object(installer.os, "geteuid", return_value=0), \
                  mock.patch.object(installer, "configure_homarr", return_value={}), \
                  mock.patch.object(installer, "run_checked", side_effect=run):
@@ -389,7 +419,7 @@ class AudiobookshelfInstallerTests(unittest.TestCase):
             stages = ["config" if "config" in call else "network" if call[1:3] in (("network", "inspect"), ("network", "create"))
                       else "up" if "up" in call else "health" if "ps" in call or call[:2] == ("docker", "inspect") else "prerequisite"
                       for call in calls]
-            self.assertLess(stages.index("config"), stages.index("network"))
+            self.assertLess(stages.index("network"), stages.index("config"))
             self.assertLess(max(i for i, stage in enumerate(stages) if stage == "network"), stages.index("up"))
             self.assertLess(stages.index("up"), stages.index("health"))
 

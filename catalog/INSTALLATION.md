@@ -1,132 +1,189 @@
-# Shared installation: approved publication (milestone 1)
+# Shared installation: publication and separately approved deployment
 
 Authority: [approved scope reset](../docs/plans/2026-12-17-issue-391-scope-reset.md)
 and [delivery assessment](../docs/plans/2026-12-17-issue-391-delivery-assessment.md).
 
-`catalog.install_operation.plan(request_json, backend_config)`,
+`catalog.install_operation.plan(request_json, backend_config, stage="publish")`,
 `execute(request_json, approval_json, backend_config)` and
 `status(request_json, backend_config)` are the shared terminal/admin backend.
-Requests use the existing closed `InstallRequestV1` schema. The trusted local
-backend supplies configuration; **never accept backend configuration from a
-browser**. No credentials or credential-file inputs are part of these DTOs.
+Requests retain the closed `InstallRequestV1` schema. Backend configuration is
+trusted server-side configuration, **never browser input**. No credential or
+credential-file input is accepted in a request, approval or plan.
 
-## Terminal
+## Terminal and separate approvals
 
-Use private regular JSON input files owned by the current user, mode `0600`
-(the existing catalog CLI convention):
+Use private regular JSON input files owned by the current user, mode `0600`:
 
 ```sh
 python3 -B -m catalog install-plan --backend-config /absolute/backend.json --request /absolute/request.json
-# Review the entire returned plan. Separately write an approval JSON file.
-python3 -B -m catalog install-execute --backend-config /absolute/backend.json --request /absolute/request.json --approval /absolute/approval.json
+# Review publication plan; write a stage=publish approval separately.
+python3 -B -m catalog install-execute --backend-config /absolute/backend.json --request /absolute/request.json --approval /absolute/publish-approval.json
+python3 -B -m catalog install-status --backend-config /absolute/backend.json --request /absolute/request.json
+
+# Publication NEVER deploys. Obtain a fresh plan AFTER exact committed publication.
+python3 -B -m catalog install-plan --stage deploy --backend-config /absolute/backend.json --request /absolute/request.json
+# Review deployment plan; write a different stage=deploy approval separately.
+python3 -B -m catalog install-execute --backend-config /absolute/backend.json --request /absolute/request.json --approval /absolute/deploy-approval.json
 python3 -B -m catalog install-status --backend-config /absolute/backend.json --request /absolute/request.json
 ```
 
-Exit status is `0` for `planned`/`published`, `2` for refusal/recovery required.
-There is no self-approval, implicit publication, deployment or Homarr command.
+`install-plan` defaults to `--stage publish`. Execute selects the stage from the
+closed approval, not from an implicit lifecycle transition. There is no
+self-approval or combined publish-and-deploy command. Exit status is `0` for
+`planned`, `published` or `complete`, and `2` for refusal/recovery required.
 
-Backend JSON has exactly these fields (all strings):
-
-- `repository_root`: existing canonical deployment Git repository with a
-  `projects/` directory, initially without the selected target.
-- `catalog_path`, `catalog_source_root`: reviewed versioned catalog JSON and
-  bundled source root.
-- `known_hosts_path`, `observing_host`: existing assignment registry and exact
-  host identifier.
-- `transaction_root`: existing private `0700`, current-user-owned publisher
-  transaction directory, outside the deployment repository. Use the **same**
-  transaction root for all writers/recovery against that repository.
-- `scratch_root`: existing trusted disposable validation directory.
-- `docker_endpoint`: trusted local `unix:///...` Docker endpoint.
-- `docker_executable`, `compose_executable`: absolute trusted executable paths;
-  Compose is the direct Compose v2 executable, not the Docker CLI binary.
-- `arcane_origin`: trusted administrative navigation origin, not a project link
-  or an Arcane mutation endpoint.
-
-Tools/catalog/backend/local administrator are trusted. The installed `docker
-compose` used by the inherited publisher and the explicit Compose executable
-must be the reviewed Compose `2.40.3` (distribution build suffix allowed).
-Unsupported versions refuse; this operation installs or repairs nothing.
-
-The approval JSON is a closed object:
+Approvals are closed objects; all values must match the separately reviewed plan:
 
 ```json
 {
   "schema_version": 1,
-  "stage": "publish",
+  "stage": "deploy",
   "request_id": "<exact request UUID>",
-  "request_digest": "<request_digest from reviewed plan>",
-  "plan_digest": "<digest from reviewed plan>"
+  "request_digest": "<request_digest from reviewed deployment plan>",
+  "plan_digest": "<digest from reviewed deployment plan>"
 }
 ```
 
-The versioned plan digest is SHA-256 over UTF-8 JSON of the entire returned plan
-except `digest`, with sorted keys, no insignificant whitespace and unescaped
-Unicode. It binds the full canonical request/catalog tuple/host, exact candidate
-file contents/digests/modes, desired configuration, image pins, selected storage,
-route, backups/restore limitations, deferred Homarr intent and Arcane descriptor,
-Git parent/index/absent target, relevant mount/permissions and required network
-identities. The human-readable `publication` object also binds the canonical
-absolute repository root, `projects/` namespace and target destination: identical
-Git histories in different repositories require different approvals.
-Free-space thresholds are rechecked, not exact volatile free bytes.
-Shared ancestor ctime and unrelated containers are not approval evidence.
+Use `stage: "publish"` and the publication plan's digest for publication. A
+publication approval cannot deploy, including after publication has succeeded.
+The versioned digest is SHA-256 over UTF-8 JSON of the entire returned plan except
+`digest`, with sorted keys, no insignificant whitespace and unescaped Unicode.
 
-Planning materializes only disposable private validation/source/publisher
-scratch; it leaves Git/index, app roots, existing data and runtime unchanged.
-No lock or candidate survives human review. Execution recomputes the full plan
-under the publisher's one nonblocking writer lock, requires exact approval, then
-rechecks storage/runtime and invokes existing `Publication.prepare/publish`.
-The publisher does its existing exact parent/tree/blob/mode/custody read-back.
-Its inherited clean-index/worktree and unsupported-repository restrictions still
-apply, including unrelated dirty Git files. A new Git parent requires reapproval.
+## Trusted backend configuration
 
-Only v3 reviewed installation bindings and supported nonsecret durable dotenv
-values are accepted. Current durable values are restricted to ASCII letters,
-digits and `_./:@+,-`; whitespace, quotes, `$`, backslashes, controls and other
-unimplemented escaping refuse before publication. The single declared HTTPS
-route must exactly equal `application_origin`; arbitrary routes are not created.
-Required host mountpoints/ownership/modes remain catalog authority. Missing
-application-owned leaves are planned, **never created** here. Target-project
-containers in any state conflict. Required external networks must already exist.
-Pinned images need not be local: any pull belongs to later approved deployment.
-Existing project update/adoption/reset is not exposed by this new-install seam.
+Existing required JSON fields remain strings:
 
-## Status and recovery
+- `repository_root`: canonical existing deployment Git repository with `projects/`.
+- `catalog_path`, `catalog_source_root`: reviewed catalog JSON and bundled source.
+- `known_hosts_path`, `observing_host`: assignment registry and exact host ID.
+- `transaction_root`: existing private `0700`, current-user-owned publisher
+  transaction directory outside the repository. All writers/recovery for one
+  repository must share this root.
+- `scratch_root`: trusted disposable validation directory.
+- `docker_endpoint`: trusted local `unix:///...` Docker endpoint.
+- `docker_executable`, `compose_executable`: absolute trusted executables; Compose
+  is the direct v2 executable, not Docker. Both publisher and explicit Compose
+  rendering require `2.40.3` (distribution build suffix allowed).
+- `arcane_origin`: administrative navigation only; no project deep-link or mutation.
 
-`published` means exact rendered files, clean committed Git state and `managed`
-custody, with the target's exact publication commit and parent. Status is a fresh
-observation, not an installer receipt. It is not `complete`, health evidence or
-Homarr evidence. Published-artifact or custody divergence refuses; changing a
-deferred Homarr selection does not establish or invalidate deployed Homarr state.
-An absent or changed app storage path is not itself a claim that publication disappeared.
+Deployment additionally requires:
 
-Pending publisher sessions or ambiguous writes return `recovery_required`, keep
-journal/candidate evidence, close retained descriptors and release the lock.
-Neither execute nor status automatically replays an uncertain write. Use the
-existing `python3 -m catalog recover --help` / `Publication.recover` workflow for
-explicit publisher recovery; it retains its standalone lock and refuses unknown
-states. Do not remove transaction evidence to make a retry succeed. Concurrent
-operations refuse promptly rather than queueing across approval.
+- `install_state_root`: preexisting private `0700`, current-user-owned directory,
+  disjoint from repository, publisher transaction root and selected storage.
+  Keep this same root on every call, including fresh-process status. It stores
+  small nonsecret stage receipts, **not publisher sessions**.
+- `homarr_key_file`: trusted server-side private regular `0600` file containing
+  the Homarr API key. Its path/value never enters request, approval, plan, result,
+  process argv/environment, logs or browser DTOs. The command line references
+  only the backend JSON file. Restrict backend-file access to the local backend.
 
-## Qualification and remaining gates
+Python backends can instead supply `credential_provider`, a trusted zero-argument
+callable returning the key, with `homarr_key_file=None`. This is not a JSON
+callable/import/plugin selector. Provider errors are redacted. Publication does
+not read credentials or contact Homarr. Deployment planning reads credentials
+and performs only supported Homarr GETs. It never sends a POST during planning.
 
-```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest catalog.tests.test_install_operation -v
-```
+## Publication contract retained
 
-Tests invoke real Git and real Compose source/full-model validation in disposable
-repositories, with **synthetic trusted Docker executable reports**. The disposable
-ABS catalog adjusts archive mountpoint/owner requirements for local fixture
-paths; this is not household mount or runtime qualification. A separate tiny
-`future-clock` source/metadata/model exercises the same generic operation. Its
-synthetic pinned image is never pulled. Tests cover CLI plan/explicit approval/
-publication/fresh-process status, deterministic full digest, closed input/options,
-stale approval facts, stopped-container conflict, pending/ambiguous evidence,
-writer locking, lost response read-back and unrelated host/fleet churn.
+The publish plan binds full request/catalog/host, canonical repository and target,
+Git parent/index, candidate contents/digests/modes, pinned images, selected storage,
+route, backup/restore limitations, deferred Homarr intent and Arcane descriptor.
+It only installs absent project targets; updates/adoption/reset remain separate.
+Planning materializes disposable validation/publisher scratch, never app roots.
+Execution rechecks under the existing publisher's one nonblocking writer lock
+and uses `Publication.prepare/publish`, including exact committed custody read-back.
+Inherited clean-index/worktree restrictions include unrelated dirty Git files.
+No custom index observer or exhaustive runtime observer is used.
 
-Remaining milestone: fresh deployment approval bound to published commit, the
-explicit-root ABS adapter, durable configuration, real isolated runtime/health,
-and duplicate-safe Homarr app **and board-item** read-back. Deployment remains
-unimplemented/refused; no containers, networks, application directories, app
-configuration or Homarr objects are created by this milestone.
+Only v3 installation policies are accepted. Durable dotenv values are restricted
+to ASCII letters/digits and `_./:@+,-`; whitespace, quotes, `$`, backslashes and
+other unimplemented escaping refuse before publication. Application origin must
+exactly match the single declared HTTPS route; this operation does not install
+Caddy routing. Mountpoint/owner/mode requirements remain catalog authority.
+Required external networks must already exist. Image absence is not a planning
+failure: pulling the exact pinned image is an approved deployment effect.
+
+## Fresh deployment plan and application execution
+
+A deploy plan requires the exact managed, clean, published project rendered from
+the selected catalog and request. It binds its exact publication commit, current
+Git HEAD/index, absolute repository/project path, host, full model digest, pinned
+images, storage identities, owner/mode/create policy, config bytes/digest,
+existing config/receipt state, external-network IDs, and target runtime absence.
+Stopped, foreign, conflicting or already-present containers refuse this initial
+installation plan; there is no runtime adoption/update operation. After this
+operation completes, exact duplicate submits are read-only completion checks.
+
+Homarr review binds exact selected board identity, desired app fields/icon/URL,
+app absence or a compatible complete receipt, and 2×2 item intent. A future app ID
+is explicitly represented as a response dependency, not observed evidence.
+Changed review facts require a fresh plan/approval before app mutation.
+
+A fixed checked-in adapter registry chooses the application implementation from
+the catalog ID. No request may choose an executable, adapter, import or arbitrary
+options. The coordinator contains no ABS-specific names or storage logic.
+Audiobookshelf's adapter reuses the existing installer config and Homarr receipt
+formats, health checks and exact six-bind verification. It accepts the canonical
+**published** project directory/Compose path and all six explicit roots. The four
+app-owned roots may be disjoint; no common parent is synthesized. Exact equivalent
+legacy roots retain the legacy config bytes and input digest. Incompatible state
+or partial config files refuse without overwrite/migration or permission repair.
+
+One writer lock covers recheck, stage recording, app execution and read-back; no
+lock or live publication plan survives human approval. The adapter requires the
+external routing network before any application storage/config write. It creates
+only reviewed missing app-owned leaves under existing parents as `1000:1000`
+mode `0750`, never archives, parents or networks. It persists nonsecret env under
+the selected config root, re-renders the actual published Compose with that file
+and compares the complete approved model before `up -d --wait`. The inherited
+renderer restores Compose 2.40.3's omitted explicit false bind policy; deployment
+comparison handles only that same documented omission.
+
+Complete requires running/healthy service, exact image pin and project/service
+labels, exact selected mounts, the supported Homarr app GET, and exact selected
+board/item GET read-back. Item verification uses the pinned Homarr v2.15.0
+API-key authenticated `board.getItems` GET query, not an invented REST endpoint,
+whole-board PUT, database read or automatic repair. See the bundled README for
+upstream source authority. Arcane is not mutated.
+
+## Durable status and conservative recovery
+
+`published` means exact clean committed artifacts and managed custody, not runtime
+health. Missing app storage does not erase publication. `complete` includes fresh
+health/storage/Homarr checks; receipt presence alone is insufficient.
+
+The bounded install phases are `approved`, `directories`, `configuration`,
+`compose`, `homarr`, `verification`, `complete`. Each effect boundary is durably
+recorded first. Every incomplete phase (including torn `.new` receipt writes)
+returns `recovery_required` with the known published commit/classification. This
+is deliberately conservative even when some effects appear absent or healthy.
+A lost final response after durable completion can return complete from a fresh
+process after read-back. A death before that marker remains recovery required.
+
+Unknown Docker/Homarr writes are **never automatically replayed, repaired,
+rolled back or cleaned up**. Preserve operation evidence, app roots/data and the
+legacy Homarr prepared/complete receipt. A lost app-POST response can have no
+legacy Homarr receipt yet; the shared `homarr` stage marker still blocks replay.
+No automatic recovery command for install effects is provided in this milestone;
+manual review is required. Do not delete receipts just to make a retry succeed.
+Publisher recovery remains its existing separate explicit workflow; its pending
+sessions retain their original meaning and are never used for install receipts.
+
+## Qualification and remaining milestone
+
+Owning tests use disposable Git/catalog projects, real source/full-model Compose
+rendering, explicitly synthetic labelled Docker executable fixtures and a local
+supported-shape Homarr HTTP fixture. No live daemon is mutated or inspected by
+the deployment tests. Fixtures are not evidence of real ABS/Homarr deployment.
+The public CLI exercises publish → fresh deploy plan → separate approval →
+health/exact mounts → Homarr app/item read-back → fresh-process complete status.
+Tests also cover scattered roots, legacy compatibility, stale facts/approvals,
+lock contention/duplicates, credential redaction, lost responses and real process
+exit at directory/config/Compose/Homarr/completion boundaries without replay.
+
+Run focused owning suites in bounded batches; see milestone-2 evidence in
+`docs/plans/2026-12-17-issue-391-milestone2-evidence.md`.
+Remaining milestone 3: isolated real ABS/Homarr qualification of this shared
+published-project path and new GET read-back, plus full second-entry deployment
+adapter qualification. The milestone-1 independent fixture already proves generic
+publication; this milestone does not claim a second deployed application.

@@ -442,7 +442,10 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
             "never places it in argv, environment, output, or the receipt",
             "manual-recovery message",
             "without any unpublished board-read API",
-            "No Homarr database access, tRPC call, or full-board PUT is used",
+            "No Homarr database access or full-board PUT is used",
+            "board.getItems",
+            "exact `boardId` and `itemId`",
+            "synthetic-fixture qualification only",
             "v2.15.0",
             "1.1.0",
             "No Caddy reconciler",
@@ -455,7 +458,8 @@ class AudiobookshelfCatalogTests(unittest.TestCase):
         all_source = "\n".join(path.read_text(encoding="utf-8") for path in PROJECT_ROOT.iterdir() if path.is_file())
         self.assertNotIn("sqlite3 ", all_source.lower())
         self.assertNotIn("homarr.db", all_source.lower())
-        self.assertNotIn("/api/trpc", all_source)
+        self.assertIn("/api/trpc/board.getItems?input=", all_source)
+        self.assertNotIn("/api/trpc/board.save", all_source)
         self.assertNotIn('"PUT"', all_source)
 
 
