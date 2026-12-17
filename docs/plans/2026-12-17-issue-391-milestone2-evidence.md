@@ -178,3 +178,29 @@ the case passed standalone and its entire five-test batch then passed isolated.
 No production deadline was widened. Compilation, diff and exact parked-file
 preservation checks are repeated before the scoped corrective commit. All runtime
 mutation remains synthetic; real qualification remains milestone 3.
+
+## Renewed-spec correction: keep publication facts on status prerequisite refusal
+
+At `8e4f3e6c`, after successful publication, changing `install_state_root` to the
+selected still-missing config root made deploy planning retain the known commit,
+but fresh status incorrectly returned `commit: null`, `state: unchanged`.
+The new public CLI regression reproduced that exact RED failure before editing
+production. A separate related-error regression also failed for `PublicationError`
+and `OwnershipError` after publication had already been verified.
+
+GREEN is a one-line exception-tuple correction inside the already-verified status
+scope: handle those two expected validation errors alongside its existing narrow
+validation/I/O cases, retaining the published commit, parent, project, managed
+classification and `published: true` with `recovery_required`. No new state,
+framework, repair or deletion is introduced. Tests explicitly prove that
+`KeyboardInterrupt`, `SystemExit`, `RuntimeError`, `AssertionError` and `TypeError`
+still propagate; this is not a blanket catch of interruptions/programmer faults.
+
+Both new tests passed. Completed bounded regressions: four existing overlap/normal
+full-flow cases, three existing fresh-status/ambiguous-outcome cases, the full
+13-test owning operation suite, and 56 architecture unit tests. Both architecture
+checkers reported zero violations (seven Compose projects). The public regression
+checks exact commit equality across plan/status, no selected roots, no `up`, no
+Homarr writes, empty publication/install journals and clean unchanged Git state.
+All runtime effects remain isolated synthetic fixtures, with no live daemon/push.
+Scoped compilation, diff and exact parked-file hash/index checks accompany commit.

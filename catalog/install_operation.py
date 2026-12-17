@@ -479,7 +479,7 @@ def _deployment_status_locked(raw, config, transport, approval=None):
             return dict(published, result='recovery_required', published=True, install_phase=receipt['phase'])
         _verify_complete(config, request, rendered, metadata, bindings, transport)
         return dict(published, result='complete', published=True, install_phase='complete')
-    except (ValidationError, OSError, ValueError):
+    except (ValidationError, pub.PublicationError, pub.ownership.OwnershipError, OSError, ValueError):
         return dict(published, result='recovery_required', published=True, install_phase='unknown')
 
 

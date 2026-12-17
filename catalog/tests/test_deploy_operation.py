@@ -175,6 +175,55 @@ else: sys.exit(9)
         self.assertEqual([], list((self.root / 'install-state').iterdir()))
         self.assertFalse(any('up' in json.loads(line) for line in self.compose_log.read_text().splitlines()))
 
+    def test_missing_overlapping_install_state_root_preserves_published_status(self):
+        self.fixture()
+        published = self.publish()
+        missing = self.paths / 'config'
+        self.assertFalse(missing.exists())
+        self.config_values['install_state_root'] = str(missing)
+        code, plan = self.cli('install-plan', stage='deploy')
+        self.assertEqual((2, 'refused'), (code, plan['result']))
+        self.assertEqual(published['commit'], plan['commit'])
+        self.assertTrue(plan['published'])
+        code, status = self.cli('install-status')
+        self.assertEqual(2, code, status)
+        self.assertEqual(published['commit'], status['commit'])
+        self.assertTrue(status['published'])
+        self.assertEqual('managed', status['state'])
+        self.assertEqual(published['parent'], status['parent'])
+        self.assertEqual(published['project'], status['project'])
+        self.assertEqual('recovery_required', status['result'])
+        self.assertFalse(missing.exists())
+        self.assertEqual(2, len(list(self.paths.iterdir())))
+        self.assertEqual([], list(self.transactions.iterdir()))
+        self.assertEqual([], list((self.root / 'install-state').iterdir()))
+        self.assertEqual([], self.homarr.posts)
+        self.assertEqual([], json.loads(self.runtime_state.read_bytes())['containers'])
+        self.assertEqual(published['commit'], self.git('rev-parse', 'HEAD'))
+        self.assertEqual('', self.git('status', '--porcelain'))
+        self.assertFalse(any('up' in json.loads(line) for line in self.compose_log.read_text().splitlines()))
+
+    def test_expected_status_validation_errors_preserve_facts_without_catching_faults(self):
+        from unittest.mock import patch
+        self.fixture()
+        published = self.publish()
+        module = self.module()
+        expected = (module.ValidationError, module.pub.PublicationError,
+                    module.pub.ownership.OwnershipError, OSError, ValueError)
+        for error in expected:
+            with self.subTest(error=error.__name__):
+                with patch.object(module, '_validate_storage_targets', side_effect=error('fixture')):
+                    result = module.status(self.raw(), self.config())
+                self.assertEqual(published['commit'], result['commit'])
+                self.assertTrue(result['published'])
+                self.assertEqual('managed', result['state'])
+                self.assertEqual('recovery_required', result['result'])
+        for error in (KeyboardInterrupt, SystemExit, RuntimeError, AssertionError, TypeError):
+            with self.subTest(propagates=error.__name__):
+                with patch.object(module, '_validate_storage_targets', side_effect=error('fixture')):
+                    with self.assertRaises(error): module.status(self.raw(), self.config())
+        self.assert_no_deployment()
+
     def test_publication_then_separate_deploy_approval_and_fresh_complete_status(self):
         self.fixture()
         published = self.publish()
