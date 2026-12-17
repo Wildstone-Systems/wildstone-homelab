@@ -88,11 +88,80 @@ rendered both the generic fixture and Audiobookshelf with installed real Compose
 2.40.3 and a deliberately nonexistent socket endpoint: version/config only,
 no daemon interaction.
 
-Deferred to 4b.2: daemon capability/platform/host validation, complete runtime
-report parsing, container/image/network/port conflict classification, opaque
-runtime snapshots and revalidation. Raw transport stdout is backend parser input,
-not a plan/result/browser payload and not evidence that any runtime is managed.
-Planning, approvals, execution, CLI integration and Homarr changes remain deferred.
+### Implemented slice 4b.2: bounded read-only runtime observation
+
+`catalog.runtime_observation.inspect(request, catalog_root=..., backend=...,
+local_host=...)` accepts the exact issued `InstallRequestV1`, a trusted canonical
+bundled-catalog root, the approved transport's exact backend configuration and
+trusted `LocalHost` enrollment facts (designated host, daemon ID/name, platform).
+The request's catalog tuple selects the **project entry's** ID/version/inventory
+digest, as in publication provenance; it is not the catalog container's ID/version.
+No constructible rendered project, candidate model, source loader, command
+callback, endpoint or environment is accepted from a request.
+
+The observer retains the complete catalog tree, resolves checked-in provenance,
+and renders selected bindings through the inherited full-model validators and
+production transport. It retains/rechecks source namespace/content/metadata
+throughout the reads, renders again, and finishes with source and canonical-path
+identity revalidation. Source mutation-and-restoration is stale evidence too.
+One internally issued transport budget covers source qualification, all reads,
+parsing/work and final checks: at most 32 subprocesses, 30 seconds and 16 MiB
+combined subprocess output by default; callers may only reduce these ceilings.
+Each complete report is at most 1 MiB, depth 32, collections/fleet at most 256.
+
+Support is deliberately narrow: Linux/amd64, enrolled local daemon identity,
+Docker server 28.x reporting API 1.51/minimum 1.24, standalone Compose 2.40.3,
+reviewed external local bridge networks, bind mounts and the closed Compose
+service option set implemented by the observer. Missing network/image, different
+platform/host/capability, unknown report extensions or unsupported model options
+refuse; there is no pull, repair, network creation or runtime mutation. Docker-28
+decorative fields are explicitly allowlisted, bounded/parsed and discarded;
+required identity, labels, mount, network, state/health, digest and port fields
+have semantic shape checks. New Docker fields need a deliberate parser review.
+Full all-state listing and full-ID inspection include stopped and transitioning
+containers and unrelated containers that could reserve reviewed host ports.
+Malformed/duplicate/contradictory reports cannot be hidden by target selection.
+Immutable image reference-to-local-ID association is read without a pull.
+Effective container image/config, exact project/service identity, bind
+source/target/access and no-create policy, required networks/attachment identities,
+health and declared published ports are checked. External bind `read_only` means
+container access, not a requirement that its host filesystem be mounted read-only.
+
+The closed outcomes are:
+
+- `absent`: no target or ambiguous names, no relevant published-port conflict,
+  and observed prerequisites are available;
+- `healthy`: the complete exact supported target is running with its required
+  healthy healthchecks (or running when the reviewed service has none);
+- `unhealthy`: exact configuration exists but is stopped or unhealthy;
+- `conflict`: foreign/ambiguous/duplicate/mixed/transitioning or configuration-drifted
+  target, or a possible reviewed host-port conflict;
+- `refused`: incomplete, malformed, unavailable, unsupported, over-budget or
+  changed evidence. `reason` is fixed `unavailable_or_invalid`, or `stale` from
+  explicit snapshot revalidation; no daemon stderr or private values are exposed.
+
+None means installation permission. `RuntimeSnapshot` is immutable, opaque,
+process-local, nonserializable and exposes only outcome/reason. It retains bounded
+relevant identity/config evidence, not fleet reports, env, health logs or secrets.
+Configuration equality uses process-keyed fingerprints, not exportable raw config
+or dictionary-testable hashes of environment values. `revalidate(snapshot, ... )`
+performs a fresh bounded observation and rejects changed/request/source evidence.
+Three fixed inventory passes surround the final render, with source checks
+between phases. This is **bounded point-in-time evidence**, not an atomic daemon
+snapshot, writer fence, guarantee against change-and-restoration between reads,
+or a promise about anything after return. A future writer still needs its own
+approved fencing and immediate revalidation.
+
+Qualification: `python3 -B -m unittest catalog.tests.test_runtime_observation -v`
+executes explicitly trusted synthetic Docker/Compose fixtures through the actual
+production transport/supervisor. The future-reader catalog fixture is synthetic
+and generated from checked-in source under disposable test authority, not a newly
+qualified image or production catalog entry. One test uses installed real Compose
+2.40.3 for both config renders/version with a deliberately nonexistent endpoint,
+while Docker inventory still comes from the explicitly trusted synthetic
+executable. No live daemon, household runtime, pull or lifecycle qualification is
+claimed. Plans, approvals, mutations, CLI integration, Arcane and Homarr remain
+deferred.
 
 ## Canonical plan and approvals
 
