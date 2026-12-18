@@ -65,6 +65,22 @@ class TerminalTests(unittest.TestCase):
         self.assertNotIn(secret, repr(result))
         self.assertTrue(result['markers']['private-proof'])
 
+    def test_private_terminal_deadline_kills_and_reaps_owned_child(self):
+        import sys
+        module = guest_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / 'child-pid'
+            script = ('import os,time;from pathlib import Path;'
+                      'Path(' + repr(str(pid_file)) + ').write_text(str(os.getpid()));time.sleep(30)')
+            with self.assertRaisesRegex(ValueError, 'deadline'):
+                module.private_terminal([sys.executable, '-c', script],
+                                        module.ApprovalDriver('REPLACED-private', readback=True), timeout=1)
+            child = int(pid_file.read_text())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child, 0)
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(child, os.WNOHANG)
+
     def test_approval_is_exact_one_shot_and_unknown_prompt_fails_closed(self):
         module = guest_module()
         driver = module.ApprovalDriver('REPLACED-runtime-only')

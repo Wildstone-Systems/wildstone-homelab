@@ -148,3 +148,31 @@ SSH forward. This is **not** the full installer or reboot result. Full acceptanc
 must be reported separately against the exact tested archive digest and source
 commit. Backup/escrow/tested restore remain separate recovery criteria; this
 harness does not claim them.
+
+### Real archive attempts and correction
+
+The complete `0c2f297c` development archive (SHA-256
+`ae32547f8010ee981ef5cf18f40d7bfea2fa4a7b5ce8efd91e64ea312bcacca4`)
+was exercised twice in separate fresh guests. Both runs completed the normal
+approved prerequisite acquisition and strict post-acquisition gates, then stopped
+**before image acquisition approval**. These are FAIL results, not foundation or
+reboot qualification. Both stopped/reaped QEMU, removed the owned runtime and
+released the loopback SSH port; no manual package/image workaround was applied.
+
+The second run's explicit read-only diagnostic observed Docker returning
+`Error response from daemon: No such image: authelia/authelia:...@sha256:...`
+for the literal `docker.io/authelia/authelia:...@sha256:...` inspection. The
+installer incorrectly classified that equivalent missing-image response as a
+daemon inspection failure. Commit `9c6dce75` accepts only exact equivalent default
+registry/repository aliases in the missing-image diagnostic; original pinned
+source and command tokens remain unchanged. A real-observation regression failed
+before the correction and passed afterward; unrelated image/daemon/permission
+errors still refuse. No package, image pin, policy or timeout was weakened.
+
+The diagnostic is not a replacement installation step: it permits only
+`docker image inspect` after this already-failed CLI boundary and can never turn
+the original FAIL into PASS. Only allowlisted public missing-image errors for
+the exact source reference or equivalent aliases are exported; other stderr is
+withheld. A new immutable `9c6dce75` archive, version `0.0.0-dev.3`, was built for
+the next complete attempt. Its SHA-256 is
+`179c4e011a246b6c4648773ba2e59cccd373cf577c6b2884311c19731f611297`.
