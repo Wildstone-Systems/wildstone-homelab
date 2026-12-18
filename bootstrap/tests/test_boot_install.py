@@ -266,7 +266,7 @@ class BootInstallTests(unittest.TestCase):
         boot = self.helper()
         units = self.offline_host()
         plan = boot.plan(self.source, root=self.root)
-        for fault in ('unit', 'unit-symlink', 'dependency', 'override'):
+        for fault in ('unit', 'unit-symlink', 'dependency', 'override', 'override-symlink'):
             with self.subTest(fault=fault):
                 target = units / boot.UNIT
                 if fault == 'unit':
@@ -279,14 +279,37 @@ class BootInstallTests(unittest.TestCase):
                     target.symlink_to('/unexpected')
                 else:
                     target = units / (boot.UNIT + '.d')
-                    target.mkdir(mode=0o755)
+                    if fault == 'override-symlink':
+                        target.symlink_to(units, target_is_directory=True)
+                    else:
+                        target.mkdir(mode=0o755)
+                info = target.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    contents = os.readlink(target)
+                    # Force ordinary readlink/traversal to exercise the atime flake.
+                    os.utime(target, ns=(0, info.st_mtime_ns), follow_symlinks=False)
+                elif stat.S_ISREG(info.st_mode):
+                    contents = target.read_bytes()
+                else:
+                    contents = sorted(target.iterdir())
                 before = target.lstat()
                 with self.assertRaises(boot.BootInstallError), mock.patch.object(boot, '_command') as command:
                     boot.install(self.source, approval=plan['approval'], root=self.root)
                 command.assert_not_called()
-                self.assertEqual(target.lstat(), before)
+                after = target.lstat()
+                # Access time is observational: readlink can update it without a
+                # mutation. Preserve identity, type/mode, ownership and ns clocks.
+                for field in ('st_dev', 'st_ino', 'st_mode', 'st_nlink', 'st_uid',
+                              'st_gid', 'st_size', 'st_mtime_ns', 'st_ctime_ns'):
+                    self.assertEqual(getattr(after, field), getattr(before, field), field)
+                if stat.S_ISLNK(before.st_mode):
+                    self.assertEqual(os.readlink(target), contents)
+                elif stat.S_ISREG(before.st_mode):
+                    self.assertEqual(target.read_bytes(), contents)
+                else:
+                    self.assertEqual(sorted(target.iterdir()), contents)
                 self.assertFalse((self.root / 'opt').exists())
-                target.rmdir() if target.is_dir() else target.unlink()
+                target.rmdir() if stat.S_ISDIR(before.st_mode) else target.unlink()
 
     def test_unsafe_target_paths_refuse_before_effects(self):
         boot = self.helper()
