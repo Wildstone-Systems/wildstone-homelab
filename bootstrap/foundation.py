@@ -232,6 +232,90 @@ class Runtime:
             except (ValueError, TypeError, KeyError):
                 raise FoundationError('existing Compose container conflict') from None
 
+    def owner_opener(self, settings):
+        """Root-only bootstrap transport, never a new administration listener.
+
+        Engine 29 can suppress publication on an internal-only bridge. Keep
+        the public client loopback-only; bind this private seam to Docker's
+        exact canonical container/network instead of accepting an address.
+        """
+        from contextlib import contextmanager
+        if os.geteuid() != 0 or settings.root != Path('/'):
+            raise FoundationError('Owner transport requires canonical host root')
+        self.check_projects(settings, projects=('identity',))
+        identifier = self.compose(settings, 'identity', 'ps', '-q', 'lldap').decode().strip()
+        if not re.fullmatch(r'[0-9a-f]{64}', identifier):
+            raise FoundationError('Owner transport container ambiguous')
+
+        def endpoint():
+            try:
+                if os.geteuid() != 0:
+                    raise ValueError
+                entries = json.loads(self.run(('docker', 'inspect', identifier)))
+                if len(entries) != 1:
+                    raise ValueError
+                entry = entries[0]
+                labels = entry['Config']['Labels']
+                networks = entry['NetworkSettings']['Networks']
+                bindings = [{'HostIp': '127.0.0.1', 'HostPort': '17170'}]
+                if (entry['Id'] != identifier or entry['State']['Running'] is not True
+                        or entry['State']['Health']['Status'] != 'healthy'
+                        or labels['com.docker.compose.project'] != 'wildstone-identity'
+                        or labels['com.docker.compose.service'] != 'lldap'
+                        or entry['HostConfig']['PortBindings'] != {'17170/tcp': bindings}
+                        or set(networks) != {'wildstone-identity_identity'}):
+                    raise ValueError
+                attachment = networks['wildstone-identity_identity']
+                network_id = attachment['NetworkID']
+                if not re.fullmatch(r'[0-9a-f]{64}', network_id):
+                    raise ValueError
+                records = json.loads(self.run(('docker', 'network', 'inspect', network_id)))
+                if len(records) != 1:
+                    raise ValueError
+                network = records[0]
+                address = ipaddress.IPv4Address(attachment['IPAddress'])
+                subnet = ipaddress.IPv4Network(network['IPAM']['Config'][0]['Subnet'])
+                if (network['Id'] != network_id or network['Name'] != 'wildstone-identity_identity'
+                        or network['Driver'] != 'bridge' or network['Internal'] is not True
+                        or network['Labels']['com.docker.compose.project'] != 'wildstone-identity'
+                        or network['Labels']['com.docker.compose.network'] != 'identity'
+                        or len(network['IPAM']['Config']) != 1
+                        or not any(address in ipaddress.IPv4Network(cidr) for cidr in
+                                   ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
+                        or address not in subnet or address in (subnet.network_address, subnet.broadcast_address)
+                        or network['Containers'][identifier]['IPv4Address'] != str(address) + '/' + str(subnet.prefixlen)):
+                    raise ValueError
+                published = entry['NetworkSettings']['Ports'].get('17170/tcp')
+                if published not in (None, bindings):
+                    raise ValueError
+                return str(address), network_id, published is None
+            except (ValueError, KeyError, TypeError, IndexError):
+                raise FoundationError('Owner transport endpoint conflict') from None
+
+        pinned = endpoint()
+        if not pinned[2]:
+            return None  # Normal loopback transport; no fallback on connection errors.
+
+        @contextmanager
+        def open_request(request, *, timeout):
+            if (request.full_url not in ('http://127.0.0.1:17170/auth/simple/login',
+                                         'http://127.0.0.1:17170/api/graphql')
+                    or request.get_method() != 'POST' or timeout != 5):
+                raise FoundationError('Owner transport request refused')
+            if endpoint() != pinned:
+                raise FoundationError('Owner transport endpoint changed')
+            # HTTPConnection uses neither proxy environment nor redirect handlers.
+            connection = http.client.HTTPConnection(pinned[0], 17170, timeout=5)
+            try:
+                headers = dict(request.header_items())
+                headers['Connection'] = 'close'
+                connection.request('POST', urlsplit(request.full_url).path,
+                                   body=request.data, headers=headers)
+                yield connection.getresponse()
+            finally:
+                connection.close()
+        return open_request
+
     def export_root(self, settings):
         payload = self.compose(settings, 'caddy', 'exec', '-T', 'caddy', 'cat',
                                '/data/caddy/pki/authorities/local/root.crt')
@@ -806,7 +890,8 @@ def first_owner(settings, *, approval, username, email, display_name, custody=No
         raise FoundationError('first Owner CLI requires canonical guest paths')
     verify(settings, custody=custody)
     owner = _module('wildstone_foundation_first_owner', SOURCE / 'platform/identity/first_owner.py')
-    return owner.main(['--username', username, '--email', email, '--display-name', display_name])
+    return owner.main(['--username', username, '--email', email, '--display-name', display_name],
+                      _client_opener=Runtime().owner_opener(settings))
 
 
 def prepare(settings, *, approval, crypto=None, custody=None):

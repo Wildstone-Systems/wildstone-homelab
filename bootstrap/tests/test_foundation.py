@@ -448,7 +448,7 @@ class FoundationTests(unittest.TestCase):
         self.assertTrue(hasattr(f, 'first_owner'), 'first Owner CLI seam missing')
         settings = f.Settings(Path('/'), '192.168.50.10', '172.28.0.0/24', 1000, 1000)
         self.assertNotIn('password', inspect.signature(f.first_owner).parameters)
-        with mock.patch.object(f, 'verify'), mock.patch.object(f, '_module') as load:
+        with mock.patch.object(f, 'verify'), mock.patch.object(f.Runtime, 'owner_opener', return_value=None), mock.patch.object(f, '_module') as load:
             load.return_value.main.return_value = 0
             result = f.first_owner(settings, approval=f.plan(settings)['approval'],
                                    username='fixture-owner', email='owner@example.invalid',
@@ -456,7 +456,7 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(result, 0)
         load.return_value.main.assert_called_once_with([
             '--username', 'fixture-owner', '--email', 'owner@example.invalid',
-            '--display-name', 'Fixture Owner'])
+            '--display-name', 'Fixture Owner'], _client_opener=None)
         with mock.patch.object(f, 'verify') as verify:
             with self.assertRaises(f.FoundationError):
                 f.first_owner(settings, approval=None, username='fixture-owner',
