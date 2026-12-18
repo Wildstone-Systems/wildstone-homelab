@@ -25,6 +25,38 @@ managed-project write-back.
 shared routing subnet obtained with `docker network inspect`; broad private
 ranges are forbidden. The production `compose.env` records that reviewed CIDR.
 
+## Foundation runtime identity and private secrets
+
+The guided foundation sets Arcane `PUID=0` and `PGID=0`, independently of
+Caddy's non-root UID/GID and the selected durable-directory owner. This is an
+explicit supported Arcane runtime, not a sandbox: its direct rootful Docker
+socket already confers host-root-equivalent authority. The canonical Compose
+file is unchanged; the generated project `.env` selects this policy.
+
+The pinned image starts `./arcane` as root. Upstream revision
+`e48ad82dc0ff0531e909bf86006a251b4112b416`,
+`backend/pkg/startup/runtime_identity.go`, accepts numeric zero for both IDs
+and skips re-exec when that identity is already active. A non-root selection
+re-execs the binary, which loads configuration and `_FILE` secrets again.
+There is no secret-owner projection hook in this runtime-identity path.
+Compose local file secrets preserve host ownership; specifying secret UID/GID
+cannot make root-owned mode-`0600` bind sources readable by a different UID.
+
+Keep all fourteen foundation secrets root-owned mode `0600`; do not chmod them
+world-readable, add a broad root group, duplicate credentials, or regenerate
+the encryption key. Boot projection and verification retain the same private
+custody contract. Existing Arcane data directories keep their approved owner;
+the root runtime can use existing SQLite files without a data move or reset.
+Caddy's runtime identity and state ownership must not change to fix Arcane.
+
+Existing installations are deliberately **not** silently rewritten. A changed
+`.env` remains a configuration conflict until the operator approves an exact
+diff, saves a private backup outside configuration Git, and reconciles only
+that file. Recreate only Arcane from its canonical project (a stopped container
+still holds the old environment; `--no-recreate` cannot update it), then read
+back health and separately verify `/api/auth/login` plus administrator
+`/api/auth/me`. Never reset an existing administrator merely to pass a probe.
+
 ## Audited root shell and host layout
 
 Enter one audited root shell and run all following Git, custody, Compose,

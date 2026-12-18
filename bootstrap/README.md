@@ -396,8 +396,11 @@ Strict preflight and installed Git/SOPS/age-keygen/OpenSSL/Docker checks precede
 mutation. Qualified policy comes from maintainer qualification, not the schema
 fixture. No package acquisition or arbitrary-version qualification is performed.
 The wizard collects ingress IPv4, nonoverlapping routing CIDR and reviewed numeric
-Caddy/Arcane ownership, then presents exact existing adapter plans. Production
-paths are canonical; there is no alternate-root runtime option.
+Caddy runtime and Caddy/Arcane durable-directory ownership, then presents exact
+existing adapter plans. Arcane separately runs with supported `PUID=0, PGID=0`
+to consume root-owned mode-`0600` file secrets; its direct Docker socket already
+confers host-root authority. The preparation plan discloses this runtime identity.
+Production paths are canonical; there is no alternate-root runtime option.
 
 Six separate, exact confirmations gate the existing APIs:
 

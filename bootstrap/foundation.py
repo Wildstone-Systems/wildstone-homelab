@@ -595,7 +595,11 @@ def _configuration(settings):
                   'CADDY_RUNTIME_CONFIG_PATH': state / 'caddy/config'},
         'homarr': {'HOMARR_APPDATA_PATH': state / 'homarr/appdata',
                    'CADDY_PUBLIC_ROOT_CA_FILE': layout.repo / 'platform/caddy/wildstone-local-root.crt'},
-        'arcane': {'PUID': settings.uid, 'PGID': settings.gid,
+        # Root-owned 0600 Compose file secrets retain their host ownership.
+        # Arcane's supported root runtime can read them after identity setup;
+        # it already has host-root authority through the direct Docker socket.
+        # Caddy's runtime and durable directory ownership remain independent.
+        'arcane': {'PUID': 0, 'PGID': 0,
                    'ARCANE_TRUSTED_PROXIES': subnet, 'ARCANE_DATA_PATH': state / 'arcane/data',
                    'ARCANE_ENCRYPTION_KEY_FILE': layout.runtime / 'current/arcane/encryption-key',
                    'ARCANE_ADMIN_PASSWORD_FILE': layout.runtime / 'current/arcane/initial-admin-password'},
@@ -628,6 +632,7 @@ def plan(settings):
     layout = _layout(settings)
     return {'approval': hashlib.sha256(payload).hexdigest(),
             'ownership': {'uid': settings.uid, 'gid': settings.gid},
+            'arcane_runtime_identity': {'uid': 0, 'gid': 0},
             'secret_paths': sorted(SECRET_PATHS),
             'custody': {'repo': str(layout.repo), 'identity': str(layout.identity),
                         'runtime': str(layout.runtime), 'document': 'foundation.sops.json'},

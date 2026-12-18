@@ -34,6 +34,33 @@ class ArcaneTests(unittest.TestCase):
         self.network.start()
         self.addCleanup(self.network.stop)
 
+    def test_root_secret_custody_requires_arcane_root_not_caddy_identity(self):
+        from dataclasses import replace
+        settings = replace(self.settings, uid=10001, gid=10002)
+        config = f._configuration(settings)
+        projects = f._layout(settings).repo / 'projects'
+        arcane = config[projects / 'arcane/.env'].decode().splitlines()
+        caddy = config[projects / 'caddy/.env'].decode().splitlines()
+        self.assertIn('PUID=0', arcane)
+        self.assertIn('PGID=0', arcane)
+        self.assertIn('CADDY_UID=10001', caddy)
+        self.assertIn('CADDY_GID=10002', caddy)
+        self.assertEqual(config[projects / 'arcane/compose.yaml'],
+                         (f.SOURCE / 'platform/arcane/compose.yaml').read_bytes())
+        report = f.plan(settings)
+        self.assertEqual(report['arcane_runtime_identity'], {'uid': 0, 'gid': 0})
+        self.assertEqual(report['ownership'], {'uid': 10001, 'gid': 10002})
+
+    def test_old_nonroot_arcane_environment_is_refused_without_repair(self):
+        project = f._layout(self.settings).repo / 'projects/arcane/.env'
+        original = project.read_bytes()
+        project.write_bytes(original.replace(b'PUID=0\n', b'PUID=10001\n')
+                           .replace(b'PGID=0\n', b'PGID=10001\n'))
+        before = self.snapshot()
+        with self.assertRaises(f.FoundationError):
+            f.verify(self.settings, custody=self.custody)
+        self.assertEqual(before, self.snapshot())
+
     def test_start_reads_health_then_independent_login_and_rerun_never_resets(self):
         self.assertTrue(hasattr(f.Runtime, 'probe_arcane'), 'Arcane login verification missing')
         runtime = mock.Mock(spec=f.Runtime)
