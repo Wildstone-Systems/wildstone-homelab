@@ -1,0 +1,118 @@
+"""Build an unsigned, deterministic development snapshot; never publish it."""
+import argparse
+import gzip
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import stat
+import tarfile
+
+
+# Explicit runtime closure, not a directory walk. No tests or generated state.
+PAYLOAD = (
+    'LICENSE', 'bootstrap/PACKAGING.md', 'bootstrap/__init__.py',
+    'bootstrap/install.py', 'bootstrap/preflight.py', 'bootstrap/host_packages.py',
+    'bootstrap/foundation.py', 'bootstrap/secret_custody.py',
+    'bootstrap/docker-signing-key.asc', 'bootstrap/docker-noble-amd64-qualification.json',
+    'platform/caddy/routes.py', 'platform/caddy/compose.yaml',
+    'platform/identity/first_owner.py', 'platform/identity/compose.yaml',
+    'platform/identity/config/configuration.yml', 'platform/arcane/compose.yaml',
+    'platform/homarr/compose.yaml',
+)
+
+
+def _checked_path(value):
+    path = Path(value)
+    if '..' in path.parts:
+        raise ValueError('parent traversal is not allowed')
+    path = path.absolute()
+    if any(part.is_symlink() for part in (path, *path.parents)):
+        raise ValueError('symlink path is not allowed')
+    return path
+
+
+def _read_public(path):
+    path = _checked_path(path)
+    try:
+        metadata = path.stat()
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1
+                or not metadata.st_mode & 0o004):
+            raise ValueError('selected input must be a public-readable single-link regular file')
+        payload = path.read_bytes()
+    except OSError:
+        raise ValueError('selected input is missing or unreadable') from None
+    if (re.search(rb'-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----', payload)
+            or b'AGE-' + b'SECRET-KEY-' in payload
+            or b'-----BEGIN PGP PRIVATE KEY BLOCK-----' in payload
+            or b'PuTTY-User-Key-File-' in payload):
+        raise ValueError('private key material in selected input')
+    return payload
+
+
+def build(source, output, version):
+    """Return archive path in a new output directory outside the source tree."""
+    if not isinstance(version, str) or len(version) > 64 or not re.fullmatch(
+            r'[0-9]+\.[0-9]+\.[0-9]+-dev(?:\.[0-9]+)?', version):
+        raise ValueError('explicit numeric development version required')
+    source, output = _checked_path(source), _checked_path(output)
+    if not source.is_dir():
+        raise ValueError('source directory is missing')
+    if output.is_relative_to(source) or source.is_relative_to(output):
+        raise ValueError('output must not overlap source')
+    if output.exists() or not output.parent.is_dir():
+        raise ValueError('output must be new with an existing parent')
+    content = {name: _read_public(source / name) for name in PAYLOAD}
+    manifest = {
+        'schema_version': 1, 'version': version,
+        'status': 'development-only-not-a-qualified-installer',
+        'qualification': {
+            'full_install': False, 'preflight_default_available': False,
+            'docker_policy': 'prerequisite-only-evidence-not-full-installer-qualification',
+            'git_acquisition': 'blocked-pending-qualification',
+            'five_service_onboarding': False, 'reboot': False,
+        },
+        'files': {name: {'sha256': hashlib.sha256(value).hexdigest(), 'size': len(value)}
+                  for name, value in sorted(content.items())},
+    }
+    content['MANIFEST.json'] = (json.dumps(manifest, indent=2, sort_keys=True) + '\n').encode()
+    content['SHA256SUMS'] = ''.join(
+        hashlib.sha256(value).hexdigest() + '  ' + name + '\n'
+        for name, value in sorted(content.items())).encode()
+    stem = 'wildstone-development-' + version
+    buffer = io.BytesIO()
+    with gzip.GzipFile(fileobj=buffer, mode='wb', filename='', mtime=0, compresslevel=9) as compressed:
+        with tarfile.open(fileobj=compressed, mode='w', format=tarfile.USTAR_FORMAT) as archive:
+            for name, value in sorted(content.items()):
+                member = tarfile.TarInfo(stem + '/' + name)
+                member.size = len(value)
+                member.mode = 0o644
+                archive.addfile(member, io.BytesIO(value))
+    payload = buffer.getvalue()
+    output.mkdir(mode=0o700)
+    target = output / (stem + '.tar.gz')
+    # Exclusive creation even inside our new directory: never truncate surprises.
+    with target.open('xb') as stream:
+        stream.write(payload)
+    with target.with_name(target.name + '.sha256').open('x', encoding='ascii', newline='\n') as stream:
+        stream.write(hashlib.sha256(payload).hexdigest() + '  ' + target.name + '\n')
+    return target
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--version', required=True, help='explicit development version')
+    parser.add_argument('--output', required=True, type=Path, help='new directory outside checkout')
+    args = parser.parse_args(argv)
+    try:
+        target = build(Path(__file__).resolve().parents[1], args.output, args.version)
+    except (ValueError, OSError):
+        parser.exit(2, 'build refused: check development version, public inputs and new nonoverlapping output; '
+                    'no existing files were replaced; retain any partial output for inspection\n')
+    print(target)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
