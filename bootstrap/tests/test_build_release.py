@@ -25,6 +25,8 @@ PAYLOAD = {
     'platform/homarr/compose.yaml', 'platform/homarr/onboarding.py',
     'platform/homarr/session.py', 'bootstrap/foundation_boot.py',
     'bootstrap/systemd/wildstone-foundation-secrets.service.in', 'bootstrap/BOOT.md',
+    'bootstrap/boot_install.py', 'bootstrap/prerequisites.py',
+    'bootstrap/ubuntu-24.04-amd64-policy.json', 'bootstrap/PREREQUISITES.md',
 }
 
 
@@ -181,14 +183,17 @@ class BuildReleaseTests(unittest.TestCase):
                 here = Path.cwd()
                 for module in (install, f, preflight, host_packages, secret_custody, f.routes):
                     assert Path(module.__file__).is_relative_to(here), module.__file__
-                from bootstrap import foundation_boot as boot
+                from bootstrap import foundation_boot as boot, boot_install, prerequisites
+                assert boot_install.PAYLOAD == frozenset(__import__("json").loads((here / "MANIFEST.json").read_text())["files"])
+                assert boot_install.plan(here)["status"] == "planned-not-installed"
+                assert prerequisites.default_policy()
                 # stdlib platform is a module, not our namespace package.
                 import platform
                 assert not hasattr(platform, '__path__')
                 owner = f._module('archive_owner', here / 'platform/identity/first_owner.py')
                 onboarding = f._module('archive_onboarding', here / 'platform/homarr/onboarding.py')
                 session = f._module('archive_session', here / 'platform/homarr/session.py')
-                for module in (boot, owner, onboarding, session):
+                for module in (boot, boot_install, prerequisites, owner, onboarding, session):
                     assert Path(module.__file__).is_relative_to(here), module.__file__
                 assert callable(owner.main) and callable(boot.main)
                 unit = (here / 'bootstrap/systemd/wildstone-foundation-secrets.service.in').read_text()

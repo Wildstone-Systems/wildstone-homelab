@@ -27,7 +27,8 @@ PAYLOAD = frozenset((
     'platform/identity/config/configuration.yml', 'platform/arcane/compose.yaml',
     'platform/homarr/compose.yaml', 'platform/homarr/onboarding.py',
     'platform/homarr/session.py', 'bootstrap/foundation_boot.py', TEMPLATE,
-    'bootstrap/BOOT.md',
+    'bootstrap/BOOT.md', 'bootstrap/boot_install.py', 'bootstrap/prerequisites.py',
+    'bootstrap/ubuntu-24.04-amd64-policy.json', 'bootstrap/PREREQUISITES.md',
 ))
 
 
@@ -78,7 +79,7 @@ def _bundle(source):
         if (manifest['schema_version'] != 1 or not isinstance(version, str)
                 or len(version) > 64 or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-dev(?:\.[0-9]+)?)?', version)
                 or not isinstance(files, dict)
-                or set(files) not in (PAYLOAD, PAYLOAD | {'bootstrap/boot_install.py'})):
+                or set(files) != PAYLOAD):
             raise ValueError
         content = {}
         for name, record in sorted(files.items()):

@@ -41,8 +41,8 @@ After extraction into an isolated directory outside the checkout, the safe CLI
 checks, from that extracted root, are:
 
 ```text
-python3 -I -c "import runpy,sys; sys.path.insert(0,'.'); sys.argv=['bootstrap.install','--help']; runpy.run_module('bootstrap.install',run_name='__main__')"
-python3 -I -c "import runpy,sys; sys.path.insert(0,'.'); sys.argv=['bootstrap.install','--plan']; runpy.run_module('bootstrap.install',run_name='__main__')"
+python3 -I -B -c "import runpy,sys; sys.path.insert(0,'.'); sys.argv=['bootstrap.install','--help']; runpy.run_module('bootstrap.install',run_name='__main__')"
+python3 -I -B -c "import runpy,sys; sys.path.insert(0,'.'); sys.argv=['bootstrap.install','--plan']; runpy.run_module('bootstrap.install',run_name='__main__')"
 ```
 
 These are development preview checks, not installation instructions. Do not run
@@ -55,13 +55,21 @@ setup on a real host to test packaging.
 - `bootstrap/__init__.py`, `install.py`, `preflight.py`, `foundation.py` and
   `secret_custody.py` provide the current terminal entrypoint, host inspection,
   fixed foundation configuration and SOPS/age custody. `host_packages.py` retains
-  the separate reviewed prerequisite adapter; the CLI does not acquire all tools.
+  the separate reviewed prerequisite adapter. `prerequisites.py`, its
+  `ubuntu-24.04-amd64-policy.json` supported profile and `PREREQUISITES.md`
+  are included from the reviewed source closure; inclusion does not qualify
+  clean-host acquisition or imply CLI wiring.
 - `platform/caddy/routes.py` is dynamically imported by foundation; the four
   platform `compose.yaml` files supply the exact digest-pinned five service
   images; the maintenance-only Arcane `image.lock` is not read by this runtime.
   Identity's `config/configuration.yml` is copied into generated config.
 - `platform/identity/first_owner.py` is foundation's lazy first-Owner workflow;
   it has standard-library imports only. No test helper is a runtime dependency.
+- `bootstrap/boot_install.py` verifies the exact 26-file manifest closure and
+  provides the explicitly approved, offline-only fixed-unit installer. The
+  builder and installer allowlists must agree exactly; unknown files are never
+  admitted as runtime dependencies. Run all extracted commands with `-B`:
+  isolated mode alone does not suppress bytecode writes into a trusted release.
 - `bootstrap/foundation_boot.py` supplies fixed-profile runtime reprojection;
   `bootstrap/systemd/wildstone-foundation-secrets.service.in` is an unrendered,
   uninstalled Docker dependency template. `bootstrap/BOOT.md` documents its
@@ -99,7 +107,7 @@ Run only the packaging fixture suite:
 python3 -m unittest bootstrap.tests.test_build_release -v
 ```
 
-The exact closure is 22 payload files, plus `MANIFEST.json` and `SHA256SUMS`.
+The exact closure is 26 payload files, plus `MANIFEST.json` and `SHA256SUMS`.
 The suite checks deterministic bytes, exact membership, metadata, source hashes,
 manifest/checksums and refusal boundaries. Extracted CLI help/plan and imports run
 outside the checkout under Python isolated mode with empty tool PATH and poisoned

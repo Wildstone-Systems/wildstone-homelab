@@ -269,7 +269,7 @@ class BootUnitTests(unittest.TestCase):
         self.assertNotIn('ExecStartPre', template)
         self.assertNotIn('docker.socket', template)
         self.assertEqual(unit['Service']['ExecStart'],
-                         '/usr/bin/python3 -I @RELEASE_ROOT@/bootstrap/foundation_boot.py')
+                         '/usr/bin/python3 -I -B @RELEASE_ROOT@/bootstrap/foundation_boot.py')
         if not shutil.which('systemctl') or not shutil.which('systemd-analyze'):
             self.skipTest('offline systemd tools unavailable; static contract checked only')
         with tempfile.TemporaryDirectory() as directory:

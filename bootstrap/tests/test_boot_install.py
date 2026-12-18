@@ -96,6 +96,36 @@ class BootInstallTests(unittest.TestCase):
         for path, expected in snapshots.items():
             self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), expected)
 
+    def test_exact_builder_and_installer_payload_agree(self):
+        boot = self.helper()
+        self.assertEqual(boot.PAYLOAD, frozenset(build_release.PAYLOAD))
+        self.assertIn('bootstrap/boot_install.py', boot.PAYLOAD)
+        self.assertIn('bootstrap/prerequisites.py', boot.PAYLOAD)
+        self.assertIn('bootstrap/ubuntu-24.04-amd64-policy.json', boot.PAYLOAD)
+
+    def test_unit_disables_bytecode_before_any_import(self):
+        import shlex
+        boot = self.helper()
+        self.offline_host()
+        proposed = boot.plan(self.source, root=self.root)
+        boot.install(self.source, approval=proposed['approval'], root=self.root)
+        unit = (self.root / 'etc/systemd/system' / boot.UNIT).read_text()
+        command = shlex.split(next(line.split('=', 1)[1] for line in unit.splitlines()
+                                  if line.startswith('ExecStart=')))
+        self.assertIn('-B', command[1:-1])
+        release = self.root / proposed['release'].lstrip('/')
+        # Use the exact unit startup flags; do not mask missing -B with Python code.
+        code = ('import runpy,sys; runpy.run_path(sys.argv[1],run_name="fixture"); '
+                'from bootstrap import boot_install,prerequisites; '
+                'assert prerequisites.default_policy(); '
+                'assert boot_install.plan(sys.argv[2])')
+        result = subprocess.run([command[0], *command[1:-1], '-c', code,
+                                 str(release / 'bootstrap/foundation_boot.py'), str(release)],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(release.rglob('__pycache__')), [])
+        boot.install(self.source, approval=proposed['approval'], root=self.root)
+
     def test_actual_builder_manifest_is_accepted_and_isolated_runtime_closure_imports(self):
         import tarfile
         boot = self.helper()

@@ -50,7 +50,7 @@ release directory containing the runtime closure, including `bootstrap/` and
 `platform/caddy/routes.py` (used by the foundation module). Use a simple path
 without whitespace, percent signs, shell syntax or systemd expansion characters;
 there is no general renderer or arbitrary project scheduling interface here.
-The unit runs `/usr/bin/python3 -I <release>/bootstrap/foundation_boot.py`,
+The unit runs `/usr/bin/python3 -I -B <release>/bootstrap/foundation_boot.py`,
 resolving imports from that trusted release rather than cwd or `PYTHONPATH`.
 SOPS and age-keygen must already be available in the existing custody runner's
 trusted fixed PATH. Tool acquisition/pinning remains the installer's job.
@@ -112,8 +112,10 @@ unit/drop-in or dependency collision refuses without repairing it. A different
 release never replaces an existing unit: deliberate upgrade review is separate.
 Partial own writes are retained for inspection; incomplete deterministic release
 collisions do not automatically resume or get deleted. Generated/unlisted files
-(including Python bytecode caches) count as collisions; post-boot installer rerun
-compatibility is not qualified by the offline tests.
+(including Python bytecode caches) count as collisions. The fixed unit uses `-B`
+before startup imports so root execution does not create release-local caches;
+extracted import and repeat-install tests exercise those exact flags. Arbitrary
+unexpected files remain conflicts, not an expanded allowlist.
 
 Only `@RELEASE_ROOT@` is replaced in the existing template. The adapter creates
 or verifies `/etc/systemd/system/wildstone-foundation-secrets.service`, runs
@@ -132,16 +134,13 @@ not a runtime installer option. Tests substitute the expected owner IDs with the
 unprivileged fixture owner; they verify real file modes and real offline systemd
 commands, not actual root installation on a running host.
 
-**Packaging still needs integration:** the existing development builder's
-22-file closure contains the boot runtime/template but not `boot_install.py`.
-Before shipping this CLI step, the packaging owner must add this helper to the
-explicit manifest closure and rerun extracted-artifact qualification. The adapter
-accepts that exact closure with the helper added. A checkout without manifest is
-an actionable incomplete step, never a claimed installation. New prerequisite
-modules/policies added by other slices likewise require a reviewed synchronized
-allowlist update; unknown manifest members fail closed. No qualified default
-preflight policy, installation identity marker or image acquisition is invented
-by this boot integration.
+The development builder and adapter now require the same exact 26-file closure,
+including `boot_install.py`, `prerequisites.py`, the supported Ubuntu profile and
+its prerequisite documentation. Extracted-artifact tests cover these imports,
+profile loading and the public boot plan. A checkout without manifest remains an
+actionable incomplete step. Future runtime modules/policies require synchronized
+allowlist updates; unknown manifest members fail closed. This integration does
+not qualify prerequisite acquisition or invent an installation identity marker.
 
 ## Operator failure and SSH/direct Compose recovery
 
