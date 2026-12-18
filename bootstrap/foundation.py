@@ -1,0 +1,601 @@
+"""Bounded fixed-LAN foundation preparation (not the released installer).
+
+Arcane and Homarr are configured, never claimed onboarded. No boot-time secret
+projection is installed here; a missing current generation requires recovery.
+"""
+from dataclasses import dataclass
+from pathlib import Path
+import secrets
+import hashlib
+import importlib.util
+import ipaddress
+import json
+import os
+import stat
+import sys
+import shutil
+import subprocess
+import pty
+import re
+import select
+import termios
+import time
+import ssl
+import socket
+import http.client
+from urllib.parse import urlsplit
+
+SAFE_ENV = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+            'HOME': '/nonexistent', 'LANG': 'C', 'LC_ALL': 'C'}
+from bootstrap import secret_custody as custody_api
+
+SOURCE = Path(__file__).resolve().parents[1]
+
+
+def _module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+routes = _module('wildstone_foundation_routes', SOURCE / 'platform/caddy/routes.py')
+
+IDENTITY_TOKENS = (
+    'lldap-jwt-secret', 'lldap-key-seed', 'lldap-bind-password',
+    'authelia-session-secret', 'authelia-storage-encryption-key',
+    'authelia-reset-password-jwt-secret', 'authelia-oidc-hmac-secret',
+    'homarr-oidc-client-secret', 'homarr-auth-secret',
+)
+SECRET_PATHS = frozenset('identity/' + name for name in IDENTITY_TOKENS) | {
+    'identity/authelia-oidc-jwks.pem', 'identity/homarr-oidc-client-secret-digest',
+    'identity/homarr-encryption-key', 'arcane/encryption-key',
+    'arcane/initial-admin-password',
+}
+
+
+def generate_document(crypto):
+    """Generate exactly one complete custody-schema document in memory."""
+    files = {'identity/' + name: secrets.token_urlsafe(48) for name in IDENTITY_TOKENS}
+    files['identity/homarr-encryption-key'] = secrets.token_hex(32)
+    files['arcane/encryption-key'] = secrets.token_hex(32)
+    files['arcane/initial-admin-password'] = secrets.token_urlsafe(48)
+    files['identity/authelia-oidc-jwks.pem'] = crypto.signing_key()
+    files['identity/homarr-oidc-client-secret-digest'] = crypto.client_digest(
+        files['identity/homarr-oidc-client-secret'])
+    return {'schema_version': 1, 'files': [
+        {'path': path, 'content': content} for path, content in sorted(files.items())]}
+
+
+class FoundationError(RuntimeError):
+    """Redacted foundation refusal; never include subprocess diagnostics."""
+
+
+class Runtime:
+    """Standard tools only; acquisition/pinning needs separate reviewed policy."""
+
+    def run(self, argv, *, stdin=None, timeout=180):
+        try:
+            result = subprocess.run(tuple(argv), input=stdin, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, env=SAFE_ENV, timeout=timeout,
+                                    check=False, close_fds=True)
+            if result.returncode or len(result.stdout) > 4 * 1024 * 1024:
+                raise FoundationError('foundation subprocess failed')
+            return result.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            raise FoundationError('foundation subprocess unavailable or timed out') from None
+
+    def signing_key(self):
+        return self.run(('openssl', 'genpkey', '-algorithm', 'RSA', '-pkeyopt',
+                         'rsa_keygen_bits:2048'), timeout=60).decode('ascii')
+
+    def client_digest(self, password):
+        """Promoted minimal hidden-PTY Authelia helper; no secret in argv/env."""
+        image = re.search(r'  authelia:\n    image: (\S+)',
+                          (SOURCE / 'platform/identity/compose.yaml').read_text()).group(1)
+        name = 'wildstone-foundation-digest-' + secrets.token_hex(12)
+        master = slave = -1
+        process = None
+        created = False
+        output = bytearray()
+        try:
+            self.run(('docker', 'create', '--name', name, '-i', '-t', '--platform',
+                      'linux/amd64', '--entrypoint', '/app/authelia', image,
+                      'crypto', 'hash', 'generate', 'argon2', '--no-confirm',
+                      '--profile', 'low-memory'), timeout=180)
+            created = True
+            master, slave = pty.openpty()
+            attributes = termios.tcgetattr(slave)
+            attributes[3] &= ~termios.ECHO
+            termios.tcsetattr(slave, termios.TCSANOW, attributes)
+            process = subprocess.Popen(['docker', 'start', '-ai', name], stdin=slave,
+                                       stdout=slave, stderr=slave, env=SAFE_ENV, close_fds=True)
+            os.close(slave)
+            slave = -1
+            deadline = time.monotonic() + 180
+            sent = False
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([master], [], [], 1)
+                if ready:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        chunk = b''
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    if len(output) > 65536:
+                        raise FoundationError('digest output exceeded limit')
+                    if not sent and b'Password' in output:
+                        os.write(master, password.encode() + b'\r')
+                        sent = True
+                elif process.poll() is not None:
+                    break
+            if process.poll() is None:
+                process.wait(timeout=5)
+            matches = re.findall(rb'\$argon2id\$[^\s\r\n]+', output)
+            if process.returncode or not sent or len(matches) != 1 or password.encode() in output:
+                raise FoundationError('private client digest failed')
+            return matches[0].decode('ascii')
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            raise FoundationError('private client digest failed') from None
+        finally:
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            if slave >= 0:
+                os.close(slave)
+            if master >= 0:
+                os.close(master)
+            if created:
+                self.run(('docker', 'rm', '-f', name), timeout=30)
+
+    def ensure_network(self, settings):
+        present = self.run(('docker', 'network', 'ls', '--filter', 'name=^wildstone-routing$',
+                            '--format', '{{.ID}}'))
+        if not present.strip():
+            self.run(('docker', 'network', 'create', '--driver', 'bridge', '--subnet',
+                      settings.routing_subnet, '--label', 'wildstone.foundation=1', 'wildstone-routing'))
+        try:
+            entries = json.loads(self.run(('docker', 'network', 'inspect', 'wildstone-routing')))
+            if len(entries) != 1:
+                raise ValueError
+            network = entries[0]
+            if (network['Name'] != 'wildstone-routing' or network['Driver'] != 'bridge'
+                    or network['Internal'] is not False
+                    or network['Labels'].get('wildstone.foundation') != '1'
+                    or len(network['IPAM']['Config']) != 1
+                    or network['IPAM']['Config'][0]['Subnet'] != settings.routing_subnet):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise FoundationError('routing network conflict') from None
+
+    def compose(self, settings, project, *arguments):
+        if project not in ('identity', 'caddy', 'arcane', 'homarr'):
+            raise FoundationError('unknown project')
+        path = _layout(settings).repo / 'projects' / project
+        return self.run(('docker', 'compose', '--project-directory', str(path),
+                         '--env-file', str(path / '.env'), '-f', str(path / 'compose.yaml'),
+                         *arguments), timeout=240)
+
+    def start_service(self, settings, project, service):
+        self.compose(settings, project, 'up', '-d', '--no-recreate', '--wait',
+                     '--wait-timeout', '180', service)
+        identifier = self.compose(settings, project, 'ps', '-q', service).decode().strip()
+        if not identifier or len(identifier.split()) != 1:
+            raise FoundationError('service readback missing')
+        try:
+            observed = json.loads(self.run(('docker', 'inspect', identifier)))
+            if (len(observed) != 1 or observed[0]['State']['Running'] is not True
+                    or observed[0]['State']['Health']['Status'] != 'healthy'):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise FoundationError('service health readback failed') from None
+
+    def check_projects(self, settings):
+        for project in ('identity', 'caddy'):
+            try:
+                hashes = dict(line.split() for line in self.compose(
+                    settings, project, 'config', '--hash', '*').decode().splitlines())
+                identifiers = self.compose(settings, project, 'ps', '-a', '-q').decode().split()
+                if not identifiers:
+                    continue
+                observed = json.loads(self.run(('docker', 'inspect', *identifiers)))
+                if len(observed) != len(identifiers):
+                    raise ValueError
+                seen = set()
+                for entry in observed:
+                    labels = entry['Config']['Labels']
+                    service = labels['com.docker.compose.service']
+                    if (service in seen or service not in hashes
+                            or labels['com.docker.compose.project'] != 'wildstone-' + project
+                            or labels['com.docker.compose.config-hash'] != hashes[service]):
+                        raise ValueError
+                    seen.add(service)
+            except (ValueError, TypeError, KeyError):
+                raise FoundationError('existing Compose container conflict') from None
+
+    def export_root(self, settings):
+        payload = self.compose(settings, 'caddy', 'exec', '-T', 'caddy', 'cat',
+                               '/data/caddy/pki/authorities/local/root.crt')
+        try:
+            text = payload.decode('ascii')
+            if not re.fullmatch(r'-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n?', text):
+                raise ValueError
+            ssl.PEM_cert_to_DER_cert(text)
+        except (ValueError, UnicodeError):
+            raise FoundationError('public Caddy root is not a single certificate') from None
+        target = _layout(settings).repo / 'platform/caddy/wildstone-local-root.crt'
+        _safe_components(target)
+        if target.exists():
+            if target.read_bytes() != payload or stat.S_IMODE(target.stat().st_mode) != 0o644:
+                raise FoundationError('public root conflict')
+            return target
+        temporary = target.with_name('.public-root-' + secrets.token_hex(12))
+        try:
+            _write_new(temporary, payload, 0o644)
+            # Publish complete public bytes without replacing an unexpected file.
+            os.link(temporary, target, follow_symlinks=False)
+            descriptor = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        finally:
+            temporary.unlink(missing_ok=True)
+        if target.read_bytes() != payload:
+            raise FoundationError('public root readback failed')
+        return target
+
+    def probe_issuer(self, settings):
+        """Explicit ingress connection, verified hostname/SNI and public-root TLS.
+
+        This proves routing/trust, not that household DNS or client trust is set.
+        No redirects, proxies, alternate authorities or insecure TLS fallback.
+        """
+        host = 'auth.wildstone.home.arpa'
+        issuer = 'https://' + host
+        trust = _layout(settings).repo / 'platform/caddy/wildstone-local-root.crt'
+        try:
+            context = ssl.create_default_context(cafile=str(trust))
+
+            def unique(pairs):
+                value = {}
+                for key, item in pairs:
+                    if key in value:
+                        raise ValueError
+                    value[key] = item
+                return value
+
+            def get(path):
+                connection = http.client.HTTPSConnection(host, 443, context=context, timeout=10)
+                try:
+                    with socket.create_connection((settings.ingress, 443), timeout=10) as raw:
+                        connection.sock = context.wrap_socket(raw, server_hostname=host)
+                        connection.request('GET', path, headers={'Accept': 'application/json'})
+                        response = connection.getresponse()
+                        payload = response.read(1024 * 1024 + 1)
+                        if response.status != 200 or len(payload) > 1024 * 1024:
+                            raise ValueError
+                        return json.loads(payload, object_pairs_hook=unique,
+                                          parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+                finally:
+                    connection.close()
+
+            discovery = get('/.well-known/openid-configuration')
+            if discovery.get('issuer') != issuer:
+                raise ValueError
+            uri = urlsplit(discovery['jwks_uri'])
+            if (uri.scheme != 'https' or uri.netloc != host or not uri.path.startswith('/')
+                    or uri.path.startswith('//') or uri.query or uri.fragment):
+                raise ValueError
+            jwks = get(uri.path)
+            keys = jwks['keys']
+            if (not isinstance(keys, list) or not 1 <= len(keys) <= 16
+                    or not any(key.get('kty') == 'RSA' and key.get('alg') == 'RS256'
+                               and key.get('use') == 'sig' and key.get('kid')
+                               and key.get('n') and key.get('e') for key in keys)):
+                raise ValueError
+            return {'issuer': issuer, 'jwks_verified': True}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException):
+            raise FoundationError('trusted issuer discovery/JWKS readback failed') from None
+
+    def check_dependencies(self):
+        for name in ('sops', 'age-keygen', 'openssl', 'docker', 'git'):
+            if shutil.which(name) is None:
+                raise FoundationError('reviewed dependency unavailable: ' + name)
+
+
+@dataclass(frozen=True)
+class Settings:
+    root: Path
+    ingress: str
+    routing_subnet: str
+    uid: int
+    gid: int
+
+
+def _layout(settings):
+    return custody_api.Layout(settings.root / 'srv/wildstone/config',
+                              settings.root / 'var/lib/wildstone/custody/age.key',
+                              settings.root / 'run/wildstone/secrets')
+
+
+def _configuration(settings):
+    address = routes.validate_ingress_address(settings.ingress)
+    subnet = ipaddress.IPv4Network(settings.routing_subnet, strict=True)
+    if not any(subnet.subnet_of(net) for net in routes.PRIVATE_IPV4_NETWORKS):
+        raise FoundationError('routing subnet must be RFC1918')
+    if address in subnet:
+        raise FoundationError('routing subnet overlaps ingress')
+    if any(type(value) is not int or not 0 <= value <= 2147483647
+           for value in (settings.uid, settings.gid)):
+        raise FoundationError('explicit numeric ownership required')
+    root = Path(settings.root)
+    if not root.is_absolute() or str(root) != os.path.normpath(root) or any(
+            c not in '/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-' for c in str(root)):
+        raise FoundationError('unsafe root')
+    layout = _layout(settings)
+    manifest = routes.Manifest(1, 'internal', (
+        routes.Route('auth', 'auth.wildstone.home.arpa', 'wildstone-auth:9091'),
+        routes.Route('homarr', 'wildstone.home.arpa', 'household-hub:7575'),
+        routes.Route('arcane', 'arcane.wildstone.home.arpa', 'wildstone-arcane:3552'),
+    ))
+    config = {layout.repo / 'projects' / project / 'compose.yaml':
+              (SOURCE / 'platform' / project / 'compose.yaml').read_bytes()
+              for project in ('identity', 'caddy', 'homarr', 'arcane')}
+    common = {'WILDSTONE_ROUTING_NETWORK': 'wildstone-routing'}
+    secret_vars = {
+        'LLDAP_JWT_SECRET_FILE': 'lldap-jwt-secret', 'LLDAP_KEY_SEED_FILE': 'lldap-key-seed',
+        'LLDAP_BIND_PASSWORD_FILE': 'lldap-bind-password',
+        'AUTHELIA_SESSION_SECRET_FILE': 'authelia-session-secret',
+        'AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE': 'authelia-storage-encryption-key',
+        'AUTHELIA_RESET_PASSWORD_JWT_SECRET_FILE': 'authelia-reset-password-jwt-secret',
+        'AUTHELIA_OIDC_HMAC_SECRET_FILE': 'authelia-oidc-hmac-secret',
+        'AUTHELIA_OIDC_JWKS_FILE': 'authelia-oidc-jwks.pem',
+        'HOMARR_OIDC_CLIENT_SECRET_DIGEST_FILE': 'homarr-oidc-client-secret-digest',
+        'HOMARR_OIDC_CLIENT_SECRET_FILE': 'homarr-oidc-client-secret',
+        'HOMARR_AUTH_SECRET_FILE': 'homarr-auth-secret',
+        'HOMARR_ENCRYPTION_KEY_FILE': 'homarr-encryption-key',
+    }
+    state = root / 'srv/wildstone/platform'
+    envs = {
+        'identity': {'LLDAP_DATA_PATH': state / 'identity/lldap',
+                     'AUTHELIA_DATA_PATH': state / 'identity/authelia',
+                     'AUTHELIA_CONFIG_PATH': layout.repo / 'platform/identity'},
+        'caddy': {'CADDY_UID': settings.uid, 'CADDY_GID': settings.gid,
+                  'WILDSTONE_INGRESS_BIND_ADDRESS': address,
+                  'CADDY_CONFIG_DIR': layout.repo / 'platform/caddy',
+                  'CADDY_DATA_PATH': state / 'caddy/data',
+                  'CADDY_RUNTIME_CONFIG_PATH': state / 'caddy/config'},
+        'homarr': {'HOMARR_APPDATA_PATH': state / 'homarr/appdata',
+                   'CADDY_PUBLIC_ROOT_CA_FILE': layout.repo / 'platform/caddy/wildstone-local-root.crt'},
+        'arcane': {'PUID': settings.uid, 'PGID': settings.gid,
+                   'ARCANE_TRUSTED_PROXIES': subnet, 'ARCANE_DATA_PATH': state / 'arcane/data',
+                   'ARCANE_ENCRYPTION_KEY_FILE': layout.runtime / 'current/arcane/encryption-key',
+                   'ARCANE_ADMIN_PASSWORD_FILE': layout.runtime / 'current/arcane/initial-admin-password'},
+    }
+    for project in ('identity', 'homarr'):
+        for variable, name in secret_vars.items():
+            if (project == 'homarr') == (name in {'homarr-oidc-client-secret', 'homarr-auth-secret', 'homarr-encryption-key'}):
+                envs[project][variable] = layout.runtime / 'current/identity' / name
+    for project, values in envs.items():
+        config[layout.repo / 'projects' / project / '.env'] = ''.join(
+            f'{key}={value}\n' for key, value in sorted((common | values).items())).encode()
+    config[layout.repo / 'platform/identity/configuration.yml'] = (
+        SOURCE / 'platform/identity/config/configuration.yml').read_bytes()
+    config[layout.repo / 'platform/caddy/Caddyfile'] = routes.render_caddyfile(manifest).encode()
+    config[layout.repo / 'platform/caddy/dnsmasq.conf'] = routes.render_dnsmasq_fragment(manifest, address).encode()
+    config[layout.repo / 'platform/caddy/routes.json'] = json.dumps({
+        'schema_version': 1, 'certificate_mode': 'internal',
+        'routes': [vars(route) for route in manifest.routes]}, sort_keys=True).encode()
+    return config
+
+
+def plan(settings):
+    """Read-only, exact-input/config-byte-bound approval; no tool acquisition."""
+    config = _configuration(settings)
+    payload = json.dumps({str(path): hashlib.sha256(value).hexdigest()
+                          for path, value in sorted(config.items())}, sort_keys=True).encode()
+    # Include network/ownership even when a future canonical Compose stops using one.
+    payload += repr(settings).encode()
+    payload += hashlib.sha256(Path(__file__).read_bytes()).digest()
+    layout = _layout(settings)
+    return {'approval': hashlib.sha256(payload).hexdigest(),
+            'ownership': {'uid': settings.uid, 'gid': settings.gid},
+            'secret_paths': sorted(SECRET_PATHS),
+            'custody': {'repo': str(layout.repo), 'identity': str(layout.identity),
+                        'runtime': str(layout.runtime), 'document': 'foundation.sops.json'},
+            'temporary_helper': 'pinned authelia private-PTY client digest generation',
+            'images': sorted({image for path, content in config.items() if path.name == 'compose.yaml'
+                              for image in re.findall(r'^    image: (\S+)$', content.decode(), re.M)}),
+            'state_paths': [str(settings.root / 'srv/wildstone/platform' / name) for name in (
+                'identity/lldap', 'identity/authelia', 'caddy/data', 'caddy/config', 'homarr/appdata', 'arcane/data')],
+            'files': [str(path) for path in sorted(config)],
+            'routing_subnet': settings.routing_subnet,
+            'startup': ['lldap', 'caddy', 'authelia'],
+            'configured_only': ['arcane', 'homarr'], 'reboot_qualified': False,
+            'gates': ['private DNS and client trust', 'independent age escrow/backup',
+                      'Homarr/Arcane onboarding', 'boot-time secret reprojection']}
+
+
+def _safe_components(path):
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        current /= part
+        if current.is_symlink():
+            raise FoundationError('unexpected symlink')
+        if current.exists() and current != path and not current.is_dir():
+            raise FoundationError('unexpected path component')
+
+
+def _write_new(path, value, mode=0o600):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    with os.fdopen(fd, 'wb') as stream:
+        stream.write(value)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def verify(settings, *, custody=None):
+    """Read back exact configuration and same-boot complete secret generation."""
+    layout = _layout(settings)
+    custody = custody_api.SopsRunner() if custody is None else custody
+    try:
+        for path, value in _configuration(settings).items():
+            _safe_components(path)
+            metadata = path.stat()
+            is_project = path.is_relative_to(layout.repo / 'projects')
+            mode = 0o644 if path.name == 'Caddyfile' else (0o640 if is_project else 0o600)
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1
+                    or metadata.st_size != len(value)
+                    or stat.S_IMODE(metadata.st_mode) != mode
+                    or (is_project and metadata.st_gid != settings.gid)
+                    or metadata.st_uid != os.geteuid() or path.read_bytes() != value):
+                raise FoundationError('configuration conflict')
+        for directory in [layout.repo / 'projects', *(layout.repo / 'projects' / project
+                          for project in ('identity', 'caddy', 'homarr', 'arcane'))]:
+            _safe_components(directory)
+            metadata = directory.stat()
+            if (stat.S_IMODE(metadata.st_mode) != 0o750 or metadata.st_uid != os.geteuid()
+                    or metadata.st_gid != settings.gid):
+                raise FoundationError('project directory permission conflict')
+        for project in ('identity', 'caddy', 'homarr', 'arcane'):
+            if {p.name for p in (layout.repo / 'projects' / project).iterdir()} != {'compose.yaml', '.env'}:
+                raise FoundationError('unexpected project file')
+        if {p.name for p in (layout.repo / 'secrets').iterdir()} != {'foundation.sops.json'}:
+            raise FoundationError('unexpected secret document')
+        custody_api.verify_repository(layout, custody)
+        document = json.loads(custody.decrypt(
+            (layout.repo / 'secrets/foundation.sops.json').read_bytes(), layout.identity))
+        if {item['path'] for item in document['files']} != SECRET_PATHS or len(document['files']) != 14:
+            raise FoundationError('incomplete foundation document')
+        current = layout.runtime / 'current'
+        target = os.readlink(current)
+        if not __import__('re').fullmatch(r'generations/[0-9a-f]{24}', target):
+            raise FoundationError('unsafe runtime generation')
+        generation = layout.runtime / target
+        protected = [layout.runtime, layout.runtime / 'generations', generation,
+                     layout.identity.parent, layout.repo / 'secrets']
+        state = settings.root / 'srv/wildstone/platform'
+        for name in ('identity/lldap', 'identity/authelia', 'caddy/data', 'caddy/config',
+                     'homarr/appdata', 'arcane/data'):
+            path = state / name
+            _safe_components(path)
+            metadata = path.stat()
+            uid, gid = ((settings.uid, settings.gid) if name.startswith(('caddy/', 'arcane/'))
+                        else (os.geteuid(), os.getegid()))
+            if (not path.is_dir() or stat.S_IMODE(metadata.st_mode) != 0o700
+                    or metadata.st_uid != uid or metadata.st_gid != gid):
+                raise FoundationError('durable state ownership/permission conflict')
+        for path in protected:
+            _safe_components(path)
+            metadata = path.stat()
+            if (not path.is_dir() or stat.S_IMODE(metadata.st_mode) != 0o700
+                    or metadata.st_uid != os.geteuid()):
+                raise FoundationError('unsafe custody directory')
+        actual = set()
+        for path in generation.rglob('*'):
+            _safe_components(path)
+            if path.is_file():
+                actual.add(path.relative_to(generation).as_posix())
+            metadata = path.stat()
+            mode = 0o600 if path.is_file() else 0o700
+            if stat.S_IMODE(metadata.st_mode) != mode or metadata.st_uid != os.geteuid():
+                raise FoundationError('unsafe runtime permissions')
+        if actual != SECRET_PATHS:
+            raise FoundationError('incomplete runtime generation')
+        for item in document['files']:
+            path = generation / item['path']
+            if path.stat().st_nlink != 1 or path.read_text() != item['content']:
+                raise FoundationError('runtime secret conflict')
+        routes.load_manifest(layout.repo / 'platform/caddy/routes.json')
+    except FoundationError:
+        raise
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        raise FoundationError('foundation verification failed; preserve state for recovery') from None
+
+
+def start(settings, *, approval, runtime=None, custody=None):
+    """Start only identity/routing; never roll back or stop a working service."""
+    if approval is None or approval != plan(settings)['approval']:
+        raise FoundationError('explicit matching approval required')
+    verify(settings, custody=custody)
+    runtime = Runtime() if runtime is None else runtime
+    stage = 'network'
+    try:
+        runtime.ensure_network(settings)
+        runtime.check_projects(settings)
+        for project, service in (('identity', 'lldap'), ('caddy', 'caddy'), ('identity', 'authelia')):
+            stage = service
+            runtime.start_service(settings, project, service)
+            if service == 'caddy':
+                runtime.export_root(settings)
+        stage = 'trusted issuer readback'
+        runtime.probe_issuer(settings)
+    except (FoundationError, OSError, ValueError):
+        raise FoundationError('startup incomplete at ' + stage + '; existing state preserved') from None
+    return {'status': 'identity-routing-started', 'configured_only': ['arcane', 'homarr'],
+            'reboot_qualified': False, 'first_owner_required': True,
+            'gates': plan(settings)['gates']}
+
+
+def first_owner(settings, *, approval, username, email, display_name, custody=None):
+    """Use the existing TTY/private-password and crash-safe account workflow."""
+    if approval is None or approval != plan(settings)['approval']:
+        raise FoundationError('explicit matching approval required')
+    if settings.root != Path('/'):
+        raise FoundationError('first Owner CLI requires canonical guest paths')
+    verify(settings, custody=custody)
+    owner = _module('wildstone_foundation_first_owner', SOURCE / 'platform/identity/first_owner.py')
+    return owner.main(['--username', username, '--email', email, '--display-name', display_name])
+
+
+def prepare(settings, *, approval, crypto=None, custody=None):
+    if approval is None or approval != plan(settings)['approval']:
+        raise FoundationError('explicit matching approval required')
+    if settings.root == Path('/') and os.geteuid() != 0:
+        raise FoundationError('production preparation requires root')
+    config = _configuration(settings)
+    layout = _layout(settings)
+    for path in (*config, layout.identity, layout.runtime):
+        _safe_components(path)
+    if layout.repo.exists() or layout.identity.exists() or layout.runtime.exists():
+        verify(settings, custody=custody)
+        return {'status': 'verified-existing', 'configured_only': ['arcane', 'homarr'],
+                'reboot_qualified': False}
+    state = settings.root / 'srv/wildstone/platform'
+    _safe_components(state)
+    if state.exists():
+        raise FoundationError('unexpected durable foundation state')
+    crypto = Runtime() if crypto is None else crypto
+    custody = custody_api.SopsRunner() if custody is None else custody
+    crypto.check_dependencies()
+    document = generate_document(crypto)
+    custody_api.initialize_repository(layout, custody)
+    for path, value in config.items():
+        is_project = path.is_relative_to(layout.repo / 'projects')
+        _write_new(path, value, 0o640 if is_project else 0o600)
+        if is_project:
+            os.chown(path, os.geteuid(), settings.gid)
+            path.parent.chmod(0o750)
+            os.chown(path.parent, os.geteuid(), settings.gid)
+    projects = layout.repo / 'projects'
+    projects.chmod(0o750)
+    os.chown(projects, os.geteuid(), settings.gid)
+    for name in ('identity/lldap', 'identity/authelia', 'caddy/data', 'caddy/config',
+                 'homarr/appdata', 'arcane/data'):
+        path = settings.root / 'srv/wildstone/platform' / name
+        path.mkdir(mode=0o700, parents=True, exist_ok=False)
+        if name.startswith(('caddy/', 'arcane/')):
+            os.chown(path, settings.uid, settings.gid)
+    caddy_config = layout.repo / 'platform/caddy'
+    caddy_config.chmod(0o755)
+    (caddy_config / 'Caddyfile').chmod(0o644)
+    custody_api.seal_document(layout, custody, 'foundation', json.dumps(document).encode())
+    custody_api.verify_repository(layout, custody)
+    custody_api.project_document(layout, custody, 'foundation')
+    return {'status': 'configured', 'configured_only': ['arcane', 'homarr'],
+            'reboot_qualified': False}
