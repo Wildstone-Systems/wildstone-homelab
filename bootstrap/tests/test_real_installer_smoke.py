@@ -229,6 +229,23 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(module.public_image_error(normalized.encode(), reference), normalized)
 
 
+class ArcaneDiagnosticTests(unittest.TestCase):
+    def test_http_evidence_contains_status_and_authority_not_session_secrets(self):
+        module = guest_module()
+        token = 'REPLACED-private-token'
+        raw = __import__('json').dumps({'success': True, 'data': {
+            'success': True, 'status': 'authenticated', 'token': token,
+            'password': 'REPLACED-private-password'}}).encode()
+        result = module.arcane_response_evidence('/api/auth/login', raw)
+        self.assertEqual(result, {'success': True, 'data_success': True,
+                                 'auth_status': 'authenticated', 'token_present': True})
+        self.assertNotIn(token, repr(result))
+        self.assertNotIn('REPLACED-private-password', repr(result))
+        result = module.arcane_response_evidence('/api/auth/me', b'{"data":{"username":"wildstone-operator","isGlobalAdmin":true,"permissionsByEnv":{"global":[]}}}')
+        self.assertTrue(result['global_admin'])
+        self.assertTrue(result['global_permissions_list'])
+
+
 class ActualImageRefusalRegressionTests(unittest.TestCase):
     def test_docker_observed_missing_error_omits_docker_io_but_argv_stays_exact(self):
         from bootstrap import foundation_images

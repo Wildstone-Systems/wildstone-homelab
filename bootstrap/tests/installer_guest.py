@@ -332,6 +332,127 @@ def observe_health(foundation, settings):
     return health, images
 
 
+def arcane_response_evidence(path, raw):
+    """Closed HTTP observations only; never copy response/session/credential bytes."""
+    try:
+        document = json.loads(raw)
+        data = document.get('data') or {}
+        if path == '/api/auth/login':
+            status = data.get('status')
+            return {'success': document.get('success') is True,
+                    'data_success': data.get('success') is True,
+                    'auth_status': status if status in ('authenticated', 'password_change_required', 'mfa_required') else 'other',
+                    'token_present': isinstance(data.get('token'), str) and bool(data['token'])}
+        if path == '/api/auth/me':
+            return {'expected_username': data.get('username') == 'wildstone-operator',
+                    'global_admin': data.get('isGlobalAdmin') is True,
+                    'global_permissions_list': isinstance((data.get('permissionsByEnv') or {}).get('global'), list)}
+        if path == '/api/agents/0/settings/public':
+            values = [row.get('value') for row in document.get('settings', []) if row.get('key') == 'oidcEnabled']
+            return {'oidc_disabled': len(values) == 1 and values[0] in (False, 'false')}
+    except Exception:
+        pass
+    return {'unrecognized_response': True}
+
+
+def diagnose_arcane():
+    """Read-only state plus one explicitly authorized normal administrator probe.
+
+    No restart, configuration repair, password change, onboarding or reset.
+    All HTTP bytes pass unchanged to the production adapter in private memory.
+    """
+    source, foundation, settings = load_release()
+    runtime = foundation.Runtime()
+    result = {'status': 'diagnostic-only-original-cli-remains-FAIL', 'http': [], 'checks': {}}
+    checks = result['checks']
+    def check(name, action):
+        started = time.monotonic()
+        try:
+            value = action()
+            checks[name] = {'ok': True, 'elapsed_seconds': round(time.monotonic() - started, 3)}
+            return value
+        except Exception as error:
+            checks[name] = {'ok': False, 'error_class': type(error).__name__,
+                            'elapsed_seconds': round(time.monotonic() - started, 3)}
+            return None
+    env_path = Path('/srv/wildstone/config/projects/arcane/.env')
+    env = dict(line.split('=', 1) for line in env_path.read_text().splitlines() if '=' in line)
+    result['compose_env_sha256'] = hashlib.sha256(env_path.read_bytes()).hexdigest()
+    result['compose_identity'] = {key: env.get(key) for key in ('PUID', 'PGID', 'ARCANE_TRUSTED_PROXIES')}
+    check('foundation_verify', lambda: foundation.verify(settings))
+    check('arcane_project_config_image_mounts', lambda: runtime.check_projects(settings, projects=('arcane',)))
+    identifier = runtime.compose(settings, 'arcane', 'ps', '-a', '-q', 'arcane').decode().strip()
+    if not re.fullmatch('[0-9a-f]{64}', identifier):
+        result['container_missing'] = True
+        return result
+    entry = json.loads(runtime.run(('docker', 'inspect', identifier)))[0]
+    state = entry['State']
+    result['container'] = {'id': identifier, 'image_id': entry['Image'],
+        'configured_user': entry['Config'].get('User'), 'running': state['Running'],
+        'exit_code': state['ExitCode'], 'restart_count': entry['RestartCount'],
+        'started_at': state['StartedAt'], 'health': state.get('Health', {}).get('Status'),
+        'health_exit_codes': [row['ExitCode'] for row in state.get('Health', {}).get('Log', [])]}
+    actual_env = dict(value.split('=', 1) for value in entry['Config']['Env'] if '=' in value)
+    result['container_identity'] = {key: actual_env.get(key) for key in ('PUID', 'PGID')}
+    result['mounts'] = [{'source': row['Source'], 'destination': row['Destination'], 'rw': row['RW']}
+                        for row in entry['Mounts']]
+    result['secret_metadata'] = []
+    for name in ('encryption-key', 'initial-admin-password'):
+        info = Path('/run/wildstone/secrets/current/arcane/' + name).stat()
+        result['secret_metadata'].append({'name': name, 'uid': info.st_uid, 'gid': info.st_gid,
+                                         'mode': oct(info.st_mode & 0o777), 'bytes': info.st_size})
+    raw_logs = command(['docker', 'logs', '--tail', '150', identifier], allowed=(0,))
+    # Docker log text is never exported: report only closed error categories.
+    text = raw_logs.decode('utf-8', 'replace').lower()
+    result['log_codes'] = {code: text.count(code) for code in (
+        'permission denied', 'timeout', 'database is locked', 'no such file',
+        'invalid password', 'failed to read', 'failed to load', 'panic', 'error')}
+    result['log_bytes'] = len(raw_logs)
+    original_connection = foundation.http.client.HTTPSConnection
+    class ObservedConnection(original_connection):
+        def request(self, method, path, **kwargs):
+            self.observed = {'method': method, 'path': path, 'started': time.monotonic()}
+            result['http'].append(self.observed)
+            try:
+                self.observed['tls_version'] = self.sock.version()
+                self.observed['trusted_peer_certificate'] = bool(self.sock.getpeercert())
+                return super().request(method, path, **kwargs)
+            except Exception as error:
+                self.observed['error_class'] = type(error).__name__
+                raise
+        def getresponse(self):
+            try:
+                response = super().getresponse()
+                self.observed['status'] = response.status
+                observed = self.observed
+                original_read = response.read
+                def read(*args, **kwargs):
+                    try:
+                        raw = original_read(*args, **kwargs)
+                        observed['response'] = arcane_response_evidence(observed['path'], raw)
+                        return raw
+                    except Exception as error:
+                        observed['error_class'] = type(error).__name__
+                        raise
+                    finally:
+                        observed['elapsed_seconds'] = round(time.monotonic() - observed['started'], 3)
+                response.read = read
+                return response
+            except Exception as error:
+                self.observed['error_class'] = type(error).__name__
+                self.observed['elapsed_seconds'] = round(time.monotonic() - self.observed['started'], 3)
+                raise
+    foundation.http.client.HTTPSConnection = ObservedConnection
+    try:
+        value = check('approved_administrator_probe', lambda: runtime.probe_arcane(settings))
+        result['admin_verified'] = value == {'admin_verified': True}
+    finally:
+        foundation.http.client.HTTPSConnection = original_connection
+        for row in result['http']:
+            row.pop('started', None)
+    return result
+
+
 PROOF_STEPS = []
 
 
@@ -442,7 +563,7 @@ def settle():
 def main():
     import argparse
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument('--mode', choices=('baseline', 'setup', 'readback', 'proof', 'settle'), required=True)
+    parser.add_argument('--mode', choices=('baseline', 'setup', 'readback', 'proof', 'settle', 'diagnose-arcane'), required=True)
     parser.add_argument('--sha256')
     args = parser.parse_args()
     if os.geteuid() != 0:
@@ -454,6 +575,8 @@ def main():
             if not re.fullmatch('[a-f0-9]{64}', args.sha256 or ''):
                 raise ValueError('archive digest required')
             result = setup(args.sha256)
+        elif args.mode == 'diagnose-arcane':
+            result = diagnose_arcane()
         elif args.mode == 'readback':
             result = readback()
         elif args.mode == 'settle':

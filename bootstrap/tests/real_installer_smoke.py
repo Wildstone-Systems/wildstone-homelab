@@ -101,7 +101,7 @@ def prepare_disk(lease, image, budget):
         raise
 
 
-def execute(output, *, archive=None, checksum=None, baseline_only=False):
+def execute(output, *, archive=None, checksum=None, baseline_only=False, failure_hook=None):
     """No target argument exists: only a new loopback-only QEMU can be touched."""
     if os.environ.get('WILDSTONE_INSTALLER_VM') != '1':
         raise ValueError('set WILDSTONE_INSTALLER_VM=1 for the isolated guest operation')
@@ -186,6 +186,16 @@ def execute(output, *, archive=None, checksum=None, baseline_only=False):
             setup = guest('setup', timeout=4800)
             report['setup'] = setup
             if setup['status'] != 'ready-for-readback':
+                # Diagnose while the exact failed guest still exists. A task-owned
+                # bounded hook may inspect/prove a candidate fix before finally cleanup.
+                try:
+                    report['arcane_diagnostic'] = guest('diagnose-arcane', timeout=240)
+                except Exception:
+                    report['arcane_diagnostic'] = {'status': 'diagnostic-failed-private-details-withheld'}
+                report['stage'] = 'failed-cli-diagnostic-held'
+                (output / 'progress.json').write_text(json.dumps(report))
+                if failure_hook is not None:
+                    failure_hook(key=key, port=port, process=process, budget=budget, guest=guest)
                 raise ValueError('CLI failed; no manual installer bypass permitted')
             report['stage'] = 'application-readback'
             (output / 'progress.json').write_text(json.dumps(report))
