@@ -19,7 +19,7 @@ class GuidedSetupTests(unittest.TestCase):
     def run_setup(self, answers, *, prepare_error=None, start_error=None, owner_status=0,
                   preflight_status=0, dependencies_error=None, verify_error=None,
                   terminal_available=True, effective_uid=0, arcane_error=None,
-                  arcane_result=None, arcane_callbacks=None):
+                  arcane_result=None, arcane_callbacks=None, homarr_callbacks=None, start_result=None):
         from bootstrap import install, foundation, preflight
         events = []
         output = io.StringIO()
@@ -60,7 +60,7 @@ class GuidedSetupTests(unittest.TestCase):
             events.append(('start', settings, approval))
             if start_error:
                 raise start_error
-            return {'status': 'identity-routing-started'}
+            return {'status': 'identity-routing-started'} if start_result is None else start_result
 
         def owner(settings, **kwargs):
             events.append(('owner', settings, kwargs))
@@ -85,7 +85,7 @@ class GuidedSetupTests(unittest.TestCase):
                 return arcane_callbacks[1](settings, approval=approval)
             if arcane_error:
                 raise arcane_error
-            return {'status': 'arcane-ready'} if arcane_result is None else arcane_result
+            return {'status': 'arcane-ready', 'route': 'https://arcane.wildstone.home.arpa'} if arcane_result is None else arcane_result
 
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch('sys.stdin', terminal))
@@ -103,6 +103,13 @@ class GuidedSetupTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(foundation, 'first_owner', side_effect=owner))
             stack.enter_context(mock.patch.object(foundation, 'arcane_plan', side_effect=arcane_plan))
             stack.enter_context(mock.patch.object(foundation, 'start_arcane', side_effect=start_arcane))
+            if homarr_callbacks:
+                for name, callback in homarr_callbacks.items():
+                    target = install if name == '_onboard_homarr' else foundation
+                    stack.enter_context(mock.patch.object(target, name, side_effect=callback))
+            else:
+                stack.enter_context(mock.patch.object(foundation, 'homarr_plan',
+                    return_value={'approval': 'REPLACED-homarr-approval'}))
             # Any escaped runtime callback is a test failure, not a host operation.
             for target in ('subprocess.Popen', 'os.open', 'os.mkdir', 'os.chown', 'socket.socket'):
                 stack.enter_context(mock.patch(target, side_effect=AssertionError(target)))
@@ -279,6 +286,33 @@ class GuidedSetupTests(unittest.TestCase):
                     if failure in ('image', 'health'):
                         runtime.probe_arcane.assert_not_called()
 
+    def test_homarr_exact_plan_and_separate_start_approval(self):
+        import json
+        planned = {'approval': 'REPLACED-homarr-approval', 'startup': ['homarr'],
+                   'effects': 'startup only; no login'}
+        plan = mock.Mock(return_value=planned)
+        start = mock.Mock(return_value={'status': 'homarr-available-unonboarded',
+            'route': 'https://wildstone.home.arpa', 'dashboard_ready': False,
+            'user_authenticated': False, 'onboarding_verified': False,
+            'client_dns_verified': False, 'client_trust_verified': False, 'reboot_qualified': False})
+        for tail in ([], ['no'], ['START-HOMARR'], ['start-homarr']):
+            plan.reset_mock()
+            start.reset_mock()
+            from bootstrap import foundation
+            manifest = mock.Mock(routes=[mock.Mock(host=host) for host in (
+                'wildstone.home.arpa', 'auth.wildstone.home.arpa', 'arcane.wildstone.home.arpa')])
+            with mock.patch.object(foundation.routes, 'load_manifest', return_value=manifest):
+                status, output, events = self.run_setup(self.settings_answers + self.owner_answers +
+                    ['start-arcane'] + tail, homarr_callbacks={'homarr_plan': plan, 'start_homarr': start})
+            self.assertEqual(status, 3, output)
+            plan.assert_called_once()
+            self.assertIn(json.dumps(planned, indent=2, sort_keys=True), output)
+            self.assertEqual(start.call_count, int(tail == ['start-homarr']))
+            if start.called:
+                self.assertEqual(start.call_args.kwargs, {'approval': planned['approval']})
+                self.assertIn('Homarr availability (not onboarding)', output)
+            self.assertNotIn('Verified dashboard URL:', output)
+
     def test_partial_start_failure_reports_exact_bounded_readback(self):
         from bootstrap import foundation
         status, output, events = self.run_setup([
@@ -398,6 +432,7 @@ class InstallCliTests(unittest.TestCase):
         self.assertIn('plan-only', result.stdout)
         self.assertIn('no host inspection', result.stdout)
         self.assertIn('not implemented', result.stdout)
+        self.assertIn('fresh Homarr onboarding', result.stdout)
         self.assertIn('LLDAP -> Caddy -> Authelia -> Arcane -> Homarr', result.stdout)
         for prerequisite in ['Ubuntu Server 24.04', 'Docker Engine', 'Docker Compose', 'SOPS', 'age']:
             self.assertIn(prerequisite, result.stdout)
