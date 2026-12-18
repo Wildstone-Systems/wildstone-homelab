@@ -254,6 +254,55 @@ class ArcaneDiagnosticTests(unittest.TestCase):
         self.assertTrue(result['global_permissions_list'])
 
 
+class ArcaneLoginBudgetRegressionTests(unittest.TestCase):
+    def test_bcrypt_login_read_budget_does_not_relax_connect_tls_or_other_reads(self):
+        from unittest import mock
+        from bootstrap import foundation as f
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            settings=f.Settings(Path(tmp),'10.0.2.15','172.29.240.0/24',1000,1000)
+            password=f._layout(settings).runtime/'current/arcane/initial-admin-password'
+            password.parent.mkdir(parents=True)
+            password.write_text('REPLACED-private-test-password')
+            budgets=[]
+            wrapped=mock.Mock()
+            wrapped.budget=10
+            def settimeout(value):
+                wrapped.budget=value
+                budgets.append(value)
+            wrapped.settimeout.side_effect=settimeout
+            responses=[{'settings':[{'key':'oidcEnabled','value':False}]},
+                       {'success':True,'data':{'success':True,'status':'authenticated'}},
+                       {'data':{'username':'wildstone-operator','isGlobalAdmin':True,'permissionsByEnv':{'global':[]}}}]
+            connections=[]
+            def connection(*args,**kwargs):
+                self.assertEqual(kwargs['timeout'],10)
+                index=len(connections)
+                item=mock.Mock()
+                def getresponse():
+                    if index==1 and wrapped.budget<30:
+                        raise TimeoutError('simulated slow password verification')
+                    response=mock.Mock(status=200)
+                    response.read.return_value=json.dumps(responses[index]).encode()
+                    response.getheaders.return_value=[('Set-Cookie','__Host-token=REPLACED-session; Secure; HttpOnly; Path=/')] if index==1 else []
+                    return response
+                item.getresponse.side_effect=getresponse
+                connections.append(item)
+                return item
+            with mock.patch.object(f.ssl,'create_default_context') as context, \
+                    mock.patch.object(f.socket,'create_connection') as connect, \
+                    mock.patch.object(f.http.client,'HTTPSConnection',side_effect=connection):
+                context.return_value.wrap_socket.return_value=wrapped
+                try:
+                    result=f.Runtime().probe_arcane(settings)
+                except f.FoundationError:
+                    result={'admin_verified':False}
+            self.assertEqual(result,{'admin_verified':True})
+            self.assertEqual(budgets,[10,30,10])
+            self.assertEqual([call.kwargs['timeout'] for call in connect.call_args_list],[10,10,10])
+            self.assertEqual(len(connections),3)
+
+
 class ArcaneHealthBudgetRegressionTests(unittest.TestCase):
     def test_outer_deadline_allows_cli_startup_but_http_health_stays_two_seconds(self):
         compose = (Path(__file__).resolve().parents[2] / 'platform/arcane/compose.yaml').read_text()

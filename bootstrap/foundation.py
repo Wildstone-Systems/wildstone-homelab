@@ -428,6 +428,10 @@ class Runtime:
                 try:
                     with socket.create_connection((settings.ingress, 443), timeout=10) as raw:
                         connection.sock = context.wrap_socket(raw, server_hostname=host)
+                        # Password verification can be CPU-bound on a supported
+                        # small host. Keep connect/TLS and other reads at 10s;
+                        # allow only this login response 30s, with no retry.
+                        connection.sock.settimeout(30 if method == 'POST' and path == '/api/auth/login' else 10)
                         headers = {'Accept': 'application/json', **(auth or {})}
                         if body is not None:
                             headers['Content-Type'] = 'application/json'
