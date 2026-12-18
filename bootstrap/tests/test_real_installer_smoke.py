@@ -191,5 +191,16 @@ class CleanupTests(unittest.TestCase):
                     acquire.assert_not_called()
 
 
+class DiagnosticTests(unittest.TestCase):
+    def test_missing_image_diagnostic_preserves_only_public_reference_error(self):
+        module = guest_module()
+        reference = 'example.invalid/service:v1@sha256:' + 'a' * 64
+        message = 'Error response from daemon: No such image: ' + reference + '\n'
+        self.assertEqual(module.public_image_error(message.encode(), reference), message.strip())
+        self.assertEqual(module.public_image_error(b'Error response from daemon: REPLACED-private', reference), 'withheld')
+        normalized = 'Error response from daemon: No such image: example.invalid/service@sha256:' + 'a' * 64
+        self.assertEqual(module.public_image_error(normalized.encode(), reference), normalized)
+
+
 if __name__ == '__main__':
     unittest.main()

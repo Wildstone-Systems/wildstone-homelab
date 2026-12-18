@@ -259,9 +259,48 @@ def setup(digest):
                 'start-arcane', 'start-homarr', 'onboard-homarr', 'homarr-password', 'install-boot'}
     ready = (result['returncode'] in (0, 3) and required <= set(result['events']) and
              result['markers'][MARKERS[2]] and result['markers'][MARKERS[3]])
-    return dict(result, status='ready-for-readback' if ready else 'FAIL',
-                operator_prerequisites=['isolated-guest-hosts', 'explicit-public-ca-client-context'],
-                workarounds=[])
+    report = dict(result, status='ready-for-readback' if ready else 'FAIL',
+                  operator_prerequisites=['isolated-guest-hosts', 'explicit-public-ca-client-context'],
+                  workarounds=[])
+    if not ready and 'gid' in result['events'] and 'images' not in result['events']:
+        report['failure_diagnostic'] = diagnose_image_plan(source)
+    return report
+
+
+def public_image_error(raw, reference):
+    repository, digest = reference.split('@')
+    untagged = repository.rsplit(':', 1)[0]
+    aliases = {reference, untagged + '@' + digest}
+    aliases |= {value.removeprefix('docker.io/') for value in tuple(aliases)}
+    aliases |= {value.removeprefix('docker.io/library/') for value in tuple(aliases)}
+    text = raw.decode('utf-8', 'replace').strip()
+    for prefix in ('Error response from daemon: No such image: ', 'Error: No such image: '):
+        if text.startswith(prefix) and text[len(prefix):] in aliases:
+            return text
+    return 'withheld'
+
+
+def diagnose_image_plan(source):
+    """Explicit read-only failure diagnosis, never a replacement pull/install step."""
+    import sys
+    sys.path.insert(0, str(source))
+    from bootstrap import foundation_images
+    observations = []
+
+    class Recording(foundation_images.Runtime):
+        def run(self, argv, *, timeout):
+            if tuple(argv[:3]) != ('docker', 'image', 'inspect') or len(argv) != 4:
+                raise ValueError('diagnostic mutation refused')
+            result = super().run(argv, timeout=timeout)
+            observations.append({'reference': argv[3], 'returncode': result.returncode,
+                                 'missing_image_error': public_image_error(result.stderr, argv[3])})
+            return result
+    try:
+        foundation_images.plan(source, runtime=Recording())
+        status = 'inspection-now-succeeded-original-cli-still-FAIL'
+    except Exception:
+        status = 'image-plan-refused'
+    return {'status': status, 'read_only_diagnostic': True, 'observations': observations}
 
 
 def observe_health(foundation, settings):
