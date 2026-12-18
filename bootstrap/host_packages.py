@@ -155,12 +155,15 @@ def propose(observation, policy, *, root="/"):
 class PackageCommandRunner:
     """Run apt with closed stdin, fixed environment and a five-minute timeout."""
 
-    def run(self, argv):
+    def run(self, argv, *, apt_config=None):
+        environment = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/nonexistent",
+                       "LC_ALL": "C", "LANG": "C", "DEBIAN_FRONTEND": "noninteractive",
+                       "NEEDRESTART_MODE": "l"}
+        if apt_config is not None:
+            environment["APT_CONFIG"] = str(apt_config)
         return subprocess.run(tuple(argv), stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, timeout=300, check=False, shell=False,
-                              env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/nonexistent",
-                                   "LC_ALL": "C", "LANG": "C", "DEBIAN_FRONTEND": "noninteractive",
-                                   "NEEDRESTART_MODE": "l"})
+                              env=environment)
 
 
 @dataclass(frozen=True)
