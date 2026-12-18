@@ -203,6 +203,45 @@ class CleanupTests(unittest.TestCase):
             self.assertEqual(unrelated.read_text(), 'preserve')
             self.assertNotIn('REPLACED-secret-error', repr(report))
 
+    def test_late_readback_failure_is_preserved_before_owned_cleanup(self):
+        from unittest.mock import Mock, patch
+        from bootstrap.tests import real_installer_smoke as harness
+        import json
+        events=[]
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            artifact=root/'unit-only-mocked.tar.gz'
+            artifact.write_bytes(b'unit-only-mocked-archive-not-real-acceptance')
+            checksum=root/'unit-only-mocked.sha256'
+            checksum.write_text(hashlib.sha256(artifact.read_bytes()).hexdigest()+'  '+artifact.name+'\n')
+            process=Mock(pid=os.getpid())
+            retired=[False]
+            process.poll.side_effect=lambda:0 if retired[0] else None
+            def stop(*args):
+                events.append('cleanup')
+                retired[0]=True
+            def run(argv,**kwargs):
+                if argv[0]=='ssh-keygen':
+                    key=Path(argv[-1]);key.write_text('UNIT-ONLY-FAKE-SSH-KEY')
+                    key.with_suffix('.pub').write_text('ssh-ed25519 '+'A'*32)
+                command=argv[-1]
+                if '--mode baseline' in command:return json.dumps({'status':'clean'}).encode()
+                if '--mode setup' in command:return json.dumps({'status':'ready-for-readback'}).encode()
+                if '--mode readback' in command:return json.dumps({'status':'FAIL','stage':'unit-fixture'}).encode()
+                return b''
+            with patch.dict(os.environ,TMPDIR=tmp,WILDSTONE_INSTALLER_VM='1'), \
+                    patch.object(harness.vm,'acquire_image',return_value=Mock()), \
+                    patch.object(harness,'prepare_disk',side_effect=lambda lease,*args:lease.create_file('vm.qcow2')), \
+                    patch.object(harness.vm,'run',side_effect=run), \
+                    patch.object(harness.vm,'pin_guest_host_key'),patch.object(harness.vm,'wait_ssh'), \
+                    patch.object(harness.vm,'scp'),patch.object(harness.vm,'stop_qemu',side_effect=stop), \
+                    patch.object(harness.subprocess,'Popen',return_value=process):
+                report=harness.execute(root/'owned',archive=artifact,checksum=checksum,
+                                       failure_hook=lambda **state:events.append('preserved'))
+            self.assertEqual(events,['preserved','cleanup'])
+            self.assertEqual(report['status'],'FAIL')
+            self.assertTrue(report['cleanup_verified'])
+
     def test_existing_or_outside_scratch_output_is_refused_before_image_acquisition(self):
         from unittest.mock import patch
         from bootstrap.tests import real_installer_smoke as harness

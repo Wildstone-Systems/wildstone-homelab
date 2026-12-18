@@ -227,6 +227,10 @@ def execute(output, *, archive=None, checksum=None, baseline_only=False, failure
     except Exception:
         # Transport exceptions may contain output. Never publish arbitrary text.
         report['failure'] = 'bounded operation failed at recorded stage; no workaround applied'
+        if (failure_hook is not None and report['stage'] in ('application-readback', 'one-reboot')
+                and process is not None and process.poll() is None):
+            (output / 'progress.json').write_text(json.dumps(report))
+            failure_hook(key=key, port=port, process=process, budget=budget, guest=guest)
     finally:
         cleanup_errors = []
         def cleanup(name, callback):
