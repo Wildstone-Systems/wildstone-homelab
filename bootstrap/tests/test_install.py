@@ -13,6 +13,249 @@ import io
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class PrerequisiteCliTests(unittest.TestCase):
+    """Only injected acquisition and preflight callbacks; no host commands."""
+
+    def test_default_profile_acquisition_requires_exact_approval_before_readback(self):
+        from bootstrap import install, prerequisites as p, preflight
+        from types import SimpleNamespace
+        plan = p.Plan('/', 'absent', (), (('/etc/apt/sources.list', 'REPLACED-hash'),),
+                      (('docker-ce', 'REPLACED-version'),), ('docker-ce=REPLACED-version',),
+                      ('sops',), (('git', 'git version 2.43.0'),), 'REPLACED-profile', ())
+        policy = p.default_policy()
+        for answer in ('no', 'acquire', plan.operation_id):
+            events, output = [], io.StringIO()
+            with contextlib.redirect_stdout(output), \
+                 mock.patch.object(p, 'prepare', side_effect=lambda value: events.append('inspect') or plan), \
+                 mock.patch.object(p, 'execute', side_effect=lambda *a, **k: events.append(('execute', k)) or
+                                   SimpleNamespace(status='ready')) as execute, \
+                 mock.patch('builtins.input', return_value=answer):
+                ready = install._acquire_prerequisites(policy)
+            self.assertEqual(bool(ready), answer == plan.operation_id)
+            if ready:
+                self.assertEqual(events, ['inspect', ('execute', {'approval': plan.operation_id})])
+                execute.assert_called_once_with(plan, policy, approval=plan.operation_id)
+            else:
+                execute.assert_not_called()
+            for text in ('docker-ce', 'REPLACED-version', 'REPLACED-hash', '/usr/local/bin/sops',
+                         p.TOOLS['sops']['url'], p.TOOLS['sops']['sha256'], 'no-upgrade'):
+                self.assertIn(text, output.getvalue())
+
+    def test_setup_without_policy_uses_release_profile_before_strict_preflight(self):
+        from bootstrap import install, prerequisites as p, preflight, foundation
+        from types import SimpleNamespace
+        output = io.StringIO(); output.isatty = lambda: True
+        terminal = io.StringIO(); terminal.isatty = lambda: True
+        events = []
+        policy = p.default_policy()
+        with contextlib.redirect_stdout(output), mock.patch('sys.stdin', terminal), \
+             mock.patch('os.geteuid', return_value=0), \
+             mock.patch.object(p, 'default_policy', return_value=policy) as default, \
+             mock.patch.object(install, '_acquire_prerequisites', side_effect=lambda value: events.append('acquire') or True), \
+             mock.patch.object(preflight, 'run_preflight', side_effect=lambda value: events.append('strict') or SimpleNamespace(result='pass')), \
+             mock.patch.object(foundation.Runtime, 'check_dependencies', side_effect=lambda: events.append('tools')), \
+             mock.patch.object(install, '_identity_creation_allowed', return_value=True), \
+             mock.patch('builtins.input', side_effect=EOFError):
+            self.assertEqual(install.main(['--setup']), 0)
+        default.assert_called_once()
+        self.assertEqual(events, ['acquire', 'strict', 'tools'])
+
+
+    def test_acquired_prerequisites_are_reported_on_cancellation_without_false_no_changes(self):
+        from bootstrap import install, prerequisites as p, preflight, foundation
+        from types import SimpleNamespace
+        output = io.StringIO(); output.isatty = lambda: True
+        terminal = io.StringIO(); terminal.isatty = lambda: True
+        with contextlib.redirect_stdout(output), mock.patch('sys.stdin', terminal), \
+             mock.patch('os.geteuid', return_value=0), \
+             mock.patch.object(install, '_acquire_prerequisites', return_value='acquired'), \
+             mock.patch.object(preflight, 'run_preflight', return_value=SimpleNamespace(result='pass')), \
+             mock.patch.object(foundation.Runtime, 'check_dependencies'), \
+             mock.patch.object(install, '_identity_creation_allowed', return_value=True), \
+             mock.patch('builtins.input', side_effect=EOFError):
+            self.assertEqual(install.main(['--setup']), 3)
+        self.assertIn('prerequisite acquisition/post-readback', output.getvalue())
+        self.assertNotIn('no changes made', output.getvalue())
+
+    def test_acquisition_faults_and_decline_never_reach_strict_preflight(self):
+        from bootstrap import install, prerequisites as p, preflight
+        output = io.StringIO(); output.isatty = lambda: True
+        terminal = io.StringIO(); terminal.isatty = lambda: True
+        for outcome in (False, p.Error('REPLACED-private-diagnostic')):
+            with contextlib.redirect_stdout(output), mock.patch('sys.stdin', terminal), \
+                 mock.patch('os.geteuid', return_value=0), \
+                 mock.patch.object(install, '_acquire_prerequisites', side_effect=outcome if isinstance(outcome, Exception)
+                                   else lambda value: outcome), \
+                 mock.patch.object(preflight, 'run_preflight') as strict, \
+                 mock.patch('builtins.input', side_effect=AssertionError('no foundation prompts')):
+                self.assertEqual(install.main(['--setup']), 1 if isinstance(outcome, Exception) else 0)
+            strict.assert_not_called()
+        self.assertNotIn('REPLACED-private-diagnostic', output.getvalue())
+
+    def test_reviewed_policy_cannot_change_canonical_foundation_root_ownership(self):
+        import json
+        from bootstrap import install, prerequisites, preflight
+        output = io.StringIO(); output.isatty = lambda: True
+        terminal = io.StringIO(); terminal.isatty = lambda: True
+        policy = json.loads((ROOT / 'bootstrap/ubuntu-24.04-amd64-policy.json').read_text())
+        for owner in ({'expected_uid': 1000}, {'expected_gid': 1000}, {'path': '/srv/other'}):
+            data = json.loads(json.dumps(policy))
+            data['storage']['local_path'].update(owner)
+            if 'path' in owner:
+                data['installation']['identity_path'] = '/srv/other/.installation.json'
+            with contextlib.redirect_stdout(output), mock.patch('sys.stdin', terminal), \
+                 mock.patch('os.geteuid', return_value=0), \
+                 mock.patch.object(preflight, '_load_policy_text', return_value=json.dumps(data)), \
+                 mock.patch.object(install, '_acquire_prerequisites') as acquire, \
+                 mock.patch.object(preflight, 'run_preflight') as strict:
+                self.assertEqual(install.main(['--setup', '--policy', '/reviewed.json']), 1)
+            acquire.assert_not_called(); strict.assert_not_called()
+        self.assertIn('root:root', output.getvalue())
+
+    def test_real_prerequisite_api_fake_runner_acquire_decline_noop_and_failure(self):
+        from bootstrap import install, prerequisites as p
+        from bootstrap.tests.test_prerequisites import PrerequisitesTests
+        real_prepare, real_execute = p.prepare, p.execute
+        for outcome in ('decline', 'ready', 'noop', 'failed', 'blocked', 'bad-source'):
+            with self.subTest(outcome=outcome):
+                fixture = PrerequisitesTests(); fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                fixture.runner.tools = {'git': 'git version 2.43.0', 'sops': 'sops 3.13.3',
+                                        'age': 'v1.4.0', 'age-keygen': 'v1.4.0'}
+                if outcome == 'noop':
+                    fixture.all_installed()
+                if outcome == 'failed':
+                    fixture.runner.after_install = lambda: (_ for _ in ()).throw(OSError('REPLACED-private'))
+                if outcome == 'bad-source':
+                    fixture.runner.overrides[('apt-get', '-o', 'APT::Update::Error-Mode=any', 'update')] = subprocess.CompletedProcess((), 100, '', '')
+                original_run = fixture.runner.run
+                def run(argv):
+                    result = original_run(argv)
+                    if outcome == 'blocked' and '--simulate' in argv:
+                        result.stdout += 'Inst libexample [1.0] (2.0 Ubuntu:noble [amd64])\n'
+                    return result
+                def prepare(policy, **kwargs):
+                    return real_prepare(policy, root=fixture.root, command_runner=fixture.runner, architecture='x86_64')
+                def execute(plan, policy, *, approval):
+                    return real_execute(plan, policy, approval=approval, root=fixture.root,
+                                        command_runner=fixture.runner, architecture='x86_64')
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), \
+                     mock.patch.object(p, 'prepare', side_effect=prepare), \
+                     mock.patch.object(p, 'execute', side_effect=execute) as apply, \
+                     mock.patch.object(fixture.runner, 'run', side_effect=run), \
+                     mock.patch('subprocess.Popen', side_effect=AssertionError('real command forbidden')), \
+                     mock.patch('socket.socket', side_effect=AssertionError('network forbidden')), \
+                     mock.patch('builtins.input', side_effect=lambda label: 'no' if outcome == 'decline' else
+                                prepare(fixture.policy).operation_id) as prompt:
+                    if outcome in ('failed', 'blocked', 'bad-source'):
+                        with self.assertRaises(p.Error):
+                            install._acquire_prerequisites(fixture.policy)
+                    else:
+                        self.assertEqual(bool(install._acquire_prerequisites(fixture.policy)), outcome != 'decline')
+                installed = [c for c in fixture.runner.calls if c[0] == 'apt-get' and
+                             'install' in c and '--simulate' not in c]
+                self.assertEqual(len(installed), int(outcome in ('ready', 'failed')))
+                if outcome in ('noop', 'blocked', 'bad-source'):
+                    prompt.assert_not_called(); apply.assert_not_called()
+                if outcome == 'noop':
+                    self.assertIn('read-only no-op', output.getvalue())
+                    self.assertFalse(any(c[0] == 'apt-get' for c in fixture.runner.calls))
+                self.assertNotIn('REPLACED-private', output.getvalue())
+
+
+class InstallationIdentityTests(unittest.TestCase):
+    """Disposable receipt files only; owner override is confined to these fixtures."""
+
+    def test_fresh_receipt_atomic_exact_mode_preserved_on_rerun(self):
+        import tempfile
+        from bootstrap import install, prerequisites
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(install, '_ROOT_OWNER', (os.getuid(), os.getgid())):
+            root = Path(directory)
+            target = root / 'srv/wildstone/.installation.json'
+            target.parent.mkdir(parents=True)
+            policy = prerequisites.default_policy()
+            for mask in (0o022, 0o077):
+                target.unlink(missing_ok=True)
+                before_mask = os.umask(mask)
+                try:
+                    install._installation_identity(policy, root=root, create=True)
+                finally:
+                    os.umask(before_mask)
+                self.assertEqual(target.read_bytes(), b'{"identity":"wildstone-foundation-v1"}\n')
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(target.stat().st_nlink, 1)
+                before = (target.read_bytes(), target.stat().st_ino, target.stat().st_mtime_ns)
+                install._installation_identity(policy, root=root, create=False)
+                self.assertEqual(before, (target.read_bytes(), target.stat().st_ino, target.stat().st_mtime_ns))
+            target.write_bytes(b' { "identity": "wildstone-foundation-v1" }\n')
+            before = target.read_bytes()
+            install._installation_identity(policy, root=root, create=True)
+            self.assertEqual(target.read_bytes(), before)
+
+    def test_only_absent_root_can_authorize_receipt_creation(self):
+        import tempfile
+        from dataclasses import replace
+        from bootstrap import install, prerequisites, foundation
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(install, '_ROOT_OWNER', (os.getuid(), os.getgid())):
+            local = Path(directory) / 'installation'
+            policy = prerequisites.default_policy()
+            policy = replace(policy, local_path=replace(policy.local_path, path=str(local)),
+                             installation_identity_path=str(local / '.installation.json'))
+            self.assertTrue(install._identity_creation_allowed(policy))
+            local.mkdir()
+            with self.assertRaises(foundation.FoundationError):
+                install._identity_creation_allowed(policy)
+            install._installation_identity(policy, create=True)
+            self.assertFalse(install._identity_creation_allowed(policy))
+            with mock.patch.object(install, '_ROOT_OWNER', (-1, -1)), self.assertRaises(foundation.FoundationError):
+                install._installation_identity(policy, create=True)
+            target = local / '.installation.json'
+            alias = local / 'alias'; os.link(target, alias)
+            with self.assertRaises(foundation.FoundationError):
+                install._installation_identity(policy, create=True)
+            alias.unlink()
+
+    def test_racing_receipt_is_never_overwritten_and_temporary_is_removed(self):
+        import tempfile
+        from bootstrap import install, prerequisites
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(install, '_ROOT_OWNER', (os.getuid(), os.getgid())):
+            root = Path(directory); policy = prerequisites.default_policy()
+            target = root / 'srv/wildstone/.installation.json'; target.parent.mkdir(parents=True)
+            link = os.link
+            def raced(source, destination, **kwargs):
+                target.write_bytes(b'REPLACED-foreign-receipt')
+                link(source, destination, **kwargs)
+            with mock.patch('os.link', side_effect=raced), self.assertRaises(FileExistsError):
+                install._installation_identity(policy, root=root, create=True)
+            self.assertEqual(target.read_bytes(), b'REPLACED-foreign-receipt')
+            self.assertEqual(list(target.parent.iterdir()), [target])
+
+    def test_missing_foreign_linked_wrong_mode_receipts_never_repaired(self):
+        import tempfile
+        from bootstrap import install, prerequisites, foundation
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(install, '_ROOT_OWNER', (os.getuid(), os.getgid())):
+            root = Path(directory); policy = prerequisites.default_policy()
+            target = root / 'srv/wildstone/.installation.json'; target.parent.mkdir(parents=True)
+            with self.assertRaises(foundation.FoundationError):
+                install._installation_identity(policy, root=root, create=False)
+            for data, mode in ((b'{"identity":"foreign"}', 0o600),
+                               (b'{"identity":"wildstone-foundation-v1"}', 0o644),
+                               (b'{"identity":"foreign","identity":"wildstone-foundation-v1"}', 0o600)):
+                target.write_bytes(data); target.chmod(mode)
+                with self.assertRaises(foundation.FoundationError):
+                    install._installation_identity(policy, root=root, create=True)
+                self.assertEqual(target.read_bytes(), data)
+            target.unlink(); target.symlink_to('missing')
+            with self.assertRaises(foundation.FoundationError):
+                install._installation_identity(policy, root=root, create=True)
+            self.assertTrue(target.is_symlink())
+
+
 class BootInstallCliTests(unittest.TestCase):
     def test_boot_step_separate_approval_and_honest_status(self):
         from bootstrap import boot_install, install
@@ -57,8 +300,11 @@ class GuidedSetupTests(unittest.TestCase):
     def run_setup(self, answers, *, prepare_error=None, start_error=None, owner_status=0,
                   preflight_status=0, dependencies_error=None, verify_error=None,
                   terminal_available=True, effective_uid=0, arcane_error=None,
-                  arcane_result=None, arcane_callbacks=None, homarr_callbacks=None, start_result=None):
-        from bootstrap import install, foundation, preflight
+                  arcane_result=None, arcane_callbacks=None, homarr_callbacks=None, start_result=None,
+                  receipt_error=None):
+        from bootstrap import install, foundation, preflight, prerequisites
+        from types import SimpleNamespace
+        policy_text = (ROOT / 'bootstrap/ubuntu-24.04-amd64-policy.json').read_text()
         events = []
         output = io.StringIO()
         terminal = io.StringIO()
@@ -73,10 +319,9 @@ class GuidedSetupTests(unittest.TestCase):
             except StopIteration:
                 raise EOFError from None
 
-        def inspect(argv, *, stdout, stderr):
-            events.append(('preflight', tuple(argv)))
-            stdout.write('{"result":"pass","findings":[]}')
-            return preflight_status
+        def inspect(policy):
+            events.append(('preflight', policy))
+            return SimpleNamespace(result='pass' if preflight_status == 0 else 'refuse')
 
         def dependencies():
             events.append(('dependencies',))
@@ -87,6 +332,11 @@ class GuidedSetupTests(unittest.TestCase):
             events.append(('verify', settings))
             if verify_error:
                 raise verify_error
+
+        def receipt(*args, **kwargs):
+            events.append(('receipt', kwargs))
+            if receipt_error:
+                raise receipt_error
 
         def prepare(settings, *, approval):
             events.append(('prepare', settings, approval))
@@ -131,7 +381,12 @@ class GuidedSetupTests(unittest.TestCase):
             stack.enter_context(contextlib.redirect_stderr(output))
             stack.enter_context(mock.patch('builtins.input', side_effect=prompt))
             stack.enter_context(mock.patch('os.geteuid', return_value=effective_uid))
-            stack.enter_context(mock.patch.object(preflight, 'main', side_effect=inspect))
+            stack.enter_context(mock.patch.object(preflight, 'run_preflight', side_effect=inspect))
+            stack.enter_context(mock.patch.object(preflight, '_load_policy_text', return_value=policy_text))
+            stack.enter_context(mock.patch.object(install, '_acquire_prerequisites', return_value=True))
+            stack.enter_context(mock.patch.object(install, '_identity_creation_allowed', return_value=True, create=True))
+            stack.enter_context(mock.patch.object(install, '_installation_identity',
+                side_effect=receipt))
             stack.enter_context(mock.patch.object(foundation.Runtime, 'check_dependencies',
                                                   side_effect=dependencies))
             stack.enter_context(mock.patch.object(foundation, 'prepare', side_effect=prepare))
@@ -157,6 +412,30 @@ class GuidedSetupTests(unittest.TestCase):
             except SystemExit as error:
                 status = error.code
         return status, output.getvalue(), events
+
+    def test_receipt_only_follows_approved_successful_preparation_readback(self):
+        from bootstrap import foundation
+        status, output, events = self.run_setup(self.settings_answers + ['prepare'])
+        stages = [e[0] for e in events]
+        self.assertIn('receipt', stages)
+        self.assertEqual(stages[stages.index('receipt') - 1], 'verify')
+        self.assertEqual(next(e[1] for e in events if e[0] == 'receipt'), {'create': True})
+        self.assertIn('/srv/wildstone/.installation.json', output)
+        for options in ({'verify_error': foundation.FoundationError('REPLACED')},
+                        {'prepare_error': foundation.FoundationError('REPLACED')}):
+            status, output, events = self.run_setup(self.settings_answers + ['prepare'], **options)
+            self.assertFalse(any(e[0] == 'receipt' for e in events))
+        status, output, events = self.run_setup(self.settings_answers + ['no'])
+        self.assertFalse(any(e[0] == 'receipt' for e in events))
+
+    def test_receipt_failure_stops_before_services_and_never_claims_preparation_complete(self):
+        status, output, events = self.run_setup(self.settings_answers + ['prepare', 'start'],
+            receipt_error=OSError('REPLACED-private'))
+        self.assertEqual(status, 1)
+        self.assertIn('incomplete at installation receipt', output)
+        self.assertNotIn('REPLACED-private', output)
+        self.assertIn('Verified this run: none.', output)
+        self.assertFalse(any(e[0] in ('start', 'owner') for e in events))
 
     def test_boot_step_follows_successful_onboarding_and_preserves_honest_status(self):
         from bootstrap import foundation, install
@@ -192,7 +471,7 @@ class GuidedSetupTests(unittest.TestCase):
         ])
         self.assertEqual(status, 3, output)  # bounded success, full install incomplete
         stages = [event[0] for event in events if event[0] != 'prompt']
-        self.assertEqual(stages, ['preflight', 'dependencies', 'prepare', 'verify', 'start', 'owner',
+        self.assertEqual(stages, ['preflight', 'dependencies', 'prepare', 'verify', 'receipt', 'start', 'owner',
                                   'arcane_plan', 'arcane_plan_output'])
         self.assertFalse(any(e[0] == 'start_arcane' for e in events))
         preparation = next(event for event in events if event[0] == 'prepare')
@@ -216,7 +495,7 @@ class GuidedSetupTests(unittest.TestCase):
         status, output, events = self.run_setup(self.settings_answers + self.owner_answers + ['start-arcane'])
         self.assertEqual(status, 3, output)
         stages = [e[0] for e in events if e[0] not in ('prompt', 'arcane_plan_output')]
-        self.assertEqual(stages, ['preflight', 'dependencies', 'prepare', 'verify',
+        self.assertEqual(stages, ['preflight', 'dependencies', 'prepare', 'verify', 'receipt',
                                   'start', 'owner', 'arcane_plan', 'start_arcane'])
         planned = next(e for e in events if e[0] == 'arcane_plan_output')
         started = next(e for e in events if e[0] == 'start_arcane')
@@ -523,7 +802,7 @@ class InstallCliTests(unittest.TestCase):
     def test_invalid_or_missing_inputs_refuse_without_echoing_values(self):
         marker = 'REPLACED-private-input'
         for arguments in [(), ('--apply',), ('--yes',), ('--pl',),
-                          ('--setup',), ('--setup', '--plan'), ('--set',),
+                          ('--setup', '--plan'), ('--set',),
                           ('--plan', '--policy', marker),
                           ('--setup', '--policy', '/qualified-policy.json', '--password', marker),
                           ('--plan', '--owner-password', marker),

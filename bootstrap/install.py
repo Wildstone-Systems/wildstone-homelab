@@ -1,12 +1,71 @@
 """Read-only scope preview and bounded five-service terminal setup."""
 
 import argparse
-import io
 import json
 import os
 from pathlib import Path
 import stat
 import sys
+import tempfile
+
+
+_ROOT_OWNER = (0, 0)
+
+
+def _identity_creation_allowed(policy):
+    from bootstrap import foundation
+    local = Path(policy.local_path.path)
+    foundation._safe_components(local)
+    if not local.exists():
+        return True
+    _installation_identity(policy)
+    return False
+
+
+def _installation_identity(policy, *, root=Path('/'), create=False):
+    """Installer receipt only: never infer authority to repair existing installation data."""
+    from bootstrap import foundation, preflight
+    local = root / policy.local_path.path.lstrip('/')
+    target = root / policy.installation_identity_path.lstrip('/')
+    foundation._safe_components(target)
+    metadata = local.lstat()
+    if (not stat.S_ISDIR(metadata.st_mode) or
+            (metadata.st_uid, metadata.st_gid) != _ROOT_OWNER):
+        raise foundation.FoundationError('installation root ownership conflict')
+    if not target.exists() and create:
+        fd, temporary = tempfile.mkstemp(prefix='.installation-', dir=target.parent)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                if (os.fstat(stream.fileno()).st_uid, os.fstat(stream.fileno()).st_gid) != _ROOT_OWNER:
+                    os.fchown(stream.fileno(), *_ROOT_OWNER)
+                stream.write((json.dumps({'identity': policy.expected_installation_identity},
+                                         separators=(',', ':')) + '\n').encode())
+                stream.flush()
+                os.fsync(stream.fileno())
+            # A complete receipt becomes visible atomically, never replacing even a racing file.
+            os.link(temporary, target, follow_symlinks=False)
+        finally:
+            os.unlink(temporary)
+        directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            metadata = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or
+                    stat.S_IMODE(metadata.st_mode) != 0o600 or
+                    (metadata.st_uid, metadata.st_gid) != _ROOT_OWNER or metadata.st_size > 1048576):
+                raise ValueError
+            raw = stream.read(1048577)
+            value = preflight._strict_json_loads(raw.decode('utf-8'))
+            if len(raw) > 1048576 or value != {'identity': policy.expected_installation_identity}:
+                raise ValueError
+    except (OSError, ValueError, UnicodeError):
+        raise foundation.FoundationError('installation receipt missing or conflicting; preserve state') from None
 
 
 def _onboard_homarr(settings, owner, installed_routes):
@@ -70,7 +129,48 @@ def _install_boot(source, root):
     return True
 
 
-def _setup(policy):
+def _acquire_prerequisites(policy) -> str | None:
+    """Online scratch-only inspection; installed effects need the exact human token."""
+    from dataclasses import asdict
+    from bootstrap import prerequisites as acquisition
+    print('Prerequisite inspection: verify Ubuntu 24.04 amd64 and current runtime/tools. '
+          'Missing packages require signed metadata downloads and simulation in private '
+          'temporary scratch only; no shared apt cache, package install or service change yet.')
+    proposed = acquisition.prepare(policy)
+    print('Exact prerequisite operation (local inventory; keep this output private):')
+    print(json.dumps(asdict(proposed), indent=2, sort_keys=True))
+    print('Existing supported tools/runtime are preserved, not repinned. '
+          'No removals or upgrades: no-upgrade policy cannot be overridden by approval.')
+    if proposed.runtime == 'absent':
+        from bootstrap import host_packages
+        print('New Docker source/key destinations: ' + host_packages.SOURCE_PATH + ', ' + host_packages.KEY_PATH)
+        print(host_packages.SOURCE)
+        print('Bundled Docker signing key SHA-256: ' + acquisition._DOCKER['key_sha256'])
+    for name in proposed.missing_tools:
+        print(json.dumps({'tool': name, 'destination': '/usr/local/bin/' + name,
+                          'mode': '0755', **acquisition.TOOLS[name]}, sort_keys=True))
+    if proposed.blocked_changes:
+        print('Refused: simulated upgrades/removals require a separately reviewed policy revision.')
+        raise acquisition.Error('OS package changes/removals require policy revision')
+    if not proposed.packages and not proposed.requests and not proposed.missing_tools:
+        print('Prerequisites already installed: read-only no-op; no acquisition approval or writes.')
+        return 'existing'
+    print('Approval permits only this exact new package closure, owned Docker source/key '
+          'if missing, and hash-verified missing tools. Package maintainer scripts may '
+          'start Docker. No curl-to-shell, full upgrade, removal or replacement. '
+          'Failure/uncertainty requires inspection and a fresh approved plan; no automatic retry.')
+    if input('Type the exact prerequisite operation ID ' + proposed.operation_id + ' to approve: ') != proposed.operation_id:
+        print('Prerequisite acquisition declined; no installed changes made.')
+        return None
+    result = acquisition.execute(proposed, policy, approval=proposed.operation_id)
+    if result.status != 'ready':
+        print('Prerequisite acquisition incomplete/uncertain; preserve state and inspect before retrying.')
+        raise acquisition.Error('prerequisite post-readback missing')
+    print('Prerequisites verified by actual post-acquisition readback; foundation not installed yet.')
+    return 'acquired'
+
+
+def _setup(policy_path=None):
     # Imports are deliberately lazy: --plan remains free of inspection/tool calls.
     from bootstrap import foundation, preflight
 
@@ -80,6 +180,7 @@ def _setup(policy):
     dashboard_verified = False
     boot_verified = False
     attempted = 'none'
+    prerequisites_acquired = False
     try:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             print('Setup refused: use an interactive local terminal; passwords use private /dev/tty.')
@@ -87,21 +188,36 @@ def _setup(policy):
         if os.geteuid() != 0:
             print('Setup refused: local root authority is required; no changes made.')
             return 2
-        print('Five-service setup increment only, NOT a complete installer release.\n'
-              'Requires already installed prerequisites and a maintainer-qualified preflight policy.\n'
-              'No package acquisition or qualification is performed; fixtures are not release policy.')
-        report_output, diagnostics = io.StringIO(), io.StringIO()
-        result = preflight.main(['--policy', policy], stdout=report_output, stderr=diagnostics)
-        if result != 0:
-            print('Setup refused: strict preflight did not pass. Run python3 -m bootstrap.preflight '
-                  '--policy with the qualified policy; resolve its refusals before retrying. '
-                  'Missing Docker/Compose requires the separately reviewed prerequisite path; '
-                  'Git/SOPS/age acquisition is not provided here. No changes made.')
+        from bootstrap import prerequisites
+        policy = (prerequisites.default_policy() if policy_path is None else
+                  preflight.PreflightPolicy.from_mapping(preflight._strict_json_loads(
+                      preflight._load_policy_text(policy_path))))
+        # Foundation creates a root-owned canonical root, not the Caddy service UID.
+        # Refuse incompatible operator policies rather than weakening storage checks.
+        if (policy.local_path.path != '/srv/wildstone' or
+                (policy.local_path.expected_uid, policy.local_path.expected_gid) != (0, 0)):
+            print('Setup refused: foundation requires /srv/wildstone owned root:root. '
+                  'Caddy/Arcane directory ownership does not change the installation root policy.')
+            raise foundation.FoundationError('foundation requires canonical root-owned storage policy')
+        print('Guided foundation setup; full release/cold-boot qualification remains outstanding. '
+              'Release profile: Ubuntu 24.04 amd64. Default 10 GiB free-space guard is '
+              'provisional headroom, NOT a qualified hardware minimum. CPU/RAM sizing is unqualified.')
+        attempted = 'prerequisite acquisition'
+        acquisition = _acquire_prerequisites(policy)
+        if not acquisition:
+            return 0
+        prerequisites_acquired = acquisition == 'acquired'
+        if prerequisites_acquired:
+            verified.append('prerequisite acquisition/post-readback')
+        attempted = 'none'
+        report = preflight.run_preflight(policy)
+        if report.result not in ('pass', 'warn'):
+            print('Setup refused: strict post-acquisition preflight did not pass. '
+                  'Preserve state; inspect the read-only preflight report and resolve refusals. '
+                  'No foundation preparation or startup attempted.')
             return 1
-        report = json.loads(report_output.getvalue())
-        if report['result'] not in ('pass', 'warn'):
-            raise ValueError
         foundation.Runtime().check_dependencies()
+        create_identity = _identity_creation_allowed(policy)
         ingress = input('Private RFC1918 ingress IPv4 address: ')
         subnet = input('Nonoverlapping RFC1918 routing subnet (CIDR): ')
         uid = int(input('Reviewed Caddy/Arcane numeric UID: '))
@@ -118,12 +234,20 @@ def _setup(policy):
               'and one complete secret projection. It may pull/run/remove the pinned Authelia '
               'private-PTY digest helper. It does NOT start the foundation services.\n'
               'Existing exact state is verified, never silently overwritten or regenerated.')
+        print('Installer receipt after successful preparation verification only: ' +
+              policy.installation_identity_path + ' identity=' + policy.expected_installation_identity +
+              '; root-owned 0600 atomic exclusive publication on a fresh root. '
+              'Existing receipts must match and remain byte-identical; foreign/missing existing '
+              'installation receipts are never repaired. This is installer metadata, not user data.')
         if input('Type prepare to approve ONLY this preparation: ') != 'prepare':
-            print('Declined; no changes made.')
-            return 0
+            print('Foundation preparation declined; earlier approved prerequisite effects are preserved.')
+            return 3 if prerequisites_acquired else 0
         attempted = 'preparation'
         foundation.prepare(settings, approval=plan['approval'])
         foundation.verify(settings)
+        attempted = 'installation receipt'
+        _installation_identity(policy, create=create_identity)
+        attempted = 'preparation'
         verified.append('preparation/configuration/current secret generation')
         print('Preparation verified. Separate startup approval: create/verify wildstone-routing; '
               'Compose up --no-recreate LLDAP -> Caddy -> Authelia, verify health, '
@@ -223,7 +347,7 @@ def _setup(policy):
         return 3
     except (EOFError, KeyboardInterrupt):
         print('Input cancelled; no further operations attempted.')
-        return 3 if attempted != 'none' else 0
+        return 3 if attempted != 'none' or prerequisites_acquired else 0
     except Exception as error:
         # Decode only the approved start API's closed, redacted stage messages.
         # Everything else (including arbitrary tool/exception text) stays private.
@@ -260,11 +384,11 @@ def _setup(policy):
                   'and offline unit graph before retrying. No Docker restart or reboot attempted.')
         # Never echo raw inputs, private paths, tool output or exception details.
         print('Setup refused or incomplete at ' + (
-            'prerequisite inspection/settings validation (before mutation)' if attempted == 'none'
+            'prerequisite inspection/settings validation' if attempted == 'none'
             else attempted) + '. '
               'Preserve existing state; inspect prerequisites/conflicts before rerunning. '
               'Required installed tools: Docker/Compose, Git, SOPS, age-keygen, OpenSSL. '
-              'Use qualified inputs and reviewed acquisition; no automatic installation/fallback.')
+              'Review the prerequisite operation and preserved state; no automatic retry/fallback.')
         return 1
     finally:
         print('Verified this run: ' + ('; '.join(verified) if verified else 'none') + '.')
@@ -327,11 +451,9 @@ def main(argv=None):
                       help='inspect foundation scope only; not an executable deployment plan')
     mode.add_argument('--setup', action='store_true',
                       help='guided five-service increment; full installer not implemented')
-    parser.add_argument('--policy', help='maintainer-qualified preflight policy; required for --setup')
+    parser.add_argument('--policy', help='optional reviewed operator preflight policy; --setup defaults to the release-owned Ubuntu profile')
     arguments = parser.parse_args(argv)
     if arguments.setup:
-        if not arguments.policy:
-            parser.error('policy required')
         return _setup(arguments.policy)
     if arguments.policy is not None:
         parser.error('policy only allowed with setup')
@@ -343,9 +465,10 @@ No credentials are accepted or generated. No approval to apply is recorded.
 Prerequisites (NOT verified):
 - Ubuntu Server 24.04 LTS, x86-64; operator with local root authority.
 - Python 3 for this CLI; Docker Engine and Docker Compose plugin for deployment.
-  Missing Docker is not a passed preflight; prerequisite installation is not implemented.
+  Missing Docker is not a passed preflight. --setup can propose release-owned acquisition.
 - Git, SOPS and age for local configuration and independently escrowed secret custody.
-- Qualified CPU/RAM/disk, storage ownership, required mounts and installation identity;
+- Storage ownership, required mounts and installation identity; CPU/RAM sizing unqualified.
+  Default 10 GiB free-space guard is provisional headroom, not a qualified minimum;
   /srv/wildstone is the default state root. Never create substitute media directories.
 - Confirmed private ingress address, available TCP 80/443 and loopback 127.0.0.1:17170,
   DNS for household/auth/Arcane names, synchronized time, and client CA trust.
@@ -354,7 +477,17 @@ Prerequisites (NOT verified):
 Read-only host inspection is a separate existing command:
   python3 -m bootstrap.preflight --policy /path/to/qualified-policy.json
 Policy thresholds and tool versions require qualification; checked-in fixtures are
-not qualification authority. This preview never runs host probes or bypasses refusal.
+not qualification authority. --setup defaults to the release-owned Ubuntu 24.04 amd64
+profile; optional --policy supplies reviewed operator configuration. This preview
+never runs host probes or bypasses refusal. --setup first inspects runtime/tools,
+uses private scratch signed apt metadata/simulation when packages are missing,
+shows exact versions/sources/destinations, and requires the exact operation ID
+before acquiring new packages/hash-pinned tools. Existing supported state is a
+read-only no-op. Upgrades/removals and untrusted source changes are refused.
+After strict post-acquisition preflight, a separate foundation preparation plan
+discloses a root:root 0600 installation receipt at /srv/wildstone/.installation.json
+(identity wildstone-foundation-v1). Only successful approved fresh preparation
+verification permits atomic exclusive creation; existing bytes are preserved.
 
 Intended foundation dependency order (not shell commands):
 1. LLDAP — platform/identity/compose.yaml; directory, loopback-only administration.
@@ -368,8 +501,9 @@ Intended foundation dependency order (not shell commands):
    Separate --setup approvals can perform fresh private boards/links/ACL onboarding.
 
 Full release installation is not implemented. --setup supports bounded approved
-preparation/startup/account/fresh onboarding with read-back, not clean-host package
-acquisition, qualified cold-boot behavior or safe completed Homarr rerun verification.
+prerequisite acquisition and preparation/startup/account/fresh onboarding with read-back.
+Assembled fresh-VM acquisition, qualified cold-boot behavior and safe completed
+Homarr rerun verification remain release gates.
 Recovery: incomplete until off-host backup and a demonstrated restore exist.
 SSH and direct Compose recovery must remain independent of these services.
 """)

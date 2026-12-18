@@ -377,24 +377,55 @@ shared identity project twice. Current Compose definitions remain authoritative
 for image digests, mounts, secrets and per-service dependencies. This is not yet
 a host-specific executable plan. The separate guided increment below presents
 real adapter plans with approval and read-back for preparation, accounts and
-fresh dashboard onboarding. Clean-host package wiring, boot integration,
-completed Homarr rerun compatibility and assembled archive/disposable-VM
+fresh dashboard onboarding. Release-owned prerequisite acquisition is wired;
+boot integration, completed Homarr rerun compatibility and assembled archive/disposable-VM
 qualification remain release work. The preview claims no usable homepage or
 successful release. Recovery remains incomplete until off-host backups and a
 demonstrated restore exist.
 
 ## Guided five-service setup increment (not the full installer)
 
-For controlled qualification with **already installed, qualified prerequisites**,
-an interactive local root operator can run:
+For controlled qualification on Ubuntu Server 24.04 amd64 with Python 3.12+,
+the standard Ubuntu apt/dpkg/keyring/HTTPS trust, an interactive local root
+operator can run (from the verified extracted release root):
 
 ```bash
-python3 -B -m bootstrap.install --setup --policy /path/to/qualified-policy.json
+sudo python3 -B -m bootstrap.install --setup
+# Optional: substitute a reviewed operator preflight policy, not a schema fixture.
+sudo python3 -B -m bootstrap.install --setup --policy /path/to/reviewed-policy.json
 ```
 
-Strict preflight and installed Git/SOPS/age-keygen/OpenSSL/Docker checks precede
-mutation. Qualified policy comes from maintainer qualification, not the schema
-fixture. No package acquisition or arbitrary-version qualification is performed.
+`--setup` defaults to the release-owned
+[`ubuntu-24.04-amd64-policy.json`](ubuntu-24.04-amd64-policy.json), not a fixture.
+No operator package/version/source research is required. An explicit `--policy`
+is parsed with the same strict no-follow/duplicate-key-refusing policy reader;
+foundation storage must remain `/srv/wildstone` owned **root:root**, matching actual
+foundation preparation. Caddy/Arcane durable subdirectory UID/GID is separate.
+The default **10 GiB free-space guard is provisional headroom**, not a qualified
+hardware minimum; CPU/RAM sizing remains unqualified.
+
+Root and interactive-terminal checks precede acquisition. The prerequisite API
+checks the supported platform/runtime before package planning; unknown, partial
+or conflicting installations are refused, not repaired. Missing packages trigger
+**online signed metadata/simulation in private scratch only**, not an install or
+a shared apt-cache write. The wizard displays current package/tool inventory,
+exact new package versions and requests, source hashes, Docker's official source
+and bundled signing-key digest/destinations, and each missing tool URL, artifact
+SHA-256 and `/usr/local/bin` destination. See [PREREQUISITES.md](PREREQUISITES.md)
+for release-owned pins and trust limits. Keep this local inventory output private.
+
+Before installed changes, type the **exact displayed prerequisite operation ID**.
+No `--yes`, automatic approval, curl-to-shell, replacement, removal, upgrade or
+implicit retry exists. A blocked upgrade/removal diff cannot be approved.
+Execution rechecks the plan, installs only the approved new package closure and
+hash-verified missing tools, then reads actual versions/capabilities back. Package
+maintainer scripts can start Docker. Failure/uncertainty stops the wizard, preserves
+state and requires a fresh inspected plan. Supported already-installed state is
+shown as a read-only no-op, without an acquisition approval or writes.
+
+Only after prerequisite readiness does **strict post-acquisition preflight** run,
+followed by installed Git/SOPS/age-keygen/OpenSSL/Docker dependency checks.
+A refusal never reaches foundation settings/preparation/startup.
 The wizard collects ingress IPv4, nonoverlapping routing CIDR and reviewed numeric
 Caddy runtime and Caddy/Arcane durable-directory ownership, then presents exact
 existing adapter plans. Arcane separately runs with supported `PUID=0, PGID=0`
@@ -402,12 +433,23 @@ to consume root-owned mode-`0600` file secrets; its direct Docker socket already
 confers host-root authority. The preparation plan discloses this runtime identity.
 Production paths are canonical; there is no alternate-root runtime option.
 
-Seven separate, exact confirmations gate the existing APIs (boot installation is optional):
+After prerequisite acquisition, seven separate, exact confirmations gate the
+existing APIs (boot installation is optional):
 
 1. `prepare`: display `foundation.plan`, invoke `foundation.prepare`, then
    `foundation.verify`. Configure all projects and complete secret generation/
    projection; the pinned private-PTY Authelia digest helper may run. No foundation
-   service starts yet. Preserve exact state and refuse conflicting edits.
+   service starts yet. Preserve exact state and refuse conflicting edits. The plan
+   also discloses the installer receipt: `/srv/wildstone/.installation.json`,
+   root:root, mode `0600`, `identity=wildstone-foundation-v1` under the default
+   profile. Only a root observed absent before preparation can receive a new
+   receipt, **after approved preparation and successful foundation verification**.
+   Complete fsynced bytes are atomically published without replacement and read
+   back; exact existing receipts retain their bytes/inode/mtime. Foreign, linked,
+   malformed or permission/ownership-conflicting receipts are never repaired.
+   The receipt is installer metadata, not user data. An interrupted preparation
+   that created a root but never published its verified receipt is intentionally
+   refused on rerun for manual diagnosis, not silently adopted.
 2. `start`: `foundation.start` creates/verifies routing, starts LLDAP → Caddy →
    Authelia without recreation, verifies health, exports only the public Caddy
    root and verifies trusted issuer discovery/JWKS. Require its successful receipt.
@@ -491,20 +533,20 @@ still execute on a CLI rerun. Inspect [Homarr recovery procedures](../platform/h
 and private evidence after interruption; never remove receipts or automatically
 retry an ambiguous write.
 
-Exit `0`: help/preview or cancellation before mutation. Exit `1`: refusal or
+Exit `0`: help/preview, acquisition decline, or cancellation before installed mutation. Exit `1`: refusal or
 failed/uncertain execution. Exit `2`: invalid arguments or missing terminal/root
 authority. Exit `3`: approved partial work left in place, **including successful
 five-service and dashboard server-side readback**, because full release gates
 remain. `--plan` still performs no inspection, package/file/network/account/
 container effects and no approval recording.
 
-Outstanding release gates: approved prerequisite acquisition/qualified bundled
-policy wiring; boot-helper payload integration and actual cold-boot behavior/order;
+Outstanding release gates: actual release-owned prerequisite acquisition through
+the assembled fresh CLI; boot-helper payload integration and actual cold-boot behavior/order;
 exact-head archive closure and extracted entrypoint qualification; assembled
 clean-VM archive install, real LLDAP→Authelia→Homarr Owner login and independent
 Arcane login; real ordinary-user denial, interruption/resume and completed-rerun
 compatibility; published artifact/checksum readback and operator trial. All real
-VM/Docker/package/live-auth writes remain paused pending infrastructure capacity.
+VM/Docker/package/live-auth qualification is separate from the fake-only CLI tests.
 No source-only fake test substitutes for those gates.
 
 On clients, point `wildstone.home.arpa`, `auth.wildstone.home.arpa` and
