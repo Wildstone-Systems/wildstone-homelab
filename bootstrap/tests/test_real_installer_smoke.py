@@ -106,6 +106,120 @@ class TerminalTests(unittest.TestCase):
         self.assertNotIn('REPLACED-runtime-only', repr(driver.events))
 
 
+class AcceleratorTests(unittest.TestCase):
+    def test_kvm_probe_refuses_missing_denied_wrong_api_and_create_refusal(self):
+        from unittest.mock import patch
+        from bootstrap.tests import real_installer_smoke as harness
+        for failure in (FileNotFoundError(), PermissionError()):
+            with self.subTest(failure=type(failure).__name__), \
+                    patch.object(harness.os, 'open', side_effect=failure), \
+                    patch.object(harness.os, 'close') as close:
+                with self.assertRaisesRegex(ValueError, 'required KVM unavailable or unusable'):
+                    harness.check_kvm()
+                close.assert_not_called()
+        for replies in ([11], [12, PermissionError()]):
+            with self.subTest(replies=replies), \
+                    patch.object(harness.os, 'open', return_value=40) as opened, \
+                    patch('fcntl.ioctl', side_effect=replies) as ioctl, \
+                    patch.object(harness.os, 'close') as close:
+                with self.assertRaisesRegex(ValueError, 'required KVM unavailable or unusable'):
+                    harness.check_kvm()
+                opened.assert_called_once_with('/dev/kvm', os.O_RDWR | os.O_CLOEXEC)
+                close.assert_called_once_with(40)
+                self.assertEqual(ioctl.call_args_list[0].args, (40, 0xAE00, 0))
+
+    def test_kvm_probe_proves_vm_creation_then_closes_both_descriptors(self):
+        from unittest.mock import patch, call
+        from bootstrap.tests import real_installer_smoke as harness
+        with patch.object(harness.os, 'open', return_value=40), \
+                patch('fcntl.ioctl', side_effect=[12, 41]) as ioctl, \
+                patch.object(harness.os, 'close') as close:
+            harness.check_kvm()
+        self.assertEqual(ioctl.call_args_list, [call(40, 0xAE00, 0), call(40, 0xAE01, 0)])
+        self.assertEqual(close.call_args_list, [call(41), call(40)])
+
+    def test_required_kvm_refuses_before_archive_output_image_or_qemu_effects(self):
+        from unittest.mock import patch
+        from bootstrap.tests import real_installer_smoke as harness
+        for open_error, replies in ((FileNotFoundError(), []), (PermissionError(), []),
+                                    (None, [11]), (None, [12, PermissionError()])):
+            with self.subTest(open_error=open_error, replies=replies), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / 'must-not-exist'
+                with patch.dict(os.environ, TMPDIR=tmp, WILDSTONE_INSTALLER_VM='1'), \
+                        patch.object(harness.os, 'open', side_effect=open_error, return_value=40), \
+                        patch('fcntl.ioctl', side_effect=replies), \
+                        patch.object(harness.os, 'close'), \
+                        patch.object(harness, 'read_archive') as archive, \
+                        patch.object(harness.vm, 'acquire_image') as acquire, \
+                        patch.object(harness, 'prepare_disk') as disk, \
+                        patch.object(harness.subprocess, 'Popen') as launch:
+                    with self.assertRaisesRegex(ValueError, 'required KVM unavailable or unusable'):
+                        harness.execute(output, archive=Path('unused'), checksum=Path('unused'), require_kvm=True)
+                    for effect in (archive, acquire, disk, launch):
+                        effect.assert_not_called()
+                self.assertFalse(output.exists())
+
+    def test_selected_accelerator_report_matches_only_launch_and_default_never_probes_kvm(self):
+        from contextlib import ExitStack
+        from unittest.mock import Mock, patch
+        from bootstrap.tests import real_installer_smoke as harness
+        import json
+        for accelerator, launch_refused in (('tcg', False), ('kvm', False), ('kvm', True)):
+            with self.subTest(accelerator=accelerator, launch_refused=launch_refused), \
+                    tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                root = Path(tmp)
+                stack.enter_context(patch.dict(os.environ, TMPDIR=tmp, WILDSTONE_INSTALLER_VM='1'))
+                probe = stack.enter_context(patch.object(harness, 'check_kvm'))
+                stack.enter_context(patch.object(harness.os, 'statvfs', return_value=Mock(f_bavail=32, f_frsize=1024**3)))
+                stack.enter_context(patch.object(harness.vm, 'acquire_image', return_value=Mock()))
+                stack.enter_context(patch.object(harness, 'prepare_disk', side_effect=lambda lease,*args: lease.create_file('vm.qcow2')))
+                def run(argv, **kwargs):
+                    if argv[0] == 'ssh-keygen':
+                        key = Path(argv[-1])
+                        key.write_text('UNIT-ONLY-FAKE-SSH-KEY')
+                        key.with_suffix('.pub').write_text('ssh-ed25519 ' + 'A'*32)
+                    return json.dumps({'status': 'clean'}).encode()
+                stack.enter_context(patch.object(harness.vm, 'run', side_effect=run))
+                for name in ('pin_guest_host_key', 'wait_ssh', 'scp', 'stop_qemu'):
+                    stack.enter_context(patch.object(harness.vm, name))
+                process = Mock(pid=os.getpid())
+                process.poll.return_value = 0
+                launch = stack.enter_context(patch.object(harness.subprocess, 'Popen', return_value=process,
+                    side_effect=OSError('REPLACED-private-kvm-start-error') if launch_refused else None))
+                output = root / 'owned'
+                report = harness.execute(output, baseline_only=True, require_kvm=(accelerator == 'kvm'))
+                self.assertEqual(report['accelerator'], accelerator)
+                self.assertEqual(json.loads((output / 'report.json').read_text())['accelerator'], accelerator)
+                self.assertTrue(report['cleanup_verified'])
+                self.assertEqual(report['status'], 'FAIL' if launch_refused else 'BASELINE-ONLY-NOT-ACCEPTANCE')
+                self.assertEqual(launch.call_count, 1)
+                command = launch.call_args.args[0]
+                self.assertEqual(command[command.index('-machine') + 1], 'accel=' + accelerator + ',usb=off')
+                self.assertEqual(command[command.index('-cpu') + 1], 'host' if accelerator == 'kvm' else 'max')
+                self.assertEqual(probe.call_count, int(accelerator == 'kvm'))
+                self.assertNotIn('REPLACED-private-kvm-start-error', repr(report))
+
+    def test_cli_required_kvm_is_explicit_and_default_remains_tcg(self):
+        from unittest.mock import patch
+        from bootstrap.tests import real_installer_smoke as harness
+        for flags, required in (([], False), (['--require-kvm'], True)):
+            with self.subTest(required=required), \
+                    patch('sys.argv', ['real_installer_smoke', '--baseline-only', '--output', 'unused', *flags]), \
+                    patch.object(harness, 'execute', return_value={'status': 'BASELINE-ONLY-NOT-ACCEPTANCE'}) as execute, \
+                    patch('sys.stdout', new_callable=io.StringIO):
+                self.assertEqual(harness.main(), 0)
+                self.assertEqual(execute.call_args.kwargs['require_kvm'], required)
+
+    def test_required_kvm_command_has_host_cpu_and_no_fallback(self):
+        from bootstrap.tests import real_installer_smoke as harness
+        command = harness.qemu_command(10, 11, 22000, accelerator='kvm')
+        self.assertEqual(command[command.index('-machine') + 1], 'accel=kvm,usb=off')
+        self.assertEqual(command[command.index('-cpu') + 1], 'host')
+        self.assertNotIn('tcg', ' '.join(command))
+        self.assertEqual(command[command.index('-m') + 1], '3072')
+        self.assertEqual(command[command.index('-smp') + 1], '1')
+
+
 class HostBoundsTests(unittest.TestCase):
     def test_owned_resource_bounds_and_cloud_init_contains_no_installer_packages(self):
         import resource

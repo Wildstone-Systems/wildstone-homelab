@@ -47,7 +47,7 @@ an artifact or treats a skipped test, baseline boot, or mocked readback as accep
 
 ## Scope and resources
 
-Only one newly owned QEMU/TCG guest is created per invocation: one vCPU, 3 GiB RAM,
+Only one newly owned QEMU guest is created per invocation: one vCPU, 3 GiB RAM,
 a 24 GiB thin qcow2 disk, and a loopback-only SSH forward. The aggregate operation
 budget is 7200 seconds, including 45 seconds reserved for cleanup; QEMU CPU,
 address-space (8 GiB virtual, not guest RAM), file-size, process and descriptor
@@ -83,14 +83,35 @@ with no snapshot sources, custom policy, manually acquired tools or manual pulls
 
 Host prerequisites: Python standard library, QEMU tools and the ordinary OpenSSH
 client utilities used by `PREREQUISITE-VM.md`. Use an existing private `TMPDIR`.
-From the repository root, after obtaining the new exact archive:
+For required-KVM acceptance, the invoking user must have usable `/dev/kvm` and
+QEMU must support KVM/host CPU. At least 28 GiB scratch headroom is still required.
+From the repository root, after obtaining the new exact archive, explicitly require
+KVM for the next accelerated qualification (this command is manual, not a claim
+that a hosted-runner job or successful acceptance exists):
 
 ```bash
 WILDSTONE_INSTALLER_VM=1 python3 -B -m bootstrap.tests.real_installer_smoke \
+  --require-kvm \
   --archive /absolute/path/to/wildstone-development-VERSION.tar.gz \
   --checksum /absolute/path/to/wildstone-development-VERSION.tar.gz.sha256 \
   --output "${TMPDIR:?}/installer-acceptance-UNIQUE"
 ```
+
+`--require-kvm` selects exactly `-machine accel=kvm,usb=off -cpu host`; there is
+no accelerator list, retry, or TCG fallback. Before reading the archive, creating
+output/cache/disks, or launching any subprocess, it opens `/dev/kvm`, verifies
+KVM API version 12 and tests permission to create an empty kernel VM, closing
+both descriptors immediately (no memory, vCPUs or guest execution). Missing or
+denied KVM, incompatible API, or refused VM creation fails closed with
+`required KVM unavailable or unusable`; no output report/directory is created.
+A later QEMU startup failure remains FAIL and uses the existing owned cleanup.
+The report `accelerator` records the selected exclusive accelerator, not a claim
+that boot/installation succeeded; interpret it together with status/stage.
+
+Omitting `--require-kvm` preserves the original explicit TCG/`-cpu max` behavior,
+even when KVM is available; it performs no KVM probe. Add `--require-kvm` to the
+baseline-only command below to test the accelerated baseline, but a baseline is
+never full installation acceptance. No health/TLS/timeout gate is relaxed.
 
 Inputs must be bounded, single-link regular files with no symlink path components.
 The sidecar must name the **original archive filename** exactly. Host-side bytes
@@ -118,15 +139,15 @@ python3 -B -m unittest bootstrap.tests.test_real_installer_smoke -v
 The opt-in authorizes these fixed disposable-guest operations, including one
 reboot. The approval driver recognizes only reviewed exact prompts and sends the
 CLI's exact current prerequisite/image operation IDs and separate preparation,
-service, Owner, onboarding and boot tokens. Unknown or repeated prompts refuse;
+service and boot tokens. Personal Owner/onboarding prompts are not part of the
+basic-install path. Unknown or repeated prompts refuse;
 there is no wildcard yes-to-all. Reports record each public approval value and
 its event name, never a password.
 
 The CLI has a real private controlling PTY with nonzero terminal dimensions.
-Owner credentials are generated in guest memory, kept in a root-private 0600
-fixture file beneath a 0700 guest directory, and entered only through the private
-PTY. They never enter argv, environment, host files, shell history, receipts,
-terminal transcripts or reports. The driver skips the explicit Arcane TTY reveal
+No personal Owner credentials are generated or supplied for basic acceptance.
+Technical bootstrap credentials stay in private guest custody; the acceptance
+driver does not request their display. The driver skips the explicit Arcane TTY reveal
 (no native secret enters its captured PTY stream). The driver refuses credential echo and retains
 no raw terminal output. HTTP session bodies, cookies and tokens are not exported.
 
@@ -139,10 +160,11 @@ installer workaround is a FAIL/product gap, not an acceptance shortcut.
 
 ## Required evidence
 
-The setup result must include all approvals, completed Owner/Homarr private input,
-and the CLI's dashboard and installed boot-gate readback markers. The existing
-CLI's return 3 is recorded as incomplete qualification/recovery messaging, not
-silently changed to exit 0; only independent actual readbacks can pass the gate.
+The setup result must include the basic-install approvals, native-onboarding
+handoff and installed boot-gate markers, and account setup explicitly pending.
+No personal Owner/Homarr input, application login or dashboard customization is
+required or performed. Only independent actual readbacks can pass the gate;
+incomplete qualification/recovery messaging is never silently promoted to PASS.
 
 Before and after exactly one guest reboot, the harness requires:
 
@@ -151,14 +173,13 @@ Before and after exactly one guest reboot, the harness requires:
 - trusted issuer discovery/JWKS, Homarr live/ready endpoints;
 - trusted Arcane public local-auth enabled/OIDC disabled HTTPS handoff (no admin login);
   native initial credential remains private application state and first sign-in pending;
-- a fresh real Owner LLDAP → Authelia → OIDC → Homarr login;
-- supported authenticated Homarr Owner/group, board, URL-link and ACL readbacks,
-  including household/administration separation and unchanged onboarding digest;
+- reachable native Homarr/Arcane handoffs, working private LLDAP operator access,
+  and account setup still pending, without personal account/claim/ACL mutations;
 - exact installed manifest-verified boot release bytes/modes, unit and mandatory
   Docker dependency; after reboot, an active gate and actual monotonic proof that
   the gate completed before Docker started;
 - a changed kernel boot ID, unchanged machine ID, new runtime generation,
-  unchanged durable config/custody fingerprint, same image IDs and dashboard digest.
+  unchanged durable config/custody fingerprint and same image IDs.
 
 The readback does not call onboarding `apply`, restart services, reproject secrets,
 repair databases, reset passwords or replay unknown operations. In particular it
@@ -230,6 +251,28 @@ failed before the harness correction and passed afterward. QEMU was reaped,
 the runtime removed and the forwarded port released after the failed attempt;
 it is not counted as service/reboot acceptance.
 
+### Required-KVM harness verification (not release acceptance)
+
+Fake-only tests cover the exclusive KVM/host argv, default TCG preservation,
+missing/denied device, wrong API, refused empty-VM creation, descriptor cleanup,
+no image/output/QEMU effects on preflight refusal, truthful selected-accelerator
+reports and no retry after a failed QEMU launch. On the local host `/dev/kvm` was
+absent. The real CLI invocation below exited 1 with
+`required KVM unavailable or unusable`, created no output directory, and an
+`execve` trace confirmed no QEMU/image/SSH subprocess was launched:
+
+```bash
+WILDSTONE_INSTALLER_VM=1 python3 -B -m bootstrap.tests.real_installer_smoke \
+  --require-kvm --baseline-only --output "${TMPDIR:?}/installer-kvm-negative-UNIQUE"
+```
+
+This is only refusal evidence. No accelerated guest or hosted-runner acceptance
+has been executed for this change. A later authorized run must verify usable
+KVM and scratch headroom on its actual runner, then exercise the exact fresh
+archive through unchanged health/TLS gates and reboot. The prior TCG Homarr
+failure remains unresolved; hardware acceleration is a controlled comparison,
+not a proven product fix or reason to declare readiness.
+
 ### Basic account-free diagnostic attempt
 
 The user-directed basic profile was exercised from immutable source `b589a79a`,
@@ -265,6 +308,13 @@ without readback; its execution/effect is unqualified and is not a fix proof.
 The setup's original FAIL is unchanged. No speculative health timeout/cadence
 change was committed and no further fresh attempt was launched without a proven
 fix. Onboarding, final handoffs, boot installation and reboot remain unreached.
+
+### Historical commissioning evidence (parked; not current acceptance)
+
+The following older attempts used superseded personal Owner/SSO/dashboard gates.
+Their failures and cleanup observations remain historical facts, but their
+commissioning requirements are parked and must not override the basic-install
+contract above. They are neither current blockers by themselves nor a PASS.
 
 ### Native Arcane handoff fresh-archive attempt
 

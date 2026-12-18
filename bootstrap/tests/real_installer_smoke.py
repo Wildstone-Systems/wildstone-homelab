@@ -36,8 +36,29 @@ def apply_limits():
         resource.setrlimit(which, value)
 
 
-def qemu_command(disk_fd, seed_fd, port):
+def check_kvm():
+    """Prove kernel API and empty-VM permission without launching QEMU/guest code."""
+    import fcntl
+    try:
+        fd = os.open('/dev/kvm', os.O_RDWR | os.O_CLOEXEC)
+        try:
+            if fcntl.ioctl(fd, 0xAE00, 0) != 12:  # KVM_GET_API_VERSION
+                raise ValueError('required KVM unavailable or unusable')
+            guest_fd = fcntl.ioctl(fd, 0xAE01, 0)  # KVM_CREATE_VM (no memory/vCPUs)
+            os.close(guest_fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise ValueError('required KVM unavailable or unusable') from None
+
+
+def qemu_command(disk_fd, seed_fd, port, *, accelerator='tcg'):
+    if accelerator not in ('tcg', 'kvm'):
+        raise ValueError('unsupported accelerator')
     command = list(vm.qemu_command(disk_fd, seed_fd, port))
+    if accelerator == 'kvm':
+        command[command.index('-machine') + 1] = 'accel=kvm,usb=off'
+        command[command.index('-cpu') + 1] = 'host'
     command[command.index('-name') + 1] = 'wildstone-installer-acceptance'
     command[command.index('-m') + 1] = '3072'
     # No serial transcript: an installer or tty failure must not export inputs.
@@ -101,12 +122,17 @@ def prepare_disk(lease, image, budget):
         raise
 
 
-def execute(output, *, archive=None, checksum=None, baseline_only=False, failure_hook=None):
+def execute(output, *, archive=None, checksum=None, baseline_only=False, failure_hook=None, require_kvm=False):
     """No target argument exists: only a new loopback-only QEMU can be touched."""
     if os.environ.get('WILDSTONE_INSTALLER_VM') != '1':
         raise ValueError('set WILDSTONE_INSTALLER_VM=1 for the isolated guest operation')
     if baseline_only != (archive is None and checksum is None):
         raise ValueError('supply exact archive+checksum, or baseline-only')
+    budget = vm.OperationBudget(total_seconds=TOTAL_SECONDS, cleanup_seconds=45)
+    started = time.monotonic()
+    if require_kvm:
+        check_kvm()
+    accelerator = 'kvm' if require_kvm else 'tcg'
     raw, digest = (None, None) if baseline_only else read_archive(archive, checksum)
     # Snapshot the driver too: a concurrent worker cannot change an active attempt.
     driver = public_bytes(Path(__file__).with_name('installer_guest.py'), MAX_ARCHIVE)
@@ -117,12 +143,10 @@ def execute(output, *, archive=None, checksum=None, baseline_only=False, failure
     if os.statvfs(scratch).f_bavail * os.statvfs(scratch).f_frsize < 28 * 1024**3:
         raise ValueError('28 GiB host scratch headroom required')
     output.mkdir(mode=0o700)
-    budget = vm.OperationBudget(total_seconds=TOTAL_SECONDS, cleanup_seconds=45)
-    started = time.monotonic()
     report = {'status': 'FAIL', 'stage': 'image', 'image_url': IMAGE_URL,
               'image_sha256': IMAGE_SHA256, 'archive_sha256': digest,
               'driver_sha256': hashlib.sha256(driver).hexdigest(),
-              'accelerator': 'tcg', 'memory_mib': 3072, 'vcpus': 1,
+              'accelerator': accelerator, 'memory_mib': 3072, 'vcpus': 1,
               'virtual_address_bytes': resource_limits()[resource.RLIMIT_AS][0],
               'disk_bytes': DISK_BYTES, 'budget_seconds': TOTAL_SECONDS,
               'cleanup_verified': False, 'reboot_verified': False, 'workarounds': []}
@@ -151,7 +175,7 @@ def execute(output, *, archive=None, checksum=None, baseline_only=False, failure
             (root / 'known_hosts').write_text('')
             (root / 'known_hosts').chmod(0o600)
         log = (output / 'qemu-process.log').open('xb')
-        process = subprocess.Popen(qemu_command(disk, seed.root_fd, port), stdin=subprocess.DEVNULL,
+        process = subprocess.Popen(qemu_command(disk, seed.root_fd, port, accelerator=accelerator), stdin=subprocess.DEVNULL,
             stdout=log, stderr=log, env=vm.SAFE_ENV, close_fds=True, start_new_session=True,
             pass_fds=(disk, seed.root_fd), preexec_fn=apply_limits)
         report.update(stage='boot', qemu_pid=process.pid, ssh_port=port,
@@ -280,9 +304,12 @@ def main():
     parser.add_argument('--archive', type=Path)
     parser.add_argument('--checksum', type=Path)
     parser.add_argument('--baseline-only', action='store_true')
+    parser.add_argument('--require-kvm', action='store_true',
+                        help='require usable /dev/kvm and KVM host CPU; never fall back to TCG')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    result = execute(args.output, archive=args.archive, checksum=args.checksum, baseline_only=args.baseline_only)
+    result = execute(args.output, archive=args.archive, checksum=args.checksum,
+                     baseline_only=args.baseline_only, require_kvm=args.require_kvm)
     print(json.dumps(result, indent=2))
     return 0 if result['status'] in {'PASS', 'BASELINE-ONLY-NOT-ACCEPTANCE'} else 1
 
