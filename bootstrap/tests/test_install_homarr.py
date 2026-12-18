@@ -116,9 +116,10 @@ class OnboardingCliTests(unittest.TestCase):
             self.assertTrue(sessions[0]._closed)
             self.assertTrue(all(len(jar) == 0 for jar in sessions[0]._jars.values()))
             writes = [headers for host, method, path, headers in calls if path == '/api/trpc/board.createBoard']
-            self.assertEqual(len(writes), 1)
-            self.assertIn('homarr.session-token=REPLACED-session', writes[0]['Cookie'])
-            self.assertIn('homarr-onboarding-claim=REPLACED-claim', writes[0]['Cookie'])
+            self.assertEqual(len(writes), 2)  # Fresh household and administration; never adopt the seed.
+            for headers in writes:
+                self.assertIn('homarr.session-token=REPLACED-session', headers['Cookie'])
+                self.assertIn('homarr-onboarding-claim=REPLACED-claim', headers['Cookie'])
             receipt = settings.root / 'var/lib/wildstone/homarr-onboarding/receipt.json'
             self.assertNotIn('REPLACED', receipt.read_text())
 

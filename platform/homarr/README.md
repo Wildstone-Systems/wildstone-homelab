@@ -60,7 +60,14 @@ and atomically publishes `complete` only after exact board/app/ACL read-back.
 The receipt contains only state and a digest, not raw API documents or secrets.
 Concurrent creation, pending/corrupt evidence, unknown HTTP outcomes, changed
 board settings/items/links/ACLs, unexpected inherited global access, nonfresh
-onboarding or preexisting app/board inventory stop with `RecoveryRequired`.
+onboarding or conflicting foundation board/link names stop with `RecoveryRequired`.
+The pinned upstream seeded `dashboard` and starter apps are preserved. The fresh
+flow creates a new private `household` board first and supplies its exact returned
+`board.id` to `completeSetup`; omitting that ID can silently select the sole old
+board. Setup changes server appearance/culture/analytics and server/everyone home
+board defaults to the new household board. It never adopts, renames or changes
+old board content, layout or ACLs. Existing unrelated apps are retained; only the
+two newly added links are checked against the foundation link profile.
 **Pinned-version compatibility limit:** completed reruns stop with
 `RecoveryRequired` before any HTTP, login callback or receipt write, even when
 state is unchanged. They do not return `complete` from an old digest. Homarr
@@ -89,9 +96,10 @@ Server-rendered board reads delegate to the same repairing query.
 `/api/backup/export` is not a substitute: it creates a temporary SQLite backup,
 performs checkpoint/VACUUM operations and exports the database and encryption
 key. No database access or broader backup observer is introduced here.
-This is source-proven, not live-tested. Fresh-flow `_snapshot` retains the
-approved repair-capable board read within the already approved setup operation;
-it must never be used as a zero-write observer of existing boards.
+Fresh-flow `_snapshot` now uses only nonrepairing `getAllBoards`, bounded
+`getItems` and `getBoardPermissions`. This verifies new board identity, visibility,
+creator, items and all ACL grants without invoking a repairing board read. It
+still cannot prove every full-layout invariant for safe completed-state reruns.
 ACL verification uses `board.getBoardPermissions` (all explicit users/groups
 and inherited grants), not the membership-filtered ACL subset from
 `board.getBoardByName`.
@@ -99,10 +107,14 @@ and inherited grants), not the membership-filtered ACL subset from
 Run simulated coverage with
 `python3 -m unittest discover -s platform/homarr/tests -p test_onboarding.py -v`.
 These fake-HTTP tests establish adapter intent/read-back, **not actual ordinary
-user denial, browser rendering, or Authelia SSO**. No new real-service run has
-qualified this adapter. Caller/CLI browser-session wiring, actual LLDAP ->
-Authelia -> Homarr login, ordinary-user denial and complete clean-VM/reboot
-qualification remain later gates; this module is not a delivered installer.
+user denial, browser rendering, or Authelia SSO**. An approved isolated-VM manual
+additive continuation has exercised real Owner OIDC, explicit-new-ID setup,
+nonrepairing readback and exact ACLs while preserving the seeded dashboard and
+four starter apps. It retained the original pending receipt unchanged, with
+separate private continuation evidence; that is not an automated fresh-CLI or
+resumable-recovery qualification. No existing ordinary probe account was
+available, so ordinary-user login denial, browser rendering and complete
+clean-VM/reboot qualification remain release gates.
 
 ## Private CLI session transport (source-qualified, fake-tested)
 
@@ -114,7 +126,11 @@ handling. This slice does not wire the CLI or change completed-receipt refusal.
 The canonical home origin remains `https://wildstone.home.arpa` (not a new
 `home.` alias); the other foundation origins are `auth.` and `arcane.` beneath
 that hostname. API fetches are home-only and reject every redirect. OIDC
-navigation is limited to home/auth, never Arcane or an external origin.
+navigation is limited to home/auth, never Arcane or an external origin. Bounded
+GET navigation accepts 302/303/307/308; no POST body is redirected. Non-Secure
+`homarr.color-scheme` and `homarr.locale` preference cookies from the home origin
+are discarded, never sent. Authentication cookies and all other cookies still
+require Secure, and TLS/origin restrictions are unchanged.
 
 Connections go directly to the explicit RFC1918 IPv4 ingress on port 443 while
 retaining canonical Host, TLS SNI and hostname verification against the supplied
@@ -166,13 +182,14 @@ hardcode cookie names. Authelia v4.39.28 resolves to
 `internal/server/handlers.go`, `internal/handlers/{handler_firstfactor_password.go,response.go,handler_oauth2_authorization_consent_core.go,handler_oauth2_consent.go}`,
 `internal/oidc/{client.go,types.go}`, and UI services `Password.ts` /
 `ConsentOpenIDConnect.ts` plus `DecisionFormView.tsx` establish the exact DTOs,
-flow redirects and consent selection. No production service was contacted.
+flow redirects and consent selection. The isolated-VM continuation described
+above subsequently verified this production Session's real Owner SSO and the
+production nonrepairing board/ACL readback helpers.
 
 Run `python3 -m unittest discover -s platform/homarr/tests -p test_session.py -v`.
-These are fake HTTPS/HTTP-parser fixtures, not real TLS handshake or SSO evidence.
-Actual LLDAP → Authelia → Homarr login, ordinary-user denial and clean-VM/reboot
-qualification remain explicit later gates; no new live authentication run is
-claimed here.
+These fixtures remain fake-only; they are not themselves TLS or SSO evidence.
+Ordinary-user login denial, nonrepairing full-layout verification and complete
+fresh-CLI/reboot qualification remain explicit later gates.
 
 ## Host preparation and operation
 

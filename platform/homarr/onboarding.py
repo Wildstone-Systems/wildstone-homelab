@@ -100,7 +100,15 @@ class Onboarding:
         return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     def _snapshot(self):
-        boards = [self._rpc("board.getBoardByName", {"name": name}) for name in ("household", "administration")]
+        catalog = self._rpc("board.getAllBoards")
+        boards = []
+        for name in ("household", "administration"):
+            board = self._named(catalog, name)
+            page = self._rpc("board.getItems", {"boardId": board["id"], "limit": 50})
+            if page["nextCursor"] is not None:
+                raise RecoveryRequired("Unexpected foundation item count")
+            boards.append({"id": board["id"], "name": board["name"], "isPublic": board["isPublic"],
+                           "creatorId": (board["creator"] or {}).get("id"), "items": page["items"]})
         return {"boards": boards, "apps": self._rpc("app.selectable"),
                 "acls": [self._rpc("board.getBoardPermissions", {"id": b["id"]}) for b in boards]}
 
@@ -177,15 +185,23 @@ class Onboarding:
         self._rpc("group.createInitialExternalGroup", {"name": "wildstone_owners"}, write=True)
         authenticate()
         user, everyone, owners = self._owner()
-        if self._rpc("board.catalog") or self._rpc("app.selectable"):
-            raise RecoveryRequired("Existing boards/apps require review")
+        existing_boards = self._rpc("board.catalog")
+        existing_apps = self._rpc("app.selectable")
+        # Pinned Homarr seeds a dashboard and support apps before onboarding.
+        # Never adopt that board: create a new exact target and preserve the rest.
+        if (any(b["name"].casefold() in {"household", "administration"} for b in existing_boards)
+                or any(a["name"].casefold() in {name.casefold() for name, _ in LINKS}
+                       or a["href"] in {href for _, href in LINKS} for a in existing_apps)):
+            raise RecoveryRequired("Foundation board/link name conflict requires review")
+        household_id = self._rpc("board.createBoard", {"name": "household", "columnCount": 10, "isPublic": False}, write=True)["boardId"]
         setup = self._rpc("onboard.completeSetup", {
             "server": {"defaultLocale": "en", "defaultColorScheme": "dark", "themeId": "default", "analyticsEnabled": False},
-            "board": {"name": "household", "layoutPreset": "balanced", "leftSidebar": False, "rightSidebar": False},
+            "board": {"id": household_id, "name": "household", "layoutPreset": "balanced", "leftSidebar": False, "rightSidebar": False},
             "selectedIntegrationIds": [], "selectedAppIds": [], "integrations": [], "selectedDockerSourceIds": [],
             "selectedWidgetKinds": [], "apps": [],
         }, write=True)
-        household_id = setup["boardId"]
+        if setup["boardId"] != household_id:
+            raise RecoveryRequired("Unexpected setup target; recovery required")
         self._rpc("board.saveGroupBoardPermissions", {"entityId": household_id, "permissions": [{"principalId": everyone["id"], "permission": "view"}]}, write=True)
         administration_id = self._rpc("board.createBoard", {"name": "administration", "columnCount": 10, "isPublic": False}, write=True)["boardId"]
         for name, href in LINKS:
@@ -193,6 +209,10 @@ class Onboarding:
             self._rpc("board.addItem", {"boardId": administration_id, "kind": "app", "options": {"appId": app_id}, "integrationIds": []}, write=True)
         self._rpc("board.saveGroupBoardPermissions", {"entityId": administration_id, "permissions": [{"principalId": owners["id"], "permission": "view"}]}, write=True)
         snapshot = self._snapshot()
-        self._verify(snapshot, user, everyone, owners)
+        if (any(app not in snapshot["apps"] for app in existing_apps)
+                or any(board not in self._rpc("board.catalog") for board in existing_boards)):
+            raise RecoveryRequired("Existing inventory changed; recovery required")
+        added = dict(snapshot, apps=[a for a in snapshot["apps"] if a["id"] not in {old["id"] for old in existing_apps}])
+        self._verify(added, user, everyone, owners)
         self._save({"state": "complete", "digest": self._digest(snapshot)})
         return "complete"

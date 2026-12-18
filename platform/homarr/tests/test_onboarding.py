@@ -45,7 +45,7 @@ class FakeHTTP:
         procedure = parsed.path.removeprefix("/api/trpc/")
         arg = (parse_qs(parsed.query).get("input", [None])[0])
         data = json.loads(arg)["json"] if arg else (value or {}).get("json")
-        queries = {"onboard.currentStep", "board.catalog", "app.selectable", "group.selectable", "group.getAll", "board.getBoardByName", "board.getBoardPermissions"}
+        queries = {"onboard.currentStep", "board.catalog", "app.selectable", "group.selectable", "group.getAll", "board.getBoardByName", "board.getBoardPermissions", "board.getAllBoards", "board.getItems"}
         assert method == ("GET" if procedure in queries else "POST"), procedure
         result = None
         if procedure == "onboard.currentStep": result = {"current": self.step, "previous": None}
@@ -58,14 +58,25 @@ class FakeHTTP:
         elif procedure == "group.getAll":
             result = [dict(g, members=[{"name": "testowner"}] if g["name"] == "wildstone_owners" and self.logged_in else []) for g in self.groups]
         elif procedure == "board.catalog": result = [{"id": b["id"], "name": b["name"]} for b in self.boards]
+        elif procedure == "board.getAllBoards":
+            result = [{"id": b["id"], "name": b["name"], "isPublic": b["isPublic"], "creator": {"id": b["creatorId"]}} for b in self.boards]
+        elif procedure == "board.getItems":
+            result = {"items": next(b["items"] for b in self.boards if b["id"] == data["boardId"]), "nextCursor": None}
         elif procedure == "app.selectable": result = self.apps
         elif procedure in {"onboard.completeSetup", "board.createBoard"}:
             name = data["board"]["name"] if procedure == "onboard.completeSetup" else data["name"]
             board = {"id": name + "-id", "name": name, "isPublic": False, "creatorId": "owner-id", "items": [], "customCss": ""}
             board["layouts"] = [{"id": name + "-mobile", "role": "mobile", "breakpoint": 0},
                                 {"id": name + "-base", "role": "base", "breakpoint": 1024}]
-            self.boards.append(board)
-            self.acls[board["id"]] = {"inherited": [{"group": {"id": "owner-group", "name": "wildstone_owners"}, "permission": "admin"}], "users": [], "groups": []}
+            target_id = data["board"].get("id") if procedure == "onboard.completeSetup" else None
+            if target_id:
+                board = next(b for b in self.boards if b["id"] == target_id)
+            elif procedure == "onboard.completeSetup" and len(self.boards) == 1:
+                board = self.boards[0]
+                board["name"] = name
+            else:
+                self.boards.append(board)
+                self.acls[board["id"]] = {"inherited": [{"group": {"id": "owner-group", "name": "wildstone_owners"}, "permission": "admin"}], "users": [], "groups": []}
             result = {"boardId": board["id"]}
             if procedure == "onboard.completeSetup":
                 assert data["apps"] == [] and data["selectedAppIds"] == []
@@ -97,6 +108,80 @@ class FakeHTTP:
 
 
 class OnboardingTests(unittest.TestCase):
+    def test_setup_wrong_returned_target_stops_before_acl(self):
+        http = FakeHTTP()
+        def wrong_target(path, **kwargs):
+            response = http(path, **kwargs)
+            if "onboard.completeSetup" in path:
+                return {"status": 200, "body": json.dumps({"result": {"data": {"json": {"boardId": "old-board"}}}})}
+            return response
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(MOD.RecoveryRequired):
+                MOD.Onboarding(wrong_target, Path(directory) / "receipt.json", "testowner").apply(
+                    approved=True, installed_routes=ROUTES, authenticate=http.login)
+        self.assertFalse(any("saveGroupBoardPermissions" in path for _, path, _ in http.calls))
+
+    def test_nonterminal_item_page_refuses_completion(self):
+        http = FakeHTTP()
+        def paginated(path, **kwargs):
+            response = http(path, **kwargs)
+            if "board.getItems" in path:
+                doc = json.loads(response["body"])
+                doc["result"]["data"]["json"]["nextCursor"] = "more-items"
+                response["body"] = json.dumps(doc)
+            return response
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "receipt.json"
+            with self.assertRaises(MOD.RecoveryRequired):
+                MOD.Onboarding(paginated, receipt, "testowner").apply(
+                    approved=True, installed_routes=ROUTES, authenticate=http.login)
+            self.assertEqual(json.loads(receipt.read_text())["state"], "pending")
+
+    def test_fresh_seeded_dashboard_and_starter_apps_are_preserved(self):
+        http = FakeHTTP()
+        seed = {"id": "seed-board", "name": "dashboard", "isPublic": False, "creatorId": None,
+                "items": [{"id": "seed-tile", "kind": "clock"}], "customCss": "preserve",
+                "layouts": [{"id": "custom-layout", "role": "custom", "breakpoint": 7}]}
+        http.boards.append(seed)
+        http.acls["seed-board"] = {"inherited": [], "users": [], "groups": []}
+        http.apps = [{"id": "seed-app-" + str(index), "name": name, "href": href} for index, (name, href) in enumerate([
+            ("Help Translate", "https://homarr.dev/docs/community/translations"),
+            ("Homarr Docs", "https://homarr.dev/docs/getting-started"),
+            ("Homarr GitHub", "https://github.com/homarr-labs/homarr"),
+            ("Support Homarr", "https://opencollective.com/homarr"),
+        ])]
+        before = json.dumps([seed, http.apps, http.acls["seed-board"]], sort_keys=True)
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(MOD.Onboarding(http, Path(directory) / "receipt.json", "testowner").apply(
+                approved=True, installed_routes=ROUTES, authenticate=http.login), "complete")
+        self.assertEqual(json.dumps([http.boards[0], http.apps[:4], http.acls["seed-board"]], sort_keys=True), before)
+        self.assertEqual(len(http.boards), 3)
+        self.assertEqual(len(http.apps), 6)
+        self.assertEqual(http.layout_repairs, 0)
+        setup = next(v["json"] for _, p, v in http.calls if p == "/api/trpc/onboard.completeSetup")
+        self.assertEqual(setup["board"]["id"], "household-id")
+
+    def test_fresh_readback_never_calls_repairing_board_query(self):
+        http = FakeHTTP()
+        def nonrepairing(path, **kwargs):
+            if "board.getBoardByName" in path:
+                raise AssertionError("Repairing GET forbidden")
+            return http(path, **kwargs)
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(MOD.Onboarding(nonrepairing, Path(directory) / "receipt.json", "testowner").apply(
+                approved=True, installed_routes=ROUTES, authenticate=http.login), "complete")
+        self.assertEqual(http.layout_repairs, 0)
+
+    def test_setup_targets_explicit_new_board_even_when_catalog_empty(self):
+        http = FakeHTTP()
+        with tempfile.TemporaryDirectory() as directory:
+            MOD.Onboarding(http, Path(directory) / "receipt.json", "testowner").apply(
+                approved=True, installed_routes=ROUTES, authenticate=http.login)
+        setup = next(v["json"] for _, p, v in http.calls if p == "/api/trpc/onboard.completeSetup")
+        self.assertEqual(setup["board"].get("id"), "household-id")
+        posts = [p for method, p, _ in http.calls if method == "POST"]
+        self.assertLess(posts.index("/api/trpc/board.createBoard"), posts.index("/api/trpc/onboard.completeSetup"))
+
     def test_fresh_claim_login_and_exact_foundation_boards(self):
         http = FakeHTTP()
         with tempfile.TemporaryDirectory() as directory:
@@ -212,15 +297,19 @@ class OnboardingTests(unittest.TestCase):
                 http = FakeHTTP()
                 def corrupted(path, **kwargs):
                     response = http(path, **kwargs)
-                    if "board.getBoardByName" in path and "administration" in path:
+                    if "board.getAllBoards" in path and fault in {"public", "creator"}:
                         doc = json.loads(response["body"])
-                        board = doc["result"]["data"]["json"]
+                        board = next(b for b in doc["result"]["data"]["json"] if b["name"] == "administration")
                         if fault == "public": board["isPublic"] = True
-                        if fault == "creator": board["creatorId"] = "ordinary-user"
-                        if fault == "missing-link": board["items"].pop()
-                        if fault == "extra-tile": board["items"].append(dict(board["items"][0]))
+                        if fault == "creator": board["creator"] = {"id": "ordinary-user"}
                         response["body"] = json.dumps(doc)
-                    if "board.getBoardByName" in path and "household" in path and fault == "shared-arcane":
+                    if "board.getItems" in path and "administration-id" in path:
+                        doc = json.loads(response["body"])
+                        items = doc["result"]["data"]["json"]["items"]
+                        if fault == "missing-link": items.pop()
+                        if fault == "extra-tile": items.append(dict(items[0]))
+                        response["body"] = json.dumps(doc)
+                    if "board.getItems" in path and "household-id" in path and fault == "shared-arcane":
                         doc = json.loads(response["body"])
                         doc["result"]["data"]["json"]["items"] = http.boards[1]["items"]
                         response["body"] = json.dumps(doc)
@@ -296,9 +385,10 @@ class OnboardingTests(unittest.TestCase):
         private_value = secrets.token_urlsafe(32)
         def private_document(path, **kwargs):
             response = http(path, **kwargs)
-            if "board.getBoardByName" in path:
+            if "board.getItems" in path:
                 doc = json.loads(response["body"])
-                doc["result"]["data"]["json"]["customCss"] = private_value
+                for item in doc["result"]["data"]["json"]["items"]:
+                    item["advancedOptions"] = {"privateFixture": private_value}
                 response["body"] = json.dumps(doc)
             return response
         with tempfile.TemporaryDirectory() as directory:
@@ -363,7 +453,7 @@ class OnboardingTests(unittest.TestCase):
             baseline = FakeHTTP()
             MOD.Onboarding(baseline, Path(directory) / "receipt.json", "testowner").apply(approved=True, installed_routes=ROUTES, authenticate=baseline.login)
             expected_posts = [path for method, path, _ in baseline.calls if method == "POST"]
-        self.assertEqual(len(expected_posts), 11)
+        self.assertEqual(len(expected_posts), 12)
         exercised = set()
         for index, path in enumerate(expected_posts):
             for failure in ("before-send", "lost-response", "http-denied", "malformed"):
