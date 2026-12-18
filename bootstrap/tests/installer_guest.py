@@ -514,7 +514,7 @@ def trusted_health_diagnostic(settings):
 
 def diagnose_foundation():
     """Bounded read-only evidence before owned cleanup; no auth/restart/reset."""
-    _, foundation, settings = load_release()
+    source, foundation, settings = load_release()
     runtime = foundation.Runtime()
     result = {'status': 'diagnostic-only-original-cli-remains-FAIL', 'services': {}}
     for service, project in SERVICES.items():
@@ -547,6 +547,20 @@ def diagnose_foundation():
                 except Exception:
                     row['direct_http_error'] = 'bounded-exec-or-invalid-response'
                 row['direct_process_elapsed_seconds'] = round(time.monotonic() - start, 3)
+                # Time the exact reviewed canonical health CMD with diagnostic outer
+                # headroom, preserving its inner HTTP timeout/body semantics.
+                probe = json.loads(re.search(r'^      test: (\[.*\])$',
+                    (source / 'platform/homarr/compose.yaml').read_text(), re.M).group(1))
+                if probe[:3] != ['CMD', 'node', '-e'] or len(probe) != 4:
+                    raise ValueError('unexpected canonical health command')
+                start = time.monotonic()
+                row['canonical_health_process'] = {'ok': False}
+                try:
+                    runtime.run(('docker', 'exec', identifier, *probe[1:]), timeout=45)
+                    row['canonical_health_process']['ok'] = True
+                except Exception:
+                    pass
+                row['canonical_health_process']['elapsed_seconds'] = round(time.monotonic() - start, 3)
         except Exception:
             row['diagnostic_error'] = 'bounded-state-inspection-failed'
     result['trusted_https'] = trusted_health_diagnostic(settings)

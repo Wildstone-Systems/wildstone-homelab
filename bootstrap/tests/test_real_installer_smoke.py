@@ -172,6 +172,27 @@ class HostBoundsTests(unittest.TestCase):
 
 
 class ProofContractTests(unittest.TestCase):
+    def test_homarr_diagnostic_times_exact_canonical_health_process(self):
+        from unittest import mock
+        module = guest_module()
+        from bootstrap import foundation
+        runtime = mock.Mock()
+        runtime.compose.return_value = ('a' * 64).encode()
+        entry = {'State': {'Running': True, 'Status': 'running', 'Health': {'Status': 'unhealthy', 'Log': []}},
+                 'RestartCount': 0, 'Image': 'REPLACED-image', 'Config': {'Healthcheck': {'Timeout': 5000000000}}}
+        runtime.run.return_value = __import__('json').dumps([entry]).encode()
+        values = [{'endpoint': name, 'status': 200, 'healthy': True, 'http_elapsed_ms': 1} for name in ('live', 'ready')]
+        def command(argv, **kwargs):
+            return __import__('json').dumps(values).encode() if argv[:2] == ['docker', 'exec'] else b'REPLACED-private-log'
+        with mock.patch.object(module, 'load_release', return_value=(Path(foundation.SOURCE), mock.Mock(Runtime=mock.Mock(return_value=runtime)), mock.Mock())), \
+                mock.patch.object(module, 'SERVICES', {'homarr': 'homarr'}), \
+                mock.patch.object(module, 'command', side_effect=command), mock.patch.object(module, 'trusted_health_diagnostic', return_value=[]):
+            result = module.diagnose_foundation()['services']['homarr']
+        self.assertTrue(result['canonical_health_process']['ok'])
+        self.assertIn('elapsed_seconds', result['canonical_health_process'])
+        self.assertNotIn('REPLACED-private-log', repr(result))
+        self.assertTrue(any(call.args[0][:5] == ('docker', 'exec', 'a' * 64, 'node', '-e') for call in runtime.run.call_args_list))
+
     def test_homarr_diagnostic_discards_health_output_and_log_secrets(self):
         module = guest_module()
         marker = 'REPLACED-private-session-cipher'
