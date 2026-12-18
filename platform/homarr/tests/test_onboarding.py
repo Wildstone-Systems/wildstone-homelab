@@ -28,6 +28,7 @@ class FakeHTTP:
         self.acls = {}
         self.calls = []
         self.logged_in = False
+        self.layout_repairs = 0
 
     def login(self):
         self.logged_in = True
@@ -61,13 +62,26 @@ class FakeHTTP:
         elif procedure in {"onboard.completeSetup", "board.createBoard"}:
             name = data["board"]["name"] if procedure == "onboard.completeSetup" else data["name"]
             board = {"id": name + "-id", "name": name, "isPublic": False, "creatorId": "owner-id", "items": [], "customCss": ""}
+            board["layouts"] = [{"id": name + "-mobile", "role": "mobile", "breakpoint": 0},
+                                {"id": name + "-base", "role": "base", "breakpoint": 1024}]
             self.boards.append(board)
             self.acls[board["id"]] = {"inherited": [{"group": {"id": "owner-group", "name": "wildstone_owners"}, "permission": "admin"}], "users": [], "groups": []}
             result = {"boardId": board["id"]}
             if procedure == "onboard.completeSetup":
                 assert data["apps"] == [] and data["selectedAppIds"] == []
                 self.step = "finish"
-        elif procedure == "board.getBoardByName": result = next(b for b in self.boards if b["name"] == data["name"])
+        elif procedure == "board.getBoardByName":
+            result = next(b for b in self.boards if b["name"] == data["name"])
+            layouts = result["layouts"]
+            mobile = [l for l in layouts if l["role"] == "mobile"]
+            base = [l for l in layouts if l["role"] == "base"]
+            # v2.15.0 board.ts:3094-3103,3155-3165 repairs during GET.
+            if (len(mobile) != 1 or len(base) != 1 or mobile[0]["breakpoint"] != 0
+                    or len({l["breakpoint"] for l in layouts}) != len(layouts)):
+                self.layout_repairs += 1
+                # Minimal observable stand-in for seeding, not the migration algorithm.
+                result["layouts"] = [{"id": "repaired-mobile", "role": "mobile", "breakpoint": 0},
+                                     {"id": "repaired-base", "role": "base", "breakpoint": 1024}]
         elif procedure == "board.getBoardPermissions": result = self.acls[data["id"]]
         elif procedure == "board.saveGroupBoardPermissions":
             self.acls[data["entityId"]]["groups"] = [{"group": {"id": p["principalId"], "name": next(g["name"] for g in self.groups if g["id"] == p["principalId"])}, "permission": p["permission"]} for p in data["permissions"]]
@@ -96,20 +110,37 @@ class OnboardingTests(unittest.TestCase):
             self.assertEqual(http.acls["household-id"]["groups"][0]["group"]["id"], "everyone-id")
             self.assertEqual(json.loads(receipt.read_text())["state"], "complete")
             self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
-
-    def test_rerun_reads_exact_state_without_any_mutation_or_login(self):
-        http = FakeHTTP()
-        with tempfile.TemporaryDirectory() as directory:
-            adapter = MOD.Onboarding(http, Path(directory) / "receipt.json", "testowner")
-            adapter.apply(approved=True, installed_routes=ROUTES, authenticate=http.login)
-            http.calls.clear()
-            self.assertEqual(adapter.apply(approved=True, installed_routes=ROUTES), "complete")
-            self.assertTrue(http.calls)
-            self.assertTrue(all(method == "GET" for method, _, _ in http.calls))
-            self.assertEqual(len(http.boards), 2)
-            self.assertEqual(len(http.apps), 2)
             for board in http.boards:
                 self.assertTrue(any("board.getBoardPermissions" in path and board["id"] in path for _, path, _ in http.calls))
+
+    def test_completed_rerun_refuses_before_repair_capable_observation(self):
+        faults = ("unchanged", "missing-mobile", "missing-base", "mobile-breakpoint", "duplicate-breakpoint", "duplicate-mobile", "duplicate-base")
+        for fault in faults:
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                http = FakeHTTP()
+                receipt = Path(directory) / "receipt.json"
+                adapter = MOD.Onboarding(http, receipt, "testowner")
+                self.assertEqual(adapter.apply(approved=True, installed_routes=ROUTES, authenticate=http.login), "complete")
+                layouts = http.boards[0]["layouts"]
+                if fault == "missing-mobile": layouts.pop(0)
+                if fault == "missing-base": layouts.pop()
+                if fault == "mobile-breakpoint": layouts[0]["breakpoint"] = 100
+                if fault == "duplicate-breakpoint": layouts.append({"id": "custom", "role": "custom", "breakpoint": 1024})
+                if fault == "duplicate-mobile": layouts.append({"id": "extra-mobile", "role": "mobile", "breakpoint": 100})
+                if fault == "duplicate-base": layouts.append({"id": "extra-base", "role": "base", "breakpoint": 100})
+                before = json.dumps([http.boards, http.apps, http.acls])
+                evidence = receipt.read_bytes()
+                http.calls.clear()
+                login = mock.Mock(side_effect=AssertionError("Rerun must not authenticate"))
+                with mock.patch.object(adapter, "_save", side_effect=AssertionError("Rerun must not write evidence")) as save:
+                    with self.assertRaises(MOD.RecoveryRequired):
+                        adapter.apply(approved=True, installed_routes=ROUTES, authenticate=login)
+                save.assert_not_called()
+                login.assert_not_called()
+                self.assertEqual(json.dumps([http.boards, http.apps, http.acls]), before)
+                self.assertEqual(http.layout_repairs, 0)
+                self.assertEqual(http.calls, [])
+                self.assertEqual(receipt.read_bytes(), evidence)
 
     def test_interrupted_write_is_redacted_and_never_replayed(self):
         http = FakeHTTP()
@@ -210,7 +241,7 @@ class OnboardingTests(unittest.TestCase):
                     MOD.Onboarding(corrupted, receipt, "testowner").apply(approved=True, installed_routes=ROUTES, authenticate=http.login)
                 self.assertEqual(json.loads(receipt.read_text())["state"], "pending")
 
-    def test_rerun_revalidates_owner_and_preserves_all_user_edits(self):
+    def test_rerun_preserves_owner_failure_and_all_user_edits_without_http(self):
         for fault in ("owner", "css", "url", "acl"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
                 http = FakeHTTP()
@@ -225,7 +256,7 @@ class OnboardingTests(unittest.TestCase):
                 with self.assertRaises(MOD.RecoveryRequired):
                     adapter.apply(approved=True, installed_routes=ROUTES)
                 self.assertEqual(json.dumps([http.boards, http.apps, http.acls]), before)
-                self.assertTrue(all(method == "GET" for method, _, _ in http.calls))
+                self.assertEqual(http.calls, [])
 
     def test_receipt_boundary_refuses_unsafe_paths_before_http(self):
         for fault in ("symlink", "dangling", "public", "corrupt"):

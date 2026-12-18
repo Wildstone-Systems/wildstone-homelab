@@ -161,12 +161,10 @@ class Onboarding:
         if receipt is not None:
             if receipt.get("state") != "complete":
                 raise RecoveryRequired("Interrupted state; recovery required")
-            user, everyone, owners = self._owner()
-            snapshot = self._snapshot()
-            self._verify(snapshot, user, everyone, owners)
-            if self._digest(snapshot) != receipt.get("digest"):
-                raise RecoveryRequired("Existing state differs; recovery required")
-            return "complete"
+            # v2.15.0 getBoardByName repairs protected layouts during GET.
+            # No public query exposes every layout for a safe precheck; neither
+            # trust the old digest nor risk modifying user edits to verify it.
+            raise RecoveryRequired("Pinned Homarr cannot safely verify completed onboarding")
         if self._rpc("onboard.currentStep")["current"] != "start" or not callable(authenticate):
             raise RecoveryRequired("Fresh OIDC onboarding required")
         self._save({"state": "pending"})

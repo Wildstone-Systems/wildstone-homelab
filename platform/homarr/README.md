@@ -61,9 +61,14 @@ The receipt contains only state and a digest, not raw API documents or secrets.
 Concurrent creation, pending/corrupt evidence, unknown HTTP outcomes, changed
 board settings/items/links/ACLs, unexpected inherited global access, nonfresh
 onboarding or preexisting app/board inventory stop with `RecoveryRequired`.
-Normal completed reruns require an already authenticated first-owner session,
-re-read state, and make no writes or duplicates. No reset, adoption, overwrite,
-credential rotation, rollback or automatic POST retry is provided. After an
+**Pinned-version compatibility limit:** completed reruns stop with
+`RecoveryRequired` before any HTTP, login callback or receipt write, even when
+state is unchanged. They do not return `complete` from an old digest. Homarr
+v2.15.0 has no qualified nonmutating full-layout readback/precheck seam (details
+below), so safe automatic completed-state verification is unavailable. Fresh
+approved onboarding still publishes `complete` only after exact readback.
+No reset, adoption, overwrite, credential rotation, rollback or automatic POST
+retry is provided. After an
 interruption, retain the receipt and inspect the actual supported UI/API state
 privately; reconcile uncertain effects under a **separate operator-reviewed
 recovery action**. Never delete pending evidence merely to rerun onboarding.
@@ -71,9 +76,25 @@ recovery action**. Never delete pending evidence merely to rerun onboarding.
 The API observations are the existing `tests/real_homarr_smoke.py` plus pinned
 upstream `packages/api/src/router/{board.ts,group.ts,onboard/onboard-router.ts}`
 and `apps/nextjs/src/app/api/onboarding/claim/route.ts` at v2.15.0. In particular,
-queries use GET with superjson input; mutations use POST. ACL verification uses
-`board.getBoardPermissions` (all explicit users/groups and inherited grants),
-not the membership-filtered ACL subset from `board.getBoardByName`.
+queries use GET with superjson input; mutations use POST. **GET does not imply
+read-only:** pinned [`board.ts`](https://github.com/homarr-labs/homarr/blob/v2.15.0/packages/api/src/router/board.ts)
+`getBoardByName` and `getHomeBoard` call `getFullBoardWithWhereAsync` with repair
+enabled (lines 1187–1223, 3034–3103). Missing/duplicate Mobile or Base roles,
+nonzero Mobile breakpoint, or duplicate breakpoints trigger
+`seedProtectedBoardLayoutsAsync` (3155–3165) before returning. The repair flag is
+internal, not a public input. `getManageOverview` selects only one layout
+(409–423), so cannot rule out those conditions; `getBoardSettings`,
+`getAllBoards`, `catalog` and `getItems` do not return the full layout set.
+Server-rendered board reads delegate to the same repairing query.
+`/api/backup/export` is not a substitute: it creates a temporary SQLite backup,
+performs checkpoint/VACUUM operations and exports the database and encryption
+key. No database access or broader backup observer is introduced here.
+This is source-proven, not live-tested. Fresh-flow `_snapshot` retains the
+approved repair-capable board read within the already approved setup operation;
+it must never be used as a zero-write observer of existing boards.
+ACL verification uses `board.getBoardPermissions` (all explicit users/groups
+and inherited grants), not the membership-filtered ACL subset from
+`board.getBoardByName`.
 
 Run simulated coverage with
 `python3 -m unittest discover -s platform/homarr/tests -p test_onboarding.py -v`.
