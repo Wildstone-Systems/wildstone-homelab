@@ -9,12 +9,54 @@ on:
         description: Run only fresh Python installer archive acceptance (KVM required)
         type: boolean
         default: false
+      foundation_tag:
+        description: Optional exact merged foundation-vMAJOR.MINOR.PATCH-alpha.NUM tag (installer_only required)
+        type: string
+        default: ''
+      published_mode:
+        description: Download published assets instead of building a candidate (foundation_tag required)
+        type: boolean
+        default: false
+      accepted_candidate_sha256:
+        description: Accepted candidate archive SHA-256 (required only in published mode)
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 jobs:
+  validate-inputs:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate manual release inputs
+        shell: bash
+        env:
+          INSTALLER_ONLY: ${{ inputs.installer_only }}
+          FOUNDATION_TAG: ${{ inputs.foundation_tag }}
+          PUBLISHED_MODE: ${{ inputs.published_mode }}
+          ACCEPTED_CANDIDATE_SHA256: ${{ inputs.accepted_candidate_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os, re
+          tag = os.environ['FOUNDATION_TAG']
+          published = os.environ['PUBLISHED_MODE'] == 'true'
+          digest = os.environ['ACCEPTED_CANDIDATE_SHA256']
+          if tag or published or digest:
+              if os.environ['INSTALLER_ONLY'] != 'true':
+                  raise SystemExit('Alpha modes require explicit installer_only')
+              if not re.fullmatch(r'foundation-v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+', tag):
+                  raise SystemExit('Exact numeric foundation alpha tag required')
+              if published:
+                  if not re.fullmatch(r'[0-9a-f]{64}', digest):
+                      raise SystemExit('Published mode requires accepted candidate SHA-256')
+              elif digest:
+                  raise SystemExit('Candidate mode does not accept a prior digest')
+          PY
+
   smoke-local:
+    needs: validate-inputs
     if: ${{ !inputs.installer_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -43,6 +85,7 @@ jobs:
         run: go test -v -run TestSmoke -timeout 35m ./...
 
   engine-local:
+    needs: validate-inputs
     if: ${{ !inputs.installer_only }}
     name: signed engine bootstrap (QEMU)
     runs-on: ubuntu-latest
@@ -76,10 +119,30 @@ jobs:
 
   installer-acceptance:
     if: ${{ inputs.installer_only }}
+    needs: validate-inputs
+    env:
+      FOUNDATION_TAG: ${{ inputs.foundation_tag }}
+      PUBLISHED_MODE: ${{ inputs.published_mode }}
+      ACCEPTED_CANDIDATE_SHA256: ${{ inputs.accepted_candidate_sha256 }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Anchor exact merged foundation tag
+        if: ${{ inputs.foundation_tag != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ $(git rev-parse --is-shallow-repository) == true ]]; then
+            git fetch --unshallow origin
+          fi
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main "refs/tags/$FOUNDATION_TAG:refs/tags/$FOUNDATION_TAG"
+          source_commit=$(git rev-parse --verify "refs/tags/$FOUNDATION_TAG^{commit}")
+          test "$source_commit" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$source_commit"
+          git merge-base --is-ancestor "$source_commit" refs/remotes/origin/main
       - name: Create private job scratch
         shell: bash
         run: |
@@ -118,7 +181,8 @@ jobs:
           except ValueError:
               raise SystemExit('Required KVM unavailable or unusable; no TCG fallback or image acquisition')
           PY
-      - name: Build exact checkout development archive
+      - name: Snapshot exact checkout source and driver
+        # Common provenance, independent of candidate build or published download.
         shell: bash
         run: |
           set -euo pipefail
@@ -134,10 +198,67 @@ jobs:
           sha256sum source.tar > evidence/source.sha256
           cd source
           sha256sum bootstrap/tests/installer_guest.py > "$TMPDIR/evidence/driver.sha256"
+      - name: Build development archive
+        if: ${{ inputs.foundation_tag == '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$TMPDIR/source"
           archive=$(python3 -B -m bootstrap.build_release \
             --version "0.0.0-dev.${GITHUB_RUN_ID}" --output "$TMPDIR/build")
           echo "INSTALLER_ARCHIVE=$archive" >> "$GITHUB_ENV"
-          (cd "$TMPDIR/build"; sha256sum "$(basename "$archive")") > "$TMPDIR/evidence/archive.sha256"
+      - name: Build exact tagged foundation candidate
+        if: ${{ inputs.foundation_tag != '' && !inputs.published_mode }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          # Isolate local main preparation from the dispatched checkout/HEAD.
+          merged_main=$(git rev-parse refs/remotes/origin/main)
+          git clone --no-local --no-checkout . "$TMPDIR/alpha-source"
+          git -C "$TMPDIR/alpha-source" checkout --detach "$GITHUB_SHA"
+          git -C "$TMPDIR/alpha-source" fetch --no-tags origin +refs/remotes/origin/main:refs/heads/main
+          test "$(git -C "$TMPDIR/alpha-source" rev-parse refs/heads/main)" = "$merged_main"
+          cd "$TMPDIR/alpha-source"
+          archive=$(python3 -B -m bootstrap.build_release --mode foundation-alpha \
+            --tag "$FOUNDATION_TAG" --expected-commit "$GITHUB_SHA" --output "$TMPDIR/build")
+          echo "INSTALLER_ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - name: Download exact published foundation assets
+        if: ${{ inputs.published_mode }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          gh release view "$FOUNDATION_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json tagName,isPrerelease,isDraft,assets > "$TMPDIR/release-private.json"
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name > "$TMPDIR/latest-private.txt"
+          python3 -B - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          root = Path(os.environ['TMPDIR'])
+          tag = os.environ['FOUNDATION_TAG']
+          release = json.loads((root / 'release-private.json').read_text())
+          latest = (root / 'latest-private.txt').read_text().strip()
+          filename = 'wildstone-foundation-' + tag.removeprefix('foundation-v') + '.tar.gz'
+          if (release.get('tagName') != tag or release.get('isPrerelease') is not True
+                  or release.get('isDraft') is not False):
+              raise SystemExit('Exact published prerelease required')
+          if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?', latest):
+              raise SystemExit('Legacy latest selection must remain unchanged; foundation is not latest')
+          names = [asset.get('name') for asset in release.get('assets', [])]
+          if any(names.count(name) != 1 for name in (filename, filename + '.sha256')):
+              raise SystemExit('Exact archive and sidecar assets required')
+          (root / 'evidence/release-selection.json').write_text(json.dumps({
+              'tag': tag, 'prerelease': True, 'latest_tag': latest}) + '\n')
+          PY
+          filename="wildstone-foundation-${FOUNDATION_TAG#foundation-v}.tar.gz"
+          mkdir "$TMPDIR/download"
+          gh release download "$FOUNDATION_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$filename" --pattern "$filename.sha256" --dir "$TMPDIR/download"
+          echo "INSTALLER_ARCHIVE=$TMPDIR/download/$filename" >> "$GITHUB_ENV"
       - name: Accept extracted installer including boot gate and reboot
         shell: bash
         env:
@@ -146,12 +267,21 @@ jobs:
           set -euo pipefail
           umask 077
           cd "$TMPDIR/source"
+          args=()
+          if [[ -n "$FOUNDATION_TAG" ]]; then
+            args+=(--tag "$FOUNDATION_TAG" --expected-commit "$GITHUB_SHA")
+          fi
+          if [[ "$PUBLISHED_MODE" == true ]]; then
+            args+=(--expected-archive-sha256 "$ACCEPTED_CANDIDATE_SHA256")
+          fi
+          (cd "$(dirname "$INSTALLER_ARCHIVE")"; sha256sum "$(basename "$INSTALLER_ARCHIVE")") > "$TMPDIR/evidence/archive.sha256"
           # Keep raw stdout/tracebacks private, never in hosted logs or artifacts.
           python3 -B -m bootstrap.tests.real_installer_smoke \
-            --require-kvm --archive "$INSTALLER_ARCHIVE" \
+            --require-kvm --archive "$INSTALLER_ARCHIVE" "${args[@]}" \
             --checksum "$INSTALLER_ARCHIVE.sha256" --output "$TMPDIR/acceptance" \
             > "$TMPDIR/acceptance-private.log" 2>&1
       - name: Export sanitized verdict
+        id: verdict
         if: ${{ always() }}
         shell: bash
         run: |
@@ -163,7 +293,7 @@ jobs:
           umask 077
           mkdir -p "$TMPDIR/evidence"
           python3 -B - <<'PY'
-          import json, os, re
+          import hashlib, json, os, re
           from pathlib import Path
           root = Path(os.environ['TMPDIR'])
           source = root / 'acceptance/report.json'
@@ -171,10 +301,18 @@ jobs:
           if not source.is_file():
               print('No installer report: preparation/preflight failed or acceptance was interrupted')
           else:
-              report = json.loads(source.read_text())
+              try:
+                  if source.is_symlink() or source.stat().st_size > 1024**2:
+                      raise ValueError
+                  report = json.loads(source.read_text())
+              except (OSError, ValueError):
+                  raise SystemExit('invalid private report refused') from None
+              if not isinstance(report, dict):
+                  raise SystemExit('unknown report schema refused')
               stages = {'image', 'boot', 'baseline', 'extracted-cli', 'application-readback',
                         'one-reboot', 'failed-cli-diagnostic-held'}
-              if report.get('status') not in {'PASS', 'FAIL'} or report.get('stage') not in stages:
+              if (not isinstance(report.get('status'), str) or not isinstance(report.get('stage'), str)
+                      or report.get('status') not in {'PASS', 'FAIL'} or report.get('stage') not in stages):
                   raise SystemExit('unknown report schema refused')
               result = {key: report[key] for key in ('status', 'stage')}
               if report.get('accelerator') != 'kvm':
@@ -189,10 +327,73 @@ jobs:
                   if type(report.get(key)) is not bool:
                       raise SystemExit('invalid boolean evidence refused')
                   result[key] = report[key]
+              if result['status'] == 'PASS' and (result['stage'] != 'one-reboot'
+                      or not result['cleanup_verified'] or not result['reboot_verified']):
+                  raise SystemExit('Incomplete PASS refused')
+              tag = os.environ.get('FOUNDATION_TAG', '')
+              if tag:
+                  if not re.fullmatch(r'foundation-v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+', tag):
+                      raise SystemExit('Invalid release tag refused')
+                  commit = os.environ['GITHUB_SHA']
+                  if not re.fullmatch(r'[0-9a-f]{40}', commit):
+                      raise SystemExit('Invalid source commit refused')
+                  identity = {'schema_version': 2, 'product': 'wildstone-foundation',
+                              'version': tag.removeprefix('foundation-v'), 'tag': tag,
+                              'source_commit': commit, 'scope': 'basic-native-setup'}
+                  observed = report.get('release_identity')
+                  if (not isinstance(observed, dict) or any(observed.get(k) != v for k, v in identity.items())
+                          or type(observed.get('schema_version')) is not int):
+                      raise SystemExit('Release identity evidence mismatch')
+                  published = os.environ['PUBLISHED_MODE'] == 'true'
+                  expected = os.environ['ACCEPTED_CANDIDATE_SHA256'] if published else None
+                  if (published and not re.fullmatch(r'[0-9a-f]{64}', expected)
+                          or report.get('expected_archive_sha256') != expected
+                          or published and result['archive_sha256'] != expected):
+                      raise SystemExit('Accepted candidate digest mismatch')
+                  archive = Path(os.environ['INSTALLER_ARCHIVE'])
+                  filename = 'wildstone-foundation-' + identity['version'] + '.tar.gz'
+                  sidecar = archive.with_name(archive.name + '.sha256')
+                  for path, maximum in ((archive, 16 * 1024**2), (sidecar, 256)):
+                      if (path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1
+                              or path.stat().st_size > maximum):
+                          raise SystemExit('Public asset evidence refused')
+                  actual = hashlib.sha256(archive.read_bytes()).hexdigest()
+                  if (archive.name != filename or actual != result['archive_sha256']
+                          or sidecar.read_bytes() != (actual + '  ' + filename + '\n').encode()):
+                      raise SystemExit('Public asset digest or sidecar mismatch')
+                  result['release_identity'] = identity
+                  result['expected_archive_sha256'] = expected
+                  repo, run, attempt = (os.environ[k] for k in
+                                        ('GITHUB_REPOSITORY', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT'))
+                  if (not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo)
+                          or not re.fullmatch(r'[0-9]+', run) or not re.fullmatch(r'[0-9]+', attempt)):
+                      raise SystemExit('Invalid run provenance refused')
+                  provenance = {'mode': 'published' if published else 'candidate',
+                                'release_identity': identity, 'archive_sha256': actual,
+                                'sidecar_sha256': hashlib.sha256(sidecar.read_bytes()).hexdigest(),
+                                'driver_sha256': result['driver_sha256'],
+                                'accepted_candidate_sha256': expected,
+                                'run_url': f'https://github.com/{repo}/actions/runs/{run}/attempts/{attempt}'}
+                  (root / 'evidence/provenance.json').write_text(json.dumps(provenance, indent=2) + '\n')
+                  if result['status'] == 'PASS' and not published:
+                      with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+                          output.write('candidate_accepted=true\n')
           # Never copy nested guest results, runtime identities, logs or terminal data.
           (root / 'evidence/report.json').write_text(json.dumps(result, indent=2) + '\n')
           print(json.dumps(result, sort_keys=True))
           PY
+      - name: Retain accepted public candidate
+        if: ${{ success() && inputs.foundation_tag != '' && !inputs.published_mode && steps.verdict.outputs.candidate_accepted == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: foundation-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            ${{ env.INSTALLER_ARCHIVE }}
+            ${{ env.INSTALLER_ARCHIVE }}.sha256
+            ${{ env.TMPDIR }}/evidence/report.json
+            ${{ env.TMPDIR }}/evidence/provenance.json
       - name: Retain only sanitized evidence
         if: ${{ always() && env.TMPDIR != '' }}
         uses: actions/upload-artifact@v7
@@ -206,3 +407,5 @@ jobs:
             ${{ env.TMPDIR }}/evidence/source.sha256
             ${{ env.TMPDIR }}/evidence/archive.sha256
             ${{ env.TMPDIR }}/evidence/driver.sha256
+            ${{ env.TMPDIR }}/evidence/provenance.json
+            ${{ env.TMPDIR }}/evidence/release-selection.json

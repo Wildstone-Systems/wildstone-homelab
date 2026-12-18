@@ -1,6 +1,7 @@
 """Pure-static manual installer CI contract; no guest, Docker or network calls."""
 from pathlib import Path
 import unittest
+from bootstrap.tests.test_foundation_release_workflow import step
 
 
 WORKFLOW = Path(__file__).resolve().parents[2] / '.github/workflows/e2e.yml'
@@ -39,20 +40,22 @@ class InstallerWorkflowTests(unittest.TestCase):
 
     def test_only_closed_sanitized_evidence_is_retained_even_without_report(self):
         job = WORKFLOW.read_text().split('  installer-acceptance:\n', 1)[1]
-        self.assertIn('name: Export sanitized verdict\n        if: ${{ always() }}', job)
+        self.assertEqual(step('Export sanitized verdict')['if'], '${{ always() }}')
         self.assertIn('if not source.is_file():', job)
         self.assertIn("'NO-REPORT'", job)
         self.assertIn('unknown report schema refused', job)
-        upload = job.split('uses: actions/upload-artifact@v7', 1)[1]
-        self.assertIn('if-no-files-found: warn', upload)
-        self.assertIn('retention-days: 7', upload)
-        paths = upload.split('path: |\n', 1)[1].strip().splitlines()
+        upload = step('Retain only sanitized evidence')['with']
+        self.assertEqual(upload['if-no-files-found'], 'warn')
+        self.assertEqual(upload['retention-days'], '7')
+        paths = upload['path'].splitlines()
         self.assertEqual([line.strip() for line in paths], [
             '${{ env.TMPDIR }}/evidence/report.json',
             '${{ env.TMPDIR }}/evidence/source-commit.txt',
             '${{ env.TMPDIR }}/evidence/source.sha256',
             '${{ env.TMPDIR }}/evidence/archive.sha256',
-            '${{ env.TMPDIR }}/evidence/driver.sha256'])
+            '${{ env.TMPDIR }}/evidence/driver.sha256',
+            '${{ env.TMPDIR }}/evidence/provenance.json',
+            '${{ env.TMPDIR }}/evidence/release-selection.json'])
         self.assertIn("for key in ('cleanup_verified', 'reboot_verified'):", job)
         self.assertNotIn('copytree', job)
 
