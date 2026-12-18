@@ -230,6 +230,42 @@ failed before the harness correction and passed afterward. QEMU was reaped,
 the runtime removed and the forwarded port released after the failed attempt;
 it is not counted as service/reboot acceptance.
 
+### Basic account-free diagnostic attempt
+
+The user-directed basic profile was exercised from immutable source `b589a79a`,
+archive `0.0.0-dev.9` SHA-256
+`16a6535d4de99e875ac727d26a68105e7c681a91abeab21619333c2a07e3259a`,
+initial driver SHA-256
+`78687caf7df89b106acf5f79dea519ac848d5d36c425e05f05be00d7323c59b6`.
+The actual CLI requested no personal account, password, Owner or Homarr-claim
+approval. It reached and failed **Homarr container health**, now exported as the
+closed `Homarr incomplete at: container health.` diagnostic.
+
+Pre-cleanup evidence observed a running Homarr with zero restarts and Docker
+health process timeout exits (`-1`), with total recorded durations including
+13.303, 16.707 and 30.198 seconds despite the configured 5-second health budget.
+The exact canonical Node health program also failed under a separate 45-second
+outer diagnostic bound (observed elapsed 30.801 seconds; a later run 23.272).
+Separate direct in-container 4-second HTTP probes failed; independent trusted
+Caddy TLS succeeded, with ready returning 200 once in 7.132 seconds while live
+timed out. Later both trusted HTTP reads timed out. Thus an **outer-startup-only**
+fix is not proven: inner HTTP/dependency responsiveness is also failing.
+Closed log categories subsequently identified Redis/ioredis/ETIMEDOUT and a
+command timeout, without exporting raw messages, credentials or session data.
+Guest memory pressure was zero with over 2 GiB available; CPU/runqueue contention
+was observed. These are measured facts, not a claim that a specific Redis or CPU
+root cause has been isolated.
+
+The owned guest was retained for bounded diagnosis. Its 1200-second diagnostic
+hold expired during follow-up work, and the harness then stopped/reaped QEMU,
+removed runtime/SSH material and verified port release. This hold expiry is a
+qualification shortcoming: no successful minimal fix or full root-cause proof
+was obtained before retirement. A late interval-only candidate command failed
+without readback; its execution/effect is unqualified and is not a fix proof.
+The setup's original FAIL is unchanged. No speculative health timeout/cadence
+change was committed and no further fresh attempt was launched without a proven
+fix. Onboarding, final handoffs, boot installation and reboot remain unreached.
+
 ### Native Arcane handoff fresh-archive attempt
 
 Implementation `9a1385a8` and documentation/refusal-test follow-up `adba5f40`

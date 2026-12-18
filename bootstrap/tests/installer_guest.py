@@ -568,7 +568,7 @@ def diagnose_foundation():
 
 
 def diagnose_arcane():
-    """Read-only state plus one explicitly authorized normal administrator probe.
+    """Read-only state plus a public local-auth handoff probe.
 
     No restart, configuration repair, password change, onboarding or reset.
     All HTTP bytes pass unchanged to the production adapter in private memory.

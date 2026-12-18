@@ -807,6 +807,13 @@ class InstallCliTests(unittest.TestCase):
             capture_output=True, text=True, timeout=10,
         )
 
+    def test_plan_describes_basic_manual_account_handoff_not_automatic_commissioning(self):
+        result = subprocess.run([sys.executable, '-B', '-m', 'bootstrap.install', '--plan'],
+                                cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('account setup PENDING', result.stdout)
+        self.assertNotIn('approvals can perform fresh private boards', result.stdout)
+
     def test_help_explains_plan_only_boundary(self):
         result = self.invoke('--help')
         self.assertEqual(result.returncode, 0, result.stderr)

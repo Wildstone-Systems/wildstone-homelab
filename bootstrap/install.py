@@ -518,7 +518,7 @@ def main(argv=None):
     mode.add_argument('--plan', action='store_true',
                       help='inspect foundation scope only; not an executable deployment plan')
     mode.add_argument('--setup', action='store_true',
-                      help='guided five-service increment; full installer not implemented')
+                      help='guided basic five-service deployment; account setup remains manual')
     parser.add_argument('--policy', help='optional reviewed operator preflight policy; --setup defaults to the release-owned Ubuntu profile')
     arguments = parser.parse_args(argv)
     if arguments.setup:
@@ -558,7 +558,7 @@ discloses a root:root 0600 installation receipt at /srv/wildstone/.installation.
 verification permits atomic exclusive creation; existing bytes are preserved.
 
 Intended foundation dependency order (not shell commands):
-1. LLDAP — platform/identity/compose.yaml; directory, loopback-only administration.
+1. LLDAP — platform/identity/compose.yaml; directory, verified private SSH-tunnel administration.
 2. Caddy — platform/caddy/compose.yaml; private HTTPS routing and public CA root.
 3. Authelia — platform/identity/compose.yaml; healthy LLDAP required, OIDC for Homarr.
    LLDAP and Authelia share one Compose project; this is not a second Compose model.
@@ -566,12 +566,12 @@ Intended foundation dependency order (not shell commands):
    Docker socket access is host-root-equivalent, not household Owner authority.
 5. Homarr — platform/homarr/compose.yaml; identity, routing and public CA trust required.
    Intended landing page: https://wildstone.home.arpa (not a readiness claim).
-   Separate --setup approvals can perform fresh private boards/links/ACL onboarding.
+   Native setup page; account setup PENDING. No automatic claims, groups, boards or ACL writes.
 
-Full release installation is not implemented. --setup supports bounded approved
-prerequisite acquisition and preparation/startup/account/fresh onboarding with read-back.
-Assembled fresh-VM acquisition, qualified cold-boot behavior and safe completed
-Homarr rerun verification remain release gates.
+--setup supports bounded approved prerequisite acquisition, foundation deployment,
+private native credential handoffs and mandatory boot installation with read-back.
+Personal account enrollment and full application commissioning are not performed.
+Exact-archive fresh-VM deployment and cold-boot qualification remain release gates.
 Recovery: incomplete until off-host backup and a demonstrated restore exist.
 SSH and direct Compose recovery must remain independent of these services.
 """)
