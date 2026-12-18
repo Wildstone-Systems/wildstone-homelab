@@ -11,7 +11,8 @@ an artifact or treats a skipped test, baseline boot, or mocked readback as accep
 Only one newly owned QEMU/TCG guest is created per invocation: one vCPU, 3 GiB RAM,
 a 24 GiB thin qcow2 disk, and a loopback-only SSH forward. The aggregate operation
 budget is 7200 seconds, including 45 seconds reserved for cleanup; QEMU CPU,
-address-space, file-size, process and descriptor limits remain bounded. At least
+address-space (8 GiB virtual, not guest RAM), file-size, process and descriptor
+limits remain bounded. At least
 28 GiB host scratch headroom is required. The installer keeps its normal 10 GiB
 free-space policy. The larger disk/resource profile is local to this harness;
 no catalog helper limit is changed.
@@ -176,3 +177,14 @@ the exact source reference or equivalent aliases are exported; other stderr is
 withheld. A new immutable `9c6dce75` archive, version `0.0.0-dev.3`, was built for
 the next complete attempt. Its SHA-256 is
 `179c4e011a246b6c4648773ba2e59cccd373cf577c6b2884311c19731f611297`.
+
+That archive passed the original refusal boundary and reached actual CLI-owned
+image pulling, but the attempt failed when QEMU aborted with
+`qemu_memalign: failed to allocate 33554432 bytes at alignment 64: Cannot allocate memory`.
+The inherited 6 GiB virtual-address-space cap came from the catalog's 2 GiB RAM
+profile; this harness uses 3 GiB RAM. The installer-only VA cap was raised to a
+still-bounded 8 GiB for the retry, without changing guest RAM/vCPU/disk, image,
+archive, product timeouts/policy or the catalog helper. A focused bound regression
+failed before the harness correction and passed afterward. QEMU was reaped,
+the runtime removed and the forwarded port released after the failed attempt;
+it is not counted as service/reboot acceptance.

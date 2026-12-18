@@ -24,6 +24,9 @@ TOTAL_SECONDS = 7200
 def resource_limits():
     limits = vm.qemu_resource_limits()
     limits[resource.RLIMIT_CPU] = (6800, 6800)
+    # The catalog's 6 GiB VA bound covers its 2 GiB guest, not this 3 GiB
+    # guest plus TCG/virtio I/O allocation under real image extraction.
+    limits[resource.RLIMIT_AS] = (8 * 1024**3, 8 * 1024**3)
     limits[resource.RLIMIT_FSIZE] = (DISK_BYTES, DISK_BYTES)
     return limits
 
@@ -120,6 +123,7 @@ def execute(output, *, archive=None, checksum=None, baseline_only=False):
               'image_sha256': IMAGE_SHA256, 'archive_sha256': digest,
               'driver_sha256': hashlib.sha256(driver).hexdigest(),
               'accelerator': 'tcg', 'memory_mib': 3072, 'vcpus': 1,
+              'virtual_address_bytes': resource_limits()[resource.RLIMIT_AS][0],
               'disk_bytes': DISK_BYTES, 'budget_seconds': TOTAL_SECONDS,
               'cleanup_verified': False, 'reboot_verified': False, 'workarounds': []}
     image = lease = seed = disk = process = log = None

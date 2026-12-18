@@ -105,6 +105,7 @@ class HostBoundsTests(unittest.TestCase):
         limits = harness.resource_limits()
         self.assertEqual(limits[resource.RLIMIT_FSIZE], (24 * 1024**3,) * 2)
         self.assertEqual(limits[resource.RLIMIT_CORE], (0, 0))
+        self.assertEqual(limits[resource.RLIMIT_AS], (8 * 1024**3,) * 2)
         self.assertEqual(vm.qemu_resource_limits(), before)
         config = harness.cloud_config('ssh-ed25519 ' + 'A' * 32)
         self.assertNotIn('packages:', config)
