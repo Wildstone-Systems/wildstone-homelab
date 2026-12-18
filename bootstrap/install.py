@@ -40,6 +40,36 @@ def _onboard_homarr(settings, owner, installed_routes):
             approved=True, installed_routes=installed_routes, authenticate=private.authenticate)
 
 
+def _install_boot(source, root):
+    """Optional, independently approved next-boot gate; never restart Docker."""
+    from bootstrap import boot_install
+    try:
+        proposed = boot_install.plan(source, root=root)
+    except (boot_install.BootInstallError, OSError):
+        print('Boot gate NOT installed/verified: complete release manifest/checksums required. '
+              'A development checkout is not an extracted verified bundle. Obtain the complete '
+              'checksum-verified bundle with boot_install.py; inspect bootstrap/BOOT.md. '
+              'No boot installation changes made; do not claim reboot readiness.')
+        return False
+    print('Separate optional next-boot installation plan:')
+    print(json.dumps(proposed, indent=2, sort_keys=True))
+    print('Copy ONLY manifest-verified public release files into the fixed root-owned '
+          'version/hash directory, render the fixed root oneshot, verify the unit graph '
+          'offline, then enable ONLY wildstone-foundation-secrets.service as a required '
+          'Docker dependency. Existing conflicts are preserved, never overwritten. '
+          'No download, secret reprojection, manager reload, Docker restart or reboot now. '
+          'A future missing/failed custody projection will prevent Docker startup; SSH '
+          'remains the independent recovery path. This is not cold-boot qualification.')
+    if input('Type install-boot to approve ONLY this boot gate installation: ') != 'install-boot':
+        print('Boot installation declined; boot gate NOT installed/verified this run.')
+        return False
+    result = boot_install.install(source, approval=proposed['approval'], root=root)
+    if result.get('status') != 'boot-gate-installed-enabled-not-cold-boot-qualified':
+        raise boot_install.BootInstallError('Boot installation readback missing.')
+    print('Boot gate files and required Docker dependency verified offline; cold boot remains unqualified.')
+    return True
+
+
 def _setup(policy):
     # Imports are deliberately lazy: --plan remains free of inspection/tool calls.
     from bootstrap import foundation, preflight
@@ -48,6 +78,7 @@ def _setup(policy):
     arcane_verified = False
     homarr_available = False
     dashboard_verified = False
+    boot_verified = False
     attempted = 'none'
     try:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -185,6 +216,10 @@ def _setup(policy):
         dashboard_verified = True
         print('Verified dashboard URL: ' + homarr_result['route'] +
               ' (server-side Owner/board/ACL readback; client DNS/trust still unverified).')
+        attempted = 'boot gate installation'
+        boot_verified = _install_boot(Path(__file__).resolve().parents[1], settings.root)
+        if boot_verified:
+            verified.append('boot gate trusted release/unit/required dependency offline readback')
         return 3
     except (EOFError, KeyboardInterrupt):
         print('Input cancelled; no further operations attempted.')
@@ -219,6 +254,10 @@ def _setup(policy):
                     print('Missing installed dependency: ' + tool + '. '
                           'Resolve through reviewed acquisition/qualification before retrying.')
                     break
+        if attempted == 'boot gate installation':
+            print('Boot gate incomplete/unverified: preserve any copied release, installed unit '
+                  'and Docker dependency. Inspect bootstrap/BOOT.md, the bundle manifest/checksums '
+                  'and offline unit graph before retrying. No Docker restart or reboot attempted.')
         # Never echo raw inputs, private paths, tool output or exception details.
         print('Setup refused or incomplete at ' + (
             'prerequisite inspection/settings validation (before mutation)' if attempted == 'none'
@@ -244,6 +283,9 @@ def _setup(policy):
                   'Dashboard NOT completed by this run.')
         else:
             print('Homarr: NOT started or onboarded by this run; dashboard NOT completed.')
+        print('Boot gate: installed/enabled offline; cold-boot qualification remains outstanding.'
+              if boot_verified else 'Boot gate: NOT installed/verified this run; '
+              'cold-boot qualification remains outstanding.')
         print('Arcane/Homarr scope: full installation incomplete. '
               'Set LAN DNS for wildstone.home.arpa, auth.wildstone.home.arpa and '
               'arcane.wildstone.home.arpa to the reviewed ingress. Install ONLY the public CA '
@@ -327,7 +369,7 @@ Intended foundation dependency order (not shell commands):
 
 Full release installation is not implemented. --setup supports bounded approved
 preparation/startup/account/fresh onboarding with read-back, not clean-host package
-acquisition, boot integration or safe completed Homarr rerun verification.
+acquisition, qualified cold-boot behavior or safe completed Homarr rerun verification.
 Recovery: incomplete until off-host backup and a demonstrated restore exist.
 SSH and direct Compose recovery must remain independent of these services.
 """)

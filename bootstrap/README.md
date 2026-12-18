@@ -402,7 +402,7 @@ to consume root-owned mode-`0600` file secrets; its direct Docker socket already
 confers host-root authority. The preparation plan discloses this runtime identity.
 Production paths are canonical; there is no alternate-root runtime option.
 
-Six separate, exact confirmations gate the existing APIs:
+Seven separate, exact confirmations gate the existing APIs (boot installation is optional):
 
 1. `prepare`: display `foundation.plan`, invoke `foundation.prepare`, then
    `foundation.verify`. Configure all projects and complete secret generation/
@@ -440,6 +440,21 @@ Six separate, exact confirmations gate the existing APIs:
    no ordinary-user grant), containing only URL links to the installed Arcane and
    Authelia routes. No catalog links or integrations are invented. Arcane retains
    its independent local login; LLDAP administration stays loopback/SSH-only.
+7. Optional `install-boot`, only after successful onboarding: present
+   `boot_install.plan` from the actual extracted manifest, then copy its verified
+   public closure into `/opt/wildstone/releases/<version>-<manifest-sha256>`, with
+   root:root directories `0755` and files `0644`. Render only the fixed unit's
+   release path, verify the graph offline, and enable only the required Docker
+   oneshot dependency using offline `systemctl --root --no-reload`. Exact file,
+   dependency and graph readback is **not cold-boot qualification**. No live manager
+   reload, secret reprojection, Docker restart or reboot occurs. Preserve every
+   unexpected collision; exact existing copies are reused. A checkout without
+   manifest/checksums reports an incomplete step, not installation. The packaging
+   owner still must add `boot_install.py` to the builder's explicit closure and
+   requalify extraction; this is not yet a shipped release command. See
+   [BOOT.md](BOOT.md) for the callable helper, interruption/upgrade limits and
+   mandatory independent recovery. Completed Homarr rerun remains unsupported;
+   the callable helper is separate from replaying onboarding.
 
 Only after onboarding approval, prepare
 `/var/lib/wildstone/homarr-onboarding` mode **0700**, outside configuration Git,
@@ -484,7 +499,7 @@ remain. `--plan` still performs no inspection, package/file/network/account/
 container effects and no approval recording.
 
 Outstanding release gates: approved prerequisite acquisition/qualified bundled
-policy wiring; boot-time reprojection installation/order and actual reboot;
+policy wiring; boot-helper payload integration and actual cold-boot behavior/order;
 exact-head archive closure and extracted entrypoint qualification; assembled
 clean-VM archive install, real LLDAP→Authelia→Homarr Owner login and independent
 Arcane login; real ordinary-user denial, interruption/resume and completed-rerun

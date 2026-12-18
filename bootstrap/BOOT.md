@@ -1,12 +1,12 @@
-# Fixed foundation boot secret gate (not deployed)
+# Fixed foundation boot secret gate (offline integration; not reboot-qualified)
 
-This slice supplies a helper and unit **template**, not an enabled installation.
-There is **no current boot/reboot qualification**. No installer/CLI/startup wiring,
-Docker configuration, live unit, VM or household host is changed here. A later
-approved installer slice must install the trusted runtime closure, render and
-explicitly enable the unit, inspect the effective Docker dependency graph, and
-qualify a cold boot on the supported disposable Ubuntu VM before advertising
-reboot-safe installation.
+`foundation_boot.py` and the fixed unit template now have a bounded installation
+adapter, `boot_install.py`. Guided setup offers it **only after successful fresh
+Homarr onboarding**, with its own `install-boot` approval. No installation,
+service restart, reboot or VM mutation was performed in this source-only slice.
+There is **no current boot/reboot qualification**: actual installed behavior,
+Docker restart-policy autostart and all five services after cold boot still need
+explicitly authorized disposable-VM qualification before advertising reboot safety.
 
 ## Fixed custody contract
 
@@ -85,6 +85,64 @@ resetting the oneshot's active state before retry. Host root, Arcane's rootful
 socket and the installed toolchain remain trusted; this is not malicious-root
 containment or a generic boot manager.
 
+## Approved installation adapter
+
+The callable boundary is `boot_install.plan(extracted_bundle, root=Path('/'))`,
+then `boot_install.install(extracted_bundle, approval=operator_confirmed_digest,
+root=Path('/'))`. Planning only reads public files. The digest binds the manifest
+and exact target root; changed bundle content requires fresh approval. The CLI
+prints the plan and asks for the exact word `install-boot`; no earlier setup
+approval authorizes boot installation.
+
+The adapter requires the actual extracted `MANIFEST.json` and exact `SHA256SUMS`
+inventory, checks every manifest file's size/hash, rejects duplicates, unexpected
+members, missing runtime modules, links and oversized inputs, then copies only
+that fixed public closure plus both checksum metadata files. It never walks a
+checkout to infer payload, copies `.git`, tests or private deployment state, or
+points systemd at the operator's mutable source directory. Verify the archive's
+external checksum/provenance before invoking it; internal checksums are integrity
+checks, not a signature or independent release qualification.
+
+The fixed target is `/opt/wildstone/releases/<version>-<manifest-sha256>`.
+New files are root:root `0644`, directories root:root `0755`, even under a
+restrictive umask. Every existing destination ancestor must be root-owned and
+not group/world writable. Exact copies are reused without rewriting bytes or
+mtimes. Any unexpected/missing member, unsafe ownership/mode, symlink, existing
+unit/drop-in or dependency collision refuses without repairing it. A different
+release never replaces an existing unit: deliberate upgrade review is separate.
+Partial own writes are retained for inspection; incomplete deterministic release
+collisions do not automatically resume or get deleted. Generated/unlisted files
+(including Python bytecode caches) count as collisions; post-boot installer rerun
+compatibility is not qualified by the offline tests.
+
+Only `@RELEASE_ROOT@` is replaced in the existing template. The adapter creates
+or verifies `/etc/systemd/system/wildstone-foundation-secrets.service`, runs
+`systemd-analyze --root=... --man=no verify docker.service
+wildstone-foundation-secrets.service` **before enable**, then runs only
+`systemctl --root=... --no-reload enable wildstone-foundation-secrets.service`.
+These remain offline commands even when the target root is `/`. There is no
+`--now`, live manager reload, secret reprojection, Docker start/restart or reboot.
+Exact unit/copy/mandatory dependency readback and another offline graph check gate
+`boot-gate-installed-enabled-not-cold-boot-qualified`. Any interrupted/failed step
+is incomplete; files or an already-enabled dependency may remain. Do not infer
+that the gate is absent just because the CLI could not verify it this run.
+
+Alternate roots are exclusively isolated offline test/qualification filesystems,
+not a runtime installer option. Tests substitute the expected owner IDs with the
+unprivileged fixture owner; they verify real file modes and real offline systemd
+commands, not actual root installation on a running host.
+
+**Packaging still needs integration:** the existing development builder's
+22-file closure contains the boot runtime/template but not `boot_install.py`.
+Before shipping this CLI step, the packaging owner must add this helper to the
+explicit manifest closure and rerun extracted-artifact qualification. The adapter
+accepts that exact closure with the helper added. A checkout without manifest is
+an actionable incomplete step, never a claimed installation. New prerequisite
+modules/policies added by other slices likewise require a reviewed synchronized
+allowlist update; unknown manifest members fail closed. No qualified default
+preflight policy, installation identity marker or image acquisition is invented
+by this boot integration.
+
 ## Operator failure and SSH/direct Compose recovery
 
 Failure returns nonzero with a redacted report and an explicit instruction to
@@ -123,7 +181,7 @@ verified complete projection. There is no automatic bypass in this helper.
 ## Evidence and remaining qualification
 
 ```sh
-python3 -m unittest bootstrap.tests.test_foundation_boot -v
+python3 -B -m unittest bootstrap.tests.test_boot_install bootstrap.tests.test_install bootstrap.tests.test_foundation_boot -v
 ```
 
 Tests use fake crypto, disposable files and offline `systemctl --root` enable

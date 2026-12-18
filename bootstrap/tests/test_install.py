@@ -13,6 +13,44 @@ import io
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class BootInstallCliTests(unittest.TestCase):
+    def test_boot_step_separate_approval_and_honest_status(self):
+        from bootstrap import boot_install, install
+        for response in ('no', 'install-boot', EOFError(), KeyboardInterrupt()):
+            with self.subTest(response=response):
+                output = io.StringIO()
+                plan = {'approval': 'REPLACED-approval', 'release': '/opt/wildstone/releases/REPLACED'}
+                with contextlib.redirect_stdout(output), \
+                     mock.patch.object(boot_install, 'plan', return_value=plan), \
+                     mock.patch.object(boot_install, 'install', return_value={
+                         'status': 'boot-gate-installed-enabled-not-cold-boot-qualified'}) as apply, \
+                     mock.patch('builtins.input', side_effect=response if isinstance(response, BaseException)
+                                else lambda label: response):
+                    if isinstance(response, BaseException):
+                        with self.assertRaises(type(response)):
+                            install._install_boot(Path('/bundle'), Path('/'))
+                    else:
+                        self.assertEqual(install._install_boot(Path('/bundle'), Path('/')),
+                                         response == 'install-boot')
+                if response == 'install-boot':
+                    apply.assert_called_once_with(Path('/bundle'), approval=plan['approval'], root=Path('/'))
+                    self.assertIn('cold boot remains unqualified', output.getvalue())
+                else:
+                    apply.assert_not_called()
+
+    def test_missing_bundle_is_actionable_without_approval_or_install(self):
+        from bootstrap import boot_install, install
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), \
+             mock.patch.object(boot_install, 'plan', side_effect=boot_install.BootInstallError('Incomplete bundle')) , \
+             mock.patch.object(boot_install, 'install') as apply, \
+             mock.patch('builtins.input', side_effect=AssertionError('no approval for missing bundle')):
+            self.assertFalse(install._install_boot(Path('/bundle'), Path('/')))
+        apply.assert_not_called()
+        self.assertIn('manifest', output.getvalue())
+        self.assertIn('NOT installed', output.getvalue())
+
+
 class GuidedSetupTests(unittest.TestCase):
     """Fake callbacks only: never invoke Docker, packages or real preparation."""
 
@@ -119,6 +157,32 @@ class GuidedSetupTests(unittest.TestCase):
             except SystemExit as error:
                 status = error.code
         return status, output.getvalue(), events
+
+    def test_boot_step_follows_successful_onboarding_and_preserves_honest_status(self):
+        from bootstrap import foundation, install
+        from types import SimpleNamespace
+        hosts = ('auth.wildstone.home.arpa', 'wildstone.home.arpa', 'arcane.wildstone.home.arpa')
+        manifest = SimpleNamespace(routes=[SimpleNamespace(host=host) for host in hosts])
+        available = {'status': 'homarr-available-unonboarded', 'route': 'https://wildstone.home.arpa',
+                     **{field: False for field in ('dashboard_ready', 'user_authenticated',
+                     'onboarding_verified', 'client_dns_verified', 'client_trust_verified', 'reboot_qualified')}}
+        callbacks = {'homarr_plan': lambda settings: {'approval': 'REPLACED-homarr'},
+                     'start_homarr': lambda *a, **kw: available,
+                     '_onboard_homarr': lambda *a: 'complete'}
+        for outcome in (True, False, KeyboardInterrupt(), RuntimeError('REPLACED-private')):
+            with self.subTest(outcome=outcome), \
+                 mock.patch.object(foundation.routes, 'load_manifest', return_value=manifest), \
+                 mock.patch.object(install, '_install_boot', side_effect=outcome if isinstance(outcome, BaseException)
+                                   else lambda *a: outcome) as boot:
+                status, output, events = self.run_setup(self.settings_answers + self.owner_answers +
+                    ['start-arcane', 'start-homarr', 'onboard-homarr'], homarr_callbacks=callbacks)
+            boot.assert_called_once_with(Path(install.__file__).resolve().parents[1], Path('/'))
+            self.assertEqual(status, 1 if isinstance(outcome, RuntimeError) else 3)
+            self.assertIn('Homarr: Owner login, boards/links/private ACL readback verified', output)
+            self.assertIn('Boot gate: installed/enabled offline' if outcome is True else
+                          'Boot gate: NOT installed/verified this run', output)
+            self.assertIn('cold-boot qualification remains outstanding', output)
+            self.assertNotIn('REPLACED-private', output)
 
     def test_approved_setup_uses_real_api_seams_in_order_with_readback(self):
         from bootstrap import foundation
