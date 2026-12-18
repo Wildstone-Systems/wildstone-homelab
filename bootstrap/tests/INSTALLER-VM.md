@@ -1,0 +1,150 @@
+# Fresh release-archive VM acceptance
+
+This opt-in harness exercises **the extracted `bootstrap.install --setup` CLI**,
+not a collection of manual foundation calls. It accepts an already built archive
+and its exact external checksum sidecar. Build from an immutable commit snapshot
+first; do not build from a concurrently edited worktree. This harness never builds
+an artifact or treats a skipped test, baseline boot, or mocked readback as acceptance.
+
+## Scope and resources
+
+Only one newly owned QEMU/TCG guest is created per invocation: one vCPU, 3 GiB RAM,
+a 24 GiB thin qcow2 disk, and a loopback-only SSH forward. The aggregate operation
+budget is 7200 seconds, including 45 seconds reserved for cleanup; QEMU CPU,
+address-space, file-size, process and descriptor limits remain bounded. At least
+28 GiB host scratch headroom is required. The installer keeps its normal 10 GiB
+free-space policy. The larger disk/resource profile is local to this harness;
+no catalog helper limit is changed.
+
+The harness reuses the existing catalog/prerequisite qualification's verified
+image cache, retained descriptors, directory leases, QEMU-owned SSH listener and
+host-key pinning, bounded subprocesses and stop/reap/identity-checked cleanup.
+It has no target-host option. It does not access a shared Docker daemon, install
+host packages, contact a household host, use a preexisting VM, or reset anything.
+
+Pinned official **Ubuntu Server 24.04 amd64 cloud image**, not the older minimal
+qualification image:
+
+- URL: `https://cloud-images.ubuntu.com/releases/noble/release-20261213/ubuntu-24.04-server-cloudimg-amd64.img`
+- SHA-256: `ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2`
+- The dated directory's `SHA256SUMS.gpg` verified using the installed Ubuntu cloud
+  image keyring. `gpgv` returned 0 and identified signer
+  `D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81` (UEC Image Automatic Signing Key).
+
+Cloud-init configures only the ephemeral SSH account/key and disables package
+update/upgrade. It has **no packages or runcmd bootstrap**. It does not install
+Git, Docker, SOPS, age or container images. The actual guest dpkg status is retained
+privately in the guest, never manufactured or reconstructed for apt. The official
+server image already contains Git; the baseline reports this observation honestly.
+The CLI uses its normal default prerequisite profile and current signed apt sources,
+with no snapshot sources, custom policy, manually acquired tools or manual pulls.
+
+## Running
+
+Host prerequisites: Python standard library, QEMU tools and the ordinary OpenSSH
+client utilities used by `PREREQUISITE-VM.md`. Use an existing private `TMPDIR`.
+From the repository root, after obtaining the new exact archive:
+
+```bash
+WILDSTONE_INSTALLER_VM=1 python3 -B -m bootstrap.tests.real_installer_smoke \
+  --archive /absolute/path/to/wildstone-development-VERSION.tar.gz \
+  --checksum /absolute/path/to/wildstone-development-VERSION.tar.gz.sha256 \
+  --output "${TMPDIR:?}/installer-acceptance-UNIQUE"
+```
+
+Inputs must be bounded, single-link regular files with no symlink path components.
+The sidecar must name the **original archive filename** exactly. Host-side bytes
+are verified and snapshotted before starting QEMU; the guest verifies the same
+SHA-256 **before extraction**, rejects traversal/links/duplicate members, and
+runs only that extracted runtime under Python isolated mode with bytecode writes
+disabled. The driver is independently snapshotted and hashed per attempt.
+
+A cheap acquisition/boot/baseline check is available, but explicitly is **not**
+installation acceptance:
+
+```bash
+WILDSTONE_INSTALLER_VM=1 python3 -B -m bootstrap.tests.real_installer_smoke \
+  --baseline-only --output "${TMPDIR:?}/installer-baseline-UNIQUE"
+```
+
+Offline contracts, without QEMU/container/application execution:
+
+```bash
+python3 -B -m unittest bootstrap.tests.test_real_installer_smoke -v
+```
+
+## Approvals and credentials
+
+The opt-in authorizes these fixed disposable-guest operations, including one
+reboot. The approval driver recognizes only reviewed exact prompts and sends the
+CLI's exact current prerequisite/image operation IDs and separate preparation,
+service, Owner, onboarding and boot tokens. Unknown or repeated prompts refuse;
+there is no wildcard yes-to-all. Reports record each public approval value and
+its event name, never a password.
+
+The CLI has a real private controlling PTY with nonzero terminal dimensions.
+Owner credentials are generated in guest memory, kept in a root-private 0600
+fixture file beneath a 0700 guest directory, and entered only through the private
+PTY. They never enter argv, environment, host files, shell history, receipts,
+terminal transcripts or reports. The driver refuses credential echo and retains
+no raw terminal output. HTTP session bodies, cookies and tokens are not exported.
+
+The only explicit operator prerequisites supplied by the fixture are **isolated
+guest DNS** (`/etc/hosts` for the three canonical routes to the guest ingress) and
+an explicit HTTPS client context trusting **only the installer's exported public
+CA**. No CA private key leaves its custody boundary. These do not replace an
+installer package, image, secret, application or boot step. Any required manual
+installer workaround is a FAIL/product gap, not an acceptance shortcut.
+
+## Required evidence
+
+The setup result must include all approvals, completed Owner/Homarr private input,
+and the CLI's dashboard and installed boot-gate readback markers. The existing
+CLI's return 3 is recorded as incomplete qualification/recovery messaging, not
+silently changed to exit 0; only independent actual readbacks can pass the gate.
+
+Before and after exactly one guest reboot, the harness requires:
+
+- actual healthy running LLDAP, Caddy, Authelia, Arcane and Homarr containers,
+  exact Compose service/project labels and observed immutable image IDs;
+- trusted issuer discovery/JWKS, Homarr live/ready endpoints;
+- independent Arcane administrator login and authenticated administrator `/me`;
+- a fresh real Owner LLDAP → Authelia → OIDC → Homarr login;
+- supported authenticated Homarr Owner/group, board, URL-link and ACL readbacks,
+  including household/administration separation and unchanged onboarding digest;
+- exact installed manifest-verified boot release bytes/modes, unit and mandatory
+  Docker dependency; after reboot, an active gate and actual monotonic proof that
+  the gate completed before Docker started;
+- a changed kernel boot ID, unchanged machine ID, new runtime generation,
+  unchanged durable config/custody fingerprint, same image IDs and dashboard digest.
+
+The readback does not call onboarding `apply`, restart services, reproject secrets,
+repair databases, reset passwords or replay unknown operations. In particular it
+avoids Homarr's layout-repairing `getBoardByName` GET. After reboot, only bounded
+read-only service-health settling is retried; application authentication is not
+silently retried.
+
+Evidence allowlist: public input archive/driver copies and digests, closed event
+names/public approval tokens, booleans, image IDs, private deployment fingerprints,
+boot/machine IDs and stage/status/timing metadata. Evidence lives in the new
+private scratch output, never Git. There is no QEMU serial or CLI transcript.
+`progress.json` names the current host stage; `guest-*.json` retains exact sanitized
+stage outcomes; `report.json` is the final verdict. `qemu-process.log` contains
+QEMU's own process diagnostics only, not a guest console. Review evidence before
+sharing it.
+
+Cleanup first stops/reaps the owned QEMU process, then removes only the leased
+runtime disk/seed/SSH material and independently bind-tests the released forwarded
+port. A cleanup problem forces FAIL; it does not authorize broad deletion.
+The checksum-verified public base cache and nonsecret evidence remain. No guest
+is intended to survive the invocation.
+
+## Evidence status
+
+The initial baseline-only run reached actual clean Ubuntu and reported over 20 GiB
+free space. Docker, SOPS, age and age-keygen were absent; Git was already in the
+official image. It stopped/reaped QEMU, removed its owned runtime and released its
+SSH forward. This is **not** the full installer or reboot result. Full acceptance
+must be reported separately against the exact tested archive digest and source
+commit. Backup/escrow/tested restore remain separate recovery criteria; this
+harness does not claim them.
