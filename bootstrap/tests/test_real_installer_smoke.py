@@ -254,6 +254,17 @@ class ArcaneDiagnosticTests(unittest.TestCase):
         self.assertTrue(result['global_permissions_list'])
 
 
+class ArcaneHealthBudgetRegressionTests(unittest.TestCase):
+    def test_outer_deadline_allows_cli_startup_but_http_health_stays_two_seconds(self):
+        compose = (Path(__file__).resolve().parents[2] / 'platform/arcane/compose.yaml').read_text()
+        health = compose.split('    healthcheck:\n', 1)[1].split('    environment:\n', 1)[0]
+        self.assertIn('["CMD", "./arcane", "health", "--timeout", "2s"]', health)
+        self.assertIn('      timeout: 15s\n', health)
+        self.assertIn('      interval: 10s\n', health)
+        self.assertIn('      retries: 5\n', health)
+        self.assertIn('      start_period: 15s\n', health)
+
+
 class ActualImageRefusalRegressionTests(unittest.TestCase):
     def test_docker_observed_missing_error_omits_docker_io_but_argv_stays_exact(self):
         from bootstrap import foundation_images

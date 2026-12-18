@@ -16,7 +16,8 @@ services:
     healthcheck:
       test: ["CMD", "./arcane", "health", "--timeout", "2s"]
       interval: 10s
-      timeout: 3s
+      # Allow bounded CLI/process startup; the HTTP health request stays at 2s.
+      timeout: 15s
       retries: 5
       start_period: 15s
     environment:
