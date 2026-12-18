@@ -207,6 +207,131 @@ distinct identity, ciphertext is restricted to exactly that recipient, and the
 identity is separately escrowed using the recovery procedure in
 [`recovery/README.md`](../recovery/README.md).
 
+## Approved Docker prerequisite adapter (not CLI-wired or VM-qualified)
+
+`bootstrap.host_packages` implements one bounded **Ubuntu 24.04 amd64** apt
+acquisition path. `bootstrap.install --plan` remains the read-only scope preview;
+it does not invoke this adapter, offer package approval, or claim installation.
+There is no qualified default package policy or released installer yet.
+
+### Source and version authority
+
+The selected path follows [Docker's official Ubuntu apt instructions](https://docs.docker.com/engine/install/ubuntu/):
+`https://download.docker.com/linux/ubuntu`, suite `noble`, component `stable`,
+architecture `amd64`, with a dedicated `Signed-By` public key. This adapter does
+**not** follow the upstream removal or convenience-script instructions. Ubuntu's
+`docker.io` / `docker-compose-v2` packages are a different distribution source;
+they are neither silently substituted nor replaced. A working existing local
+Engine/Compose satisfying supplied preflight policy is preserved without writes.
+
+Callers must supply a `PackagePolicy`; every field is required:
+
+- `qualification`: operator-owned review/qualification evidence reference, not a
+  self-certifying flag. Code validates presence, not the truth of that evidence.
+- `key`, `key_sha256`: reviewed ASCII-armored Docker signing public key and its
+  exact SHA-256. Obtain/review the real key through the official source. No key is
+  downloaded or guessed by planning. Shape/hash validation is not key provenance
+  or cryptographic qualification; apt performs signature verification.
+- `packages`: immutable `(name, exact Debian version)` pairs for `docker-ce`,
+  `docker-ce-cli`, `containerd.io`, `docker-buildx-plugin`,
+  `docker-compose-plugin`, plus the **entire reviewed newly required dependency
+  closure**, pinned exactly. No `latest`, wildcard, implicit dependency approval,
+  removal, replacement, or upgrade of an installed dependency is supported.
+- `engine_version`, `compose_version`: exact expected runtime `major.minor.patch`
+  strings, independently read back, not inferred from Debian package versions.
+- `apt_sources`: `(absolute source-file path, SHA-256)` pairs matching the complete
+  existing `/etc/apt/sources.list` and `.list`/`.sources` files under
+  `/etc/apt/sources.list.d`, excluding this adapter's dedicated source. The hashes
+  cover UTF-8 contents. The local administrator must review these sources and
+  the existing apt configuration/keyrings as part of qualification; this is not
+  hostile-root/host attestation. No unrelated source is rewritten.
+
+Tests use deliberately synthetic package versions and a nonfunctional public-key
+placeholder. **They are not a deployable/production-qualified policy.** Selecting
+real package/dependency versions, the signing-key digest, and the supported clean
+Ubuntu image/source configuration remains disposable-VM release qualification.
+Missing packages, TLS prerequisites, repository availability or dependency pins
+fail closed rather than triggering another installation method.
+
+### Inspection, proposal, approval and execution
+
+1. `inspect(preflight_policy)` reuses `bootstrap.preflight.run_preflight`, its
+   local-rootful Docker/Compose observations and exact versions. A read-only
+   `dpkg-query` supplements those observations. The result is `absent`, `existing`
+   or `refuse`, with the unchanged strict preflight report. Missing Docker still
+   means strict preflight refuses; it is not a fabricated pass. Package remnants,
+   partial/ambiguous package state, conflicting runtimes, common runtime data or
+   socket paths, and an unavailable/broken daemon are not clean absence.
+2. `propose(observation, package_policy)` accepts only supported clean absence.
+   It validates sources without writing files or invoking apt/network commands.
+   The returned immutable plan exposes `file_writes`, `commands` (index update
+   and one exact install argv), and `operation_id`. The intervening read-only apt
+   simulation is exactly `("apt-get", "--simulate", *plan.commands[1][1:])`.
+   Review all of these, including key/source contents and dependency pins.
+3. Only after a human approves that operation, call
+   `execute(plan, preflight_policy, approval=operator_confirmed_operation_id)`.
+   The receipt must equal that plan's operation ID; missing/wrong receipts cause
+   zero filesystem/package mutation. This API does not itself provide a human
+   prompt or approve on the operator's behalf. Platform/runtime/package/source
+   reinspection precedes every attempt. Changed package state or altered commands
+   require review again; volatile free-space observations do not change the
+   package operation. Alternate filesystem roots require a controlled injected
+   command runner; they never redirect real host commands into a VM/chroot.
+4. Execution creates only the dedicated public key
+   `/etc/apt/keyrings/wildstone-docker.asc` and source
+   `/etc/apt/sources.list.d/wildstone-docker.sources` (mode `0644`, absent parents
+   created as needed). Existing identical files are reused; conflicts/symlinks
+   are refused, never overwritten. Approved `apt-get update` treats any index
+   acquisition error as failure. Before the single `apt-get install`, apt's
+   simulation must exactly match the reviewed new package/version closure, with
+   no removals, upgrades, duplicate or unreviewed packages. The install also uses
+   `--no-remove --no-upgrade --no-install-recommends` and exact version pins.
+5. Apt runs without a shell, with closed stdin, fixed environment/C locale and a
+   300-second timeout per command; `NEEDRESTART_MODE=l` suppresses needrestart's
+   automatic workload restarts. New Docker/containerd services may start through
+   their normal package scripts. There is no explicit service restart, workload
+   rollout, package removal, curl-to-shell, or automatic repair/fallback.
+6. Fresh strict preflight and dpkg version/status readbacks gate `ready`. That
+   status means only this prerequisite operation meets the supplied policies,
+   not that the five foundation services/dashboard are installed. Known readback
+   mismatches return `refuse`. Command failure, interruption, or untrustworthy
+   completion returns `uncertain` with fresh inspection if available, never raw
+   command output/exception details. No automatic retry or rollback is attempted;
+   added source/key files and partial package state are retained for inspection.
+   A timeout may leave descendant package work active: inspect apt/dpkg locks and
+   state manually before another attempt. A partial runtime is refused, not
+   removed or reinitialized. Do not run concurrent package/configuration writers.
+
+### Adapter evidence and remaining gaps
+
+Sequential test-first cycles exercised missing inspection, approval refusal,
+policy validation, exact acquisition/readback, runtime preservation, failure
+handling, changed operations, closure validation, subprocess isolation, installed
+package preservation, untrustworthy readback, native dpkg names and volatile
+observations. Each missing behavior was run RED before its implementation and
+then GREEN; supplemental refusal/readback regression cases passed afterward.
+The final package-database refusal regression first returned incorrect `ready`,
+then passed after the readiness gate included inspection state.
+
+```bash
+python3 -B -m unittest bootstrap.tests.test_host_packages -v
+python3 -B -m unittest discover -s bootstrap/tests -p 'test_*.py' -v
+python3 -B tools/architecture/check_boundaries.py
+python3 -B -m unittest discover -s tools/architecture -p 'test_*.py' -v
+git diff --check
+```
+
+Recorded verification: focused adapter **19 passed**; bootstrap **199 passed**;
+architecture **56 passed**; boundary checker **0 violations**; Compose checker
+**0 violations across 7 projects**; whitespace check passed.
+
+Package execution in these tests is **simulated in disposable filesystem
+fixtures**, not an actual apt installation on a clean VM. No agent or household
+host packages are changed. Real signed apt acquisition, exact dependency closure,
+partial-install/reboot qualification, CLI approval wiring and all foundation
+installation/release acceptance remain unproven. See the scope preview below for
+the remaining install-to-dashboard work.
+
 ## Foundation scope preview (not an installer release)
 
 ```bash
