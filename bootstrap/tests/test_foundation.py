@@ -502,12 +502,38 @@ class FoundationTests(unittest.TestCase):
         self.assertIsNotNone(importlib.util.find_spec('bootstrap.tests.real_foundation_smoke'),
                              'foundation VM driver missing')
         from bootstrap.tests import real_foundation_smoke as smoke
+        from unittest import mock
+        environment = dict(os.environ)
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             with self.assertRaisesRegex(ValueError, 'reviewed tool'):
                 smoke.validate_tools(root)
-            with self.assertRaisesRegex(ValueError, 'scratch'):
-                smoke.execute(Path('/outside-approved-scratch/foundation'), root)
+            for name in smoke.TOOL_HASHES:
+                (root / name).write_bytes(b'REPLACED-invalid-tool')
+            before = {path.name: path.read_bytes() for path in root.iterdir()}
+            with mock.patch.object(smoke.vm, 'acquire_image') as image, \
+                    mock.patch.object(smoke.vm, 'prepare_vm_disk') as disk, \
+                    mock.patch.object(smoke.vm, 'run') as run, \
+                    mock.patch.object(smoke.subprocess, 'Popen') as process, \
+                    mock.patch.object(Path, 'mkdir') as mkdir:
+                # The standalone smoke still requires explicit scratch approval.
+                with mock.patch.dict(os.environ):
+                    os.environ.pop('TMPDIR', None)
+                    with self.assertRaisesRegex(KeyError, 'TMPDIR'):
+                        smoke.execute(root / 'foundation', root)
+                    self.assertNotIn('TMPDIR', os.environ)
+                self.assertEqual(dict(os.environ), environment)
+                # Only this unit fixture supplies the guarded smoke's scratch.
+                with mock.patch.dict(os.environ, {'TMPDIR': str(root)}):
+                    with self.assertRaisesRegex(ValueError, 'scratch'):
+                        smoke.execute(Path('/outside-approved-scratch/foundation'), root)
+                    with self.assertRaisesRegex(ValueError, 'reviewed tool'):
+                        smoke.execute(root / 'foundation', root)
+                self.assertEqual(dict(os.environ), environment)
+                for effect in (image, disk, run, process, mkdir):
+                    effect.assert_not_called()
+            self.assertEqual(before, {path.name: path.read_bytes() for path in root.iterdir()})
+        self.assertEqual(dict(os.environ), environment)
 
     def test_production_preparation_requires_root_before_docker_or_writes(self):
         from bootstrap import foundation as f

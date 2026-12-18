@@ -1,7 +1,6 @@
 """Offline-only contracts: no guest, system apt, Docker or network operations."""
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -14,7 +13,7 @@ from bootstrap.tests import host_packages_guest as guest
 
 class SnapshotTests(unittest.TestCase):
     def test_foundation_source_alignment_is_explicit_and_keeps_adapter_guards(self):
-        with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             base = Path(guest.__file__).resolve().parents[1]
             original = json.loads((base / 'docker-noble-amd64-qualification.json').read_text())
@@ -76,7 +75,7 @@ class SnapshotTests(unittest.TestCase):
         import io
         import sys
         from types import SimpleNamespace
-        with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             work = root / 'work'
             (root / 'sources').mkdir()
@@ -115,7 +114,7 @@ class SnapshotTests(unittest.TestCase):
 
     def test_bad_release_or_signature_writes_no_apt_input(self):
         for valid_hash, returncode in ((False, 0), (True, 1), (True, 0)):
-            with self.subTest(valid_hash=valid_hash, returncode=returncode), tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as directory:
+            with self.subTest(valid_hash=valid_hash, returncode=returncode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 base = Path(guest.__file__).resolve().parents[1]
                 original = json.loads((base / 'docker-noble-amd64-qualification.json').read_text())
