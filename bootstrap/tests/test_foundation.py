@@ -7,6 +7,24 @@ import unittest
 
 
 class FoundationTests(unittest.TestCase):
+    def test_digest_helper_sets_private_terminal_dimensions_before_docker_start(self):
+        from bootstrap import foundation as f
+        from unittest import mock
+        import secrets
+        import termios
+
+        def inspect_terminal(argv, **kwargs):
+            self.assertEqual(argv[:3], ['docker', 'start', '-ai'])
+            self.assertEqual(termios.tcgetwinsize(kwargs['stdin']), (24, 120))
+            self.assertFalse(termios.tcgetattr(kwargs['stdin'])[3] & termios.ECHO)
+            raise OSError('stop before Docker execution')
+
+        with mock.patch.object(f.Runtime, 'run', return_value=b'') as run, \
+                mock.patch.object(f.subprocess, 'Popen', side_effect=inspect_terminal):
+            with self.assertRaisesRegex(f.FoundationError, 'private client digest failed'):
+                f.Runtime().client_digest(secrets.token_urlsafe(48))
+        self.assertEqual(run.call_args.args[0][:3], ('docker', 'rm', '-f'))
+
     def test_complete_secret_document_has_matched_homarr_digest(self):
         from bootstrap import foundation as f
         import hashlib

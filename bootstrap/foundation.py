@@ -108,6 +108,9 @@ class Runtime:
                       '--profile', 'low-memory'), timeout=180)
             created = True
             master, slave = pty.openpty()
+            # A fresh PTY has zero dimensions. Docker propagates that size and
+            # Authelia wraps the prompt per character, defeating prompt detection.
+            termios.tcsetwinsize(slave, (24, 120))
             attributes = termios.tcgetattr(slave)
             attributes[3] &= ~termios.ECHO
             termios.tcsetattr(slave, termios.TCSANOW, attributes)
