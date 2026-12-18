@@ -202,5 +202,35 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(module.public_image_error(normalized.encode(), reference), normalized)
 
 
+class ActualImageRefusalRegressionTests(unittest.TestCase):
+    def test_docker_observed_missing_error_omits_docker_io_but_argv_stays_exact(self):
+        from bootstrap import foundation_images
+        from subprocess import CompletedProcess
+        reference = ('docker.io/authelia/authelia:4.39.28@sha256:'
+                     'a9931f4443882fcc43bc368bffd40b51ff1867045d46c8dc2e87fb2b03a32178')
+        calls = []
+        class Runtime:
+            def run(self, argv, *, timeout):
+                calls.append(argv)
+                return CompletedProcess(argv, 1, b'[]\n', (
+                    'Error response from daemon: No such image: ' + reference.removeprefix('docker.io/') + '\n').encode())
+        self.assertIs(foundation_images._present(Runtime(), reference), False)
+        self.assertEqual(calls, [('docker', 'image', 'inspect', reference)])
+
+    def test_unrelated_missing_image_or_permission_error_is_never_absence(self):
+        from bootstrap import foundation_images
+        from subprocess import CompletedProcess
+        reference = 'docker.io/example/service:v1@sha256:' + 'a' * 64
+        class Runtime:
+            def __init__(self, message):
+                self.message = message
+            def run(self, argv, *, timeout):
+                return CompletedProcess(argv, 1, b'[]\n', self.message)
+        for message in (b'permission denied', b'Cannot connect to the Docker daemon',
+                        ('Error response from daemon: No such image: other/service:v1@sha256:' + 'a' * 64).encode()):
+            with self.assertRaises(foundation_images.Error):
+                foundation_images._present(Runtime(message), reference)
+
+
 if __name__ == '__main__':
     unittest.main()

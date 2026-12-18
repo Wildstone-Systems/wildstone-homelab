@@ -56,8 +56,14 @@ def _present(runtime, reference):
     result = runtime.run(('docker', 'image', 'inspect', reference), timeout=30)
     if result.returncode:
         # Do not mistake daemon, permission or transport failure for missing data.
-        expected = 'Error response from daemon: No such image: ' + reference
-        if result.returncode == 1 and result.stderr.decode('utf-8', errors='replace').strip() == expected:
+        # Docker's daemon canonicalizes the default registry in missing-image
+        # errors (observed with Engine 29.1.3). Match only aliases of this exact
+        # pinned reference; keep the original token unchanged in every argv.
+        aliases = {reference, reference.removeprefix('docker.io/')}
+        if reference.startswith('docker.io/library/'):
+            aliases.add(reference.removeprefix('docker.io/library/'))
+        expected = {'Error response from daemon: No such image: ' + alias for alias in aliases}
+        if result.returncode == 1 and result.stderr.decode('utf-8', errors='replace').strip() in expected:
             return False
         raise Error('local image inspection failed')
     try:
