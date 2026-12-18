@@ -94,6 +94,44 @@ def read_archive(archive, checksum):
     return raw, digest
 
 
+def read_release_archive(archive, checksum, *, tag, expected_commit):
+    """Read local alpha bytes against the boot consumer's manifest contract.
+
+    Only the trusted harness contract is imported; no extracted code is loaded.
+    Private, temporary extraction lets the boot verifier check the same bytes
+    that its real guest consumer will read, without inventing another schema.
+    """
+    import tempfile
+    from bootstrap import boot_install
+    from bootstrap.tests.installer_guest import extract_release
+
+    if (not isinstance(tag, str) or len(tag) > 76
+            or not re.fullmatch(r'foundation-v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+', tag)
+            or not isinstance(expected_commit, str)
+            or not re.fullmatch(r'[0-9a-f]{40}', expected_commit)):
+        raise ValueError('explicit foundation alpha tag and full lowercase commit required')
+    stem = 'wildstone-foundation-' + tag.removeprefix('foundation-v')
+    if archive.name != stem + '.tar.gz' or checksum.name != archive.name + '.sha256':
+        raise ValueError('exact foundation alpha asset filenames required')
+    raw, digest = read_archive(archive, checksum)
+    with tempfile.TemporaryDirectory(prefix='foundation-identity-') as temporary:
+        source = extract_release(raw, digest, Path(temporary) / 'extracted')
+        if source.name != stem:
+            raise ValueError('foundation alpha archive root mismatch')
+        actual = {str(p.relative_to(source)) for p in source.rglob('*') if p.is_file()}
+        if actual != boot_install.PAYLOAD | {'MANIFEST.json', 'SHA256SUMS'}:
+            raise ValueError('foundation alpha exact member inventory required')
+        _, manifest_digest, content = boot_install._bundle(source)
+        manifest = json.loads(content['MANIFEST.json'])
+        identity = {key: manifest.get(key) for key in (
+            'schema_version', 'product', 'version', 'tag', 'source_commit', 'scope')}
+        if (identity['schema_version'] != 2 or identity['tag'] != tag
+                or identity['source_commit'] != expected_commit):
+            raise ValueError('foundation alpha release identity mismatch')
+        identity['manifest_sha256'] = manifest_digest
+    return raw, digest, identity
+
+
 def prepare_disk(lease, image, budget):
     """Same retained-FD conversion seam; installer-only 24 GiB thin disk bound."""
     image.validate_visible()
@@ -122,18 +160,34 @@ def prepare_disk(lease, image, budget):
         raise
 
 
-def execute(output, *, archive=None, checksum=None, baseline_only=False, failure_hook=None, require_kvm=False):
+def execute(output, *, archive=None, checksum=None, baseline_only=False, failure_hook=None, require_kvm=False,
+            tag=None, expected_commit=None, expected_archive_sha256=None):
     """No target argument exists: only a new loopback-only QEMU can be touched."""
     if os.environ.get('WILDSTONE_INSTALLER_VM') != '1':
         raise ValueError('set WILDSTONE_INSTALLER_VM=1 for the isolated guest operation')
     if baseline_only != (archive is None and checksum is None):
         raise ValueError('supply exact archive+checksum, or baseline-only')
+    identity = None
+    release_mode = tag is not None or expected_commit is not None or expected_archive_sha256 is not None
+    if expected_archive_sha256 is not None and (
+            not isinstance(expected_archive_sha256, str)
+            or not re.fullmatch(r'[a-f0-9]{64}', expected_archive_sha256)):
+        raise ValueError('full lowercase candidate archive SHA-256 required')
+    if release_mode:
+        if baseline_only or archive is None or checksum is None:
+            raise ValueError('foundation alpha requires local archive and checksum')
+        raw, digest, identity = read_release_archive(archive, checksum, tag=tag, expected_commit=expected_commit)
+        if expected_archive_sha256 is not None and digest != expected_archive_sha256:
+            raise ValueError('candidate archive SHA-256 mismatch')
+        if not require_kvm:
+            raise ValueError('alpha acceptance requires --require-kvm')
     budget = vm.OperationBudget(total_seconds=TOTAL_SECONDS, cleanup_seconds=45)
     started = time.monotonic()
     if require_kvm:
         check_kvm()
     accelerator = 'kvm' if require_kvm else 'tcg'
-    raw, digest = (None, None) if baseline_only else read_archive(archive, checksum)
+    if not release_mode:
+        raw, digest = (None, None) if baseline_only else read_archive(archive, checksum)
     # Snapshot the driver too: a concurrent worker cannot change an active attempt.
     driver = public_bytes(Path(__file__).with_name('installer_guest.py'), MAX_ARCHIVE)
     scratch = Path(os.environ['TMPDIR']).resolve()
@@ -150,6 +204,9 @@ def execute(output, *, archive=None, checksum=None, baseline_only=False, failure
               'virtual_address_bytes': resource_limits()[resource.RLIMIT_AS][0],
               'disk_bytes': DISK_BYTES, 'budget_seconds': TOTAL_SECONDS,
               'cleanup_verified': False, 'reboot_verified': False, 'workarounds': []}
+    if identity is not None:
+        report['release_identity'] = identity
+        report['expected_archive_sha256'] = expected_archive_sha256
     image = lease = seed = disk = process = log = None
     port = None
     try:
@@ -303,13 +360,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--archive', type=Path)
     parser.add_argument('--checksum', type=Path)
+    parser.add_argument('--tag', help='explicit foundation alpha tag; requires --expected-commit')
+    parser.add_argument('--expected-commit', help='expected full lowercase source commit SHA')
+    parser.add_argument('--expected-archive-sha256', help='accepted candidate digest for local published-asset comparison')
     parser.add_argument('--baseline-only', action='store_true')
     parser.add_argument('--require-kvm', action='store_true',
                         help='require usable /dev/kvm and KVM host CPU; never fall back to TCG')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     result = execute(args.output, archive=args.archive, checksum=args.checksum,
-                     baseline_only=args.baseline_only, require_kvm=args.require_kvm)
+                     baseline_only=args.baseline_only, require_kvm=args.require_kvm,
+                     tag=args.tag, expected_commit=args.expected_commit,
+                     expected_archive_sha256=args.expected_archive_sha256)
     print(json.dumps(result, indent=2))
     return 0 if result['status'] in {'PASS', 'BASELINE-ONLY-NOT-ACCEPTANCE'} else 1
 

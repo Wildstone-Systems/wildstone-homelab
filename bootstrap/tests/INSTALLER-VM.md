@@ -45,6 +45,79 @@ and its exact external checksum sidecar. Build from an immutable commit snapshot
 first; do not build from a concurrently edited worktree. This harness never builds
 an artifact or treats a skipped test, baseline boot, or mocked readback as acceptance.
 
+## Manual hosted development, candidate and published modes
+
+The existing `e2e` workflow remains manual and hosted. Default dispatch still
+selects the legacy smoke/engine jobs. `installer_only=true` alone preserves the
+exact-checkout development archive test. It does not publish or qualify a release.
+The installer job retains the same private scratch, resource/KVM preflight,
+150-minute limit, unchanged five-service health/TLS checks, boot installation,
+one reboot and identity-checked owned cleanup. No existing host/VM or host Docker
+daemon is an acceptance target.
+
+Alpha selection requires explicit `installer_only=true` plus a numeric
+`foundation_tag` such as `foundation-v0.1.0-alpha.1`. Create the actual immutable
+tag only **after the release code is merged to main**; never use a source-branch
+commit or fabricate an actual tag to exercise unit tests. Dispatch at that tag
+(`gh workflow run e2e.yml --ref foundation-v0.1.0-alpha.1 ...`). The workflow
+fetches complete history, the exact tag and current `origin/main`, then requires
+the peeled tag to equal the dispatched `GITHUB_SHA`/checkout and be an ancestor
+of current merged main. A private source clone prepares the builder's local main
+ref without moving the checkout. The driver comes from that exact source snapshot.
+
+1. **Candidate:** `published_mode=false` (default), blank
+   `accepted_candidate_sha256`. Build explicitly with `--mode foundation-alpha`,
+   exact tag and full source commit; run the extracted harness with `--require-kvm
+   --tag ... --expected-commit ...`. Only full PASS at `one-reboot` with verified
+   reboot **and cleanup**, and a successful job, permits the
+   `foundation-candidate-<run-id>-<attempt>` artifact. It contains only the public
+   archive and exact sidecar plus closed report/provenance, never guest state,
+   private keys, raw logs or whole scratch. The candidate assets expire after
+   seven days; the maintainer must retrieve and verify them before publication.
+2. **Manual publication:** retrieve those accepted assets, read back the exact
+   archive/sidecar hashes, identity and run/attempt provenance. Publish the **same bytes**
+   using the existing maintainer GitHub CLI with explicit `--prerelease
+   --latest=false` for this foundation tag. No publisher workflow, automatic
+   release creation, contents-write permission or new secret is introduced.
+   Leave the legacy `v*` pipeline and `v0.1.13-alpha` latest selection untouched.
+   Do not rebuild, retag, clobber or replace assets; failure requires a new alpha.
+3. **Published:** dispatch the same tag again with `published_mode=true` and
+   `accepted_candidate_sha256=<the accepted candidate archive's 64 lowercase hex>`.
+   The download-only step uses the existing read-scoped token in its environment,
+   never argv or a credential file. It verifies exact release tag, nondraft
+   prerelease state, legacy latest selection and exactly named archive/sidecar
+   assets; only those two names are downloaded into fresh private scratch.
+   No builder branch executes and no local substitute is permitted. The harness
+   also receives `--expected-archive-sha256` and compares the downloaded identity
+   and digest before VM effects, then runs the complete fresh KVM/reboot path.
+4. **Persistent readback record:** download the sanitized
+   `installer-acceptance-<run-id>-<attempt>` evidence. Compare candidate and
+   published `report.json`/`provenance.json`: exact product/tag/version/source,
+   actual archive digest equal to the accepted candidate digest, exact sidecar
+   digest, driver/source provenance, accelerator, full PASS, reboot/cleanup and
+   both run/attempt URLs. Published `release-selection.json` records the explicit
+   prerelease tag and the still-legacy latest tag. Attach a bounded reviewed
+   verification record under a **new unique asset name** using the maintainer's
+   CLI, then read it back; never overwrite an existing record. Only afterward
+   provide the pinned download/checksum/extract/plan/setup instructions in
+   [OPERATOR.md](../OPERATOR.md) as ready to test.
+
+The always-run export filters unknown fields, including nested guest state, and
+refuses unknown verdict/stage/identity/digest values. Valid failures retain only
+closed sanitized evidence; no report is a preparation/preflight/interruption
+result, not acceptance. Public candidate assets are never retained on a failed
+job, failed reboot, failed cleanup or a published/development run. Hashes are not
+signatures. These controls assume the trusted maintainer/repository and hosted
+runner/toolchain; they are not generic artifact attestations.
+
+Offline tests execute embedded scripts with disposable Git histories, a real
+builder over a fixture tag, fake download CLI and fake harness argv capture.
+They include shell parsing and optional complete PyYAML parsing; they are
+**not release acceptance**. No actual foundation tag, hosted dispatch, publication
+or accelerated guest run has been performed by this source-only workflow change.
+Manual accounts, native Homarr onboarding, client DNS/trust, upgrades/adoption,
+custom boards/ACLs and off-host recovery remain outside this basic alpha.
+
 ## Scope and resources
 
 Only one newly owned QEMU guest is created per invocation: one vCPU, 3 GiB RAM,
@@ -98,8 +171,10 @@ WILDSTONE_INSTALLER_VM=1 python3 -B -m bootstrap.tests.real_installer_smoke \
 ```
 
 `--require-kvm` selects exactly `-machine accel=kvm,usb=off -cpu host`; there is
-no accelerator list, retry, or TCG fallback. Before reading the archive, creating
-output/cache/disks, or launching any subprocess, it opens `/dev/kvm`, verifies
+no accelerator list, retry, or TCG fallback. Development mode checks KVM before
+reading the archive; alpha mode first validates the archive's expected release
+identity and digest. In both modes, before creating output/cache/disks or
+launching a subprocess, it opens `/dev/kvm`, verifies
 KVM API version 12 and tests permission to create an empty kernel VM, closing
 both descriptors immediately (no memory, vCPUs or guest execution). Missing or
 denied KVM, incompatible API, or refused VM creation fails closed with

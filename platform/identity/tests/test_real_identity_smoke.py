@@ -21,6 +21,134 @@ assert spec.loader is not None
 spec.loader.exec_module(smoke)
 
 
+class DigestTerminalExitTests(unittest.TestCase):
+    def exercise_child(self, *, eof=False, hang=False, exit_code=0, transcript=None,
+                       prompt=True, echo_secret=False):
+        """Own a Python PTY child; Docker create/remove are recording fakes only.
+
+        The child closes its terminal while still alive, then waits on a pipe.
+        Only wait() releases it, making EOF-before-exit deterministic.
+        """
+        import errno
+        import sys
+        isolation = smoke.Isolation("wildstone-identity-smoke-0123456789abcdef")
+        secret = "REPLACED-" + os.urandom(12).hex()
+        digest = b"$argon2id$v=19$m=8,t=1,p=1$fixture$fixture"
+        payload = digest if transcript is None else transcript
+        gate_read, gate_write = os.pipe()
+        real_popen, real_read = subprocess.Popen, os.read
+        clock = [0.0]
+        children, waits, calls, terminal_errors = [], [], [], []
+        script = '''import os, sys, termios
+attrs = termios.tcgetattr(0)
+attrs[3] &= ~termios.ECHO
+termios.tcsetattr(0, termios.TCSANOW, attrs)
+if sys.argv[4] == "True":
+    os.write(1, b"Password: ")
+    password = sys.stdin.readline()
+    if sys.argv[5] == "True": os.write(1, password.encode())
+os.write(1, bytes.fromhex(sys.argv[2]) + b"\\n")
+for fd in (0, 1, 2): os.close(fd)
+os.read(int(sys.argv[1]), 1)
+os._exit(int(sys.argv[3]))
+'''
+
+        def spawn(argv, **kwargs):
+            self.assertEqual(argv, ["docker", "start", "-ai", isolation.digest_container])
+            self.assertNotIn(secret, repr((argv, kwargs["env"])))
+            child = real_popen([sys.executable, "-I", "-c", script, str(gate_read),
+                                payload.hex(), str(exit_code), str(prompt), str(echo_secret)],
+                               pass_fds=(gate_read,), **kwargs)
+            children.append(child)
+            original_wait = child.wait
+
+            def wait(timeout=None):
+                waits.append(timeout)
+                if not hang and child.poll() is None:
+                    os.write(gate_write, b"x")
+                return original_wait(timeout=timeout)
+
+            child.wait = wait
+            return child
+
+        def read(fd, size):
+            try:
+                return real_read(fd, size)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                self.assertIsNone(children[0].poll())
+                terminal_errors.append(error.errno)
+                clock[0] = 179.9
+                if eof:
+                    return b""
+                raise
+
+        try:
+            with mock.patch.object(smoke, "run", side_effect=lambda argv, **kw: calls.append(tuple(argv)) or b""), \
+                 mock.patch.object(smoke.subprocess, "Popen", side_effect=spawn), \
+                 mock.patch.object(smoke.os, "read", side_effect=read), \
+                 mock.patch.object(smoke.time, "monotonic", side_effect=lambda: clock[0]):
+                if hang:
+                    with self.assertRaisesRegex(smoke.SmokeError, "^client digest generation timed out$") as caught:
+                        smoke.generate_client_digest(secret, isolation)
+                    self.assertNotIn(secret, str(caught.exception))
+                    self.assertLess(children[0].returncode, 0)
+                elif exit_code or transcript is not None or not prompt or echo_secret:
+                    with self.assertRaisesRegex(smoke.SmokeError, "^client digest generation failed$"):
+                        smoke.generate_client_digest(secret, isolation)
+                else:
+                    self.assertEqual(smoke.generate_client_digest(secret, isolation), digest + b"\n")
+            self.assertEqual(terminal_errors, [errno.EIO])
+            self.assertAlmostEqual(waits[0], 0.1)
+            self.assertIsNotNone(children[0].poll())
+            self.assertEqual(calls[-1], ("docker", "rm", "-f", isolation.digest_container))
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=5)
+            os.close(gate_read)
+            os.close(gate_write)
+
+    def test_non_eio_terminal_read_error_is_redacted_failure_not_eof(self):
+        import errno
+        isolation = smoke.Isolation("wildstone-identity-smoke-0123456789abcdef")
+        process = mock.Mock(returncode=None)
+        process.poll.return_value = None
+        calls = []
+        with mock.patch.object(smoke, "run", side_effect=lambda argv, **kw: calls.append(tuple(argv)) or b""), \
+             mock.patch.object(smoke.subprocess, "Popen", return_value=process), \
+             mock.patch.object(smoke.select, "select", return_value=([1], [], [])), \
+             mock.patch.object(smoke.os, "read", side_effect=OSError(errno.EBADF, "REPLACED-private-detail")):
+            with self.assertRaisesRegex(smoke.SmokeError, "^client digest terminal read failed$"):
+                smoke.generate_client_digest("REPLACED-private-input", isolation)
+        process.kill.assert_called_once()
+        process.wait.assert_called_once_with(timeout=5)
+        self.assertEqual(calls[-1], ("docker", "rm", "-f", isolation.digest_container))
+
+    def test_eio_before_successful_exit_waits_only_remaining_deadline(self):
+        self.exercise_child()
+
+    def test_eof_before_successful_exit_waits_only_remaining_deadline(self):
+        self.exercise_child(eof=True)
+
+    def test_terminal_close_without_exit_expires_kills_reaps_and_removes_helper(self):
+        self.exercise_child(hang=True)
+
+    def test_terminal_close_then_nonzero_exit_is_failure_not_timeout(self):
+        self.exercise_child(exit_code=7)
+
+    def test_terminal_close_then_success_without_digest_is_failure(self):
+        self.exercise_child(transcript=b"no digest")
+
+    def test_terminal_close_then_success_without_password_prompt_is_failure(self):
+        self.exercise_child(prompt=False)
+
+    def test_terminal_close_then_success_with_password_in_output_is_failure(self):
+        self.exercise_child(echo_secret=True)
+
+
 class IsolationTests(unittest.TestCase):
     def test_identity_names_are_randomized_and_conservative(self) -> None:
         first = smoke.Isolation.create()
@@ -49,7 +177,7 @@ class IsolationTests(unittest.TestCase):
 
         with mock.patch.object(smoke, "run", side_effect=fake_run), \
              mock.patch.object(smoke.subprocess, "Popen", return_value=process) as popen, \
-             mock.patch.object(smoke.time, "monotonic", side_effect=[0, 181]):
+             mock.patch.object(smoke.time, "monotonic", side_effect=[0, 181, 181]):
             with self.assertRaisesRegex(smoke.SmokeError, "^client digest generation timed out$") as caught:
                 smoke.generate_client_digest(secret, isolation)
 
@@ -101,7 +229,7 @@ class IsolationTests(unittest.TestCase):
 
         with mock.patch.object(smoke, "run", side_effect=fake_run), \
              mock.patch.object(smoke.subprocess, "Popen", return_value=process), \
-             mock.patch.object(smoke.time, "monotonic", side_effect=[0, 181]):
+             mock.patch.object(smoke.time, "monotonic", side_effect=[0, 181, 181]):
             with self.assertRaisesRegex(smoke.SmokeError, "^client digest generation timed out$"):
                 smoke.generate_client_digest("still-secret", isolation)
 

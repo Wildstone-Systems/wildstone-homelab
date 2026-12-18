@@ -5,8 +5,43 @@ Caddy, LLDAP, Authelia, Arcane and Homarr; **account setup PENDING** is expected
 It does not create personal accounts, grant groups, claim Homarr, seed boards or
 prove household SSO. Custom dashboard setup is later work. Keep native initial
 setup on a trusted private LAN; never publish unclaimed administration online.
-This development artifact is not a qualified published installer. Passing local
-tests or offline boot checks does not establish clean-VM or reboot qualification.
+Development archives (`wildstone-development-*`) are not qualified published
+installers. Explicit foundation alpha archives use `wildstone-foundation-*` and
+schema-2 product/tag/version/source identity, but the name alone is not evidence.
+Passing local tests or offline boot checks does not establish clean-VM or reboot
+qualification.
+
+## 0. Obtain a verified, pinned alpha (only after release acceptance)
+
+The intended first tag is `foundation-v0.1.0-alpha.1`. These commands describe
+that exact version; they are **not a claim that it is published or ready now**.
+Before installation, require the maintainer's persistent verification record for
+this tag: candidate and fresh published acceptance must both show KVM PASS,
+reboot and cleanup, the same archive digest, exact merged source commit, driver
+identity and run/attempt URLs. Compare the record with the release assets and
+manifest. Missing/failed evidence means stop. A checksum is integrity evidence,
+not a signature or proof of provenance; trust the repository/release channel
+separately. Never substitute a development snapshot, moving latest URL, or an
+archive rebuilt after acceptance.
+
+On the intended clean host, using GitHub CLI and ordinary checksum/tar tools:
+
+```sh
+mkdir -m 700 wildstone-foundation-download-alpha.1
+cd wildstone-foundation-download-alpha.1
+tag=foundation-v0.1.0-alpha.1
+archive=wildstone-foundation-0.1.0-alpha.1.tar.gz
+gh release download "$tag" --repo Wildstone-Systems/wildstone-homelab \
+  --pattern "$archive" --pattern "$archive.sha256"
+sha256sum --check "$archive.sha256"
+# Continue only after the digest matches the trusted verification record.
+tar -xzf "$archive" --no-same-owner
+cd wildstone-foundation-0.1.0-alpha.1
+```
+
+The foundation alpha is an explicit prerelease, never latest; the legacy release
+selection remains separate. Do not use the legacy installer for this foundation.
+Follow the plan and separately approved setup below from the verified extraction.
 
 ## 1. Inspect and approve basic deployment
 

@@ -96,6 +96,42 @@ class BootInstallTests(unittest.TestCase):
         for path, expected in snapshots.items():
             self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), expected)
 
+    def test_closed_alpha_identity_rejects_recomputed_checksum_masquerades(self):
+        boot = self.helper()
+        data = json.loads((self.source / 'MANIFEST.json').read_bytes())
+        data.update(schema_version=2, product='wildstone-foundation', version='0.1.0-alpha.1',
+                    tag='foundation-v0.1.0-alpha.1', source_commit='a' * 40,
+                    scope='basic-native-setup')
+
+        def publish(manifest):
+            (self.source / 'MANIFEST.json').write_text(json.dumps(manifest))
+            (self.source / 'SHA256SUMS').write_text(''.join(
+                hashlib.sha256((self.source / name).read_bytes()).hexdigest() + '  ' + name + '\n'
+                for name in sorted([*data['files'], 'MANIFEST.json'])))
+
+        publish(data)
+        boot.plan(self.source, root=self.root)
+        faults = [dict(product='wildstone-development'), dict(tag='foundation-v0.1.1-alpha.1'),
+                  dict(tag='v0.1.0-alpha.1'), dict(scope='full-commissioning'),
+                  dict(source_commit='a' * 12), dict(source_commit='A' * 40),
+                  dict(source_commit=None), dict(version='0.1.0-dev.1'),
+                  dict(version='0.1.0'), dict(schema_version=3), dict(schema_version=True),
+                  dict(schema_version=2.0), dict(qualified=True), dict(qualification={}),
+                  dict(schema_version=1), dict(schema_version=1, version='0.1.0-dev.1')]
+        for changes in faults:
+            with self.subTest(changes=changes):
+                publish(dict(data, **changes))
+                with self.assertRaises(boot.BootInstallError):
+                    boot.plan(self.source, root=self.root)
+                self.assertEqual(list(self.root.iterdir()), [])
+        for field in ('product', 'tag', 'source_commit', 'scope'):
+            with self.subTest(missing=field):
+                modified = dict(data)
+                del modified[field]
+                publish(modified)
+                with self.assertRaises(boot.BootInstallError):
+                    boot.plan(self.source, root=self.root)
+
     def test_exact_builder_and_installer_payload_agree(self):
         boot = self.helper()
         self.assertEqual(boot.PAYLOAD, frozenset(build_release.PAYLOAD))
@@ -230,7 +266,7 @@ class BootInstallTests(unittest.TestCase):
         boot = self.helper()
         units = self.offline_host()
         plan = boot.plan(self.source, root=self.root)
-        for fault in ('unit', 'unit-symlink', 'dependency', 'override'):
+        for fault in ('unit', 'unit-symlink', 'dependency', 'override', 'override-symlink'):
             with self.subTest(fault=fault):
                 target = units / boot.UNIT
                 if fault == 'unit':
@@ -243,14 +279,37 @@ class BootInstallTests(unittest.TestCase):
                     target.symlink_to('/unexpected')
                 else:
                     target = units / (boot.UNIT + '.d')
-                    target.mkdir(mode=0o755)
+                    if fault == 'override-symlink':
+                        target.symlink_to(units, target_is_directory=True)
+                    else:
+                        target.mkdir(mode=0o755)
+                info = target.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    contents = os.readlink(target)
+                    # Force ordinary readlink/traversal to exercise the atime flake.
+                    os.utime(target, ns=(0, info.st_mtime_ns), follow_symlinks=False)
+                elif stat.S_ISREG(info.st_mode):
+                    contents = target.read_bytes()
+                else:
+                    contents = sorted(target.iterdir())
                 before = target.lstat()
                 with self.assertRaises(boot.BootInstallError), mock.patch.object(boot, '_command') as command:
                     boot.install(self.source, approval=plan['approval'], root=self.root)
                 command.assert_not_called()
-                self.assertEqual(target.lstat(), before)
+                after = target.lstat()
+                # Access time is observational: readlink can update it without a
+                # mutation. Preserve identity, type/mode, ownership and ns clocks.
+                for field in ('st_dev', 'st_ino', 'st_mode', 'st_nlink', 'st_uid',
+                              'st_gid', 'st_size', 'st_mtime_ns', 'st_ctime_ns'):
+                    self.assertEqual(getattr(after, field), getattr(before, field), field)
+                if stat.S_ISLNK(before.st_mode):
+                    self.assertEqual(os.readlink(target), contents)
+                elif stat.S_ISREG(before.st_mode):
+                    self.assertEqual(target.read_bytes(), contents)
+                else:
+                    self.assertEqual(sorted(target.iterdir()), contents)
                 self.assertFalse((self.root / 'opt').exists())
-                target.rmdir() if target.is_dir() else target.unlink()
+                target.rmdir() if stat.S_ISDIR(before.st_mode) else target.unlink()
 
     def test_unsafe_target_paths_refuse_before_effects(self):
         boot = self.helper()
@@ -371,6 +430,22 @@ class BootInstallTests(unittest.TestCase):
         with self.assertRaises(boot.BootInstallError):
             boot.install(self.source, approval='not-approved', root=self.root)
         self.assertEqual(list(self.root.iterdir()), [])
+
+
+class AlphaBootInstallTests(BootInstallTests):
+    """Run the complete existing safety contract against schema 2 as well."""
+
+    def manifest(self):
+        super().manifest()
+        path = self.source / 'MANIFEST.json'
+        data = json.loads(path.read_bytes())
+        data.update(schema_version=2, product='wildstone-foundation', version='0.1.0-alpha.1',
+                    tag='foundation-v0.1.0-alpha.1', source_commit='a' * 40,
+                    scope='basic-native-setup')
+        path.write_text(json.dumps(data))
+        (self.source / 'SHA256SUMS').write_text(''.join(
+            hashlib.sha256((self.source / name).read_bytes()).hexdigest() + '  ' + name + '\n'
+            for name in sorted([*data['files'], 'MANIFEST.json'])))
 
 
 if __name__ == '__main__':

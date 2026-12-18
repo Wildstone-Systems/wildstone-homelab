@@ -77,10 +77,25 @@ def _bundle(source):
         manifest = json.loads(raw, object_pairs_hook=_unique)
         version = manifest['version']
         files = manifest['files']
-        if (manifest['schema_version'] != 1 or not isinstance(version, str)
-                or len(version) > 64 or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-dev(?:\.[0-9]+)?)?', version)
+        schema = manifest['schema_version']
+        pattern = (r'[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+' if schema == 2
+                   else r'[0-9]+\.[0-9]+\.[0-9]+(?:-dev(?:\.[0-9]+)?)?')
+        if (type(schema) is not int or schema not in (1, 2) or not isinstance(version, str)
+                or len(version) > 64 or not re.fullmatch(pattern, version)
                 or not isinstance(files, dict)
                 or set(files) != PAYLOAD):
+            raise ValueError
+        if schema == 2:
+            if (set(manifest) != {'schema_version', 'product', 'version', 'tag',
+                                  'source_commit', 'scope', 'files'}
+                    or manifest['product'] != 'wildstone-foundation'
+                    or manifest['tag'] != 'foundation-v' + version
+                    or manifest['scope'] != 'basic-native-setup'
+                    or not isinstance(manifest['source_commit'], str)
+                    or not re.fullmatch(r'[0-9a-f]{40}', manifest['source_commit'])):
+                raise ValueError
+        elif {'product', 'tag', 'source_commit', 'scope'} & set(manifest):
+            # Schema 1 remains the development/legacy consumer, never an alpha identity.
             raise ValueError
         content = {}
         for name, record in sorted(files.items()):

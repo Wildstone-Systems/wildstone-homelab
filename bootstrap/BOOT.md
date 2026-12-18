@@ -1,14 +1,16 @@
-# Fixed foundation boot secret gate (offline integration; not reboot-qualified)
+# Fixed foundation boot secret gate
 
 `foundation_boot.py` and the fixed unit template now have a bounded installation
 adapter, `boot_install.py`. Guided `--setup` offers it after five-service startup,
 with its own `install-boot` approval; boot installation is required for basic completion.
 Personal account setup and Homarr native onboarding remain pending, not boot gates.
-See [OPERATOR.md](OPERATOR.md) for the current basic walkthrough. No installation,
-service restart, reboot or VM mutation was performed in this source-only slice.
-There is **no current boot/reboot qualification**: actual installed behavior,
-Docker restart-policy autostart and all five services after cold boot still need
-explicitly authorized disposable-VM qualification before advertising reboot safety.
+See [OPERATOR.md](OPERATOR.md) for the current basic walkthrough. Source tests and
+offline installation do not qualify boot/reboot. Any foundation alpha must carry
+its own exact-tag/source/archive verification record from candidate and fresh
+published KVM acceptance, including reboot and cleanup, before advertising that
+version for operator testing. No tag-specific acceptance is claimed by this text.
+Actual installed behavior, Docker restart-policy autostart and all five services
+after reboot must be observed in the explicitly authorized disposable VM.
 
 ## Fixed custody contract
 
@@ -137,7 +139,7 @@ not a runtime installer option. Tests substitute the expected owner IDs with the
 unprivileged fixture owner; they verify real file modes and real offline systemd
 commands, not actual root installation on a running host.
 
-The development builder and adapter require synchronized exact payload allowlists,
+The development/explicit alpha builder and adapter require synchronized exact payload allowlists,
 including `boot_install.py`, `prerequisites.py`, the supported Ubuntu profile,
 [OPERATOR.md](OPERATOR.md) and prerequisite documentation. The manifest, not a
 prose file count, is the inventory for a specific artifact. Extracted-artifact tests cover these imports,
@@ -170,7 +172,7 @@ resolve the specific mount/configuration conflict deliberately. Never paste a
 private key, plaintext document or subprocess secret diagnostic into a ticket.
 
 After custody is repaired and Docker is confirmed stopped, the operator may run
-the installed helper directly as root with `python3 -I` to verify/reproject,
+the installed helper directly as root with `python3 -I -B` to verify/reproject,
 then reset failed unit state and explicitly start the gate followed by Docker.
 If the oneshot is still active after manual runtime loss, explicitly stop it first
 while Docker remains fenced. Re-read the gate result and effective dependency
@@ -194,5 +196,5 @@ symlink and ordering graph, rejects a configuration-mount ordering cycle and
 rejects a missing required gate. These are dependency-model checks, **not an
 executed boot transaction**. Real SOPS/age acquisition, installed-unit behavior,
 Docker restart-policy autostart, all five services after cold boot, and independent
-SSH/direct Compose recovery still require isolated VM qualification after the
-runtime-testing pause is lifted.
+SSH/direct Compose recovery require separate authorized isolated VM qualification;
+offline checks alone do not satisfy the version-specific release acceptance gate.
