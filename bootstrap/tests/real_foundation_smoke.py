@@ -90,6 +90,7 @@ def execute(output, tools):
             'bootstrap/secret_custody.py', 'bootstrap/foundation.py', 'bootstrap/tests/__init__.py',
             'bootstrap/tests/host_packages_guest.py', 'bootstrap/tests/foundation_guest.py',
             'bootstrap/docker-signing-key.asc', 'bootstrap/docker-noble-amd64-qualification.json',
+            'bootstrap/git-noble-amd64-snapshot-qualification.json',
             'platform/caddy/routes.py', 'platform/identity/first_owner.py',
             'platform/identity/config/configuration.yml',
             *(f'platform/{project}/compose.yaml' for project in ('identity', 'caddy', 'arcane', 'homarr')),

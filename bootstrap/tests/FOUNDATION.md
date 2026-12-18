@@ -309,3 +309,106 @@ boundary checker reported **0 violations**; `git diff --check` passed. A local
 assertion pass matched every newly documented index/package hash and simulation
 outcome against retained evidence. No implementation/helper was added, so no new
 RED/GREEN implementation cycle or full runtime qualification is claimed.
+
+## Approved qualification-only snapshot alignment
+
+The release-engineering decision above is now **approved for disposable
+qualification only**. It is not an Ubuntu-wide installer source default, an
+operator research task, or a security-maintenance policy. The production package
+adapter, foundation and CLI are unchanged by this qualification change; its
+no-existing-package-change rule still applies without an exception.
+
+`bootstrap/git-noble-amd64-snapshot-qualification.json` records the exact signer,
+signed metadata hashes, nine candidate additional package/version pins and their
+signed-index package hashes. The existing fourteen Docker pins and original base
+source hashes are retained. Git/Git-man remain `1:2.43.0-1ubuntu7.5`; only the three
+new Perl packages use `5.38.2-3.2ubuntu0.7`. **`perl-base` is not an install pin.**
+The candidate closure remains `closure_qualified: false` pending the real guest.
+
+The explicit `--git-snapshot-discovery` guest mode first preserves the actual
+`/var/lib/dpkg/status`, verifies the original source inventory, downloads the
+exact snapshot `InRelease`, checks its SHA-256, and verifies `gpgv`'s successful
+`VALIDSIG` against the Ubuntu archive keyring already present in the image.
+It then exclusively creates two qualification inputs, never rewrites a base
+source, and retains the original adapter guards:
+
+- `/etc/apt/sources.list.d/wildstone-qualification-perl.sources`, SHA-256
+  `ebcb3067b86dd368f2fedcb04c4cd0a5d126816feba746484cbb89e234b856dc`;
+- `/etc/apt/preferences.d/wildstone-qualification-perl`, SHA-256
+  `f27bf62ec6cb6483d4fc2eaa06969bf57db1ff7cfff20083f482aa9b5c7853b8`.
+
+The source's `Signed-By` specifies
+`/usr/share/keyrings/ubuntu-archive-keyring.gpg` and signer fingerprint
+`F6ECB3762474EDA9D21B7022871920D1991BC93C`. The preferences allow only the three
+new Perl packages from `snapshot.ubuntu.com` at priority 990 and deny all other
+snapshot packages at priority -1. Exact `.7` version requests remain mandatory;
+there is no trusted/unsigned override, expiry bypass, key downloaded alongside
+untrusted metadata, or priority permitting downgrades. The snapshot release hash
+is `4aa2de1b3e7d0a78aa11c325374bc6b8c9451ec195c13be2dfa2704f7cddc680`;
+its compressed-index hash is recorded above and in policy. Apt independently
+checks signed indices and package hashes during its ordinary acquisition path.
+
+### Actual lightweight evidence (no VM launched)
+
+Evidence is retained privately under `${TMPDIR}/git-snapshot-alignment-01/`:
+
+- Fresh snapshot metadata downloaded, exact release/index hashes checked, index
+  hash/size matched against signed release, expected signer verified by `gpgv`.
+- All **nine** candidate package downloads matched the recorded signed hashes:
+  six from the verified snapshot index and three from verified noble release
+  metadata. Git/curl snapshot downloads were provenance checks only; the actual
+  preferences do **not** allow installing them from the snapshot.
+- An actual isolated `apt-get update` using the exact fingerprint-qualified
+  source returned **0**. All apt config, state, lists, preferences, caches and
+  logs were scratch-only; no shared sources, status, apt hooks or host install.
+- Sparse installed-`perl-base=.7` simulations: without snapshot **100**; with
+  snapshot **0**, **49** new packages, no existing changes/removals. The same
+  snapshot simulation after real signed apt update again returned **0**. This
+  proves matching-version availability, **not full-guest qualification**.
+- The retained successful prerequisite report also contains all **298**
+  post-Docker dpkg-query name/status/version rows. A second isolated replay used
+  every row and all 23 candidate pins. Apt returned **0**, but proposed nine new
+  packages plus **two bracketed existing-package reinstalls** (`curl` and
+  `libcurl4t64`, same version). The unchanged strict parser correctly rejects
+  those rows. This replay reconstructs status from recorded inventory only,
+  assumes amd64 fixture architecture, and lacks the original Depends/Provides/
+  Essential fields. It is not a full dpkg-status replica and cannot establish
+  either real-guest failure or success. The original complete status file was
+  not retained; do not synthesize those missing fields and call it qualified.
+
+`evidence.json`, `package-and-post-update-evidence.json`, signed apt update log,
+`recorded-inventory-evidence.json` and raw simulations preserve these distinctions.
+The replay's source report SHA-256 is
+`2b093760d6183679b7fdbe4da97b47cba579116f9aaa41486ebfdf618fd47d25`.
+
+### Reproducible next gate — capacity approval required first
+
+**Do not run this while the VM/capacity pause remains in force.** After a fresh
+capacity approval, run this from the checkout to reuse the existing checksum-pinned
+image, owned QEMU/SSH and identity-checked cleanup. It creates a new disposable
+VM; it does not target the primary VM or a shared Docker host:
+
+```bash
+python3 -B -c 'import json, os; from pathlib import Path; from bootstrap.tests.real_host_packages_smoke import execute; print(json.dumps(execute(Path(os.environ["TMPDIR"]) / "git-snapshot-full-guest-01", git_snapshot_discovery=True), indent=2))'
+```
+
+Expect `policy-review-required`, not installation success. This mode **always
+stops before adapter execution**, even if a future metadata flag is changed or
+its simulation happens to match candidate pins. The driver exports
+`initial-dpkg-status`, `snapshot.InRelease`, signature log, source contents and
+hashes, and raw signed-update/simulation logs before cleaning the guest.
+Review all `Inst` rows against the actual full guest inventory: no bracketed
+existing-package change, removal, omitted dependency or unreviewed source is
+acceptable. Review and commit the exact clean-image new-package closure before
+separately authorizing an acquisition-mode qualification through the unchanged
+adapter. Verify exact dpkg/runtime/preflight readbacks, refusals and reboot there.
+A historical `.7` package source remains a release-owner decision, not a
+production security-update recommendation. Full foundation and archive/operator
+qualification remain pending.
+
+Offline verification for this change: **32 tests, OK, one explicit VM skip** via
+`python3 -B -m unittest bootstrap.tests.test_git_snapshot_qualification
+bootstrap.tests.test_host_packages bootstrap.tests.test_real_host_packages_smoke
+-q`; boundary check **0 violations**; `git diff --check` clean. Missing snapshot
+helpers and discovery gating were observed RED before implementation, including
+an explicit RED proving a discovery flag must never become install approval.

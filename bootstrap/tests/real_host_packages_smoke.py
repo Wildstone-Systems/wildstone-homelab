@@ -14,7 +14,13 @@ IMAGE_URL = "https://cloud-images.ubuntu.com/minimal/releases/noble/release-2026
 IMAGE_SHA256 = "104057a8e744fa36b713544e6b8e73dc7af2ecbfd4fc24914b518b708906041d"
 
 
-def execute(output):
+GUEST_INPUTS = ("__init__.py", "preflight.py", "host_packages.py", "tests/__init__.py",
+                "tests/host_packages_guest.py", "docker-signing-key.asc",
+                "docker-noble-amd64-qualification.json",
+                "git-noble-amd64-snapshot-qualification.json")
+
+
+def execute(output, *, git_snapshot_discovery=False):
     """Run only in a new private scratch directory; always retire the owned VM."""
     scratch = Path(os.environ["TMPDIR"]).resolve()
     output = output.absolute()
@@ -82,20 +88,20 @@ def execute(output):
         source = Path(__file__).resolve().parents[1]
         archive = output / "guest-inputs.tar"
         with tarfile.open(archive, "w") as bundle:
-            for relative in ("__init__.py", "preflight.py", "host_packages.py", "tests/__init__.py",
-                             "tests/host_packages_guest.py", "docker-signing-key.asc",
-                             "docker-noble-amd64-qualification.json"):
+            for relative in GUEST_INPUTS:
                 bundle.add(source / relative, arcname="bootstrap/" + relative)
         vm.scp(archive, "/home/wildstone/guest-inputs.tar", key, port, budget)
         vm.run((*vm.ssh_base(key, port), "tar -xf /home/wildstone/guest-inputs.tar -C /home/wildstone"),
                timeout=30, budget=budget)
+        guest_flag = " --git-snapshot-discovery" if git_snapshot_discovery else ""
         raw = vm.run((*vm.ssh_base(key, port),
-                      "cd /home/wildstone && sudo python3 -B -m bootstrap.tests.host_packages_guest --approved-isolated-guest 2>/home/wildstone/guest.stderr"),
+                      "cd /home/wildstone && sudo python3 -B -m bootstrap.tests.host_packages_guest --approved-isolated-guest" + guest_flag + " 2>/home/wildstone/guest.stderr"),
                      timeout=1200, budget=budget, allowed=(0, 1, 2))
         (output / "guest.stderr").write_bytes(vm.run((*vm.ssh_base(key, port),
             "cat /home/wildstone/guest.stderr"), timeout=30, budget=budget))
         (output / "guest-report.json").write_bytes(raw)
-        for filename in ("discovery-update.log", "discovery-simulate.log", "adapter-commands.jsonl", "runtime.log"):
+        for filename in ("discovery-update.log", "discovery-simulate.log", "adapter-commands.jsonl", "runtime.log",
+                         "initial-dpkg-status", "snapshot.InRelease", "snapshot-signature.log"):
             raw = vm.run((*vm.ssh_base(key, port),
                           "sudo test ! -f /var/lib/wildstone-prerequisite-qualification/" + filename +
                           " || sudo cat /var/lib/wildstone-prerequisite-qualification/" + filename),
