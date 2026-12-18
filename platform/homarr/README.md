@@ -134,7 +134,8 @@ form-encoded OIDC sign-in POST; Authelia authorization redirect carrying
 consent GET/POST for only `homarr`, `openid profile email groups` and the approved
 identity claims, without saved preconfiguration; then the original authorization
 URL and Homarr callback/session readback. The actual servers own PKCE, state,
-nonce, code/token/signature validation and user/group synchronization. This
+code/token/signature validation and user/group synchronization. The pinned
+provider does not enable a nonce check; no nonce validation is claimed. This
 transport never generates/exchanges/verifies OIDC tokens itself. Onboarding
 independently checks Owner identity, permissions and group membership afterward.
 
