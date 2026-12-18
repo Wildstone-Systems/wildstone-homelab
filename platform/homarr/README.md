@@ -25,6 +25,64 @@ The real qualification automates the same current-image onboarding and tRPC path
 
 The tile contains only `https://arcane.wildstone.home.arpa`. It uses the separate local Arcane login and does not grant root, SSH, Docker, Caddy, Arcane API, credential, token, or session authority. Household Owner and `wildstone_owners` are Homarr permissions only.
 
+## Bounded CLI-foundation onboarding adapter
+
+`onboarding.py` promotes only the pinned v2.15.0 supported onboarding claim and
+UI tRPC flow into a callable adapter; it does not import the smoke or edit a
+database. This is a **foundation-only profile**, not `boards.fixture.json`
+seeding: `household` is private and empty with `everyone: view`; the separate
+private `administration` board has `wildstone_owners: view` and URL-only Arcane
+and Authelia links. There are no catalog tiles or LLDAP proxy/tile. Arcane still
+requires its independent local administrator login. The installer must attest
+that exactly the Homarr, Authelia and Arcane HTTPS routes in `onboarding.ROUTES`
+are installed and reviewed before calling this profile.
+
+Library seam (not a new CLI or browser driver): construct
+`Onboarding(fetch, private_receipt_path, first_owner_username)` and call
+`apply(approved=True, installed_routes=ROUTES, authenticate=owner_oidc_login)`.
+The fixed plan above must be shown and approved by the caller; omitted/false
+approval performs no HTTP or filesystem operations. `fetch` accepts same-origin
+relative `path`, keyword `method` and JSON `value`, and returns a dictionary with
+HTTP `status` and string `body`. It must use a private, trusted-TLS, same-origin
+browser/session transport with bounded network reads and request deadlines,
+preserve the claim cookie and OIDC session in memory,
+reject redirects to another origin for API requests, and never log headers,
+cookies, bodies or raw exceptions. `authenticate()` completes real first-owner
+OIDC in that **same session**, after external-group creation; it is not a trusted
+boolean proof. The adapter reads `/api/auth/session`, the external admin-group
+permissions and synchronized first-owner membership itself before setup/grants.
+Credential/token entry belongs only in that private session, protected files or
+TTY, never argv, environment or output. There is no credential-bearing command.
+
+Use an existing caller-owned mode-`0700` receipt directory. The adapter creates a
+mode-`0600`, exclusive, fsynced `pending` receipt **before the first remote write**
+and atomically publishes `complete` only after exact board/app/ACL read-back.
+The receipt contains only state and a digest, not raw API documents or secrets.
+Concurrent creation, pending/corrupt evidence, unknown HTTP outcomes, changed
+board settings/items/links/ACLs, unexpected inherited global access, nonfresh
+onboarding or preexisting app/board inventory stop with `RecoveryRequired`.
+Normal completed reruns require an already authenticated first-owner session,
+re-read state, and make no writes or duplicates. No reset, adoption, overwrite,
+credential rotation, rollback or automatic POST retry is provided. After an
+interruption, retain the receipt and inspect the actual supported UI/API state
+privately; reconcile uncertain effects under a **separate operator-reviewed
+recovery action**. Never delete pending evidence merely to rerun onboarding.
+
+The API observations are the existing `tests/real_homarr_smoke.py` plus pinned
+upstream `packages/api/src/router/{board.ts,group.ts,onboard/onboard-router.ts}`
+and `apps/nextjs/src/app/api/onboarding/claim/route.ts` at v2.15.0. In particular,
+queries use GET with superjson input; mutations use POST. ACL verification uses
+`board.getBoardPermissions` (all explicit users/groups and inherited grants),
+not the membership-filtered ACL subset from `board.getBoardByName`.
+
+Run simulated coverage with
+`python3 -m unittest discover -s platform/homarr/tests -p test_onboarding.py -v`.
+These fake-HTTP tests establish adapter intent/read-back, **not actual ordinary
+user denial, browser rendering, or Authelia SSO**. No new real-service run has
+qualified this adapter. Caller/CLI browser-session wiring, actual LLDAP ->
+Authelia -> Homarr login, ordinary-user denial and complete clean-VM/reboot
+qualification remain later gates; this module is not a delivered installer.
+
 ## Host preparation and operation
 
 These commands are a reviewed runbook; they do not authorize deployment.
