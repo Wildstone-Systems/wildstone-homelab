@@ -3,6 +3,7 @@
 No captured terminal or HTTP bytes leave this process. Reports contain only
 closed event names, booleans and public source digests. Never import a checkout.
 """
+import gzip
 import hashlib
 import io
 from pathlib import Path, PurePosixPath
@@ -22,6 +23,11 @@ import termios
 import time
 
 MAX_ARCHIVE = 16 * 1024 * 1024
+# Reviewed closure: 28 payload files plus MANIFEST.json and SHA256SUMS.
+MAX_MEMBERS = 30
+# Retain the existing file-body budget, allowing one 512-byte header and up
+# to 511 padding bytes per member, plus a final padded tar record.
+MAX_EXPANDED_TAR = MAX_ARCHIVE + MAX_MEMBERS * 1024 + tarfile.RECORDSIZE
 SAFE_ENV = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
             'HOME': '/root', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
 MARKERS = ('private-proof', 'ACCEPTANCE-READBACK-PASS',
@@ -168,10 +174,19 @@ def extract_release(raw, digest, target):
     """Authenticate the immutable archive before inspecting or writing its members."""
     if len(raw) > MAX_ARCHIVE or hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError('archive checksum mismatch')
-    with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as archive:
-        members = archive.getmembers()
+    # Bound the entire expanded stream before tarfile can interpret extended
+    # metadata (which it consumes before returning a member to our checks).
+    with gzip.GzipFile(fileobj=io.BytesIO(raw), mode='rb') as compressed:
+        expanded = compressed.read(MAX_EXPANDED_TAR + 1)
+    if len(expanded) > MAX_EXPANDED_TAR:
+        raise ValueError('expanded tar bound exceeded')
+    with tarfile.open(fileobj=io.BytesIO(expanded), mode='r:') as archive:
+        members = []
         seen = set()
-        for member in members:
+        for member in archive:
+            if len(members) >= MAX_MEMBERS:
+                raise ValueError('archive member count exceeded')
+            members.append(member)
             path = PurePosixPath(member.name)
             if (not member.isfile() or path.is_absolute() or '..' in path.parts
                     or len(path.parts) < 2 or member.name in seen

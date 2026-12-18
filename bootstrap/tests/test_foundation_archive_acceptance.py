@@ -40,6 +40,98 @@ class FoundationArchiveTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
+    def test_expanded_metadata_refused_before_tar_parsing_or_vm_effects(self):
+        import gzip
+        import io
+        import tarfile
+        from bootstrap.tests import installer_guest as guest
+        # Fixed release inventory, one header + worst-case block padding per
+        # file, plus the writer's final tar record. Generate expansion in chunks.
+        cap = guest.MAX_ARCHIVE + (len(build_release.PAYLOAD) + 2) * 1024 + tarfile.RECORDSIZE
+        header = tarfile.TarInfo('metadata')
+        header.type = tarfile.XHDTYPE
+        header.size = cap
+        compressed = io.BytesIO()
+        with gzip.GzipFile(fileobj=compressed, mode='wb', mtime=0) as stream:
+            stream.write(header.tobuf())
+            remaining = cap + 1 - tarfile.BLOCKSIZE
+            chunk = b'\0' * 65536
+            while remaining:
+                count = min(remaining, len(chunk))
+                stream.write(chunk[:count])
+                remaining -= count
+        raw = compressed.getvalue()
+        self.assertLess(len(raw), guest.MAX_ARCHIVE)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, WILDSTONE_INSTALLER_VM='1'), \
+                patch.object(harness, 'check_kvm') as kvm, \
+                patch.object(harness.vm, 'acquire_image') as image, \
+                patch.object(harness, 'prepare_disk') as disk, \
+                patch.object(harness.subprocess, 'Popen') as process, \
+                patch.object(tarfile, '_safe_read', side_effect=AssertionError('metadata parsed before expansion bound')) as metadata:
+            archive = Path(tmp) / self.archive.name
+            archive.write_bytes(raw)
+            checksum = archive.with_name(archive.name + '.sha256')
+            checksum.write_text(hashlib.sha256(raw).hexdigest() + '  ' + archive.name + '\n')
+            output = Path(tmp) / 'must-not-exist'
+            with self.assertRaisesRegex(ValueError, 'expanded tar bound exceeded'):
+                harness.execute(output, archive=archive, checksum=checksum, tag=TAG,
+                                expected_commit=self.commit, require_kvm=True)
+            for effect in (metadata, kvm, image, disk, process):
+                effect.assert_not_called()
+            self.assertFalse(output.exists())
+
+    def test_overmember_archive_refused_incrementally_before_vm_effects(self):
+        import gzip
+        import io
+        import tarfile
+        from bootstrap.tests import installer_guest as guest
+        self.assertEqual(guest.MAX_MEMBERS, len(build_release.PAYLOAD) + 2)
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w:gz', format=tarfile.USTAR_FORMAT) as stream:
+            for index in range(guest.MAX_MEMBERS + 4):
+                stream.addfile(tarfile.TarInfo('release/file-' + str(index)))
+        raw = buffer.getvalue()
+        self.assertLess(len(gzip.decompress(raw)), guest.MAX_EXPANDED_TAR)
+        parse = tarfile.TarInfo.fromtarfile
+        parsed = []
+        def bounded_parse(archive):
+            parsed.append(None)
+            if len(parsed) > guest.MAX_MEMBERS + 1:
+                raise AssertionError('parser continued beyond member limit')
+            return parse(archive)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, WILDSTONE_INSTALLER_VM='1'), \
+                patch.object(harness, 'check_kvm') as kvm, \
+                patch.object(harness.vm, 'acquire_image') as image, \
+                patch.object(harness, 'prepare_disk') as disk, \
+                patch.object(harness.subprocess, 'Popen') as process, \
+                patch.object(tarfile.TarInfo, 'fromtarfile', side_effect=bounded_parse):
+            archive = Path(tmp) / self.archive.name
+            archive.write_bytes(raw)
+            checksum = archive.with_name(archive.name + '.sha256')
+            checksum.write_text(hashlib.sha256(raw).hexdigest() + '  ' + archive.name + '\n')
+            output = Path(tmp) / 'must-not-exist'
+            with self.assertRaisesRegex(ValueError, 'archive member count exceeded'):
+                harness.execute(output, archive=archive, checksum=checksum, tag=TAG,
+                                expected_commit=self.commit, require_kvm=True)
+            self.assertEqual(len(parsed), guest.MAX_MEMBERS + 1)
+            for effect in (kvm, image, disk, process):
+                effect.assert_not_called()
+            self.assertFalse(output.exists())
+
+    def test_real_development_archive_still_uses_default_readback_and_extraction(self):
+        from bootstrap import boot_install
+        from bootstrap.tests import installer_guest as guest
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = build_release.build(SOURCE, root / 'development', '0.1.0-dev.1')
+            checksum = archive.with_name(archive.name + '.sha256')
+            raw, digest = harness.read_archive(archive, checksum)
+            source = guest.extract_release(raw, digest, root / 'extracted')
+            self.assertEqual(source.name, 'wildstone-development-0.1.0-dev.1')
+            version, _, content = boot_install._bundle(source)
+            self.assertEqual(version, '0.1.0-dev.1')
+            self.assertEqual(set(content), set(build_release.PAYLOAD) | {'MANIFEST.json', 'SHA256SUMS'})
+
     def test_wrong_source_refuses_before_kvm_output_image_or_process(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, WILDSTONE_INSTALLER_VM='1'), \
                 patch.object(harness, 'check_kvm') as kvm, \
