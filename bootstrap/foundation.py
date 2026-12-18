@@ -1,8 +1,8 @@
 """Bounded fixed-LAN foundation operations (not the released installer).
 
-Preparation alone configures Arcane/Homarr; explicit Arcane startup separately
-requires healthy-container and independent administrator-login readback. No
-boot-time projection is installed; a missing generation requires recovery.
+Preparation alone configures Arcane/Homarr. Explicit startup verifies Arcane
+administrator login or Homarr availability only (not onboarding or user access).
+No boot-time projection is installed; a missing generation requires recovery.
 """
 from dataclasses import dataclass
 from pathlib import Path
@@ -182,7 +182,7 @@ class Runtime:
                          *arguments), timeout=240)
 
     def start_service(self, settings, project, service):
-        bounded = ('--no-deps', '--pull', 'never') if project == 'arcane' else ()
+        bounded = ('--no-deps', '--pull', 'never') if project in ('arcane', 'homarr') else ()
         self.compose(settings, project, 'up', '-d', '--no-recreate', '--wait',
                      '--wait-timeout', '180', *bounded, service)
         identifier = self.compose(settings, project, 'ps', '-q', service).decode().strip()
@@ -205,9 +205,9 @@ class Runtime:
                 observed = json.loads(self.run(('docker', 'inspect', *identifiers))) if identifiers else []
                 if len(observed) != len(identifiers):
                     raise ValueError
-                if project == 'arcane':
+                if project in ('arcane', 'homarr'):
                     image = re.search(r'^    image: (\S+)$', (
-                        SOURCE / 'platform/arcane/compose.yaml').read_text(), re.M).group(1)
+                        SOURCE / 'platform' / project / 'compose.yaml').read_text(), re.M).group(1)
                     local = json.loads(self.run(('docker', 'image', 'inspect', image)))
                     if len(local) != 1 or not isinstance(local[0]['Id'], str) or not local[0]['Id']:
                         raise ValueError
@@ -219,8 +219,8 @@ class Runtime:
                             or labels['com.docker.compose.project'] != 'wildstone-' + project
                             or labels['com.docker.compose.config-hash'] != hashes[service]):
                         raise ValueError
-                    if project == 'arcane':
-                        if (service != 'arcane' or entry['Config']['Image'] != image
+                    if project in ('arcane', 'homarr'):
+                        if (service != project or entry['Config']['Image'] != image
                                 or entry['Image'] != local[0]['Id']
                                 or entry['HostConfig']['PortBindings'] not in ({}, None)
                                 or any(entry['NetworkSettings']['Ports'].values())):
@@ -391,6 +391,52 @@ class Runtime:
             return {'admin_verified': True}
         except (OSError, ValueError, KeyError, TypeError, AttributeError, CookieError, http.client.HTTPException):
             raise FoundationError('Arcane administrator login readback failed; inspect before retry') from None
+
+    def probe_homarr(self, settings):
+        """Verify ingress/SNI/root trust and pinned health, never session/onboarding.
+
+        homarr-labs/homarr v2.15.0, ae07400d304f5ed2f36763cfbc6b1d3f5565f957:
+        apps/nextjs/src/app/api/health/{live,ready}/route.ts. Live checks the
+        database heartbeat and Redis; ready returns an empty 200. Neither is
+        proof of onboarding, Owner permissions or a user's DNS/client trust.
+        """
+        host = 'wildstone.home.arpa'
+        trust = _layout(settings).repo / 'platform/caddy/wildstone-local-root.crt'
+        try:
+            context = ssl.create_default_context(cafile=str(trust))
+
+            def unique(pairs):
+                value = {}
+                for key, item in pairs:
+                    if key in value:
+                        raise ValueError
+                    value[key] = item
+                return value
+
+            def get(path):
+                connection = http.client.HTTPSConnection(host, 443, context=context, timeout=10)
+                try:
+                    with socket.create_connection((settings.ingress, 443), timeout=10) as raw:
+                        connection.sock = context.wrap_socket(raw, server_hostname=host)
+                        connection.request('GET', path, headers={'Accept': 'application/json'})
+                        response = connection.getresponse()
+                        payload = response.read(65537)
+                        if response.status != 200 or len(payload) > 65536:
+                            raise ValueError
+                        return payload
+                finally:
+                    connection.close()
+
+            live = json.loads(get('/api/health/live'), object_pairs_hook=unique,
+                parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+            if (live['status'] != 'healthy' or any(live['healthChecks'][name]['status'] != 'healthy'
+                    for name in ('database', 'redis'))):
+                raise ValueError
+            if get('/api/health/ready') != b'':
+                raise ValueError
+            return {'available_verified': True}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException):
+            raise FoundationError('trusted Homarr availability readback failed') from None
 
     def check_dependencies(self):
         for name in ('sops', 'age-keygen', 'openssl', 'docker', 'git'):
@@ -679,6 +725,73 @@ def start_arcane(settings, *, approval, runtime=None, custody=None):
                               '; existing state preserved; inspect before retry') from None
     return {'status': 'arcane-ready', 'route': 'https://arcane.wildstone.home.arpa',
             'authority': 'separate local administrator; host-root-equivalent',
+            'reboot_qualified': False}
+
+
+def homarr_plan(settings, *, custody=None):
+    """Approve only availability of this prepared generation, not onboarding.
+
+    Startup may initialize Homarr's own application state. No onboarding API,
+    session/login, database editing or household authority grant is performed.
+    """
+    verify(settings, custody=custody)
+    layout = _layout(settings)
+    trust = layout.repo / 'platform/caddy/wildstone-local-root.crt'
+    try:
+        _safe_components(trust)
+        metadata = trust.stat()
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1
+                or stat.S_IMODE(metadata.st_mode) != 0o644
+                or metadata.st_uid != os.geteuid() or metadata.st_size > 65536):
+            raise ValueError
+        certificate = trust.read_bytes()
+        text = certificate.decode('ascii')
+        if not re.fullmatch(r'-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n?', text):
+            raise ValueError
+        ssl.PEM_cert_to_DER_cert(text)
+    except (OSError, ValueError, UnicodeError):
+        raise FoundationError('verified public Caddy root required') from None
+    binding = b'homarr-availability\0' + plan(settings)['approval'].encode()
+    binding += os.readlink(layout.runtime / 'current').encode()
+    binding += (layout.repo / 'secrets/foundation.sops.json').read_bytes()
+    binding += repr((layout.identity.stat().st_dev, layout.identity.stat().st_ino)).encode()
+    binding += certificate
+    return {'approval': hashlib.sha256(binding).hexdigest(),
+            'startup': ['homarr'], 'route': 'https://wildstone.home.arpa',
+            'image': re.search(r'^    image: (\S+)$', (
+                layout.repo / 'projects/homarr/compose.yaml').read_text(), re.M).group(1),
+            'project_path': str(layout.repo / 'projects/homarr'),
+            'published_ports': [], 'requires_existing_image': True,
+            'effects': 'Homarr startup/application initialization only; no onboarding or login',
+            'gates': ['private DNS and client trust', 'Homarr onboarding and Owner OIDC login'],
+            'reboot_qualified': False}
+
+
+def start_homarr(settings, *, approval, runtime=None, custody=None):
+    """Start only Homarr and verify availability; never infer dashboard access."""
+    if approval is None or approval != homarr_plan(settings, custody=custody)['approval']:
+        raise FoundationError('explicit matching Homarr approval required')
+    runtime = Runtime() if runtime is None else runtime
+    stage = 'container conflict inspection'
+    try:
+        runtime.check_projects(settings, projects=('homarr',))
+        stage = 'network'
+        runtime.ensure_network(settings)
+        stage = 'container health'
+        runtime.start_service(settings, 'homarr', 'homarr')
+        runtime.check_projects(settings, projects=('homarr',))
+        stage = 'trusted availability readback'
+        if runtime.probe_homarr(settings) != {'available_verified': True}:
+            raise FoundationError('availability proof missing')
+    except (FoundationError, OSError, ValueError):
+        raise FoundationError('Homarr startup incomplete at ' + stage +
+                              '; existing state preserved; inspect before retry') from None
+    # "unonboarded" is this operation's incomplete installer stage, not a
+    # database assertion: an existing user's boards are never queried or changed.
+    return {'status': 'homarr-available-unonboarded', 'route': 'https://wildstone.home.arpa',
+            'dashboard_ready': False, 'user_authenticated': False, 'onboarding_verified': False,
+            'client_dns_verified': False, 'client_trust_verified': False,
+            'gates': ['private DNS and client trust', 'Homarr onboarding and Owner OIDC login'],
             'reboot_qualified': False}
 
 
