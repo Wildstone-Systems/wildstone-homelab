@@ -189,7 +189,7 @@ def _acquire_images():
     return 'acquired'
 
 
-def _setup(policy_path=None):
+def _setup(policy_path=None, *, _commission=False):
     # Imports are deliberately lazy: --plan remains free of inspection/tool calls.
     from bootstrap import foundation, foundation_images, preflight
 
@@ -198,6 +198,7 @@ def _setup(policy_path=None):
     homarr_available = False
     dashboard_verified = False
     boot_verified = False
+    basic_ready = False
     attempted = 'none'
     prerequisites_acquired = False
     images_acquired = False
@@ -257,7 +258,7 @@ def _setup(policy_path=None):
         print('Validated private ingress: ' + settings.ingress)
         print('Fixed routes: https://auth.wildstone.home.arpa, https://wildstone.home.arpa, '
               'https://arcane.wildstone.home.arpa. Caddy binds ingress TCP 80/443; '
-              'LLDAP administration stays loopback 127.0.0.1:17170.\n'
+              'LLDAP administration stays private; a verified SSH tunnel is provided after deployment.\n'
               'Preparation creates/verifies configuration, Git/SOPS/age custody, durable state '
               'and one complete secret projection. It may run/remove the already-local pinned Authelia '
               'private-PTY digest helper. It does NOT start the foundation services.\n'
@@ -289,21 +290,22 @@ def _setup(policy_path=None):
                 or identity_result.get('status') != 'identity-routing-started'):
             raise foundation.FoundationError('Identity/routing readback missing')
         verified.append('LLDAP/Caddy/Authelia health and trusted issuer discovery/JWKS')
-        username = input('First Owner username (nonsecret): ')
-        email = input('First Owner email (nonsecret): ')
-        display_name = input('First Owner display name (nonsecret): ')
-        print('The existing first-Owner workflow validates identity, preserves conflicts and '
-              'resumes pending accounts. It reads the password ONLY through private /dev/tty '
-              'when needed, authenticates it before household grants, and verifies account state. '
-              'Household Owner does not grant Arcane/root authority.')
-        if input('Type create-owner to approve this account operation: ') != 'create-owner':
-            return 3
-        attempted = 'first Owner'
-        if foundation.first_owner(settings, approval=plan['approval'], username=username,
-                                  email=email, display_name=display_name) != 0:
-            print('First Owner incomplete; preserve state and rerun with the same identity.')
-            return 1
-        verified.append('first Owner account/authentication or exact already-present account')
+        if _commission:  # Optional legacy commissioning seam; not part of --setup.
+            username = input('First Owner username (nonsecret): ')
+            email = input('First Owner email (nonsecret): ')
+            display_name = input('First Owner display name (nonsecret): ')
+            print('The existing first-Owner workflow validates identity, preserves conflicts and '
+                  'resumes pending accounts. It reads the password ONLY through private /dev/tty '
+                  'when needed, authenticates it before household grants, and verifies account state. '
+                  'Household Owner does not grant Arcane/root authority.')
+            if input('Type create-owner to approve this account operation: ') != 'create-owner':
+                return 3
+            attempted = 'first Owner'
+            if foundation.first_owner(settings, approval=plan['approval'], username=username,
+                                      email=email, display_name=display_name) != 0:
+                print('First Owner incomplete; preserve state and rerun with the same identity.')
+                return 1
+            verified.append('first Owner account/authentication or exact already-present account')
         arcane = foundation.arcane_plan(settings)
         print('Exact Arcane startup plan (bound to verified preparation/current secrets):')
         print(json.dumps(arcane, indent=2, sort_keys=True))
@@ -348,29 +350,30 @@ def _setup(policy_path=None):
         if installed_routes != frozenset(('https://auth.wildstone.home.arpa',
                 homarr_result['route'], result['route'])):
             raise foundation.FoundationError('Installed route readback missing')
-        print('Exact fresh Homarr onboarding plan:\n'
-              'Private household board: everyone view; no apps or administrator links.\n'
-              'Private administration board: wildstone_owners view; inherited Owner admin; '
-              'no ordinary-user grant. URL-only links, no integrations or ping checks:\n'
-              'Arcane: https://arcane.wildstone.home.arpa (independent local login).\n'
-              'Authelia: https://auth.wildstone.home.arpa (household sign-in).\n'
-              'Claim onboarding, create initial wildstone_owners group, then authenticate '
-              'the exact first Owner via private controlling TTY in one transient session. '
-              'The earlier account password is never stored or reused. '
-              'Verify Owner identity/membership, boards, links and ACLs before completion.\n'
-              'Private evidence OUTSIDE Git: /var/lib/wildstone/homarr-onboarding/receipt.json '
-              '(0600), parent /var/lib/wildstone/homarr-onboarding (0700); prepared only after approval. '
-              'Completed or pending receipts refuse before onboarding HTTP; never delete '
-              'receipts to retry. Ambiguous writes require manual recovery, not replay.')
-        if input('Type onboard-homarr to approve ONLY this fresh onboarding: ') != 'onboard-homarr':
-            return 3
-        attempted = 'Homarr onboarding'
-        if _onboard_homarr(settings, username, installed_routes) != 'complete':
-            raise foundation.FoundationError('Homarr onboarding readback missing')
-        verified.append('Homarr Owner login, dashboard boards/links/private ACL readback')
-        dashboard_verified = True
-        print('Verified dashboard URL: ' + homarr_result['route'] +
-              ' (server-side Owner/board/ACL readback; client DNS/trust still unverified).')
+        if _commission:  # Optional legacy commissioning seam; not part of --setup.
+            print('Exact fresh Homarr onboarding plan:\n'
+                  'Private household board: everyone view; no apps or administrator links.\n'
+                  'Private administration board: wildstone_owners view; inherited Owner admin; '
+                  'no ordinary-user grant. URL-only links, no integrations or ping checks:\n'
+                  'Arcane: https://arcane.wildstone.home.arpa (independent local login).\n'
+                  'Authelia: https://auth.wildstone.home.arpa (household sign-in).\n'
+                  'Claim onboarding, create initial wildstone_owners group, then authenticate '
+                  'the exact first Owner via private controlling TTY in one transient session. '
+                  'The earlier account password is never stored or reused. '
+                  'Verify Owner identity/membership, boards, links and ACLs before completion.\n'
+                  'Private evidence OUTSIDE Git: /var/lib/wildstone/homarr-onboarding/receipt.json '
+                  '(0600), parent /var/lib/wildstone/homarr-onboarding (0700); prepared only after approval. '
+                  'Completed or pending receipts refuse before onboarding HTTP; never delete '
+                  'receipts to retry. Ambiguous writes require manual recovery, not replay.')
+            if input('Type onboard-homarr to approve ONLY this fresh onboarding: ') != 'onboard-homarr':
+                return 3
+            attempted = 'Homarr onboarding'
+            if _onboard_homarr(settings, username, installed_routes) != 'complete':
+                raise foundation.FoundationError('Homarr onboarding readback missing')
+            verified.append('Homarr Owner login, dashboard boards/links/private ACL readback')
+            dashboard_verified = True
+            print('Verified dashboard URL: ' + homarr_result['route'] +
+                  ' (server-side Owner/board/ACL readback; client DNS/trust still unverified).')
         attempted = 'boot gate installation'
         boot_verified = _install_boot(Path(__file__).resolve().parents[1], settings.root)
         if boot_verified:
@@ -378,6 +381,24 @@ def _setup(policy_path=None):
         handoff = foundation.reveal_arcane_initial_password(settings)
         print('Arcane credential handoff: ' + handoff + '; administrator authentication remains untested.')
         print("Private SSH/TTY fallback (never record): sudo sh -c 'cat /srv/wildstone/platform/arcane/data/initial-admin-password > /dev/tty'")
+        if not _commission:
+            if not boot_verified:
+                print('Basic deployment incomplete: boot gate not installed; account setup PENDING.')
+                return 3
+            attempted = 'basic deployment readback'
+            runtime = foundation.Runtime()
+            runtime.verify_basic(settings)
+            endpoint = runtime.lldap_handoff(settings)
+            print('LLDAP private administration: ' + endpoint['tunnel_command'])
+            print('Then open http://127.0.0.1:17170; username admin. Never expose this listener publicly.')
+            print('LLDAP credential handoff: ' + foundation.reveal_lldap_admin_password(settings))
+            print("Private SSH/TTY fallback (never record): sudo sh -c 'cat /run/wildstone/secrets/current/identity/lldap-bind-password > /dev/tty'")
+            basic_ready = True
+            print('BASIC-DEPLOYMENT-READY: five healthy services/private routes; account setup PENDING. '
+                  'Homarr native setup: https://wildstone.home.arpa. First create your personal LLDAP account/group, '
+                  'then complete Homarr native OIDC onboarding. No Owner/SSO/dashboard/ACL setup performed. '
+                  'Recovery remains incomplete; client DNS/trust and release cold-boot qualification are separate.')
+            return 0
         return 3
     except (EOFError, KeyboardInterrupt):
         print('Input cancelled; no further operations attempted.')
@@ -402,6 +423,12 @@ def _setup(policy_path=None):
                 if str(error) == 'startup incomplete at ' + stage + '; existing state preserved':
                     print('Startup incomplete at: ' + stage)
                     verified.extend(completed)
+                    break
+        if attempted == 'Homarr startup' and isinstance(error, foundation.FoundationError):
+            for stage in ('container conflict inspection', 'network', 'container health', 'trusted availability readback'):
+                if str(error) == ('Homarr startup incomplete at ' + stage +
+                                  '; existing state preserved; inspect before retry'):
+                    print('Homarr incomplete at: ' + stage + '. Existing state preserved.')
                     break
         if attempted == 'Arcane startup' and isinstance(error, foundation.FoundationError):
             for stage in ('container conflict inspection', 'network', 'container health',
@@ -440,7 +467,7 @@ def _setup(policy_path=None):
         if dashboard_verified:
             print('Homarr: Owner login, boards/links/private ACL readback verified this run.')
         elif homarr_available:
-            print('Homarr: availability verified; onboarding/dashboard NOT completed. '
+            print('Homarr: availability verified; account setup PENDING; onboarding/dashboard NOT completed. '
                   'Inspect platform/homarr/README.md and private receipt; do not replay unknown writes.')
         elif attempted == 'Homarr startup':
             print('Homarr: startup attempted; availability unverified; inspect before retry. '
@@ -450,7 +477,8 @@ def _setup(policy_path=None):
         print('Boot gate: installed/enabled offline; cold-boot qualification remains outstanding.'
               if boot_verified else 'Boot gate: NOT installed/verified this run; '
               'cold-boot qualification remains outstanding.')
-        print('Arcane/Homarr scope: full installation incomplete. '
+        print(('Basic deployment complete; full commissioning/account setup pending. ' if basic_ready else
+               'Arcane/Homarr scope: full installation incomplete. ') +
               'Set LAN DNS for wildstone.home.arpa, auth.wildstone.home.arpa and '
               'arcane.wildstone.home.arpa to the reviewed ingress. Install ONLY the public CA '
               '/srv/wildstone/config/platform/caddy/wildstone-local-root.crt on clients; '
@@ -474,8 +502,8 @@ def main(argv=None):
         prog='python3 -m bootstrap.install',
         description=(
             'Read-only plan-only preview: no host inspection or mutation, or '
-            'guided five-service setup with separate approvals, including fresh Homarr onboarding. '
-            'Full five-service installation is not implemented.'
+            'guided basic five-service deployment with separate approvals; application account setup remains manual. '
+            'Automatic full commissioning is not implemented by --setup.'
         ),
         allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,

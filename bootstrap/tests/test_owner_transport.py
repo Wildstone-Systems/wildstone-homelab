@@ -40,6 +40,28 @@ class OwnerTransportTests(unittest.TestCase):
                 self.runtime, 'run', side_effect=self.run_inspect):
             return self.runtime.owner_opener(self.settings)
 
+    def test_basic_readback_never_starts_services_and_refuses_unhealthy(self):
+        with mock.patch.object(self.runtime, 'check_projects'), mock.patch.object(
+                self.runtime, 'service_health') as health, mock.patch.object(self.runtime, 'probe_issuer'), \
+                mock.patch.object(self.runtime, 'probe_arcane_handoff'), mock.patch.object(self.runtime, 'probe_homarr'):
+            self.runtime.verify_basic(self.settings)
+            self.assertEqual(health.call_count, 5)
+            health.side_effect = f.FoundationError('unhealthy')
+            with self.assertRaises(f.FoundationError):
+                self.runtime.verify_basic(self.settings)
+
+    def test_operator_tunnel_uses_verified_reachable_bridge_not_suppressed_loopback(self):
+        with mock.patch.object(f.os, 'geteuid', return_value=0), mock.patch.object(
+                self.runtime, 'check_projects'), mock.patch.object(self.runtime, 'compose', return_value=self.identifier.encode()), \
+                mock.patch.object(self.runtime, 'run', side_effect=self.run_inspect), \
+                mock.patch.object(f.http.client, 'HTTPConnection') as connection:
+            connection.return_value.getresponse.return_value.status = 200
+            result = self.runtime.lldap_handoff(self.settings)
+        self.assertEqual(result['tunnel_command'],
+            'ssh -N -L 127.0.0.1:17170:172.28.1.2:17170 SSH_USER@192.168.50.10')
+        connection.assert_called_once_with('172.28.1.2', 17170, timeout=5)
+        self.assertEqual(connection.return_value.request.call_args.args[:2], ('GET', '/'))
+
     def test_suppressed_publication_uses_exact_inspected_internal_endpoint(self):
         opener = self.transport()
         request = Request('http://127.0.0.1:17170/auth/simple/login', data=b'{}', method='POST')

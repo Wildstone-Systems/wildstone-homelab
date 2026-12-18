@@ -172,6 +172,18 @@ class HostBoundsTests(unittest.TestCase):
 
 
 class ProofContractTests(unittest.TestCase):
+    def test_homarr_diagnostic_discards_health_output_and_log_secrets(self):
+        module = guest_module()
+        marker = 'REPLACED-private-session-cipher'
+        rows = [{'Start': '2026-01-01T00:00:00Z', 'End': '2026-01-01T00:00:05Z',
+                 'ExitCode': -1, 'Output': 'Health check exceeded timeout: ' + marker}]
+        result = module.health_evidence(rows)
+        self.assertEqual(result, [{'exit_code': -1, 'elapsed_seconds': 5.0, 'timeout': True}])
+        self.assertNotIn(marker, repr(result))
+        logs = module.log_evidence(('permission denied ' + marker).encode())
+        self.assertEqual(logs['permission denied'], 1)
+        self.assertNotIn(marker, repr(logs))
+
     def test_arcane_reveal_is_explicitly_skipped_by_acceptance_driver(self):
         module = guest_module()
         driver = module.ApprovalDriver('REPLACED-private-owner')
@@ -183,14 +195,14 @@ class ProofContractTests(unittest.TestCase):
     def test_proof_requires_each_real_health_and_authentication_readback(self):
         module = guest_module()
         proof = {'services': {name: True for name in ('lldap', 'caddy', 'authelia', 'arcane', 'homarr')},
-                 'arcane_handoff': True, 'owner_sso': True, 'dashboard_acl': True,
+                 'arcane_handoff': True, 'homarr_handoff': True, 'account_setup_pending': True, 'lldap_operator_access': True,
                  'boot_installed': True, 'dns': True, 'client_ca': True}
         module.validate_proof(proof)
         for name in proof['services']:
             broken = dict(proof, services=dict(proof['services'], **{name: False}))
             with self.assertRaises(ValueError):
                 module.validate_proof(broken)
-        for name in ('arcane_handoff', 'owner_sso', 'dashboard_acl', 'boot_installed', 'dns', 'client_ca'):
+        for name in ('arcane_handoff', 'homarr_handoff', 'account_setup_pending', 'lldap_operator_access', 'boot_installed', 'dns', 'client_ca'):
             with self.assertRaises(ValueError):
                 module.validate_proof(dict(proof, **{name: False}))
 

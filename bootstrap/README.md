@@ -1,5 +1,16 @@
 # Host preflight
 
+**Current first-release scope:** `python3 -m bootstrap.install --setup` performs
+basic five-service deployment, native private credential handoffs and boot-gate
+installation. Personal accounts, application claims/SSO and Homarr boards/ACLs
+are **PENDING**, not installation gates. This user-directed scope supersedes the
+older commissioning walkthrough below. See the authoritative basic-release
+section in `docs/design/compose-first-product-and-installer-contract.md` and
+`bootstrap/tests/INSTALLER-VM.md`. The CLI resolves/proves the private LLDAP SSH
+tunnel from the running canonical container instead of assuming a published
+loopback port; preserve its technical bind credential. Account setup is manual.
+
+
 `bootstrap.preflight` is the read-only, fail-closed host inspection for the
 Compose-first bootstrap. It evaluates a caller-supplied JSON policy and emits
 one machine-readable report. It does not install, repair, qualify, or mutate a

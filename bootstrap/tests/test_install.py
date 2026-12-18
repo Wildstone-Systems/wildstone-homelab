@@ -300,7 +300,7 @@ class GuidedSetupTests(unittest.TestCase):
     def run_setup(self, answers, *, prepare_error=None, start_error=None, owner_status=0,
                   preflight_status=0, dependencies_error=None, verify_error=None,
                   terminal_available=True, effective_uid=0, arcane_error=None,
-                  arcane_result=None, arcane_callbacks=None, homarr_callbacks=None, start_result=None,
+                  arcane_result=None, arcane_callbacks=None, homarr_callbacks=None, start_result=None, commission=True,
                   receipt_error=None, images_callback=None):
         from bootstrap import install, foundation, preflight, prerequisites
         from types import SimpleNamespace
@@ -376,7 +376,13 @@ class GuidedSetupTests(unittest.TestCase):
             return {'status': 'operator-first-sign-in-pending', 'route': 'https://arcane.wildstone.home.arpa'} if arcane_result is None else arcane_result
 
         with contextlib.ExitStack() as stack:
+            if commission:
+                original_setup = install._setup
+                stack.enter_context(mock.patch.object(install, '_setup', side_effect=lambda policy: original_setup(policy, _commission=True)))
             stack.enter_context(mock.patch.object(foundation, 'reveal_arcane_initial_password', return_value='secret_display_skipped'))
+            stack.enter_context(mock.patch.object(foundation, 'reveal_lldap_admin_password', return_value='secret_display_skipped'))
+            stack.enter_context(mock.patch.object(foundation.Runtime, 'verify_basic'))
+            stack.enter_context(mock.patch.object(foundation.Runtime, 'lldap_handoff', return_value={'tunnel_command': 'REPLACED-verified-tunnel'}))
             stack.enter_context(mock.patch('sys.stdin', terminal))
             stack.enter_context(contextlib.redirect_stdout(output))
             stack.enter_context(contextlib.redirect_stderr(output))
@@ -632,6 +638,38 @@ class GuidedSetupTests(unittest.TestCase):
                     if failure in ('image', 'health'):
                         runtime.probe_arcane_handoff.assert_not_called()
 
+    def test_basic_setup_never_enrolls_human_accounts_or_claims_dashboard(self):
+        from bootstrap import foundation, install
+        plan = mock.Mock(return_value={'approval': 'REPLACED-basic'})
+        start = mock.Mock(return_value={'status': 'homarr-available-unonboarded',
+            'route': 'https://wildstone.home.arpa', 'dashboard_ready': False,
+            'user_authenticated': False, 'onboarding_verified': False,
+            'client_dns_verified': False, 'client_trust_verified': False, 'reboot_qualified': False})
+        manifest = mock.Mock(routes=[mock.Mock(host=host) for host in (
+            'wildstone.home.arpa', 'auth.wildstone.home.arpa', 'arcane.wildstone.home.arpa')])
+        with mock.patch.object(foundation.routes, 'load_manifest', return_value=manifest), \
+                mock.patch.object(install, '_install_boot', return_value=True):
+            status, output, events = self.run_setup(self.settings_answers +
+                ['prepare', 'start', 'start-arcane', 'start-homarr'], commission=False,
+                homarr_callbacks={'homarr_plan': plan, 'start_homarr': start})
+        self.assertEqual(status, 0, 'basic deployment must not require human account inputs')
+        self.assertFalse(any(event[0] == 'owner' for event in events))
+        self.assertNotIn('First Owner username', output)
+        self.assertNotIn('onboard-homarr', output)
+        self.assertIn('BASIC-DEPLOYMENT-READY', output)
+        self.assertIn('account setup PENDING', output)
+
+    def test_homarr_failure_exports_only_exact_closed_start_stage(self):
+        from bootstrap import foundation
+        for stage in ('container conflict inspection', 'network', 'container health', 'trusted availability readback'):
+            start = mock.Mock(side_effect=foundation.FoundationError(
+                'Homarr startup incomplete at ' + stage + '; existing state preserved; inspect before retry'))
+            status, output, _ = self.run_setup(self.settings_answers + self.owner_answers +
+                ['start-arcane', 'start-homarr'], homarr_callbacks={
+                    'homarr_plan': mock.Mock(return_value={'approval': 'REPLACED-plan'}), 'start_homarr': start})
+            self.assertEqual(status, 1)
+            self.assertIn('Homarr incomplete at: ' + stage + '.', output)
+
     def test_homarr_exact_plan_and_separate_start_approval(self):
         import json
         planned = {'approval': 'REPLACED-homarr-approval', 'startup': ['homarr'],
@@ -778,7 +816,7 @@ class InstallCliTests(unittest.TestCase):
         self.assertIn('plan-only', result.stdout)
         self.assertIn('no host inspection', result.stdout)
         self.assertIn('not implemented', result.stdout)
-        self.assertIn('fresh Homarr onboarding', result.stdout)
+        self.assertIn('application account setup remains manual', result.stdout)
         self.assertIn('LLDAP -> Caddy -> Authelia -> Arcane -> Homarr', result.stdout)
         for prerequisite in ['Ubuntu Server 24.04', 'Docker Engine', 'Docker Compose', 'SOPS', 'age']:
             self.assertIn(prerequisite, result.stdout)

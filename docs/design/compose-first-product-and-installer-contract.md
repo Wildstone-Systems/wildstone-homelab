@@ -1,5 +1,44 @@
 # Compose-first product and installer contract
 
+## User-directed basic first release (supersedes commissioning gates)
+
+The first installer now deploys the five healthy foundation services and private
+routes, technical secret custody, native credential handoffs, and the mandatory
+boot gate. It does **not** enroll a personal LLDAP Owner, claim Homarr, authenticate
+an application session, or write groups/boards/links/ACLs. Those older full
+commissioning criteria below are historical/future work, not basic-release gates.
+`BASIC-DEPLOYMENT-READY` means account setup is **PENDING**, not a commissioned
+household dashboard or complete recovery. Existing accounts/state are preserved.
+
+The operator uses the CLI's runtime-resolved, verified private LLDAP SSH tunnel
+(replace `SSH_USER` with the actual host login), then opens local
+`http://127.0.0.1:17170` as technical `admin`. The destination is the inspected
+canonical internal-bridge address, not an assumed published loopback port; Engine
+29 may suppress that publication. No public/LAN LLDAP route is created. Re-run
+read-only endpoint discovery if the container/address changes. Preserve the
+technical bind credential: changing it independently breaks Authelia's LDAP bind.
+Create the personal account and intended household group separately, then use
+Homarr's native first-run OIDC setup at `https://wildstone.home.arpa`. Arcane stays
+at its separate private URL/local username and requires native first-password
+change. No automated application login is required by basic deployment.
+
+Technical passwords are offered only after explicit confirmation on a foreground
+controlling `/dev/tty` in a private, nonrecorded SSH/console. No secret is printed
+to captured stdout/stderr; noninteractive display refuses, and private terminal
+retrieval commands are provided. DNS/public-CA client trust, personal account
+setup, full commissioning, off-host recovery/escrow and tested restores remain
+explicit operator work. Optional Owner/onboarding utilities/tests are retained;
+the public `--setup` sequence does not invoke them.
+
+Fresh basic acceptance uses no fixture personal account or password, performs no
+application login/claim/ACL writes, and verifies health/private routes and native
+credential privacy plus exact boot gate and durable secret preservation across
+one reboot. Failure evidence is gathered before owned cleanup: closed CLI stage,
+Docker health timing/exit codes, closed log categories, direct in-container
+live/ready body semantics, and separate trusted Caddy HTTPS observations. Raw
+bodies, session data, credentials and logs are not exported.
+
+
 Status: accepted product contract for ADR-W052 and issue #359.
 
 ## Product promise

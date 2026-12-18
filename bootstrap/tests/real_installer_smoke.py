@@ -189,9 +189,9 @@ def execute(output, *, archive=None, checksum=None, baseline_only=False, failure
                 # Diagnose while the exact failed guest still exists. A task-owned
                 # bounded hook may inspect/prove a candidate fix before finally cleanup.
                 try:
-                    report['arcane_diagnostic'] = guest('diagnose-arcane', timeout=240)
+                    report['foundation_diagnostic'] = guest('diagnose-foundation', timeout=300)
                 except Exception:
-                    report['arcane_diagnostic'] = {'status': 'diagnostic-failed-private-details-withheld'}
+                    report['foundation_diagnostic'] = {'status': 'diagnostic-failed-private-details-withheld'}
                 report['stage'] = 'failed-cli-diagnostic-held'
                 (output / 'progress.json').write_text(json.dumps(report))
                 if failure_hook is not None:
@@ -220,7 +220,7 @@ def execute(output, *, archive=None, checksum=None, baseline_only=False, failure
                 before['generation'] != after['generation'] and
                 before['durable_digest'] == after['durable_digest'] and after['boot_gate_active'] and
                 after['boot_order_verified'] and before['image_ids'] == after['image_ids'] and
-                before['dashboard_digest'] == after['dashboard_digest'])
+                before['account_setup_pending'] and after['account_setup_pending'])
             if not report['reboot_verified']:
                 raise ValueError('reboot proof failed')
             report['status'] = 'PASS'
@@ -230,6 +230,10 @@ def execute(output, *, archive=None, checksum=None, baseline_only=False, failure
         if (failure_hook is not None and report['stage'] in ('application-readback', 'one-reboot')
                 and process is not None and process.poll() is None):
             (output / 'progress.json').write_text(json.dumps(report))
+            try:
+                report['foundation_diagnostic'] = guest('diagnose-foundation', timeout=300)
+            except Exception:
+                report['foundation_diagnostic'] = {'status': 'diagnostic-failed-private-details-withheld'}
             failure_hook(key=key, port=port, process=process, budget=budget, guest=guest)
     finally:
         cleanup_errors = []

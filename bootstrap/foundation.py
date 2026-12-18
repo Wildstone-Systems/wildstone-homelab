@@ -186,6 +186,9 @@ class Runtime:
         bounded = ('--no-deps', '--pull', 'never')
         self.compose(settings, project, 'up', '-d', '--no-recreate', '--wait',
                      '--wait-timeout', '180', *bounded, service)
+        self.service_health(settings, project, service)
+
+    def service_health(self, settings, project, service):
         identifier = self.compose(settings, project, 'ps', '-q', service).decode().strip()
         if not identifier or len(identifier.split()) != 1:
             raise FoundationError('service readback missing')
@@ -196,6 +199,15 @@ class Runtime:
                 raise ValueError
         except (KeyError, TypeError, ValueError):
             raise FoundationError('service health readback failed') from None
+
+    def verify_basic(self, settings):
+        self.check_projects(settings, projects=('identity', 'caddy', 'arcane', 'homarr'))
+        for project, service in (('identity', 'lldap'), ('caddy', 'caddy'), ('identity', 'authelia'),
+                                 ('arcane', 'arcane'), ('homarr', 'homarr')):
+            self.service_health(settings, project, service)
+        self.probe_issuer(settings)
+        self.probe_arcane_handoff(settings)
+        self.probe_homarr(settings)
 
     def check_projects(self, settings, *, projects=('identity', 'caddy')):
         for project in projects:
@@ -230,7 +242,7 @@ class Runtime:
             except (ValueError, TypeError, KeyError):
                 raise FoundationError('existing Compose container conflict') from None
 
-    def owner_opener(self, settings):
+    def owner_opener(self, settings, *, _endpoint_only=False):
         """Root-only bootstrap transport, never a new administration listener.
 
         Engine 29 can suppress publication on an internal-only bridge. Keep
@@ -291,6 +303,8 @@ class Runtime:
                 raise FoundationError('Owner transport endpoint conflict') from None
 
         pinned = endpoint()
+        if _endpoint_only:
+            return pinned[0]
         if not pinned[2]:
             return None  # Normal loopback transport; no fallback on connection errors.
 
@@ -313,6 +327,21 @@ class Runtime:
             finally:
                 connection.close()
         return open_request
+
+    def lldap_handoff(self, settings):
+        """Verify the canonical host-private UI and resolve an operator SSH tunnel."""
+        address = self.owner_opener(settings, _endpoint_only=True)
+        connection = http.client.HTTPConnection(address, 17170, timeout=5)
+        try:
+            connection.request('GET', '/')
+            if connection.getresponse().status != 200:
+                raise FoundationError('LLDAP private UI unavailable')
+        except (OSError, http.client.HTTPException):
+            raise FoundationError('LLDAP private UI unavailable') from None
+        finally:
+            connection.close()
+        return {'tunnel_command': 'ssh -N -L 127.0.0.1:17170:' + address +
+                ':17170 SSH_USER@' + settings.ingress, 'private_ui_verified': True}
 
     def export_root(self, settings):
         payload = self.compose(settings, 'caddy', 'exec', '-T', 'caddy', 'cat',
@@ -832,7 +861,11 @@ def start_arcane(settings, *, approval, runtime=None, custody=None):
             'reboot_qualified': False}
 
 
-def reveal_arcane_initial_password(settings):
+def reveal_lldap_admin_password(settings):
+    return reveal_arcane_initial_password(settings, _lldap=True)
+
+
+def reveal_arcane_initial_password(settings, *, _lldap=False):
     """Offer native credential on the foreground controlling TTY, never stdio.
 
     Explicit operator opt-in only. A recording terminal is outside our control;
@@ -844,8 +877,9 @@ def reveal_arcane_initial_password(settings):
         tty = os.open('/dev/tty', os.O_RDWR | os.O_NOCTTY)
         if not os.isatty(tty) or os.tcgetpgrp(tty) != os.getpgrp():
             return 'refuse_secret_display'
+        service = b'LLDAP admin' if _lldap else b'native initial Arcane'
         os.write(tty, b'\nPrivate nonrecorded terminal only. Existing accounts use their current password.\n'
-                 b'Type reveal to display the native initial Arcane credential here, or skip: ')
+                 b'Type reveal to display the ' + service + b' credential here, or skip: ')
         answer = bytearray()
         while len(answer) < 32:
             value = os.read(tty, 1)
@@ -854,7 +888,8 @@ def reveal_arcane_initial_password(settings):
             answer.extend(value)
         if answer != b'reveal':
             return 'secret_display_skipped'
-        path = settings.root / 'srv/wildstone/platform/arcane/data/initial-admin-password'
+        path = (settings.root / 'run/wildstone/secrets/current/identity/lldap-bind-password' if _lldap
+                else settings.root / 'srv/wildstone/platform/arcane/data/initial-admin-password')
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as stream:
             info = os.fstat(stream.fileno())
@@ -865,8 +900,11 @@ def reveal_arcane_initial_password(settings):
             password = stream.read(4097).strip()
         if not password or len(password) > 4096 or any(c < 33 or c > 126 for c in password):
             return 'refuse_secret_display'
-        os.write(tty, b'Arcane: https://arcane.wildstone.home.arpa\nUsername: wildstone-operator\n'
-                 b'Initial password: ' + password + b'\nChange this password on first sign-in.\n')
+        heading = (b'LLDAP: use the verified private SSH tunnel\nUsername: admin\n' if _lldap else
+                   b'Arcane: https://arcane.wildstone.home.arpa\nUsername: wildstone-operator\n')
+        os.write(tty, heading + b'Initial password: ' + password + (
+            b'\nTechnical bind credential: preserve it; personal accounts are created separately.\n' if _lldap else
+            b'\nChange this password on first sign-in.\n'))
         return 'operator-first-sign-in-pending'
     except (OSError, ValueError):
         return 'refuse_secret_display'

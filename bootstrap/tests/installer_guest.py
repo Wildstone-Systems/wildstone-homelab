@@ -24,10 +24,12 @@ MAX_ARCHIVE = 16 * 1024 * 1024
 SAFE_ENV = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
             'HOME': '/root', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
 MARKERS = ('private-proof', 'ACCEPTANCE-READBACK-PASS',
-           'Homarr: Owner login, boards/links/private ACL readback verified this run.',
+           'BASIC-DEPLOYMENT-READY',
            'Boot gate files and required Docker dependency verified offline; cold boot remains unqualified.')
 CLI_DIAGNOSTICS = tuple('Arcane incomplete at: ' + stage + '.' for stage in (
     'container conflict inspection', 'network', 'container health', 'trusted HTTPS local-auth handoff')) + tuple(
+    'Homarr incomplete at: ' + stage + '.' for stage in (
+        'container conflict inspection', 'network', 'container health', 'trusted availability readback')) + tuple(
     'Startup incomplete at: ' + stage for stage in (
         'network', 'lldap', 'caddy', 'authelia', 'trusted issuer readback')) + tuple(
     'Setup refused or incomplete at ' + stage + '.' for stage in (
@@ -39,14 +41,18 @@ CLI_DIAGNOSTICS = tuple('Arcane incomplete at: ' + stage + '.' for stage in (
 
 class ApprovalDriver:
     """Only reviewed prompts; never an interactive yes-to-all or secret transcript."""
-    def __init__(self, password, *, readback=False):
+    def __init__(self, password=None, *, readback=False):
         self.password = password
         self.readback = readback
         self.events = []
         self.approvals = []
 
     def answer(self, prompt):
+        if self.password is None and prompt.startswith(('First Owner ', 'Owner password:', 'Type create-owner', 'Type onboard-homarr')):
+            raise ValueError('human account enrollment is outside basic deployment')
         if prompt in ('Owner password: ', 'First Owner password: '):
+            if self.password is None:
+                raise ValueError('human account input is outside basic deployment')
             event = 'owner-password' if prompt == 'Owner password: ' else 'homarr-password'
             answer = self.password
         elif self.readback:
@@ -65,6 +71,7 @@ class ApprovalDriver:
                     'First Owner email (nonsecret): ': ('email', 'owner@example.invalid'),
                     'First Owner display name (nonsecret): ': ('display', 'Acceptance Owner'),
                     'Type reveal to display the native initial Arcane credential here, or skip: ': ('arcane-handoff', 'skip'),
+                    'Type reveal to display the LLDAP admin credential here, or skip: ': ('lldap-handoff', 'skip'),
                 }
                 for token, purpose in (
                     ('prepare', 'ONLY this preparation'),
@@ -139,7 +146,7 @@ def private_terminal(argv, driver, *, timeout):
                 waited, observed = os.waitpid(child, os.WNOHANG)
                 if waited:
                     status = observed
-        if driver.password.encode() in output:
+        if driver.password is not None and driver.password.encode() in output:
             raise ValueError('credential echo detected; transcript discarded')
         return {'returncode': os.waitstatus_to_exitcode(status), 'events': driver.events,
                 'diagnostics': [known for known in CLI_DIAGNOSTICS if known.encode() in output],
@@ -193,14 +200,14 @@ def validate_proof(proof):
     if (set(proof['services']) != set(SERVICES) or
             any(value is not True for value in proof['services'].values()) or
             any(proof.get(key) is not True for key in (
-                'arcane_handoff', 'owner_sso', 'dashboard_acl', 'boot_installed', 'dns', 'client_ca'))):
+                'arcane_handoff', 'homarr_handoff', 'account_setup_pending', 'lldap_operator_access', 'boot_installed', 'dns', 'client_ca'))):
         raise ValueError('incomplete actual proof')
 
 
-def command(argv, *, timeout=60, allowed=(0,)):
+def command(argv, *, timeout=60, allowed=(0,), merge_stderr=False):
     import subprocess
     result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, timeout=timeout, env=SAFE_ENV, check=False)
+                            stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE, timeout=timeout, env=SAFE_ENV, check=False)
     if result.returncode not in allowed or len(result.stdout) > 4 * 1024 * 1024:
         raise ValueError('guest command refused')
     return result.stdout
@@ -313,17 +320,15 @@ def setup(digest):
     # Operator prerequisite only: isolated guest DNS, not a replacement installer stage.
     with Path('/etc/hosts').open('a') as stream:
         stream.write('\n10.0.2.15 ' + ' '.join(HOSTS) + '\n')
-    password = secrets.token_urlsafe(36)
-    write_private(STATE / 'owner-credential', password.encode())
-    driver = ApprovalDriver(password)
+    driver = ApprovalDriver()  # No fixture human account or unused password.
     try:
         result = private_terminal([sys.executable, '-I', '-B', __file__, '--mode', 'cli'], driver, timeout=4700)
     except Exception:
         # Preserve only exact approval events, never exception or terminal text.
         return {'status': 'FAIL', 'stage': 'cli-private-tty', 'events': driver.events,
                 'approvals': driver.approvals, 'workarounds': []}
-    required = {'prerequisites', 'images', 'prepare', 'start', 'create-owner', 'owner-password',
-                'start-arcane', 'start-homarr', 'onboard-homarr', 'homarr-password', 'install-boot', 'arcane-handoff'}
+    required = {'prerequisites', 'images', 'prepare', 'start',
+                'start-arcane', 'start-homarr', 'install-boot', 'arcane-handoff', 'lldap-handoff'}
     ready = (result['returncode'] in (0, 3) and required <= set(result['events']) and
              result['markers'][MARKERS[2]] and result['markers'][MARKERS[3]])
     trace_path = STATE / 'primary-prerequisite-trace.json'
@@ -412,6 +417,140 @@ def arcane_response_evidence(path, raw):
     except Exception:
         pass
     return {'unrecognized_response': True}
+
+
+def health_evidence(rows):
+    from datetime import datetime
+    result = []
+    for row in rows[-8:]:
+        elapsed = (datetime.fromisoformat(row['End'].replace('Z', '+00:00')) -
+                   datetime.fromisoformat(row['Start'].replace('Z', '+00:00'))).total_seconds()
+        result.append({'exit_code': int(row['ExitCode']), 'elapsed_seconds': round(elapsed, 3),
+                       'timeout': 'exceeded timeout' in row.get('Output', '').lower()})
+    return result
+
+
+def log_evidence(raw):
+    text = raw.decode('utf-8', 'replace').lower()
+    return {code: text.count(code) for code in ('permission denied', 'timeout', 'timed out',
+        'database is locked', 'no such file', 'econnrefused', 'enotfound',
+        'certificate', 'migration', 'ready', 'error', 'panic', 'fatal')}
+
+
+# Executed only in the owned container. Export closed health fields, never bodies.
+HOMARR_HTTP_DIAGNOSTIC = r"""
+(async () => {
+ const results = [];
+ for (const name of ['live', 'ready']) {
+  const start = performance.now();
+  try {
+   const response = await fetch('http://127.0.0.1:7575/api/health/' + name,
+      {signal: AbortSignal.timeout(4000)});
+   const reader = response.body?.getReader(); let raw = ''; let bytes = 0;
+   if (reader) { while (true) { const chunk = await reader.read(); if (chunk.done) break;
+      bytes += chunk.value.length; if (bytes > 65536) throw Error('body_bound');
+      raw += new TextDecoder().decode(chunk.value); } }
+   let healthy = false;
+   if (name === 'ready') healthy = response.status === 200 && raw === '';
+   else { try { const body = JSON.parse(raw); healthy = response.status === 200 &&
+     body.status === 'healthy' && body.healthChecks?.database?.status === 'healthy' &&
+     body.healthChecks?.redis?.status === 'healthy'; } catch {} }
+   results.push({endpoint: name, status: response.status, healthy,
+                 http_elapsed_ms: Math.round(performance.now() - start)});
+  } catch { results.push({endpoint: name, status: null, healthy: false,
+                          http_elapsed_ms: Math.round(performance.now() - start)}); }
+ }
+ console.log(JSON.stringify(results));
+})();
+"""
+
+
+def trusted_health_diagnostic(settings):
+    import http.client
+    import socket
+    import ssl
+    result = []
+    for endpoint in ('live', 'ready'):
+        started = time.monotonic()
+        row = {'endpoint': endpoint, 'stage': 'trust-context', 'healthy': False}
+        connection = None
+        try:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_verify_locations('/srv/wildstone/config/platform/caddy/wildstone-local-root.crt')
+            row['stage'] = 'tcp'
+            raw = socket.create_connection((settings.ingress, 443), timeout=10)
+            try:
+                row['stage'] = 'tls'
+                wrapped = context.wrap_socket(raw, server_hostname='wildstone.home.arpa')
+                connection = http.client.HTTPSConnection('wildstone.home.arpa', context=context, timeout=10)
+                connection.sock = wrapped
+                row['trusted_tls'] = bool(wrapped.getpeercert())
+                row['stage'] = 'http'
+                connection.request('GET', '/api/health/' + endpoint, headers={'Accept': 'application/json'})
+                response = connection.getresponse()
+                row['status'] = response.status
+                payload = response.read(65537)
+                row['stage'] = 'body-health'
+                if response.status == 200 and len(payload) <= 65536:
+                    if endpoint == 'ready':
+                        row['healthy'] = payload == b''
+                    else:
+                        body = json.loads(payload)
+                        row['healthy'] = (body['status'] == 'healthy' and all(
+                            body['healthChecks'][name]['status'] == 'healthy' for name in ('database', 'redis')))
+            finally:
+                raw.close()
+        except Exception as error:
+            row['error_category'] = ('tls-verification' if isinstance(error, ssl.SSLCertVerificationError)
+                else 'timeout' if isinstance(error, TimeoutError) else 'connection' if isinstance(error, OSError)
+                else 'invalid-health-response')
+        finally:
+            if connection is not None:
+                connection.close()
+            row['elapsed_seconds'] = round(time.monotonic() - started, 3)
+            result.append(row)
+    return result
+
+
+def diagnose_foundation():
+    """Bounded read-only evidence before owned cleanup; no auth/restart/reset."""
+    _, foundation, settings = load_release()
+    runtime = foundation.Runtime()
+    result = {'status': 'diagnostic-only-original-cli-remains-FAIL', 'services': {}}
+    for service, project in SERVICES.items():
+        row = result['services'][service] = {}
+        try:
+            identifier = runtime.compose(settings, project, 'ps', '-a', '-q', service).decode().strip()
+            if not re.fullmatch('[0-9a-f]{64}', identifier):
+                row['state'] = 'absent'
+                continue
+            entry = json.loads(runtime.run(('docker', 'inspect', identifier)))[0]
+            row.update(running=entry['State']['Running'], restart_count=entry['RestartCount'],
+                       state=entry['State']['Status'], image_id=entry['Image'])
+            health = entry['State'].get('Health', {})
+            row['health_status'] = health.get('Status', 'missing')
+            row['health_history'] = health_evidence(health.get('Log', []))
+            row['health_timeout_ns'] = entry['Config'].get('Healthcheck', {}).get('Timeout')
+            row['log_categories'] = log_evidence(command(['docker', 'logs', '--tail', '150', identifier], merge_stderr=True))
+            if service == 'homarr' and row['running']:
+                start = time.monotonic()
+                try:
+                    values = json.loads(command(['docker', 'exec', identifier, 'node', '-e',
+                                                 HOMARR_HTTP_DIAGNOSTIC], timeout=45))
+                    if (not isinstance(values, list) or len(values) != 2 or any(
+                            set(value) != {'endpoint', 'status', 'healthy', 'http_elapsed_ms'} or
+                            value['endpoint'] not in ('live', 'ready') or type(value['healthy']) is not bool or
+                            value['status'] is not None and (type(value['status']) is not int or not 100 <= value['status'] <= 599)
+                            or type(value['http_elapsed_ms']) is not int for value in values)):
+                        raise ValueError
+                    row['direct_http'] = values
+                except Exception:
+                    row['direct_http_error'] = 'bounded-exec-or-invalid-response'
+                row['direct_process_elapsed_seconds'] = round(time.monotonic() - start, 3)
+        except Exception:
+            row['diagnostic_error'] = 'bounded-state-inspection-failed'
+    result['trusted_https'] = trusted_health_diagnostic(settings)
+    return result
 
 
 def diagnose_arcane():
@@ -515,7 +654,7 @@ def diagnose_arcane():
 PROOF_STEPS = []
 
 
-def proof():
+def proof(*, _emit=True):
     import socket
     source, foundation, settings = load_release()
     PROOF_STEPS.append('artifact-import')
@@ -535,22 +674,10 @@ def proof():
     PROOF_STEPS.append('arcane-local-auth-handoff')
     runtime.probe_homarr(settings)
     PROOF_STEPS.append('homarr-live-ready')
-    session = foundation._module('acceptance_homarr_session', source / 'platform/homarr/session.py')
-    onboarding = foundation._module('acceptance_homarr_onboarding', source / 'platform/homarr/onboarding.py')
-    receipt = Path('/var/lib/wildstone/homarr-onboarding/receipt.json')
-    ca = Path('/srv/wildstone/config/platform/caddy/wildstone-local-root.crt')
-    with session.Session(ca, settings.ingress, 'acceptance-owner') as private:
-        private.authenticate()  # Actual LLDAP -> Authelia -> OIDC -> Homarr session.
-        PROOF_STEPS.append('owner-sso')
-        reader = onboarding.Onboarding(private.fetch, receipt, 'acceptance-owner')
-        user, everyone, owners = reader._owner()
-        snapshot = reader._snapshot()  # No getBoardByName: pinned upstream repairs on that GET.
-        selected = dict(snapshot, apps=[a for a in snapshot['apps'] if a['href'] in {href for _, href in onboarding.LINKS}])
-        reader._verify(selected, user, everyone, owners)
-        recorded = json.loads(receipt.read_text())
-        if recorded['state'] != 'complete' or reader._digest(snapshot) != recorded['digest']:
-            raise ValueError('onboarding inventory changed')
-    PROOF_STEPS.append('dashboard-links-acl')
+    lldap = runtime.lldap_handoff(settings)
+    PROOF_STEPS.append('lldap-private-operator-access')
+    if Path('/var/lib/wildstone/homarr-onboarding/receipt.json').exists():
+        raise ValueError('basic installer unexpectedly commissioned Homarr')
     unit = Path('/etc/systemd/system/wildstone-foundation-secrets.service')
     edge = Path('/etc/systemd/system/docker.service.requires/wildstone-foundation-secrets.service')
     if unit.is_symlink() or not unit.is_file() or unit.stat().st_uid != 0 or not edge.is_symlink():
@@ -575,17 +702,16 @@ def proof():
         docker_start = int(command(['systemctl', 'show', 'docker.service', '-p', 'ExecMainStartTimestampMonotonic', '--value']))
         boot_order = boot_install.UNIT in requires and boot_install.UNIT in after and 0 < gate_end <= docker_start
     durable = hashlib.sha256()
-    paths = [Path('/var/lib/wildstone/custody/age.key'), receipt]
+    paths = [Path('/var/lib/wildstone/custody/age.key')]
     paths += sorted(p for p in Path('/srv/wildstone/config').rglob('*') if p.is_file() and '.git' not in p.parts)
     for path in paths:
         durable.update(str(path).encode() + b'\0' + path.read_bytes() + b'\0')
     result = {'status': 'verified', 'services': health, 'image_ids': images,
-              'arcane_handoff': arcane == {'local_auth_enabled': True, 'oidc_disabled': True}, 'owner_sso': True,
-              'dashboard_acl': True, 'boot_installed': True, 'boot_gate_active': active,
+              'arcane_handoff': arcane == {'local_auth_enabled': True, 'oidc_disabled': True}, 'homarr_handoff': True,
+              'account_setup_pending': True, 'lldap_operator_access': lldap['private_ui_verified'], 'boot_installed': True, 'boot_gate_active': active,
               'boot_order_verified': boot_order,
               'dns': all(socket.gethostbyname(host) == settings.ingress for host in HOSTS),
               'client_ca': True, 'durable_digest': durable.hexdigest(),
-              'dashboard_digest': reader._digest(snapshot),
               'generation': os.readlink('/run/wildstone/secrets/current'),
               'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
               'machine_id': Path('/etc/machine-id').read_text().strip()}
@@ -595,18 +721,12 @@ def proof():
     if target.exists():
         target.unlink()
     write_private(target, json.dumps(result).encode())
-    print('ACCEPTANCE-READBACK-PASS', flush=True)
+    if _emit:
+        print('ACCEPTANCE-READBACK-PASS', flush=True)
 
 
 def readback():
-    import sys
-    password = (STATE / 'owner-credential').read_text()
-    driver = ApprovalDriver(password, readback=True)
-    result = private_terminal([sys.executable, '-I', '-B', __file__, '--mode', 'proof'], driver, timeout=330)
-    if result['returncode'] != 0 or not result['markers']['ACCEPTANCE-READBACK-PASS']:
-        failure = STATE / 'proof-failure.json'
-        return {'status': 'FAIL', 'stage': 'readback', 'events': driver.events,
-                'proof_steps': json.loads(failure.read_text()) if failure.exists() else []}
+    proof(_emit=False)
     return json.loads((STATE / 'proof.json').read_text())
 
 
@@ -627,7 +747,7 @@ def settle():
 def main():
     import argparse
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument('--mode', choices=('baseline', 'setup', 'readback', 'proof', 'settle', 'diagnose-arcane', 'cli'), required=True)
+    parser.add_argument('--mode', choices=('baseline', 'setup', 'readback', 'proof', 'settle', 'diagnose-arcane', 'diagnose-foundation', 'cli'), required=True)
     parser.add_argument('--sha256')
     args = parser.parse_args()
     if os.geteuid() != 0:
@@ -641,6 +761,8 @@ def main():
             if not re.fullmatch('[a-f0-9]{64}', args.sha256 or ''):
                 raise ValueError('archive digest required')
             result = setup(args.sha256)
+        elif args.mode == 'diagnose-foundation':
+            result = diagnose_foundation()
         elif args.mode == 'diagnose-arcane':
             result = diagnose_arcane()
         elif args.mode == 'readback':
@@ -652,6 +774,8 @@ def main():
             return 0
     except Exception:
         result = {'status': 'FAIL', 'stage': args.mode, 'failure': 'private evidence withheld; no workaround applied'}
+        if args.mode == 'readback':
+            result['proof_steps'] = PROOF_STEPS
         if args.mode == 'proof':
             failure = STATE / 'proof-failure.json'
             if failure.exists():
