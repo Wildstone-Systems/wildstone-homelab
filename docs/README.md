@@ -11,6 +11,7 @@ available for reference until full-platform validation and later cleanup.
 - `02-implementation-scope.md` — historical implementation scope, epics and estimates, with current planning guidance.
 - `decisions/` — Wildstone ADRs (W-series).
 - [Compose-first product and installer contract](design/compose-first-product-and-installer-contract.md) — product promise, foundation, Arcane/Git/catalog ownership, SOPS/age custody, and first-run wizard.
+- [Household commissioning runbook](operations/household-commissioning.md) — post-install readiness, identity and media permissions, dashboard checks, recovery, and clean-host versus existing-host decisions; operational guidance, not a new installer support claim.
 
 User and operator docs (E13, ADR-W018):
 
