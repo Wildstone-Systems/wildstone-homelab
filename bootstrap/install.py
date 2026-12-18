@@ -468,7 +468,7 @@ def _setup(policy_path=None, *, _commission=False):
             print('Homarr: Owner login, boards/links/private ACL readback verified this run.')
         elif homarr_available:
             print('Homarr: availability verified; account setup PENDING; onboarding/dashboard NOT completed. '
-                  'Inspect platform/homarr/README.md and private receipt; do not replay unknown writes.')
+                  'Inspect bootstrap/OPERATOR.md and any private commissioning receipt; do not replay unknown writes.')
         elif attempted == 'Homarr startup':
             print('Homarr: startup attempted; availability unverified; inspect before retry. '
                   'Dashboard NOT completed by this run.')
@@ -483,11 +483,11 @@ def _setup(policy_path=None, *, _commission=False):
               'arcane.wildstone.home.arpa to the reviewed ingress. Install ONLY the public CA '
               '/srv/wildstone/config/platform/caddy/wildstone-local-root.crt on clients; '
               'never export its private key. Arcane route: https://arcane.wildstone.home.arpa '
-              '(independent local login; credential custody/recovery: platform/arcane/README.md). '
+              '(independent local login; credential custody/recovery: bootstrap/OPERATOR.md). '
               'Boot-time secret reprojection/reboot qualification, release archive and full '
               'five-service qualification remain outstanding. '
               'Recovery: incomplete until independent age escrow, off-host backup and tested restore. '
-              'Follow recovery/README.md; SSH/direct Compose remain independent recovery paths. '
+              'Follow bootstrap/OPERATOR.md and bootstrap/BOOT.md; SSH/direct Compose remain independent recovery paths. '
               'Stop Arcane and verify it stopped before custody/reset/restore; never reset automatically.')
 
 

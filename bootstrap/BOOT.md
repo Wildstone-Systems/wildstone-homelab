@@ -1,8 +1,10 @@
 # Fixed foundation boot secret gate (offline integration; not reboot-qualified)
 
 `foundation_boot.py` and the fixed unit template now have a bounded installation
-adapter, `boot_install.py`. Guided setup offers it **only after successful fresh
-Homarr onboarding**, with its own `install-boot` approval. No installation,
+adapter, `boot_install.py`. Guided `--setup` offers it after five-service startup,
+with its own `install-boot` approval; boot installation is required for basic completion.
+Personal account setup and Homarr native onboarding remain pending, not boot gates.
+See [OPERATOR.md](OPERATOR.md) for the current basic walkthrough. No installation,
 service restart, reboot or VM mutation was performed in this source-only slice.
 There is **no current boot/reboot qualification**: actual installed behavior,
 Docker restart-policy autostart and all five services after cold boot still need
@@ -20,9 +22,10 @@ explicitly authorized disposable-VM qualification before advertising reboot safe
 
 The helper reuses `secret_custody.Layout`, `verify_repository`, the custody
 schema parser, and `project_document`. Every decryption must contain exactly the
-14 `foundation.SECRET_PATHS` artifacts: twelve under `identity/` and two under
-`arcane/`. It never generates an identity, secret, signing key or digest; never
-reseals ciphertext; never initializes Git; and creates no new durable receipt or
+`foundation.SECRET_PATHS` artifacts: identity configuration and the stable Arcane
+encryption key, not an Arcane bootstrap password. It never generates an identity,
+secret, signing key or digest; never reseals ciphertext; never initializes Git;
+and creates no new durable receipt or
 journal. `verify_repository` validates the existing local `.git` directory,
 exact host-recipient SOPS policy, encrypted recipients and decryptable schema;
 it does **not** attest Git commit history or validate project configuration.
@@ -134,9 +137,10 @@ not a runtime installer option. Tests substitute the expected owner IDs with the
 unprivileged fixture owner; they verify real file modes and real offline systemd
 commands, not actual root installation on a running host.
 
-The development builder and adapter now require the same exact 26-file closure,
-including `boot_install.py`, `prerequisites.py`, the supported Ubuntu profile and
-its prerequisite documentation. Extracted-artifact tests cover these imports,
+The development builder and adapter require synchronized exact payload allowlists,
+including `boot_install.py`, `prerequisites.py`, the supported Ubuntu profile,
+[OPERATOR.md](OPERATOR.md) and prerequisite documentation. The manifest, not a
+prose file count, is the inventory for a specific artifact. Extracted-artifact tests cover these imports,
 profile loading and the public boot plan. A checkout without manifest remains an
 actionable incomplete step. Future runtime modules/policies require synchronized
 allowlist updates; unknown manifest members fail closed. This integration does

@@ -4,7 +4,8 @@
 basic five-service deployment, native private credential handoffs and boot-gate
 installation. Personal accounts, application claims/SSO and Homarr boards/ACLs
 are **PENDING**, not installation gates. This user-directed scope supersedes the
-older commissioning walkthrough below. See the authoritative basic-release
+parked commissioning utilities below. Use [OPERATOR.md](OPERATOR.md) for the
+current archive-local basic walkthrough. See the authoritative basic-release
 section in `docs/design/compose-first-product-and-installer-contract.md` and
 `bootstrap/tests/INSTALLER-VM.md`. The CLI resolves/proves the private LLDAP SSH
 tunnel from the running canonical container instead of assuming a published
@@ -460,148 +461,48 @@ All-present state needs no download approval. Interrupted/failed downloads may
 leave cached images/layers; verified earlier acquisitions remain reported even
 if later preparation is declined. Inspect a new plan before retrying.
 
-After prerequisite and image acquisition, seven separate, exact confirmations
-gate the existing APIs (boot installation is optional):
+After prerequisite and image acquisition, the public basic flow asks separate
+confirmations for `prepare`, `start` (LLDAP → Caddy → Authelia), `start-arcane`,
+`start-homarr` and `install-boot`. Boot-gate installation is required for basic
+completion, not optional and not dependent on account onboarding. Each plan and
+exact confirmation authorizes only that stage; refusal leaves previous approved
+work intact. Canonical state, private receipt, secret and ownership conflicts are
+preserved, not silently repaired/adopted. The source builder and offline boot
+adapter share an exact allowlisted closure; the extracted manifest/checksums are
+required for boot installation. Offline enable is not cold-boot qualification.
 
-1. `prepare`: display `foundation.plan`, invoke `foundation.prepare`, then
-   `foundation.verify`. Configure all projects and complete secret generation/
-   projection; the pinned private-PTY Authelia digest helper may run. No foundation
-   service starts yet. Preserve exact state and refuse conflicting edits. The plan
-   also discloses the installer receipt: `/srv/wildstone/.installation.json`,
-   root:root, mode `0600`, `identity=wildstone-foundation-v1` under the default
-   profile. Only a root observed absent before preparation can receive a new
-   receipt, **after approved preparation and successful foundation verification**.
-   Complete fsynced bytes are atomically published without replacement and read
-   back; exact existing receipts retain their bytes/inode/mtime. Foreign, linked,
-   malformed or permission/ownership-conflicting receipts are never repaired.
-   The receipt is installer metadata, not user data. An interrupted preparation
-   that created a root but never published its verified receipt is intentionally
-   refused on rerun for manual diagnosis, not silently adopted.
-2. `start`: `foundation.start` creates/verifies routing, starts LLDAP → Caddy →
-   Authelia without recreation, verifies health, exports only the public Caddy
-   root and verifies trusted issuer discovery/JWKS. Require its successful receipt.
-3. `create-owner`: delegate nonsecret username/email/display name to the existing
-   first-Owner CLI. Only that workflow prompts privately through `/dev/tty` when
-   needed. Exact existing accounts do not reset passwords; pending/conflicting
-   accounts use its existing recovery rules. The wizard never receives or retains
-   that password. Household Owner does not confer Arcane/root authority.
-4. `start-arcane`: display the exact `foundation.arcane_plan`, then call
-   `foundation.start_arcane`. Its prepared-generation-bound approval covers only
-   the already-local pinned image, conflict checks, no-pull/no-recreate startup,
-   health and trusted HTTPS public local-auth/OIDC settings readback. Arcane has
-   **host-root-equivalent Docker socket authority**, not containment; household
-   Owner and its separate local administrator remain distinct. This gate reads
-   only public settings (no login/session writes), never resets credentials. Require `operator-first-sign-in-pending`
-   with the canonical Arcane route before proceeding.
-5. `start-homarr`: display the exact `foundation.homarr_plan` (image, project,
-   current-secret/public-CA binding and startup-only effects), then call
-   `foundation.start_homarr`. No implicit image pull, recreation, login or
-   onboarding. Require `homarr-available-unonboarded`, its canonical route and all
-   negative dashboard/authentication/onboarding/client/reboot assertions. This
-   means this operation verified availability only, **not** that the remote
-   database is fresh. Freshness is checked by the onboarding API after approval.
-6. `onboard-homarr`: reverify canonical foundation configuration and derive route
-   origins from its actual Caddy manifest, bound to this run's successful identity,
-   Arcane and Homarr operations. Display the fresh board/ACL/app-link plan and
-   private evidence location before asking approval. Create a private empty
-   household board (everyone view, no administrator links) and private
-   administration board (wildstone_owners view, inherited Owner administration,
-   no ordinary-user grant), containing only URL links to the installed Arcane and
-   Authelia routes. No catalog links or integrations are invented. Arcane retains
-   its independent local login; LLDAP administration stays loopback/SSH-only.
-7. Optional `install-boot`, only after successful onboarding: present
-   `boot_install.plan` from the actual extracted manifest, then copy its verified
-   public closure into `/opt/wildstone/releases/<version>-<manifest-sha256>`, with
-   root:root directories `0755` and files `0644`. Render only the fixed unit's
-   release path, verify the graph offline, and enable only the required Docker
-   oneshot dependency using offline `systemctl --root --no-reload`. Exact file,
-   dependency and graph readback is **not cold-boot qualification**. No live manager
-   reload, secret reprojection, Docker restart or reboot occurs. Preserve every
-   unexpected collision; exact existing copies are reused. A checkout without
-   manifest/checksums reports an incomplete step, not installation. The packaging
-   owner still must add `boot_install.py` to the builder's explicit closure and
-   requalify extraction; this is not yet a shipped release command. See
-   [BOOT.md](BOOT.md) for the callable helper, interruption/upgrade limits and
-   mandatory independent recovery. Completed Homarr rerun remains unsupported;
-   the callable helper is separate from replaying onboarding.
+The current archive-shipped [operator runbook](OPERATOR.md) is the ordered basic
+walkthrough: inspect/help/plan/setup, separate approvals, DNS/public CA trust,
+private consent-based Arcane credential retrieval, actual runtime-discovered
+LLDAP SSH endpoint and native personal-account/Homarr setup, then boot/recovery
+and refusal/rerun limits. Follow it rather than older commissioning recipes.
+`BASIC-DEPLOYMENT-READY` verifies five-service runtime/private endpoint readback
+and offline boot integration. It leaves account setup PENDING: no personal Owner,
+group grant, Homarr claim, seeded boards/ACLs, administrator login or household SSO
+is performed. The custom Homarr dashboard remains a later optional CLI milestone.
 
-Only after onboarding approval, prepare
-`/var/lib/wildstone/homarr-onboarding` mode **0700**, outside configuration Git,
-and use `receipt.json` mode **0600** within it. Existing unsafe directories are
-refused, not repaired; creation permissions remain exact under restrictive umask.
-Sync the containing directory before remote operations so pending evidence can
-remain durable. The receipt stores pending/complete state and a digest, not raw
-API documents, passwords, cookies or tokens. Preserve it with private recovery
-metadata; do not delete it to force a retry.
+Exit `0` can mean basic readiness, help/preview, acquisition decline or cancellation
+before installed changes; read the summary. Exit `1` is refusal or failed/uncertain
+execution, `2` invalid invocation or missing root/terminal, and `3` approved partial
+work retained. Declines/failures never roll back earlier work automatically.
+`--plan` performs no inspection, package/file/network/account/container effects.
 
-The platform modules load through the existing file-based dynamic module seam,
-not Python's standard-library `platform` namespace. One private `Session` supplies
-both `fetch` and `authenticate` to the actual `Onboarding` adapter. The adapter
-checks fresh onboarding, records pending evidence, claims onboarding and creates
-the initial external Owner group **before** the Session's private controlling-TTY
-password prompt. This is a new transient login prompt, never reuse of the earlier
-first-account password. Expected Owner identity, administrator membership,
-boards, exact URL links and ACLs must read back successfully before `complete`.
-Cookies remain in memory and are cleared on session exit, including failures.
-No passwords are accepted from argv/environment or stored by the wizard.
+Release acceptance still needs independent exact-head archive verification,
+authorized clean-VM installation/reboot and recovery evidence, review/CI and
+published asset/checksum readback. Fixture tests and an offline systemd graph are
+not those runtime gates. Personal commissioning/SSO/board permissions are not
+basic installation gates. Off-host recovery remains incomplete until separate
+age-key escrow, backups and demonstrated restore. See [BOOT.md](BOOT.md).
 
-Only actual `complete` onboarding readback prints **Verified dashboard URL**.
-That verifies server-side Owner/board/link/ACL state, not a client's DNS or CA
-trust. The summary distinguishes not-started, availability-only and verified
-onboarding. Missing/nonexact/declined/EOF approval invokes no operation for that
-stage; previously approved state remains. Failure/unknown outcomes are redacted,
-preserve verified earlier stages and never trigger rollback, reset or replay.
+### Parked commissioning utilities (not the public `--setup` workflow)
 
-Both pending and completed onboarding receipts refuse **before onboarding HTTP
-or password input**. Pinned Homarr v2.15.0 board GETs can repair layouts, so safe
-completed-state rerun verification remains unsupported; refusal is not successful
-idempotency. Earlier explicitly approved service availability/login stages may
-still execute on a CLI rerun. Inspect [Homarr recovery procedures](../platform/homarr/README.md)
-and private evidence after interruption; never remove receipts or automatically
-retry an ambiguous write.
-
-Exit `0`: help/preview, acquisition decline, or cancellation before installed mutation. Exit `1`: refusal or
-failed/uncertain execution. Exit `2`: invalid arguments or missing terminal/root
-authority. Exit `3`: approved partial work left in place, **including successful
-five-service and dashboard server-side readback**, because full release gates
-remain. `--plan` still performs no inspection, package/file/network/account/
-container effects and no approval recording.
-
-Outstanding release gates: actual release-owned prerequisite acquisition through
-the assembled fresh CLI; boot-helper payload integration and actual cold-boot behavior/order;
-exact-head archive closure and extracted entrypoint qualification; assembled
-clean-VM archive install, real LLDAP→Authelia→Homarr Owner login and independent
-Arcane native first-sign-in handoff; real ordinary-user denial, interruption/resume and completed-rerun
-compatibility; published artifact/checksum readback and operator trial. All real
-VM/Docker/package/live-auth qualification is separate from the fake-only CLI tests.
-No source-only fake test substitutes for those gates.
-
-On clients, point `wildstone.home.arpa`, `auth.wildstone.home.arpa` and
-`arcane.wildstone.home.arpa` to the reviewed ingress and trust only the exported
-public `/srv/wildstone/config/platform/caddy/wildstone-local-root.crt`. Never
-export Caddy private keys. Recovery remains incomplete until independent age-key
-escrow, off-host backup and demonstrated restore. SSH/direct Compose stay
-independent; stop Arcane and verify it stopped before custody/reset/restore.
-
-Inspected fake-only verification (no broad bootstrap discovery):
-
-```bash
-python3 -B -m unittest bootstrap.tests.test_install bootstrap.tests.test_install_homarr bootstrap.tests.test_foundation_homarr -v
-python3 -B -m unittest discover -s platform/homarr/tests -p test_onboarding.py -v
-python3 -B -m unittest discover -s platform/homarr/tests -p test_session.py -v
-python3 -B tools/architecture/check_boundaries.py
-git diff --check
-```
-
-These tests use fake crypto/custody/runtime/HTTP and private disposable files,
-with escaped process/socket boundaries guarded. Fixture-local Git is real.
-They exercise actual startup APIs, actual Onboarding with Session.fetch and
-Session.authenticate sharing cookies over fake HTTP, approval/refusal/EOF,
-malformed readiness/routes, private permissions/durability, pending/completed
-receipt refusal, ambiguous-write preservation and private-value redaction.
-They are not evidence of real service deployment or full release qualification.
-Arcane uses its pinned native random-password/forced-first-change flow. The installer
-offers an explicit private controlling-TTY reveal after setup; no password is
-printed to stdout/stderr. See `platform/arcane/README.md` for source proof and
-private retrieval. Administrator first sign-in remains pending, not authenticated
-readiness. Boot projects only the stable Arcane encryption key, never a bootstrap password.
+The existing `platform/identity/first_owner.py`, `platform/homarr/onboarding.py`
+and private `_commission` test seam retain earlier account/dashboard work for
+later explicitly approved commissioning. They are not public installation
+instructions or prerequisites. The Homarr adapter uses private pending/complete
+receipts outside Git under `/var/lib/wildstone/homarr-onboarding`; neither pending
+nor completed receipts may be removed to force retry. Pinned Homarr board reads
+can repair layouts, so completed-state zero-write rerun verification is unsupported;
+refusal is not successful idempotency. Preserve ambiguous writes and private
+evidence for reviewed recovery. No broad bootstrap test discovery is authorized
+under a runtime-testing pause; select inspected fake-only modules explicitly.

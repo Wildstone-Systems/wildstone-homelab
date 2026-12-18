@@ -12,7 +12,7 @@ import tarfile
 
 # Explicit runtime closure, not a directory walk. No tests or generated state.
 PAYLOAD = (
-    'LICENSE', 'bootstrap/PACKAGING.md', 'bootstrap/__init__.py',
+    'LICENSE', 'bootstrap/PACKAGING.md', 'bootstrap/OPERATOR.md', 'bootstrap/__init__.py',
     'bootstrap/install.py', 'bootstrap/preflight.py', 'bootstrap/host_packages.py',
     'bootstrap/foundation.py', 'bootstrap/secret_custody.py',
     'bootstrap/docker-signing-key.asc', 'bootstrap/docker-noble-amd64-qualification.json',

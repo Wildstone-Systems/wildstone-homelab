@@ -15,7 +15,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 BUILDER = ROOT / 'bootstrap/build_release.py'
 PAYLOAD = {
-    'LICENSE', 'bootstrap/PACKAGING.md', 'bootstrap/__init__.py',
+    'LICENSE', 'bootstrap/PACKAGING.md', 'bootstrap/OPERATOR.md', 'bootstrap/__init__.py',
     'bootstrap/install.py', 'bootstrap/preflight.py', 'bootstrap/host_packages.py',
     'bootstrap/foundation.py', 'bootstrap/secret_custody.py',
     'bootstrap/docker-signing-key.asc', 'bootstrap/docker-noble-amd64-qualification.json',
@@ -72,6 +72,75 @@ class BuildReleaseTests(unittest.TestCase):
                 checksums = ''.join(hashlib.sha256(content[name]).hexdigest() + '  ' + name + '\n'
                                     for name in sorted(PAYLOAD | {'MANIFEST.json'}))
                 self.assertEqual(content['SHA256SUMS'].decode(), checksums)
+
+    def test_extracted_operator_handoff_references_shipped_basic_walkthrough(self):
+        builder = self.builder()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            artifact = builder.build(ROOT, base / 'build', '0.0.0-dev.1')
+            with tarfile.open(artifact, 'r:gz') as archive:
+                archive.extractall(base / 'extracted', filter='data')
+            extracted = base / 'extracted/wildstone-development-0.0.0-dev.1'
+            code = textwrap.dedent('''
+                import sys
+                sys.path.insert(0, '.')
+                import ast, contextlib, io, re
+                from pathlib import Path
+                from types import SimpleNamespace
+                from unittest import mock
+                from bootstrap import install, foundation, preflight
+                output = io.StringIO(); output.isatty = lambda: True
+                terminal = io.StringIO(); terminal.isatty = lambda: True
+                with contextlib.redirect_stdout(output), mock.patch('sys.stdin', terminal), \\
+                     mock.patch('os.geteuid', return_value=0), \\
+                     mock.patch.object(install, '_acquire_prerequisites', return_value=True), \\
+                     mock.patch.object(preflight, 'run_preflight', return_value=SimpleNamespace(result='pass')), \\
+                     mock.patch.object(foundation.Runtime, 'check_dependencies'), \\
+                     mock.patch.object(install, '_identity_creation_allowed', return_value=True), \\
+                     mock.patch('builtins.input', side_effect=EOFError):
+                    assert install.main(['--setup']) == 0
+                # Include every final-summary branch, not just cancellation.
+                source = Path('bootstrap/install.py').read_text()
+                tree = ast.parse(source)
+                setup = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == '_setup')
+                final_text = output.getvalue()
+                for node in ast.walk(setup):
+                    if isinstance(node, ast.Try):
+                        for statement in node.finalbody:
+                            final_text += ' '.join(value.value for value in ast.walk(statement)
+                                                  if isinstance(value, ast.Constant) and isinstance(value.value, str))
+                references = set(re.findall(r'(?:bootstrap|platform|recovery)/[A-Za-z0-9_./-]+\\.md', final_text))
+                assert references, output.getvalue()
+                assert all(Path(name).is_file() for name in references), ('missing handoff docs', references)
+                assert 'bootstrap/OPERATOR.md' in references, references
+                operator = Path('bootstrap/OPERATOR.md').read_text()
+                for text in ('--help', '--plan', '--setup', 'account setup PENDING',
+                             'prepare', 'start-arcane', 'start-homarr', 'install-boot',
+                             'SSH_USER', 'container', '127.0.0.1:17170', 'wildstone_owners',
+                             'native', 'consent', '/dev/tty', 'wildstone-local-root.crt',
+                             'off-host', 'rerun', 'refus'):
+                    assert text in operator, ('missing operator contract', text)
+                assert 'create-owner' not in operator and 'onboard-homarr' not in operator
+                for target in re.findall(r'\\[[^]]+\\]\\(([^)]+)\\)', operator):
+                    assert (Path('bootstrap') / target.split('#')[0]).is_file(), target
+                boot = Path('bootstrap/BOOT.md').read_text()
+                assert 'only after successful fresh' not in boot
+                assert 'boot installation is required for basic completion' in boot
+                print('extracted-operator-handoff: all referenced docs present; basic native-account walkthrough')
+            ''')
+            result = subprocess.run([sys.executable, '-I', '-B', '-c', code], cwd=extracted,
+                                    env={'PATH': '', 'PYTHONPATH': str(ROOT), 'LANG': 'C'},
+                                    capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('extracted-operator-handoff:', result.stdout)
+        readme = (ROOT / 'bootstrap/README.md').read_text()
+        self.assertIn('[operator runbook](OPERATOR.md)', readme)
+        self.assertIn('Boot-gate installation is required for basic', readme)
+        self.assertIn('Parked commissioning utilities (not the public `--setup` workflow)', readme)
+        self.assertNotIn('boot installation is optional', readme)
+        self.assertNotIn('only after successful onboarding', readme)
+        self.assertNotIn('`create-owner`', readme)
+        self.assertNotIn('`onboard-homarr`', readme)
 
     def test_output_overlap_existing_paths_and_invalid_versions_are_refused(self):
         builder = self.builder()

@@ -18,7 +18,7 @@ TEMPLATE = 'bootstrap/systemd/' + UNIT + '.in'
 # Release-owned public source closure. Never infer files from a checkout walk or
 # import the development builder (which is intentionally not shipped).
 PAYLOAD = frozenset((
-    'LICENSE', 'bootstrap/PACKAGING.md', 'bootstrap/__init__.py',
+    'LICENSE', 'bootstrap/PACKAGING.md', 'bootstrap/OPERATOR.md', 'bootstrap/__init__.py',
     'bootstrap/install.py', 'bootstrap/preflight.py', 'bootstrap/host_packages.py',
     'bootstrap/foundation.py', 'bootstrap/secret_custody.py',
     'bootstrap/docker-signing-key.asc', 'bootstrap/docker-noble-amd64-qualification.json',
