@@ -168,16 +168,15 @@ class ArcaneComposeTests(unittest.TestCase):
             service["healthcheck"]["test"],
         )
         self.assertEqual("10s", service["healthcheck"]["interval"])
-        self.assertEqual("3s", service["healthcheck"]["timeout"])
+        self.assertEqual("15s", service["healthcheck"]["timeout"])
         self.assertEqual(5, service["healthcheck"]["retries"])
         self.assertEqual("15s", service["healthcheck"]["start_period"])
 
-    def test_credentials_use_only_two_file_backed_compose_secrets(self) -> None:
+    def test_encryption_uses_file_secret_and_native_password_is_not_projected(self) -> None:
         model = render_compose()
         service = model["services"]["arcane"]
         expected = {
             "ARCANE_ENCRYPTION_KEY_FILE": "arcane_encryption_key",
-            "ARCANE_DEFAULT_ADMIN_PASSWORD_FILE": "arcane_admin_password",
         }
 
         self.assertEqual(set(expected.values()), set(model["secrets"]))
@@ -229,7 +228,6 @@ class ArcaneComposeTests(unittest.TestCase):
         self.assertEqual(
             {
                 ("arcane", "arcane_encryption_key"),
-                ("arcane", "arcane_admin_password"),
             },
             {(item["service"], item["name"]) for item in contract["secrets"]},
         )

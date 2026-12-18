@@ -68,11 +68,11 @@ class TerminalTests(unittest.TestCase):
     def test_private_terminal_exports_only_closed_failure_diagnostics(self):
         import sys
         module = guest_module()
-        script = ('print("Arcane incomplete at: administrator login readback. inspect privately");'
+        script = ('print("Arcane incomplete at: trusted HTTPS local-auth handoff. inspect privately");'
                   'print("REPLACED-private-error-detail")')
         result = module.private_terminal([sys.executable, '-c', script],
                                         module.ApprovalDriver('REPLACED-private-input', readback=True), timeout=5)
-        self.assertEqual(result['diagnostics'], ['Arcane incomplete at: administrator login readback.'])
+        self.assertEqual(result['diagnostics'], ['Arcane incomplete at: trusted HTTPS local-auth handoff.'])
         self.assertNotIn('REPLACED-private-error-detail', repr(result))
 
     def test_private_terminal_deadline_kills_and_reaps_owned_child(self):
@@ -172,17 +172,25 @@ class HostBoundsTests(unittest.TestCase):
 
 
 class ProofContractTests(unittest.TestCase):
+    def test_arcane_reveal_is_explicitly_skipped_by_acceptance_driver(self):
+        module = guest_module()
+        driver = module.ApprovalDriver('REPLACED-private-owner')
+        prompt = 'Type reveal to display the native initial Arcane credential here, or skip: '
+        self.assertEqual(driver.answer(prompt), 'skip')
+        self.assertEqual(driver.events, ['arcane-handoff'])
+        self.assertNotIn('reveal', repr(driver.approvals))
+
     def test_proof_requires_each_real_health_and_authentication_readback(self):
         module = guest_module()
         proof = {'services': {name: True for name in ('lldap', 'caddy', 'authelia', 'arcane', 'homarr')},
-                 'arcane_admin': True, 'owner_sso': True, 'dashboard_acl': True,
+                 'arcane_handoff': True, 'owner_sso': True, 'dashboard_acl': True,
                  'boot_installed': True, 'dns': True, 'client_ca': True}
         module.validate_proof(proof)
         for name in proof['services']:
             broken = dict(proof, services=dict(proof['services'], **{name: False}))
             with self.assertRaises(ValueError):
                 module.validate_proof(broken)
-        for name in ('arcane_admin', 'owner_sso', 'dashboard_acl', 'boot_installed', 'dns', 'client_ca'):
+        for name in ('arcane_handoff', 'owner_sso', 'dashboard_acl', 'boot_installed', 'dns', 'client_ca'):
             with self.assertRaises(ValueError):
                 module.validate_proof(dict(proof, **{name: False}))
 
@@ -300,9 +308,6 @@ class ArcaneLoginBudgetRegressionTests(unittest.TestCase):
         import json
         with tempfile.TemporaryDirectory() as tmp:
             settings=f.Settings(Path(tmp),'10.0.2.15','172.29.240.0/24',1000,1000)
-            password=f._layout(settings).runtime/'current/arcane/initial-admin-password'
-            password.parent.mkdir(parents=True)
-            password.write_text('REPLACED-private-test-password')
             budgets=[]
             wrapped=mock.Mock()
             wrapped.budget=10
@@ -333,7 +338,7 @@ class ArcaneLoginBudgetRegressionTests(unittest.TestCase):
                     mock.patch.object(f.http.client,'HTTPSConnection',side_effect=connection):
                 context.return_value.wrap_socket.return_value=wrapped
                 try:
-                    result=f.Runtime().probe_arcane(settings)
+                    result=f.Runtime().probe_arcane(settings, password='REPLACED-private-test-password')
                 except f.FoundationError:
                     result={'admin_verified':False}
             self.assertEqual(result,{'admin_verified':True})

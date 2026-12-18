@@ -298,8 +298,8 @@ class OnboardingCliTests(unittest.TestCase):
     def test_malformed_upstream_start_receipts_cannot_attest_installed_routes(self):
         helper = cli_fixture.GuidedSetupTests()
         for options in ({'start_result': {}}, {'start_result': {'status': 'configured'}},
-                        {'arcane_result': {'status': 'arcane-ready'}},
-                        {'arcane_result': {'status': 'arcane-ready', 'route': 'https://wrong.invalid'}}):
+                        {'arcane_result': {'status': 'operator-first-sign-in-pending'}},
+                        {'arcane_result': {'status': 'operator-first-sign-in-pending', 'route': 'https://wrong.invalid'}}):
             plan = mock.Mock(return_value={'approval': 'REPLACED-start'})
             status, output, events = helper.run_setup(helper.settings_answers + helper.owner_answers +
                 ['start-arcane', 'start-homarr', 'onboard-homarr'],

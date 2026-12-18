@@ -61,25 +61,112 @@ class ArcaneTests(unittest.TestCase):
             f.verify(self.settings, custody=self.custody)
         self.assertEqual(before, self.snapshot())
 
+    def test_private_tty_reveal_never_writes_captured_stdio(self):
+        import contextlib
+        import io
+        import pty
+        import select
+        import secrets
+        import time
+        password = secrets.token_urlsafe(32).encode()
+        path = self.settings.root / 'srv/wildstone/platform/arcane/data/initial-admin-password'
+        path.write_bytes(password + b'\n')
+        path.chmod(0o600)
+        child, master = pty.fork()
+        if child == 0:
+            captured = io.StringIO()
+            with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
+                result = f.reveal_arcane_initial_password(self.settings)
+            os._exit(0 if result == 'operator-first-sign-in-pending' and not captured.getvalue() else 1)
+        output = bytearray()
+        deadline = time.monotonic() + 5
+        answered = False
+        try:
+            while time.monotonic() < deadline:
+                if not select.select([master], [], [], 0.1)[0]:
+                    continue
+                try:
+                    value = os.read(master, 8192)
+                except OSError:
+                    break
+                if not value:
+                    break
+                output.extend(value)
+                if not answered and b'or skip: ' in output:
+                    os.write(master, b'reveal\n')
+                    answered = True
+            self.assertTrue(answered, 'private reveal prompt absent')
+            self.assertTrue(password in output, 'native credential not delivered on private TTY')
+            self.assertEqual(os.waitpid(child, 0)[1], 0)
+            child = None
+        finally:
+            os.close(master)
+            if child is not None:
+                import signal
+                os.kill(child, signal.SIGKILL)
+                os.waitpid(child, 0)
+            output.clear()
+
+    def test_private_tty_handoff_refuses_noninteractive_without_reading_secret(self):
+        with mock.patch.object(f.os, 'open', side_effect=OSError), mock.patch.object(
+                f.Path, 'read_text', side_effect=AssertionError('must not acquire secret')):
+            self.assertEqual(f.reveal_arcane_initial_password(self.settings), 'refuse_secret_display')
+
+    def test_native_password_is_application_state_not_boot_projection(self):
+        self.assertNotIn('arcane/initial-admin-password', f.SECRET_PATHS)
+        compose = (f.SOURCE / 'platform/arcane/compose.yaml').read_text()
+        self.assertNotIn('ARCANE_DEFAULT_ADMIN_PASSWORD', compose)
+        self.assertIn('ARCANE_DEFAULT_ADMIN_DISABLED: "false"', compose)
+        self.assertIn('ARCANE_ENCRYPTION_KEY_FILE:', compose)
+        approval = f.arcane_plan(self.settings, custody=self.custody)['approval']
+        runtime = mock.Mock(spec=f.Runtime)
+        runtime.probe_arcane_handoff.return_value = {'local_auth_enabled': True, 'oidc_disabled': True}
+        report = f.start_arcane(self.settings, approval=approval, runtime=runtime, custody=self.custody)
+        self.assertIs(report['admin_authenticated'], False)
+        self.assertTrue(report['initial_password_file'].endswith('/platform/arcane/data/initial-admin-password'))
+        runtime.probe_arcane.assert_not_called()
+
+    def test_public_handoff_requires_exact_local_auth_without_credentials(self):
+        public = {'settings': [{'key': 'oidcEnabled', 'value': 'false'},
+                               {'key': 'authLocalEnabled', 'value': 'true'}]}
+        for value in ('true', True, 'false', False, 1, None):
+            public['settings'][1]['value'] = value
+            connection = mock.Mock()
+            connection.getresponse.return_value.status = 200
+            connection.getresponse.return_value.read.return_value = json.dumps(public).encode()
+            with self.subTest(value=value), mock.patch.object(f.ssl, 'create_default_context'), \
+                    mock.patch.object(f.http.client, 'HTTPSConnection', return_value=connection), \
+                    mock.patch.object(f.socket, 'create_connection'):
+                if value is True or value == 'true':
+                    self.assertEqual(f.Runtime().probe_arcane_handoff(self.settings),
+                                     {'local_auth_enabled': True, 'oidc_disabled': True})
+                else:
+                    with self.assertRaises(f.FoundationError):
+                        f.Runtime().probe_arcane_handoff(self.settings)
+            self.assertEqual(connection.request.call_count, 1)
+            self.assertEqual(connection.request.call_args.args[:2],
+                             ('GET', '/api/agents/0/settings/public'))
+            self.assertTrue(connection.close.called)
+
     def test_start_reads_health_then_independent_login_and_rerun_never_resets(self):
         self.assertTrue(hasattr(f.Runtime, 'probe_arcane'), 'Arcane login verification missing')
         runtime = mock.Mock(spec=f.Runtime)
         # The supported login probe returns only public proof, never credentials.
-        runtime.probe_arcane.return_value = {'admin_verified': True}
+        runtime.probe_arcane_handoff.return_value = {'local_auth_enabled': True, 'oidc_disabled': True}
         approval = f.arcane_plan(self.settings, custody=self.custody)['approval']
         before = self.snapshot()
         for _ in range(2):
             runtime.reset_mock()
             report = f.start_arcane(self.settings, approval=approval,
                                     runtime=runtime, custody=self.custody)
-            self.assertEqual(report['status'], 'arcane-ready')
+            self.assertEqual(report['status'], 'operator-first-sign-in-pending')
             self.assertFalse(report['reboot_qualified'])
             self.assertEqual(runtime.mock_calls, [
                 mock.call.check_projects(self.settings, projects=('arcane',)),
                 mock.call.ensure_network(self.settings),
                 mock.call.start_service(self.settings, 'arcane', 'arcane'),
                 mock.call.check_projects(self.settings, projects=('arcane',)),
-                mock.call.probe_arcane(self.settings)])
+                mock.call.probe_arcane_handoff(self.settings)])
         self.assertEqual(before, self.snapshot())
         self.assertEqual(self.custody.generate_count, 1)
 
@@ -127,7 +214,7 @@ class ArcaneTests(unittest.TestCase):
         self.assertEqual(run.call_args_list[-1].args[0], ('docker', 'inspect', 'REPLACED-container'))
 
     def test_supported_login_uses_private_projection_trusted_origin_and_admin_me(self):
-        password = (f._layout(self.settings).runtime / 'current/arcane/initial-admin-password').read_text()
+        password = 'REPLACED-private-diagnostic-password'
         public = {'settings': [{'key': 'oidcEnabled', 'value': 'false'}]}
         me = {'data': {'username': 'wildstone-operator', 'isGlobalAdmin': True,
                        'permissionsByEnv': {'global': ['*']}}}
@@ -148,7 +235,7 @@ class ArcaneTests(unittest.TestCase):
             with mock.patch.object(f.ssl, 'create_default_context') as tls, mock.patch.object(
                     f.http.client, 'HTTPSConnection', side_effect=connection), mock.patch.object(
                     f.socket, 'create_connection') as connect:
-                result = f.Runtime().probe_arcane(self.settings)
+                result = f.Runtime().probe_arcane(self.settings, password='REPLACED-private-diagnostic-password')
             self.assertEqual(result, {'admin_verified': True})
             tls.assert_called_once_with(cafile=str(f._layout(self.settings).repo / 'platform/caddy/wildstone-local-root.crt'))
             self.assertEqual(connect.call_count, 3)
@@ -178,7 +265,7 @@ class ArcaneTests(unittest.TestCase):
     def test_failure_stages_preserve_files_and_redact_uncertain_writes(self):
         approval = f.arcane_plan(self.settings, custody=self.custody)['approval']
         before = self.snapshot()
-        for stage in ('check_projects', 'ensure_network', 'start_service', 'probe_arcane'):
+        for stage in ('check_projects', 'ensure_network', 'start_service', 'probe_arcane_handoff'):
             runtime = mock.Mock(spec=f.Runtime)
             getattr(runtime, stage).side_effect = f.FoundationError('REPLACED-sensitive-diagnostic')
             with self.subTest(stage=stage), self.assertRaises(f.FoundationError) as caught:
@@ -189,7 +276,7 @@ class ArcaneTests(unittest.TestCase):
                 runtime.ensure_network.assert_not_called()
                 runtime.start_service.assert_not_called()
             if stage in ('check_projects', 'ensure_network', 'start_service'):
-                runtime.probe_arcane.assert_not_called()
+                runtime.probe_arcane_handoff.assert_not_called()
             self.assertEqual(before, self.snapshot())
         # A changed existing project is refused without any runtime call or repair.
         project = f._layout(self.settings).repo / 'projects/arcane/compose.yaml'
@@ -208,7 +295,7 @@ class ArcaneTests(unittest.TestCase):
         with mock.patch.object(f.ssl, 'create_default_context'), mock.patch.object(
                 f.http.client, 'HTTPSConnection', return_value=connection), mock.patch.object(
                 f.socket, 'create_connection'), self.assertRaises(f.FoundationError):
-            f.Runtime().probe_arcane(self.settings)
+            f.Runtime().probe_arcane(self.settings, password='REPLACED-private-diagnostic-password')
         self.assertEqual(connection.request.call_count, 1, 'credential sent without exact OIDC-off proof')
 
     def test_login_failures_are_bounded_redacted_and_never_reset(self):
@@ -245,7 +332,7 @@ class ArcaneTests(unittest.TestCase):
                     f.ssl, 'create_default_context'), mock.patch.object(f.http.client,
                     'HTTPSConnection', side_effect=connection), mock.patch.object(
                     f.socket, 'create_connection'), self.assertRaises(f.FoundationError) as caught:
-                f.Runtime().probe_arcane(self.settings)
+                f.Runtime().probe_arcane(self.settings, password='REPLACED-private-diagnostic-password')
             self.assertNotIn('REPLACED-private-diagnostic', str(caught.exception))
             self.assertEqual(len(connections), len(scenario))
             for item in connections:
@@ -255,7 +342,7 @@ class ArcaneTests(unittest.TestCase):
             self.assertEqual(before, self.snapshot())
         with mock.patch.object(f.ssl, 'create_default_context', side_effect=OSError('REPLACED-private-diagnostic')), mock.patch.object(
                 f.http.client, 'HTTPSConnection') as connection, self.assertRaises(f.FoundationError):
-            f.Runtime().probe_arcane(self.settings)
+            f.Runtime().probe_arcane(self.settings, password='REPLACED-private-diagnostic-password')
         connection.assert_not_called()
 
     def test_unhealthy_or_missing_container_readback_never_succeeds(self):
@@ -291,7 +378,7 @@ class ArcaneTests(unittest.TestCase):
         with mock.patch.object(f.ssl, 'create_default_context'), mock.patch.object(
                 f.http.client, 'HTTPSConnection', side_effect=connection), mock.patch.object(
                 f.socket, 'create_connection'), self.assertRaises(f.FoundationError) as caught:
-            f.Runtime().probe_arcane(self.settings)
+            f.Runtime().probe_arcane(self.settings, password='REPLACED-private-diagnostic-password')
         self.assertNotIn('REPLACED-private-cookie', str(caught.exception))
         self.assertEqual(len(connections), 2)
 

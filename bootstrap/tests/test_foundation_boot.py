@@ -239,7 +239,7 @@ class FoundationBootTests(unittest.TestCase):
         actual = {p.relative_to(current).as_posix(): p.read_text()
                   for p in current.rglob('*') if p.is_file()}
         self.assertEqual(actual, {item['path']: item['content'] for item in self.document['files']})
-        self.assertEqual(len(actual), 14)
+        self.assertEqual(len(actual), 13)
         for path in [self.layout.runtime, self.layout.runtime / 'generations',
                      current.resolve(), *current.rglob('*')]:
             metadata = path.stat()

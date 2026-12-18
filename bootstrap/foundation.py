@@ -53,7 +53,6 @@ IDENTITY_TOKENS = (
 SECRET_PATHS = frozenset('identity/' + name for name in IDENTITY_TOKENS) | {
     'identity/authelia-oidc-jwks.pem', 'identity/homarr-oidc-client-secret-digest',
     'identity/homarr-encryption-key', 'arcane/encryption-key',
-    'arcane/initial-admin-password',
 }
 
 
@@ -62,7 +61,6 @@ def generate_document(crypto):
     files = {'identity/' + name: secrets.token_urlsafe(48) for name in IDENTITY_TOKENS}
     files['identity/homarr-encryption-key'] = secrets.token_hex(32)
     files['arcane/encryption-key'] = secrets.token_hex(32)
-    files['arcane/initial-admin-password'] = secrets.token_urlsafe(48)
     files['identity/authelia-oidc-jwks.pem'] = crypto.signing_key()
     files['identity/homarr-oidc-client-secret-digest'] = crypto.client_digest(
         files['identity/homarr-oidc-client-secret'])
@@ -401,7 +399,11 @@ class Runtime:
         except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException):
             raise FoundationError('trusted issuer discovery/JWKS readback failed') from None
 
-    def probe_arcane(self, settings):
+    def probe_arcane_handoff(self, settings):
+        """Read only pinned public auth settings over the trusted HTTPS route."""
+        return self.probe_arcane(settings, _handoff=True)
+
+    def probe_arcane(self, settings, *, password=None, _handoff=False):
         """Supported v3.2.1 login + authenticated /me, never password mutation.
 
         Source: getarcaneapp/arcane tag v3.2.1 (commit e48ad82dc0ff0531e909bf86006a251b4112b416),
@@ -453,8 +455,13 @@ class Runtime:
             rows = [row for row in public['settings'] if row.get('key') == 'oidcEnabled']
             if len(rows) != 1 or not (rows[0].get('value') is False or rows[0].get('value') == 'false'):
                 raise ValueError
-            password = (_layout(settings).runtime / 'current/arcane/initial-admin-password').read_text()
-            if not password or len(password) > 4096:
+            if _handoff:
+                local = [row for row in public['settings'] if row.get('key') == 'authLocalEnabled']
+                if len(local) != 1 or not (local[0].get('value') is True or local[0].get('value') == 'true'):
+                    raise ValueError
+                return {'local_auth_enabled': True, 'oidc_disabled': True}
+            # Optional diagnostic only: caller supplies a privately acquired credential.
+            if not isinstance(password, str) or not password or len(password) > 4096:
                 raise ValueError
             document, headers = request('POST', '/api/auth/login', body=json.dumps({
                 'username': 'wildstone-operator', 'password': password}).encode())
@@ -605,8 +612,7 @@ def _configuration(settings):
         # Caddy's runtime and durable directory ownership remain independent.
         'arcane': {'PUID': 0, 'PGID': 0,
                    'ARCANE_TRUSTED_PROXIES': subnet, 'ARCANE_DATA_PATH': state / 'arcane/data',
-                   'ARCANE_ENCRYPTION_KEY_FILE': layout.runtime / 'current/arcane/encryption-key',
-                   'ARCANE_ADMIN_PASSWORD_FILE': layout.runtime / 'current/arcane/initial-admin-password'},
+                   'ARCANE_ENCRYPTION_KEY_FILE': layout.runtime / 'current/arcane/encryption-key'},
     }
     for project in ('identity', 'homarr'):
         for variable, name in secret_vars.items():
@@ -705,7 +711,7 @@ def verify(settings, *, custody=None):
         custody_api.verify_repository(layout, custody)
         document = json.loads(custody.decrypt(
             (layout.repo / 'secrets/foundation.sops.json').read_bytes(), layout.identity))
-        if {item['path'] for item in document['files']} != SECRET_PATHS or len(document['files']) != 14:
+        if {item['path'] for item in document['files']} != SECRET_PATHS or len(document['files']) != len(SECRET_PATHS):
             raise FoundationError('incomplete foundation document')
         current = layout.runtime / 'current'
         target = os.readlink(current)
@@ -796,7 +802,7 @@ def arcane_plan(settings, *, custody=None):
             'project_path': str(layout.repo / 'projects/arcane'),
             'published_ports': [], 'requires_existing_image': True,
             'authority': 'separate local administrator; host-root-equivalent',
-            'login_effects': 'session creation and login metadata; no password reset',
+            'login_effects': 'none; operator first sign-in/password change in Web UI',
             'reboot_qualified': False}
 
 
@@ -813,15 +819,60 @@ def start_arcane(settings, *, approval, runtime=None, custody=None):
         stage = 'container health'
         runtime.start_service(settings, 'arcane', 'arcane')
         runtime.check_projects(settings, projects=('arcane',))
-        stage = 'administrator login readback'
-        if runtime.probe_arcane(settings) != {'admin_verified': True}:
-            raise FoundationError('administrator proof missing')
+        stage = 'trusted HTTPS local-auth handoff'
+        if runtime.probe_arcane_handoff(settings) != {'local_auth_enabled': True, 'oidc_disabled': True}:
+            raise FoundationError('public authentication settings proof missing')
     except (FoundationError, OSError, ValueError):
         raise FoundationError('Arcane startup incomplete at ' + stage +
                               '; existing state preserved; inspect before retry') from None
-    return {'status': 'arcane-ready', 'route': 'https://arcane.wildstone.home.arpa',
+    return {'status': 'operator-first-sign-in-pending', 'route': 'https://arcane.wildstone.home.arpa',
             'authority': 'separate local administrator; host-root-equivalent',
+            'admin_authenticated': False,
+            'initial_password_file': str(settings.root / 'srv/wildstone/platform/arcane/data/initial-admin-password'),
             'reboot_qualified': False}
+
+
+def reveal_arcane_initial_password(settings):
+    """Offer native credential on the foreground controlling TTY, never stdio.
+
+    Explicit operator opt-in only. A recording terminal is outside our control;
+    operators must use a private, nonrecorded SSH/console session. Existing users
+    use their current credential: this file is not a password-reset mechanism.
+    """
+    tty = None
+    try:
+        tty = os.open('/dev/tty', os.O_RDWR | os.O_NOCTTY)
+        if not os.isatty(tty) or os.tcgetpgrp(tty) != os.getpgrp():
+            return 'refuse_secret_display'
+        os.write(tty, b'\nPrivate nonrecorded terminal only. Existing accounts use their current password.\n'
+                 b'Type reveal to display the native initial Arcane credential here, or skip: ')
+        answer = bytearray()
+        while len(answer) < 32:
+            value = os.read(tty, 1)
+            if not value or value == b'\n':
+                break
+            answer.extend(value)
+        if answer != b'reveal':
+            return 'secret_display_skipped'
+        path = settings.root / 'srv/wildstone/platform/arcane/data/initial-admin-password'
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_uid != os.geteuid() or info.st_mode & 0o077
+                    or not 0 < info.st_size <= 4096):
+                return 'refuse_secret_display'
+            password = stream.read(4097).strip()
+        if not password or len(password) > 4096 or any(c < 33 or c > 126 for c in password):
+            return 'refuse_secret_display'
+        os.write(tty, b'Arcane: https://arcane.wildstone.home.arpa\nUsername: wildstone-operator\n'
+                 b'Initial password: ' + password + b'\nChange this password on first sign-in.\n')
+        return 'operator-first-sign-in-pending'
+    except (OSError, ValueError):
+        return 'refuse_secret_display'
+    finally:
+        if tty is not None:
+            os.close(tty)
 
 
 def homarr_plan(settings, *, custody=None):

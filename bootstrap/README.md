@@ -477,10 +477,10 @@ gate the existing APIs (boot installation is optional):
 4. `start-arcane`: display the exact `foundation.arcane_plan`, then call
    `foundation.start_arcane`. Its prepared-generation-bound approval covers only
    the already-local pinned image, conflict checks, no-pull/no-recreate startup,
-   health and trusted independent administrator login/readback. Arcane has
+   health and trusted HTTPS public local-auth/OIDC settings readback. Arcane has
    **host-root-equivalent Docker socket authority**, not containment; household
-   Owner and its separate local administrator remain distinct. Login writes
-   session/activity metadata, never resets credentials. Require `arcane-ready`
+   Owner and its separate local administrator remain distinct. This gate reads
+   only public settings (no login/session writes), never resets credentials. Require `operator-first-sign-in-pending`
    with the canonical Arcane route before proceeding.
 5. `start-homarr`: display the exact `foundation.homarr_plan` (image, project,
    current-secret/public-CA binding and startup-only effects), then call
@@ -589,3 +589,8 @@ Session.authenticate sharing cookies over fake HTTP, approval/refusal/EOF,
 malformed readiness/routes, private permissions/durability, pending/completed
 receipt refusal, ambiguous-write preservation and private-value redaction.
 They are not evidence of real service deployment or full release qualification.
+Arcane uses its pinned native random-password/forced-first-change flow. The installer
+offers an explicit private controlling-TTY reveal after setup; no password is
+printed to stdout/stderr. See `platform/arcane/README.md` for source proof and
+private retrieval. Administrator first sign-in remains pending, not authenticated
+readiness. Boot projects only the stable Arcane encryption key, never a bootstrap password.

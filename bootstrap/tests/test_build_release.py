@@ -268,13 +268,13 @@ class BuildReleaseTests(unittest.TestCase):
                     assert os.readlink(layout.runtime / 'current') == generation
                     f.verify(settings, custody=custody)
                     runtime = mock.Mock()
-                    runtime.probe_arcane.return_value = {'admin_verified': True}
+                    runtime.probe_arcane_handoff.return_value = {'local_auth_enabled': True, 'oidc_disabled': True}
                     runtime.probe_homarr.return_value = {'available_verified': True}
                     assert f.start(settings, approval=plan['approval'], runtime=runtime,
                                    custody=custody)['status'] == 'identity-routing-started'
                     approved = f.arcane_plan(settings, custody=custody)['approval']
                     assert f.start_arcane(settings, approval=approved, runtime=runtime,
-                                          custody=custody)['status'] == 'arcane-ready'
+                                          custody=custody)['status'] == 'operator-first-sign-in-pending'
                     # Deliberately fake PEM envelope for fixture-only plan parsing.
                     trust = layout.repo / 'platform/caddy/wildstone-local-root.crt'
                     trust.write_text('-----BEGIN CERTIFICATE-----\\nUkVQTEFDRUQ=\\n-----END CERTIFICATE-----\\n')
@@ -331,7 +331,7 @@ class BuildReleaseTests(unittest.TestCase):
                     here / 'platform/identity/config/configuration.yml').read_bytes()
                 current = root / 'run/wildstone/secrets/current'
                 paths = {p.relative_to(current).as_posix() for p in current.rglob('*') if p.is_file()}
-                assert paths == f.SECRET_PATHS and len(paths) == 14
+                assert paths == f.SECRET_PATHS and len(paths) == 13
                 files = {p.relative_to(current).as_posix(): p.read_text()
                          for p in current.rglob('*') if p.is_file()}
                 assert files['identity/homarr-oidc-client-secret-digest'] == hashlib.sha256(

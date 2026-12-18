@@ -235,7 +235,7 @@ class HomarrTests(unittest.TestCase):
         runtime = mock.Mock(spec=f.Runtime)
         paths = list(f._configuration(self.settings)) + [
             self.layout.runtime / 'current' / name for name in sorted(f.SECRET_PATHS)]
-        self.assertEqual(len(f.SECRET_PATHS), 14)
+        self.assertEqual(len(f.SECRET_PATHS), 13)
         for path in paths:
             original = path.read_bytes()
             with self.subTest(path=path.name):

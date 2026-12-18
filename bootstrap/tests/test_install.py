@@ -373,9 +373,10 @@ class GuidedSetupTests(unittest.TestCase):
                 return arcane_callbacks[1](settings, approval=approval)
             if arcane_error:
                 raise arcane_error
-            return {'status': 'arcane-ready', 'route': 'https://arcane.wildstone.home.arpa'} if arcane_result is None else arcane_result
+            return {'status': 'operator-first-sign-in-pending', 'route': 'https://arcane.wildstone.home.arpa'} if arcane_result is None else arcane_result
 
         with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(foundation, 'reveal_arcane_initial_password', return_value='secret_display_skipped'))
             stack.enter_context(mock.patch('sys.stdin', terminal))
             stack.enter_context(contextlib.redirect_stdout(output))
             stack.enter_context(contextlib.redirect_stderr(output))
@@ -507,7 +508,7 @@ class GuidedSetupTests(unittest.TestCase):
         position = events.index(started)
         self.assertTrue(events[position - 1][1].startswith('Type start-arcane'))
         for text in ('host-root-equivalent Docker', 'independent administrator',
-                     'Arcane health and independent administrator login/readback',
+                     'Arcane health and trusted HTTPS local-auth handoff',
                      'Homarr: NOT started', 'Recovery: incomplete'):
             self.assertIn(text, output)
         self.assertNotIn('dashboard ready', output)
@@ -519,14 +520,14 @@ class GuidedSetupTests(unittest.TestCase):
                 status, output, events = self.run_setup(
                     self.settings_answers + self.owner_answers + ['start-arcane'], arcane_result=receipt)
                 self.assertEqual(status, 1, output)
-                self.assertNotIn('; Arcane health and independent administrator login/readback', output)
+                self.assertNotIn('; Arcane health and trusted HTTPS local-auth handoff', output)
                 self.assertIn('first Owner account/authentication', output)
                 self.assertIn('Arcane is unverified', output)
 
     def test_arcane_failure_reports_only_closed_stage_and_retains_verified_owner(self):
         from bootstrap import foundation
         for stage in ('container conflict inspection', 'network', 'container health',
-                      'administrator login readback'):
+                      'trusted HTTPS local-auth handoff'):
             status, output, events = self.run_setup(
                 self.settings_answers + self.owner_answers + ['start-arcane'],
                 arcane_error=foundation.FoundationError('Arcane startup incomplete at ' + stage +
@@ -534,7 +535,7 @@ class GuidedSetupTests(unittest.TestCase):
             self.assertEqual(status, 1, output)
             self.assertIn('Arcane incomplete at: ' + stage, output)
             self.assertIn('first Owner account/authentication', output)
-            self.assertNotIn('; Arcane health and independent administrator login/readback', output)
+            self.assertNotIn('; Arcane health and trusted HTTPS local-auth handoff', output)
             self.assertIn('Arcane is unverified', output)
         marker = 'REPLACED-private-password-cookie-diagnostic'
         status, output, events = self.run_setup(
@@ -552,7 +553,7 @@ class GuidedSetupTests(unittest.TestCase):
                 self.assertEqual(sum(e[0] == 'arcane_plan' for e in events), 1)
                 self.assertFalse(any(e[0] == 'start_arcane' for e in events))
                 self.assertIn('first Owner account/authentication', output)
-                self.assertNotIn('; Arcane health and independent administrator login/readback', output)
+                self.assertNotIn('; Arcane health and trusted HTTPS local-auth handoff', output)
         # A declined/failed account cannot reach even Arcane's prepared-state inspection.
         for tail, options in (([], {}), (['no'], {}), (['create-owner'], {'owner_status': 1})):
             status, output, events = self.run_setup(
@@ -581,7 +582,7 @@ class GuidedSetupTests(unittest.TestCase):
                         for p in settings.root.rglob('*') if p.is_file()}
             before = snapshot()
             runtime = mock.Mock(spec=f.Runtime)
-            runtime.probe_arcane.return_value = {'admin_verified': True}
+            runtime.probe_arcane_handoff.return_value = {'local_auth_enabled': True, 'oidc_disabled': True}
 
             def actual_plan(_settings):
                 # Restore only read-only custody access for this disposable fixture.
@@ -602,9 +603,9 @@ class GuidedSetupTests(unittest.TestCase):
                                                        if failure == 'image' else None)
                 runtime.start_service.side_effect = (f.FoundationError('REPLACED-private-health')
                                                       if failure == 'health' else None)
-                runtime.probe_arcane.side_effect = (f.FoundationError('REPLACED-private-login')
+                runtime.probe_arcane_handoff.side_effect = (f.FoundationError('REPLACED-private-login')
                                                      if failure == 'login' else None)
-                runtime.probe_arcane.return_value = {'admin_verified': failure != 'non-admin'}
+                runtime.probe_arcane_handoff.return_value = {'local_auth_enabled': failure != 'non-admin', 'oidc_disabled': True}
                 tail = [] if failure == 'eof' else ['no' if failure == 'decline' else 'start-arcane']
                 status, output, events = self.run_setup(
                     self.settings_answers + self.owner_answers + tail,
@@ -615,7 +616,7 @@ class GuidedSetupTests(unittest.TestCase):
                     self.assertEqual(custody.generate_count, 1)
                     self.assertNotIn('REPLACED-private-', output)
                     self.assertIn('first Owner account/authentication', output)
-                    proof = '; Arcane health and independent administrator login/readback'
+                    proof = '; Arcane health and trusted HTTPS local-auth handoff'
                     if failure is None:
                         self.assertIn(proof, output)
                         self.assertEqual(runtime.mock_calls, [
@@ -623,13 +624,13 @@ class GuidedSetupTests(unittest.TestCase):
                             mock.call.ensure_network(settings),
                             mock.call.start_service(settings, 'arcane', 'arcane'),
                             mock.call.check_projects(settings, projects=('arcane',)),
-                            mock.call.probe_arcane(settings)])
+                            mock.call.probe_arcane_handoff(settings)])
                     else:
                         self.assertNotIn(proof, output)
                     if failure in ('decline', 'eof'):
                         self.assertEqual(runtime.mock_calls, [])
                     if failure in ('image', 'health'):
-                        runtime.probe_arcane.assert_not_called()
+                        runtime.probe_arcane_handoff.assert_not_called()
 
     def test_homarr_exact_plan_and_separate_start_approval(self):
         import json

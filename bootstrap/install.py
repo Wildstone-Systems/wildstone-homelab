@@ -310,16 +310,19 @@ def _setup(policy_path=None):
         print('Arcane has host-root-equivalent Docker socket access, not containment. '
               'Its independent administrator is separate from the household Owner; OIDC is disabled. '
               'Requires the exact pinned image already local; no pull or package acquisition. '
-              'Approval permits startup and login session/metadata writes, never password reset.')
+              'Approval permits startup and native first-admin creation on empty state; no installer login or password reset.')
         if input('Type start-arcane to approve ONLY this Arcane operation: ') != 'start-arcane':
             return 3
         attempted = 'Arcane startup'
         result = foundation.start_arcane(settings, approval=arcane['approval'])
-        if (not isinstance(result, dict) or result.get('status') != 'arcane-ready'
+        if (not isinstance(result, dict) or result.get('status') != 'operator-first-sign-in-pending'
                 or result.get('route') != 'https://arcane.wildstone.home.arpa'):
             raise foundation.FoundationError('Arcane readiness readback missing')
+        print('Arcane operator-first-sign-in-pending: sign in as wildstone-operator and change the native generated password in the Web UI. '
+              'In a private operator SSH/TTY only, retrieve /srv/wildstone/platform/arcane/data/initial-admin-password; '
+              'never paste it into logs/chat. Existing accounts retain their current credentials; no reset.')
         arcane_verified = True
-        verified.append('Arcane health and independent administrator login/readback')
+        verified.append('Arcane health and trusted HTTPS local-auth handoff')
         homarr = foundation.homarr_plan(settings)
         print('Exact Homarr startup plan (availability only, no login or onboarding):')
         print(json.dumps(homarr, indent=2, sort_keys=True))
@@ -372,6 +375,9 @@ def _setup(policy_path=None):
         boot_verified = _install_boot(Path(__file__).resolve().parents[1], settings.root)
         if boot_verified:
             verified.append('boot gate trusted release/unit/required dependency offline readback')
+        handoff = foundation.reveal_arcane_initial_password(settings)
+        print('Arcane credential handoff: ' + handoff + '; administrator authentication remains untested.')
+        print("Private SSH/TTY fallback (never record): sudo sh -c 'cat /srv/wildstone/platform/arcane/data/initial-admin-password > /dev/tty'")
         return 3
     except (EOFError, KeyboardInterrupt):
         print('Input cancelled; no further operations attempted.')
@@ -399,7 +405,7 @@ def _setup(policy_path=None):
                     break
         if attempted == 'Arcane startup' and isinstance(error, foundation.FoundationError):
             for stage in ('container conflict inspection', 'network', 'container health',
-                          'administrator login readback'):
+                          'trusted HTTPS local-auth handoff'):
                 if str(error) == ('Arcane startup incomplete at ' + stage +
                                   '; existing state preserved; inspect before retry'):
                     print('Arcane incomplete at: ' + stage + '. Arcane is unverified; '
@@ -429,7 +435,7 @@ def _setup(policy_path=None):
         if attempted != 'none':
             print('Attempted through: ' + attempted + '; failed/unknown work is not verified. '
                   'State is preserved; no automatic rollback or retry.')
-        print('Arcane verified: health and independent administrator readback.' if arcane_verified
+        print('Arcane verified: health and trusted HTTPS local-auth handoff; operator first sign-in pending.' if arcane_verified
               else 'Arcane is unverified; no readiness claim.')
         if dashboard_verified:
             print('Homarr: Owner login, boards/links/private ACL readback verified this run.')

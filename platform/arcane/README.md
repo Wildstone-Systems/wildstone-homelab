@@ -83,13 +83,11 @@ authority only; the rootful Docker socket can bypass it.
 ## SOPS/age projection and first local administrator
 
 The host-local configuration repository stores `secrets/arcane.sops.json`.
-Its closed v1 plaintext document has exactly `arcane/encryption-key` and
-`arcane/initial-admin-password`. The encryption key is stable custody material
+Its closed v1 plaintext document has exactly `arcane/encryption-key`. The encryption key is stable custody material
 for `/app/data`; losing or changing it can make encrypted Arcane state
-unreadable. The initial administrator password is bootstrap input only: Arcane
-uses it only when creating the first administrator.
+unreadable. The native initial password is application state, not a projected secret.
 
-This producer reads both values from the private controlling terminal and sends
+This standalone producer reads the encryption key from the private controlling terminal and sends
 the JSON document only over standard input. Nothing prints a secret or places
 one in argv, environment, shell history, or a plaintext file:
 
@@ -100,7 +98,7 @@ import getpass
 import json
 import sys
 
-paths = ("arcane/encryption-key", "arcane/initial-admin-password")
+paths = ("arcane/encryption-key",)
 files = []
 for path in paths:
     value = getpass.getpass(f"{path}: ", stream=sys.stderr)
@@ -111,7 +109,7 @@ json.dump({"schema_version": 1, "files": files}, sys.stdout, separators=(",", ":
 PY
 python3 -m bootstrap.secret_custody --repo /srv/wildstone/config --identity /var/lib/wildstone/custody/age.key --runtime /run/wildstone/secrets verify
 python3 -m bootstrap.secret_custody --repo /srv/wildstone/config --identity /var/lib/wildstone/custody/age.key --runtime /run/wildstone/secrets project arcane
-for secret in /run/wildstone/secrets/current/arcane/encryption-key /run/wildstone/secrets/current/arcane/initial-admin-password
+for secret in /run/wildstone/secrets/current/arcane/encryption-key
 do
   test -f "$secret"
   test "$(stat -Lc '%U:%G %a' "$secret")" = 'root:root 600'
@@ -119,9 +117,9 @@ do
 done
 ```
 
-On a genuinely empty `/app/data`, the configured `wildstone-operator` and
-projected initial password create the first local administrator. Arcane can also
-write `/app/data/initial-admin-password`. Retrieve that file only from an
+On a genuinely empty `/app/data`, Arcane creates the configured `wildstone-operator`
+with a random password and writes mode-`0600` `/app/data/initial-admin-password`.
+The Web UI requires a first-sign-in password change; this is not an open admin claim. Retrieve that file only from an
 audited **private terminal** into the host's tmpfs-backed `/run`; never copy it
 to a persistent path. Nothing below places the value in chat, logs, argv, or the
 environment:
@@ -132,7 +130,7 @@ docker compose --env-file /srv/wildstone/config/platform/arcane/compose.env -f p
 chown root:root /run/wildstone/arcane-first-login/initial-admin-password
 chmod 0600 /run/wildstone/arcane-first-login/initial-admin-password
 stat -Lc '%U:%G %a %n' /run/wildstone/arcane-first-login/initial-admin-password
-cat /run/wildstone/arcane-first-login/initial-admin-password
+cat /run/wildstone/arcane-first-login/initial-admin-password > /dev/tty
 ```
 
 In this private terminal, change the password during the first sign in as
@@ -288,38 +286,47 @@ if __name__ == "__main__":
     main()
 ```
 
-Run that block only in the private terminal. Afterwards, update the SOPS
-`initial-admin-password` input **separately** for future intentional empty-state
-recovery. Read the already projected stable encryption key in-process, pair it
-with a new random bootstrap value as a complete two-file generation, then verify
-and project it. Hash comparison proves the key bytes did not change:
+Run that block only in the private terminal. Current-password rotation changes
+only the database credential; retain the stable encryption key unchanged. No
+SOPS bootstrap-password update, reprojection or recreation is needed. Future empty-state
+recovery uses a fresh native generated bootstrap password, never a fake unused secret.
+Existing accounts/database are never reset by the installer.
+
+### Guided installer handoff and pinned source proof
+
+The CLI checks the exact image/configuration, health and trusted HTTPS public
+`authLocalEnabled=true` / `oidcEnabled=false` settings. Its receipt is
+`operator-first-sign-in-pending`, **not** authenticated administrator readiness.
+After Homarr/boot setup it offers an explicit `reveal` action on the foreground
+controlling `/dev/tty` only. Use a private, nonrecorded SSH/console; the installer
+cannot detect a terminal recorder. Secret output never goes to stdout/stderr.
+Skipping or lacking a controlling TTY leaves the operator action pending. Private
+local fallback (never pipe/capture it or paste into chat):
 
 ```bash
-install -d -o root -g root -m 0700 /run/wildstone/arcane-key-proof
-sha256sum /run/wildstone/secrets/current/arcane/encryption-key | cut -d' ' -f1 > /run/wildstone/arcane-key-proof/before.sha256
-python3 - <<'PY' | python3 -m bootstrap.secret_custody --repo /srv/wildstone/config --identity /var/lib/wildstone/custody/age.key --runtime /run/wildstone/secrets seal arcane
-import getpass, json, pathlib, sys
-stable_key = pathlib.Path("/run/wildstone/secrets/current/arcane/encryption-key").read_text(encoding="utf-8")
-future_bootstrap = getpass.getpass("Future empty-state bootstrap password: ", stream=sys.stderr)
-if not stable_key or not future_bootstrap:
-    raise SystemExit("secret input refused")
-json.dump({"schema_version": 1, "files": [
-    {"path": "arcane/encryption-key", "content": stable_key},
-    {"path": "arcane/initial-admin-password", "content": future_bootstrap},
-]}, sys.stdout, separators=(",", ":"))
-PY
-python3 -m bootstrap.secret_custody --repo /srv/wildstone/config --identity /var/lib/wildstone/custody/age.key --runtime /run/wildstone/secrets verify
-python3 -m bootstrap.secret_custody --repo /srv/wildstone/config --identity /var/lib/wildstone/custody/age.key --runtime /run/wildstone/secrets project arcane
-sha256sum /run/wildstone/secrets/current/arcane/encryption-key | cut -d' ' -f1 > /run/wildstone/arcane-key-proof/after.sha256
-cmp /run/wildstone/arcane-key-proof/before.sha256 /run/wildstone/arcane-key-proof/after.sha256
-rm -f /run/wildstone/arcane-key-proof/before.sha256 /run/wildstone/arcane-key-proof/after.sha256
-rmdir /run/wildstone/arcane-key-proof
-docker compose --env-file /srv/wildstone/config/platform/arcane/compose.env -f platform/arcane/compose.yaml up -d --force-recreate --wait --wait-timeout 180 arcane
+sudo sh -c 'cat /srv/wildstone/platform/arcane/data/initial-admin-password > /dev/tty'
 ```
 
-That projection/recreate does **not** rotate the current database password;
-existing `/app/data` ignores the bootstrap input. Verify the API-rotated password
-again after recreation. The encryption key must remain byte-for-byte unchanged.
+Sign in at `https://arcane.wildstone.home.arpa` as `wildstone-operator` and change
+the password. Existing accounts use their current credentials; a retained initial
+file may be stale and is never a reset authority. Remove the native initial file
+only after successful password change and independent sign-in verification.
+The optional administrator login probe is a separate diagnostic requiring a
+privately supplied credential; installation and reboot acceptance do not call it.
+
+Verified upstream tag `v3.2.1` (tag object
+`cddbdf34522efc3a05be7b9d156d2e3b7d187d25`, peeled commit
+`e48ad82dc0ff0531e909bf86006a251b4112b416`):
+- `backend/internal/config/config.go`: default admin enabled, optional configurable
+  username, empty default password; canonical Compose leaves the password unset.
+- `backend/internal/user/service.go:565-660`: empty state uses `rand.Text()`, writes
+  `initial-admin-password` with mode 0600, sets `RequiresPasswordChange=true`, grants
+  the global admin role; an existing global admin returns without password changes.
+- `backend/internal/auth/service.go` password-change operation allowlist and
+  frontend auth layouts enforce first-login rotation. `auth/module.go` has no
+  unauthenticated signup; user creation uses authenticated permissions.
+- `backend/internal/settings/{model,handler,module}.go`: the unauthenticated public
+  snapshot includes local-auth and OIDC state. No credentials are sent by this gate.
 
 ### Encryption-key non-rotation contract
 
@@ -681,7 +688,7 @@ PY
 install -d -o root -g root -m 0700 /run/wildstone/staged-secrets
 python3 -m bootstrap.secret_custody --repo /srv/wildstone-recovery/staged-config/repository --identity /srv/wildstone-recovery/staged-config/custody/age.key --runtime /run/wildstone/staged-secrets verify
 python3 -m bootstrap.secret_custody --repo /srv/wildstone-recovery/staged-config/repository --identity /srv/wildstone-recovery/staged-config/custody/age.key --runtime /run/wildstone/staged-secrets project arcane
-stat -Lc '%U:%G %a %n' /run/wildstone/staged-secrets/current/arcane/encryption-key /run/wildstone/staged-secrets/current/arcane/initial-admin-password
+stat -Lc '%U:%G %a %n' /run/wildstone/staged-secrets/current/arcane/encryption-key
 install -d -o root -g root -m 0700 /srv/wildstone-recovery/arcane-data
 age --decrypt --identity /media/offline/recovery.key /media/offline/arcane-state.tar.age | tar --extract --numeric-owner --same-owner --acls --xattrs --directory /srv/wildstone-recovery/arcane-data --strip-components 1
 stat -c '%u:%g %a %n' /srv/wildstone-recovery/arcane-data

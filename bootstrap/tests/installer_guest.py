@@ -27,7 +27,7 @@ MARKERS = ('private-proof', 'ACCEPTANCE-READBACK-PASS',
            'Homarr: Owner login, boards/links/private ACL readback verified this run.',
            'Boot gate files and required Docker dependency verified offline; cold boot remains unqualified.')
 CLI_DIAGNOSTICS = tuple('Arcane incomplete at: ' + stage + '.' for stage in (
-    'container conflict inspection', 'network', 'container health', 'administrator login readback')) + tuple(
+    'container conflict inspection', 'network', 'container health', 'trusted HTTPS local-auth handoff')) + tuple(
     'Startup incomplete at: ' + stage for stage in (
         'network', 'lldap', 'caddy', 'authelia', 'trusted issuer readback')) + tuple(
     'Setup refused or incomplete at ' + stage + '.' for stage in (
@@ -64,6 +64,7 @@ class ApprovalDriver:
                     'First Owner username (nonsecret): ': ('username', 'acceptance-owner'),
                     'First Owner email (nonsecret): ': ('email', 'owner@example.invalid'),
                     'First Owner display name (nonsecret): ': ('display', 'Acceptance Owner'),
+                    'Type reveal to display the native initial Arcane credential here, or skip: ': ('arcane-handoff', 'skip'),
                 }
                 for token, purpose in (
                     ('prepare', 'ONLY this preparation'),
@@ -192,7 +193,7 @@ def validate_proof(proof):
     if (set(proof['services']) != set(SERVICES) or
             any(value is not True for value in proof['services'].values()) or
             any(proof.get(key) is not True for key in (
-                'arcane_admin', 'owner_sso', 'dashboard_acl', 'boot_installed', 'dns', 'client_ca'))):
+                'arcane_handoff', 'owner_sso', 'dashboard_acl', 'boot_installed', 'dns', 'client_ca'))):
         raise ValueError('incomplete actual proof')
 
 
@@ -322,7 +323,7 @@ def setup(digest):
         return {'status': 'FAIL', 'stage': 'cli-private-tty', 'events': driver.events,
                 'approvals': driver.approvals, 'workarounds': []}
     required = {'prerequisites', 'images', 'prepare', 'start', 'create-owner', 'owner-password',
-                'start-arcane', 'start-homarr', 'onboard-homarr', 'homarr-password', 'install-boot'}
+                'start-arcane', 'start-homarr', 'onboard-homarr', 'homarr-password', 'install-boot', 'arcane-handoff'}
     ready = (result['returncode'] in (0, 3) and required <= set(result['events']) and
              result['markers'][MARKERS[2]] and result['markers'][MARKERS[3]])
     trace_path = STATE / 'primary-prerequisite-trace.json'
@@ -455,7 +456,7 @@ def diagnose_arcane():
     result['mounts'] = [{'source': row['Source'], 'destination': row['Destination'], 'rw': row['RW']}
                         for row in entry['Mounts']]
     result['secret_metadata'] = []
-    for name in ('encryption-key', 'initial-admin-password'):
+    for name in ('encryption-key',):
         info = Path('/run/wildstone/secrets/current/arcane/' + name).stat()
         result['secret_metadata'].append({'name': name, 'uid': info.st_uid, 'gid': info.st_gid,
                                          'mode': oct(info.st_mode & 0o777), 'bytes': info.st_size})
@@ -502,8 +503,8 @@ def diagnose_arcane():
                 raise
     foundation.http.client.HTTPSConnection = ObservedConnection
     try:
-        value = check('approved_administrator_probe', lambda: runtime.probe_arcane(settings))
-        result['admin_verified'] = value == {'admin_verified': True}
+        value = check('public_handoff_probe', lambda: runtime.probe_arcane_handoff(settings))
+        result['handoff_verified'] = value == {'local_auth_enabled': True, 'oidc_disabled': True}
     finally:
         foundation.http.client.HTTPSConnection = original_connection
         for row in result['http']:
@@ -525,8 +526,13 @@ def proof():
     PROOF_STEPS.append('five-service-health')
     runtime.probe_issuer(settings)
     PROOF_STEPS.append('trusted-issuer')
-    arcane = runtime.probe_arcane(settings)
-    PROOF_STEPS.append('arcane-independent-admin')
+    arcane = runtime.probe_arcane_handoff(settings)
+    initial = Path('/srv/wildstone/platform/arcane/data/initial-admin-password').lstat()
+    if (not stat.S_ISREG(initial.st_mode) or initial.st_uid != 0
+            or initial.st_mode & 0o777 != 0o600 or initial.st_nlink != 1
+            or not 0 < initial.st_size <= 4096):
+        raise ValueError('native initial credential is not private')
+    PROOF_STEPS.append('arcane-local-auth-handoff')
     runtime.probe_homarr(settings)
     PROOF_STEPS.append('homarr-live-ready')
     session = foundation._module('acceptance_homarr_session', source / 'platform/homarr/session.py')
@@ -574,7 +580,7 @@ def proof():
     for path in paths:
         durable.update(str(path).encode() + b'\0' + path.read_bytes() + b'\0')
     result = {'status': 'verified', 'services': health, 'image_ids': images,
-              'arcane_admin': arcane == {'admin_verified': True}, 'owner_sso': True,
+              'arcane_handoff': arcane == {'local_auth_enabled': True, 'oidc_disabled': True}, 'owner_sso': True,
               'dashboard_acl': True, 'boot_installed': True, 'boot_gate_active': active,
               'boot_order_verified': boot_order,
               'dns': all(socket.gethostbyname(host) == settings.ingress for host in HOSTS),

@@ -87,7 +87,8 @@ The CLI has a real private controlling PTY with nonzero terminal dimensions.
 Owner credentials are generated in guest memory, kept in a root-private 0600
 fixture file beneath a 0700 guest directory, and entered only through the private
 PTY. They never enter argv, environment, host files, shell history, receipts,
-terminal transcripts or reports. The driver refuses credential echo and retains
+terminal transcripts or reports. The driver skips the explicit Arcane TTY reveal
+(no native secret enters its captured PTY stream). The driver refuses credential echo and retains
 no raw terminal output. HTTP session bodies, cookies and tokens are not exported.
 
 The only explicit operator prerequisites supplied by the fixture are **isolated
@@ -109,7 +110,8 @@ Before and after exactly one guest reboot, the harness requires:
 - actual healthy running LLDAP, Caddy, Authelia, Arcane and Homarr containers,
   exact Compose service/project labels and observed immutable image IDs;
 - trusted issuer discovery/JWKS, Homarr live/ready endpoints;
-- independent Arcane administrator login and authenticated administrator `/me`;
+- trusted Arcane public local-auth enabled/OIDC disabled HTTPS handoff (no admin login);
+  native initial credential remains private application state and first sign-in pending;
 - a fresh real Owner LLDAP → Authelia → OIDC → Homarr login;
 - supported authenticated Homarr Owner/group, board, URL-link and ACL readbacks,
   including household/administration separation and unchanged onboarding digest;

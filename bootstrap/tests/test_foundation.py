@@ -45,8 +45,8 @@ class FoundationTests(unittest.TestCase):
         files = {entry['path']: entry['content'] for entry in document['files']}
         self.assertEqual(document['schema_version'], 1)
         self.assertEqual(set(files), {'identity/' + name for name in expected} | {
-            'arcane/encryption-key', 'arcane/initial-admin-password'})
-        self.assertEqual(len(document['files']), 14)
+            'arcane/encryption-key'})
+        self.assertEqual(len(document['files']), 13)
         self.assertEqual(files['identity/homarr-oidc-client-secret-digest'], hashlib.sha256(
             files['identity/homarr-oidc-client-secret'].encode()).hexdigest())
         self.assertEqual(len(files['identity/homarr-encryption-key']), 64)
@@ -79,7 +79,7 @@ class FoundationTests(unittest.TestCase):
             current = root / 'run/wildstone/secrets/current'
             self.assertTrue(current.is_symlink())
             files = [p for p in current.rglob('*') if p.is_file()]
-            self.assertEqual(len(files), 14)
+            self.assertEqual(len(files), 13)
             for path in files:
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(path.stat().st_uid, os.getuid())

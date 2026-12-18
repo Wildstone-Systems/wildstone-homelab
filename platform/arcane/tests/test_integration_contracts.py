@@ -181,13 +181,11 @@ class ArcaneIntegrationContractTests(unittest.TestCase):
             "/run/secrets/arcane_encryption_key",
             environment["ARCANE_ENCRYPTION_KEY_FILE"],
         )
-        self.assertEqual(
-            "/run/secrets/arcane_admin_password",
-            environment["ARCANE_DEFAULT_ADMIN_PASSWORD_FILE"],
-        )
+        self.assertNotIn("ARCANE_DEFAULT_ADMIN_PASSWORD_FILE", environment)
+        self.assertEqual("false", environment["ARCANE_DEFAULT_ADMIN_DISABLED"])
         source = COMPOSE.read_text(encoding="utf-8")
         self.assertIn("/run/wildstone/secrets/current/arcane/encryption-key", source)
-        self.assertIn("/run/wildstone/secrets/current/arcane/initial-admin-password", source)
+        self.assertNotIn("/run/wildstone/secrets/current/arcane/initial-admin-password", source)
 
         fixture = FIXTURE.read_text(encoding="utf-8")
         for line in fixture.splitlines():

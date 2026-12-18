@@ -24,7 +24,7 @@ services:
       ARCANE_APP_URL: https://arcane.wildstone.home.arpa
       ARCANE_ENCRYPTION_KEY_FILE: /run/secrets/arcane_encryption_key
       ARCANE_DEFAULT_ADMIN_USERNAME: ${ARCANE_DEFAULT_ADMIN_USERNAME:-wildstone-operator}
-      ARCANE_DEFAULT_ADMIN_PASSWORD_FILE: /run/secrets/arcane_admin_password
+      ARCANE_DEFAULT_ADMIN_DISABLED: "false"
       ARCANE_AUTH_LOCAL_ENABLED: "true"
       ARCANE_OIDC_ENABLED: "false"
       ARCANE_AUTO_UPDATE: "false"
@@ -36,7 +36,6 @@ services:
       PGID: ${PGID:?set the group of the Arcane data and project paths}
     secrets:
       - arcane_encryption_key
-      - arcane_admin_password
     volumes:
       - type: bind
         source: ${ARCANE_DATA_PATH:-/srv/wildstone/platform/arcane/data}
@@ -67,5 +66,3 @@ networks:
 secrets:
   arcane_encryption_key:
     file: ${ARCANE_ENCRYPTION_KEY_FILE:-/run/wildstone/secrets/current/arcane/encryption-key}
-  arcane_admin_password:
-    file: ${ARCANE_ADMIN_PASSWORD_FILE:-/run/wildstone/secrets/current/arcane/initial-admin-password}
