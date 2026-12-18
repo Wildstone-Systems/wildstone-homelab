@@ -1,4 +1,4 @@
-"""Read-only scope preview and bounded identity/routing terminal setup."""
+"""Read-only scope preview and bounded identity/routing/Arcane terminal setup."""
 
 import argparse
 import io
@@ -13,6 +13,7 @@ def _setup(policy):
     from bootstrap import foundation, preflight
 
     verified = []
+    arcane_verified = False
     attempted = 'none'
     try:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -21,7 +22,7 @@ def _setup(policy):
         if os.geteuid() != 0:
             print('Setup refused: local root authority is required; no changes made.')
             return 2
-        print('Identity/routing increment only, NOT a complete installer release.\n'
+        print('Identity/routing/Arcane increment only, NOT a complete installer release.\n'
               'Requires already installed prerequisites and a maintainer-qualified preflight policy.\n'
               'No package acquisition or qualification is performed; fixtures are not release policy.')
         report_output, diagnostics = io.StringIO(), io.StringIO()
@@ -83,6 +84,21 @@ def _setup(policy):
             print('First Owner incomplete; preserve state and rerun with the same identity.')
             return 1
         verified.append('first Owner account/authentication or exact already-present account')
+        arcane = foundation.arcane_plan(settings)
+        print('Exact Arcane startup plan (bound to verified preparation/current secrets):')
+        print(json.dumps(arcane, indent=2, sort_keys=True))
+        print('Arcane has host-root-equivalent Docker socket access, not containment. '
+              'Its independent administrator is separate from the household Owner; OIDC is disabled. '
+              'Requires the exact pinned image already local; no pull or package acquisition. '
+              'Approval permits startup and login session/metadata writes, never password reset.')
+        if input('Type start-arcane to approve ONLY this Arcane operation: ') != 'start-arcane':
+            return 3
+        attempted = 'Arcane startup'
+        result = foundation.start_arcane(settings, approval=arcane['approval'])
+        if result.get('status') != 'arcane-ready':
+            raise foundation.FoundationError('Arcane readiness readback missing')
+        arcane_verified = True
+        verified.append('Arcane health and independent administrator login/readback')
         return 3
     except (EOFError, KeyboardInterrupt):
         print('Input cancelled; no further operations attempted.')
@@ -101,6 +117,15 @@ def _setup(policy):
                 if str(error) == 'startup incomplete at ' + stage + '; existing state preserved':
                     print('Startup incomplete at: ' + stage)
                     verified.extend(completed)
+                    break
+        if attempted == 'Arcane startup' and isinstance(error, foundation.FoundationError):
+            for stage in ('container conflict inspection', 'network', 'container health',
+                          'administrator login readback'):
+                if str(error) == ('Arcane startup incomplete at ' + stage +
+                                  '; existing state preserved; inspect before retry'):
+                    print('Arcane incomplete at: ' + stage + '. Arcane is unverified; '
+                          'inspect the local pinned image/project and independent login via '
+                          'platform/arcane/README.md. Do not reset credentials or pull implicitly.')
                     break
         if attempted == 'none' and isinstance(error, foundation.FoundationError):
             for tool in ('sops', 'age-keygen', 'openssl', 'docker', 'git'):
@@ -121,12 +146,22 @@ def _setup(policy):
         if attempted != 'none':
             print('Attempted through: ' + attempted + '; failed/unknown work is not verified. '
                   'State is preserved; no automatic rollback or retry.')
-        print('Arcane/Homarr: configured only if preparation verified; startup, onboarding and '
-              'dashboard NOT completed. Full installation incomplete. '
-              'DNS/client CA trust, boot-time secret reprojection/reboot qualification, release '
-              'archive and full five-service qualification remain outstanding. '
+        print('Arcane verified: health and independent administrator readback.' if arcane_verified
+              else 'Arcane is unverified; no readiness claim.')
+        print('Arcane/Homarr scope: full installation incomplete. '
+              'Homarr: NOT started or onboarded; dashboard NOT completed by this command. '
+              'Next: complete supported Homarr onboarding and private board ACL read-back via '
+              'platform/homarr/README.md; https://wildstone.home.arpa readiness is unverified. '
+              'Set LAN DNS for wildstone.home.arpa, auth.wildstone.home.arpa and '
+              'arcane.wildstone.home.arpa to the reviewed ingress. Install ONLY the public CA '
+              '/srv/wildstone/config/platform/caddy/wildstone-local-root.crt on clients; '
+              'never export its private key. Arcane route: https://arcane.wildstone.home.arpa '
+              '(independent local login; credential custody/recovery: platform/arcane/README.md). '
+              'Boot-time secret reprojection/reboot qualification, release archive and full '
+              'five-service qualification remain outstanding. '
               'Recovery: incomplete until independent age escrow, off-host backup and tested restore. '
-              'SSH/direct Compose remain independent recovery paths.')
+              'Follow recovery/README.md; SSH/direct Compose remain independent recovery paths. '
+              'Stop Arcane and verify it stopped before custody/reset/restore; never reset automatically.')
 
 
 class _PlanParser(argparse.ArgumentParser):
@@ -140,7 +175,7 @@ def main(argv=None):
         prog='python3 -m bootstrap.install',
         description=(
             'Read-only plan-only preview: no host inspection or mutation, or '
-            'guided identity/routing setup with separately approved preparation/start/account steps. '
+            'guided identity/routing/Arcane setup with separately approved preparation/start/account/Arcane steps. '
             'Full five-service installation is not implemented.'
         ),
         allow_abbrev=False,
@@ -156,7 +191,7 @@ def main(argv=None):
     mode.add_argument('--plan', action='store_true',
                       help='inspect foundation scope only; not an executable deployment plan')
     mode.add_argument('--setup', action='store_true',
-                      help='guided identity/routing increment; full installer not implemented')
+                      help='guided identity/routing/Arcane increment; full installer not implemented')
     parser.add_argument('--policy', help='maintainer-qualified preflight policy; required for --setup')
     arguments = parser.parse_args(argv)
     if arguments.setup:

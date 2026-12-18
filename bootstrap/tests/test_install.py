@@ -18,7 +18,8 @@ class GuidedSetupTests(unittest.TestCase):
 
     def run_setup(self, answers, *, prepare_error=None, start_error=None, owner_status=0,
                   preflight_status=0, dependencies_error=None, verify_error=None,
-                  terminal_available=True, effective_uid=0):
+                  terminal_available=True, effective_uid=0, arcane_error=None,
+                  arcane_result=None, arcane_callbacks=None):
         from bootstrap import install, foundation, preflight
         events = []
         output = io.StringIO()
@@ -65,6 +66,27 @@ class GuidedSetupTests(unittest.TestCase):
             events.append(('owner', settings, kwargs))
             return owner_status
 
+        def arcane_plan(settings):
+            events.append(('arcane_plan', settings))
+            report = (arcane_callbacks[0](settings) if arcane_callbacks else {
+                'approval': 'REPLACED-prepared-state-approval',
+                'startup': ['arcane'], 'requires_existing_image': True,
+                'authority': 'separate local administrator; host-root-equivalent',
+                'login_effects': 'session creation and login metadata; no password reset',
+                'published_ports': [], 'image': 'REPLACED-pinned-image',
+                'project_path': '/srv/wildstone/config/projects/arcane',
+                'route': 'https://arcane.wildstone.home.arpa', 'reboot_qualified': False})
+            events.append(('arcane_plan_output', output.getvalue(), report))
+            return report
+
+        def start_arcane(settings, *, approval):
+            events.append(('start_arcane', settings, approval, output.getvalue()))
+            if arcane_callbacks:
+                return arcane_callbacks[1](settings, approval=approval)
+            if arcane_error:
+                raise arcane_error
+            return {'status': 'arcane-ready'} if arcane_result is None else arcane_result
+
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch('sys.stdin', terminal))
             stack.enter_context(contextlib.redirect_stdout(output))
@@ -79,6 +101,8 @@ class GuidedSetupTests(unittest.TestCase):
                                                   side_effect=verify))
             stack.enter_context(mock.patch.object(foundation, 'start', side_effect=start))
             stack.enter_context(mock.patch.object(foundation, 'first_owner', side_effect=owner))
+            stack.enter_context(mock.patch.object(foundation, 'arcane_plan', side_effect=arcane_plan))
+            stack.enter_context(mock.patch.object(foundation, 'start_arcane', side_effect=start_arcane))
             # Any escaped runtime callback is a test failure, not a host operation.
             for target in ('subprocess.Popen', 'os.open', 'os.mkdir', 'os.chown', 'socket.socket'):
                 stack.enter_context(mock.patch(target, side_effect=AssertionError(target)))
@@ -97,7 +121,9 @@ class GuidedSetupTests(unittest.TestCase):
         ])
         self.assertEqual(status, 3, output)  # bounded success, full install incomplete
         stages = [event[0] for event in events if event[0] != 'prompt']
-        self.assertEqual(stages, ['preflight', 'dependencies', 'prepare', 'verify', 'start', 'owner'])
+        self.assertEqual(stages, ['preflight', 'dependencies', 'prepare', 'verify', 'start', 'owner',
+                                  'arcane_plan', 'arcane_plan_output'])
+        self.assertFalse(any(e[0] == 'start_arcane' for e in events))
         preparation = next(event for event in events if event[0] == 'prepare')
         settings, approval = preparation[1:]
         self.assertEqual(settings.root, Path('/'))
@@ -110,6 +136,148 @@ class GuidedSetupTests(unittest.TestCase):
                      'configured_only', 'Arcane/Homarr', 'Recovery: incomplete']:
             self.assertIn(text, output)
         self.assertNotIn('dashboard ready', output)
+
+    owner_answers = ['prepare', 'start', 'owner', 'owner@example.invalid',
+                     'Example Owner', 'create-owner']
+
+    def test_arcane_exact_plan_follows_owner_and_separate_approval_precedes_start(self):
+        import json
+        status, output, events = self.run_setup(self.settings_answers + self.owner_answers + ['start-arcane'])
+        self.assertEqual(status, 3, output)
+        stages = [e[0] for e in events if e[0] not in ('prompt', 'arcane_plan_output')]
+        self.assertEqual(stages, ['preflight', 'dependencies', 'prepare', 'verify',
+                                  'start', 'owner', 'arcane_plan', 'start_arcane'])
+        planned = next(e for e in events if e[0] == 'arcane_plan_output')
+        started = next(e for e in events if e[0] == 'start_arcane')
+        self.assertEqual(started[2], planned[2]['approval'])
+        self.assertEqual(started[1], next(e for e in events if e[0] == 'owner')[1])
+        self.assertIn(json.dumps(planned[2], indent=2, sort_keys=True), started[3])
+        position = events.index(started)
+        self.assertTrue(events[position - 1][1].startswith('Type start-arcane'))
+        for text in ('host-root-equivalent Docker', 'independent administrator',
+                     'Arcane health and independent administrator login/readback',
+                     'Homarr: NOT started', 'Recovery: incomplete'):
+            self.assertIn(text, output)
+        self.assertNotIn('dashboard ready', output)
+        self.assertNotIn('Arcane is unverified', output)
+
+    def test_arcane_missing_ready_receipt_never_claims_health_or_admin_verified(self):
+        for receipt in ({}, {'status': 'configured'}, {'status': 'arcane-started'}):
+            with self.subTest(receipt=receipt):
+                status, output, events = self.run_setup(
+                    self.settings_answers + self.owner_answers + ['start-arcane'], arcane_result=receipt)
+                self.assertEqual(status, 1, output)
+                self.assertNotIn('; Arcane health and independent administrator login/readback', output)
+                self.assertIn('first Owner account/authentication', output)
+                self.assertIn('Arcane is unverified', output)
+
+    def test_arcane_failure_reports_only_closed_stage_and_retains_verified_owner(self):
+        from bootstrap import foundation
+        for stage in ('container conflict inspection', 'network', 'container health',
+                      'administrator login readback'):
+            status, output, events = self.run_setup(
+                self.settings_answers + self.owner_answers + ['start-arcane'],
+                arcane_error=foundation.FoundationError('Arcane startup incomplete at ' + stage +
+                    '; existing state preserved; inspect before retry'))
+            self.assertEqual(status, 1, output)
+            self.assertIn('Arcane incomplete at: ' + stage, output)
+            self.assertIn('first Owner account/authentication', output)
+            self.assertNotIn('; Arcane health and independent administrator login/readback', output)
+            self.assertIn('Arcane is unverified', output)
+        marker = 'REPLACED-private-password-cookie-diagnostic'
+        status, output, events = self.run_setup(
+            self.settings_answers + self.owner_answers + ['start-arcane'],
+            arcane_error=foundation.FoundationError(marker))
+        self.assertEqual(status, 1)
+        self.assertNotIn(marker, output)
+        self.assertNotIn('Arcane incomplete at:', output)
+
+    def test_arcane_decline_eof_or_nonexact_approval_has_zero_arcane_effects(self):
+        for tail in ([], ['no'], ['START-ARCANE'], ['start'], ['']):
+            with self.subTest(tail=tail):
+                status, output, events = self.run_setup(self.settings_answers + self.owner_answers + tail)
+                self.assertEqual(status, 3, output)
+                self.assertEqual(sum(e[0] == 'arcane_plan' for e in events), 1)
+                self.assertFalse(any(e[0] == 'start_arcane' for e in events))
+                self.assertIn('first Owner account/authentication', output)
+                self.assertNotIn('; Arcane health and independent administrator login/readback', output)
+        # A declined/failed account cannot reach even Arcane's prepared-state inspection.
+        for tail, options in (([], {}), (['no'], {}), (['create-owner'], {'owner_status': 1})):
+            status, output, events = self.run_setup(
+                self.settings_answers + self.owner_answers[:-1] + tail, **options)
+            self.assertFalse(any(e[0] in ('arcane_plan', 'start_arcane') for e in events))
+
+    def test_cli_calls_actual_arcane_plan_and_start_with_fake_runtime_only(self):
+        import tempfile
+        from bootstrap import foundation as f
+        from bootstrap.tests.test_secret_custody import FakeRunner
+        real_plan, real_start, real_verify = f.arcane_plan, f.start_arcane, f.verify
+        real_open, real_geteuid = os.open, os.geteuid
+        custody = FakeRunner()
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(f.Runtime, 'run', side_effect=AssertionError('real runtime forbidden')), \
+                mock.patch('socket.create_connection', side_effect=AssertionError('real HTTP forbidden')):
+            settings = f.Settings(Path(directory), '192.168.50.10', '10.71.0.0/24',
+                                  os.getuid(), os.getgid())
+            crypto = mock.Mock()
+            crypto.signing_key.return_value = 'REPLACED-runtime-signing-key'
+            crypto.client_digest.return_value = 'REPLACED-runtime-digest'
+            # Local disposable files/Git only; no real crypto/container/network operation.
+            f.prepare(settings, approval=f.plan(settings)['approval'], crypto=crypto, custody=custody)
+            def snapshot():
+                return {str(p): (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_mode)
+                        for p in settings.root.rglob('*') if p.is_file()}
+            before = snapshot()
+            runtime = mock.Mock(spec=f.Runtime)
+            runtime.probe_arcane.return_value = {'admin_verified': True}
+
+            def actual_plan(_settings):
+                # Restore only read-only custody access for this disposable fixture.
+                with mock.patch.object(f, 'verify', real_verify), mock.patch('os.open', real_open), \
+                        mock.patch('os.geteuid', real_geteuid):
+                    return real_plan(settings, custody=custody)
+
+            def actual_start(_settings, *, approval):
+                with mock.patch.object(f, 'arcane_plan', real_plan), \
+                        mock.patch.object(f, 'verify', real_verify), mock.patch('os.open', real_open), \
+                        mock.patch('os.geteuid', real_geteuid):
+                    return real_start(settings, approval=approval, runtime=runtime, custody=custody)
+
+            # Full receipt requires health *and* independent administrator readback.
+            for failure in (None, 'image', 'health', 'login', 'non-admin', 'decline', 'eof'):
+                runtime.reset_mock()
+                runtime.check_projects.side_effect = (f.FoundationError('REPLACED-private-image')
+                                                       if failure == 'image' else None)
+                runtime.start_service.side_effect = (f.FoundationError('REPLACED-private-health')
+                                                      if failure == 'health' else None)
+                runtime.probe_arcane.side_effect = (f.FoundationError('REPLACED-private-login')
+                                                     if failure == 'login' else None)
+                runtime.probe_arcane.return_value = {'admin_verified': failure != 'non-admin'}
+                tail = [] if failure == 'eof' else ['no' if failure == 'decline' else 'start-arcane']
+                status, output, events = self.run_setup(
+                    self.settings_answers + self.owner_answers + tail,
+                    arcane_callbacks=(actual_plan, actual_start))
+                with self.subTest(failure=failure):
+                    self.assertEqual(status, 3 if failure in (None, 'decline', 'eof') else 1, output)
+                    self.assertEqual(snapshot(), before)
+                    self.assertEqual(custody.generate_count, 1)
+                    self.assertNotIn('REPLACED-private-', output)
+                    self.assertIn('first Owner account/authentication', output)
+                    proof = '; Arcane health and independent administrator login/readback'
+                    if failure is None:
+                        self.assertIn(proof, output)
+                        self.assertEqual(runtime.mock_calls, [
+                            mock.call.check_projects(settings, projects=('arcane',)),
+                            mock.call.ensure_network(settings),
+                            mock.call.start_service(settings, 'arcane', 'arcane'),
+                            mock.call.check_projects(settings, projects=('arcane',)),
+                            mock.call.probe_arcane(settings)])
+                    else:
+                        self.assertNotIn(proof, output)
+                    if failure in ('decline', 'eof'):
+                        self.assertEqual(runtime.mock_calls, [])
+                    if failure in ('image', 'health'):
+                        runtime.probe_arcane.assert_not_called()
 
     def test_partial_start_failure_reports_exact_bounded_readback(self):
         from bootstrap import foundation

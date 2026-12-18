@@ -383,7 +383,7 @@ archive packaging and disposable-VM qualification remain release work. No usable
 homepage or successful release is claimed by this slice. Recovery remains
 incomplete until off-host backups and a demonstrated restore exist.
 
-## Guided identity/routing increment (not the full installer)
+## Guided identity/routing/Arcane increment (not the full installer)
 
 For controlled qualification on a host with **already installed, qualified
 prerequisites**, a local root operator can run:
@@ -407,7 +407,7 @@ routing CIDR and reviewed numeric Caddy/Arcane ownership. Production paths are
 canonical; there is no alternate-root runtime option. It displays the real
 `foundation.plan` result (exact-input/config-byte-bound approval, file/state paths,
 image digests, ownership, secret artifact names, custody and outstanding gates),
-validated ingress, routes and ports. Then three **separate** exact confirmations
+validated ingress, routes and ports. Then four **separate** exact confirmations
 control real existing APIs:
 
 1. `prepare`: `foundation.prepare`, then `foundation.verify` read-back. This
@@ -416,13 +416,37 @@ control real existing APIs:
    but does not start their services.
 2. `start`: `foundation.start` creates/verifies routing, starts LLDAP → Caddy →
    Authelia without recreation, reads back health, exports only the public CA root
-   and verifies trusted issuer discovery/JWKS. Arcane/Homarr remain configured only.
+   and verifies trusted issuer discovery/JWKS. Arcane/Homarr remain configured only
+   at this stage; later Arcane startup requires its own approval.
 3. `create-owner`: after collecting nonsecret username/email/display name,
    `foundation.first_owner` delegates to the existing canonical-path account CLI.
    Only that workflow reads a password privately from `/dev/tty` when required;
    this installer accepts no password argument or environment input. Existing
    exact completed accounts do not reset passwords; pending/conflicting state
    uses the approved identity workflow, not a second account implementation.
+4. `start-arcane`: only after verified identity/routing and first Owner, display
+   the exact `foundation.arcane_plan` (prepared-state/current-generation-bound
+   approval, pinned image, project path, no host ports, independent authority and
+   login effects). Arcane mounts the rootful Docker socket and has
+   **host-root-equivalent authority**, even with a read-only project bind. Its
+   independent local administrator is not the household Owner; OIDC remains off.
+   Exact confirmation invokes `foundation.start_arcane` with that plan receipt.
+   The adapter checks conflicts and the already-local exact image, starts only
+   Arcane without recreation or image pulls, verifies actual container health,
+   then authenticates the independent administrator and reads back global-admin
+   state over trusted TLS. Login creates session/activity metadata; it never
+   resets credentials. Only the returned `arcane-ready` receipt is reported as
+   health plus administrator read-back verified. No credential or session is
+   printed, passed as a CLI argument or accepted by this wizard.
+
+Missing, nonexact, declined or EOF Arcane approval causes **zero Arcane runtime
+effects**, including no login. A missing local pinned image, health failure,
+login failure or missing readiness receipt leaves Arcane unverified, preserves
+verified identity/routing/Owner and returns failure (`1`), with only closed
+stage diagnostics. There is no reset, implicit pull, rollback or automatic retry;
+inspect the exact image/project and [Arcane recovery procedure](../platform/arcane/README.md)
+before rerunning with the same settings/account. A fully verified Arcane stage
+still returns partial exit `3`: Homarr/dashboard work is not done.
 
 Decline/EOF before preparation approval has no effects. Declining or interrupting
 later leaves previously approved work intact; the summary distinguishes verified
@@ -435,20 +459,31 @@ A missing runtime secret generation after reboot is still a recovery gate.
 Exit `0` means help/preview or cancellation before any mutation, `1` means refusal
 or failed/uncertain execution, `2` means invalid arguments or missing terminal/root
 authority, and `3` means approved partial work was verified or left in place but
-**full installation remains incomplete**, including when identity/routing and the
-first Owner succeed. No status claims five-service/dashboard readiness. Arcane
-startup/local administration, Homarr onboarding/private dashboard ACLs, client
-DNS/trust, boot-time reprojection, reboot qualification, the release archive and
-assembled disposable-VM acceptance remain release gates. Recovery remains
+**full installation remains incomplete**, including when identity/routing, the
+first Owner and Arcane succeed. No status claims five-service/dashboard readiness.
+The operator summary distinguishes Arcane verified/unverified and points to
+[Homarr onboarding/private board ACL procedures](../platform/homarr/README.md),
+the three LAN DNS names to direct to the reviewed ingress, and the exported
+public Caddy root at `/srv/wildstone/config/platform/caddy/wildstone-local-root.crt`
+for client trust. Never export Caddy private keys. Homarr startup/onboarding/private
+dashboard ACLs, client DNS/trust, boot-time reprojection, reboot qualification,
+the release archive and assembled disposable-VM acceptance remain release gates. Recovery remains
 incomplete without independent key escrow, off-host backup and tested restore.
 
 Source-only wiring verification:
 
 ```bash
-python3 -B -m unittest bootstrap.tests.test_install -v
+python3 -B -m unittest bootstrap.tests.test_install bootstrap.tests.test_foundation_arcane -v
+python3 -B tools/architecture/check_boundaries.py
 ```
 
-These tests use isolated mocked preparation/runtime/account callbacks with escaped
+These explicit fake-only modules use isolated preparation/runtime/account callbacks with escaped
 filesystem, Docker/process and socket operations guarded. They verify approval
 ordering, actual plan binding, read-back gates, refusal/redaction and partial
-status; they are **not** evidence of real service deployment or full qualification.
+status. The CLI tests also call the actual `arcane_plan`/`start_arcane` functions
+against a disposable prepared filesystem with fake custody/crypto/runtime,
+checking health/login/image failures, non-admin read-back, refusal and unchanged
+files. They are **not** evidence of real service deployment or full qualification.
+No Docker, VM, package or live HTTP operations are needed for these commands.
+Stop Arcane and verify it stopped before custody/reset/restore; retain independent
+SSH/direct Compose recovery and follow [recovery/README.md](../recovery/README.md).
