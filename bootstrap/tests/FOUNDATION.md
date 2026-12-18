@@ -221,3 +221,91 @@ match the unchanged worktree bytes. The summary records 23 proposed new packages
 one upgrade and **no adapter installation executed**. The complete foundation
 smoke remains paused pending capacity confirmation and resolution of the Git
 closure; no next production foundation runtime stage was reached.
+
+## Read-only Git pin investigation: source alignment decision
+
+A lightweight follow-up on 2026-12-18 UTC verified Ubuntu archive signatures
+with `gpgv` and the installed Ubuntu archive keyring, then verified each downloaded
+`main/binary-amd64/Packages.xz` SHA-256 against its signed `InRelease`.
+No apt trust override, VM launch, system apt update, install or source write was
+used. These were fresh metadata observations, not a repeat of guest acceptance.
+
+| Current accepted pocket | Available Perl version | Verified compressed index SHA-256 |
+| --- | --- | --- |
+| noble | `5.38.2-3.2build2` | `2a6a199e1031a5c279cb346646d594993f35b1c03dd4a82aaa0323980dd92451` |
+| noble-updates | `5.38.2-3.2ubuntu0.8` | `689044ed75704d7fdbaa25716a82e55f7b692fda66f743750bcb8e127f0bad42` |
+| noble-security | `5.38.2-3.2ubuntu0.9` | `011f63fee244915483d764fbd01f7e467951a000b8a16932fc6e434137e5fd52` |
+| noble-backports | none | `b962c8d83acab25c27b3367cf94b8566d0da28bdf696eb324c263836d9e41a94` |
+
+Every available `perl` package requires **exactly matching `perl-base`**.
+The image's installed `5.38.2-3.2ubuntu0.7` therefore cannot be preserved by merely
+pinning packages from these current indices. Git itself remains
+`1:2.43.0-1ubuntu7.5`; changing its pin does not remove its `perl` dependency.
+The moving minimal image's published manifest also still reported Perl-base
+`.7`; blindly switching to the moving image is not a demonstrated fix.
+
+Four isolated `apt-get --simulate --no-remove --no-upgrade
+--no-install-recommends install ...` probes used only private scratch config,
+lists, cache and a **focused fixture containing installed perl-base `.7`**, not
+the agent's package status or a full guest inventory:
+
+- Pinning `perl`, `libperl5.38t64` and `perl-modules-5.38` to `.7` returned `100`:
+  all three versions were absent from current indices.
+- Pinning `perl` to each available release/updates/security version while explicitly
+  retaining `perl-base=.7` returned `100` in all three cases, showing the exact
+  `perl-base (= selected-version)` mismatch. These failures are not installation
+  attempts or full-image closure qualification.
+
+### Concrete proposed source alignment (not yet approved)
+
+Ubuntu's official snapshot at
+`https://snapshot.ubuntu.com/ubuntu/20261203T000000Z`, pocket `noble-updates`,
+contains the matching `.7` packages. Its `InRelease` signature verified; its date
+was `Wed, 02 Dec 2026 19:30:48 UTC`. Its main amd64 compressed index hash is
+`461f6f837e98aeea35967a62bc5128f0cb02e642d197bf2e3e79cd7e55f88c9b`.
+The actual three public package downloads were verified against that signed index:
+
+| Package, all version `5.38.2-3.2ubuntu0.7` | Verified package SHA-256 |
+| --- | --- |
+| `perl` | `5e95eaa0db06b3eb4c669c033a6a9347f47c2923c8fd1297c7d9c553c4f8d153` |
+| `libperl5.38t64` | `134f2d9341d97b8a3582df4d646f8da19d505aa75eb42e67cefb7570c42be7cc` |
+| `perl-modules-5.38` | `8d2652aa897458aa2482be38d1d0fb26745e87450ab5b620b33180ab0078190c` |
+
+Adding **only this candidate snapshot source to the private scratch fixture** and
+pinning those three `.7` packages plus Git/Git-man `1:2.43.0-1ubuntu7.5` produced
+simulation exit `0`, with no existing-package changes or `Inst perl-base` row.
+Its 49 new packages reflect the deliberately sparse fixture, **not** a reviewed
+clean-image closure. This establishes an available matching-version route, not
+approval, complete dependency qualification or runtime success.
+
+**Recommended next decision:** approve this fixed official snapshot as a
+release-qualification source for the three matching Perl packages; retain the
+current image, current sources and Docker pins otherwise. Then, after capacity
+approval, use the existing guest discovery seam to review the exact full closure
+and source-file hashes before the normal adapter runs. Source installation needs
+an explicitly approved bounded change: the present adapter writes only its Docker
+source and must not silently add the snapshot. Keep signature verification and
+all existing-package-change refusals intact. No generic resolver is needed.
+This historical source is qualification input, not a security-maintenance policy;
+release review must explicitly accept its historical Perl version or instead
+approve baseline maintenance.
+
+Alternative: separately approve updating the qualification image's `perl-base`
+from `.7` to the reviewed current security version (`.9` at this observation),
+then checksum-pin that prepared image and requalify the complete Docker/Git
+closure. Do not turn this into an implicit installer upgrade exception. Neither
+source alignment nor baseline maintenance was applied by this investigation.
+
+Evidence remains in `${TMPDIR}/git-pin-metadata-01/`: signed releases, signature
+logs, compressed/uncompressed indices, isolated apt configuration, `versions.log`,
+`simulations.json`, the four failing simulation logs, candidate snapshot simulation
+log/JSON and the three verified public packages. Production foundation, package
+adapter and qualification policy bytes are unchanged. The capacity pause and
+full-foundation runtime/reboot/release gaps remain unchanged.
+
+Documentation-only verification: `python3 -B -m unittest
+bootstrap.tests.test_host_packages -v` passed **19 tests**; the architecture
+boundary checker reported **0 violations**; `git diff --check` passed. A local
+assertion pass matched every newly documented index/package hash and simulation
+outcome against retained evidence. No implementation/helper was added, so no new
+RED/GREEN implementation cycle or full runtime qualification is claimed.

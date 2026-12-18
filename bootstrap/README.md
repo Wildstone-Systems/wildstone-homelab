@@ -226,9 +226,16 @@ architecture `amd64`, with a dedicated `Signed-By` public key. This adapter does
 they are neither silently substituted nor replaced. A working existing local
 Engine/Compose satisfying supplied preflight policy is preserved without writes.
 
-Callers must supply a `PackagePolicy`; every field is required:
+This is a **release-maintainer API**, not an end-user setup procedure. Release
+maintainers must supply a reviewed `PackagePolicy`; every field is required.
+End users must never discover dependency closures, choose package pins or keys,
+or construct source fingerprints themselves. The eventual released CLI must
+bundle qualified inputs for its supported image/source profile and present the
+resulting operation for approval. A different source/image requires maintainer
+qualification, not instructions to hash the user's host until it passes. The
+current scope-preview CLI does not implement this installation path.
 
-- `qualification`: operator-owned review/qualification evidence reference, not a
+- `qualification`: release-owned review/qualification evidence reference, not a
   self-certifying flag. Code validates presence, not the truth of that evidence.
 - `key`, `key_sha256`: reviewed ASCII-armored Docker signing public key and its
   exact SHA-256. Obtain/review the real key through the official source. No key is
@@ -244,8 +251,9 @@ Callers must supply a `PackagePolicy`; every field is required:
 - `apt_sources`: `(absolute source-file path, SHA-256)` pairs matching the complete
   existing `/etc/apt/sources.list` and `.list`/`.sources` files under
   `/etc/apt/sources.list.d`, excluding this adapter's dedicated source. The hashes
-  cover UTF-8 contents. The local administrator must review these sources and
-  the existing apt configuration/keyrings as part of qualification; this is not
+  cover UTF-8 contents. Release qualification must review these sources and
+  the existing apt configuration/keyrings; the local administrator approves the
+  resulting installation operation, not a hand-built fingerprint policy. This is not
   hostile-root/host attestation. No unrelated source is rewritten.
 
 The adapter unit tests use deliberately synthetic package versions and a
