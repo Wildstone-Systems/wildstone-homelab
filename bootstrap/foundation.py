@@ -434,6 +434,8 @@ def _write_new(path, value, mode=0o600):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
     with os.fdopen(fd, 'wb') as stream:
+        # Set exact intended permissions on this new file, independent of umask.
+        os.fchmod(stream.fileno(), mode)
         stream.write(value)
         stream.flush()
         os.fsync(stream.fileno())

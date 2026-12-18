@@ -101,6 +101,49 @@ class FoundationTests(unittest.TestCase):
             self.assertEqual(before, {str(p): (p.read_bytes(), p.stat().st_mtime_ns)
                                      for p in root.rglob('*') if p.is_file()})
 
+    def test_restrictive_umask_preparation_verifies_and_reruns_without_changes(self):
+        from bootstrap import foundation as f
+        from bootstrap.tests.test_secret_custody import FakeRunner
+        from unittest import mock
+        crypto = mock.Mock()
+        crypto.signing_key.return_value = 'REPLACED-runtime-signing-key'
+        crypto.client_digest.return_value = 'REPLACED-runtime-digest'
+        with tempfile.TemporaryDirectory() as directory:
+            settings = f.Settings(Path(directory), '192.168.50.10', '172.28.0.0/24', os.getuid(), os.getgid())
+            custody = FakeRunner()
+            approval = f.plan(settings)['approval']
+            previous_umask = os.umask(0o077)
+            try:
+                report = f.prepare(settings, approval=approval, crypto=crypto, custody=custody)
+                self.assertEqual(report['status'], 'configured')
+                for path in f._configuration(settings):
+                    expected = 0o644 if path.name == 'Caddyfile' else (
+                        0o640 if path.is_relative_to(f._layout(settings).repo / 'projects') else 0o600)
+                    self.assertEqual(path.stat().st_mode & 0o777, expected)
+                f.verify(settings, custody=custody)
+                before = {str(p): (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns)
+                          for p in settings.root.rglob('*') if p.is_file()}
+                generation = os.readlink(f._layout(settings).runtime / 'current')
+                crypto.reset_mock()
+                report = f.prepare(settings, approval=approval, crypto=crypto, custody=custody)
+                self.assertEqual(report['status'], 'verified-existing')
+                crypto.check_dependencies.assert_not_called()
+                crypto.signing_key.assert_not_called()
+                crypto.client_digest.assert_not_called()
+                self.assertEqual(custody.generate_count, 1)
+                self.assertEqual(os.readlink(f._layout(settings).runtime / 'current'), generation)
+                self.assertEqual(before, {
+                    str(p): (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns)
+                    for p in settings.root.rglob('*') if p.is_file()})
+                existing = f._layout(settings).repo / 'projects/identity/compose.yaml'
+                existing.chmod(0o600)
+                with self.assertRaises(f.FoundationError):
+                    f.prepare(settings, approval=approval, crypto=crypto, custody=custody)
+                self.assertEqual(existing.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(existing.read_bytes(), before[str(existing)][0])
+            finally:
+                os.umask(previous_umask)
+
     def test_missing_reviewed_tools_refuses_before_writes(self):
         from bootstrap import foundation as f
         from unittest import mock
@@ -264,15 +307,25 @@ class FoundationTests(unittest.TestCase):
             settings = f.Settings(Path(directory), '192.168.50.10', '172.28.0.0/24', os.getuid(), os.getgid())
             target = f._layout(settings).repo / 'platform/caddy/wildstone-local-root.crt'
             target.parent.mkdir(parents=True)
-            with mock.patch.object(runtime, 'compose', return_value=cert) as compose:
-                runtime.export_root(settings)
-                self.assertEqual(target.read_bytes(), cert)
-                self.assertEqual(target.stat().st_mode & 0o777, 0o644)
-                before = target.stat().st_mtime_ns
-                runtime.export_root(settings)
-                self.assertEqual(before, target.stat().st_mtime_ns)
-                self.assertEqual(compose.call_args.args, (settings, 'caddy', 'exec', '-T', 'caddy',
-                                 'cat', '/data/caddy/pki/authorities/local/root.crt'))
+            previous_umask = os.umask(0o077)
+            try:
+                with mock.patch.object(runtime, 'compose', return_value=cert) as compose:
+                    runtime.export_root(settings)
+                    self.assertEqual(target.read_bytes(), cert)
+                    self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+                    before = target.stat().st_mtime_ns
+                    runtime.export_root(settings)
+                    self.assertEqual(before, target.stat().st_mtime_ns)
+                    self.assertEqual(compose.call_args.args, (settings, 'caddy', 'exec', '-T', 'caddy',
+                                     'cat', '/data/caddy/pki/authorities/local/root.crt'))
+                    target.chmod(0o600)
+                    with self.assertRaisesRegex(f.FoundationError, 'public root conflict'):
+                        runtime.export_root(settings)
+                    self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(target.read_bytes(), cert)
+                    self.assertEqual(before, target.stat().st_mtime_ns)
+            finally:
+                os.umask(previous_umask)
             for bad in (key, cert + key, b'REPLACED-not-a-certificate'):
                 with mock.patch.object(runtime, 'compose', return_value=bad):
                     with self.assertRaises(f.FoundationError):
