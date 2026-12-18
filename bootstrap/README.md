@@ -369,7 +369,8 @@ qualification succeeded. Missing `--plan`, unknown arguments, abbreviated flags,
 credentials and `--apply`/`--yes` are refused with exit `2` and no plan output.
 Argument diagnostics do not repeat supplied values. Do not put credentials in
 arguments even when testing refusal: the operating system can expose them.
-There is no approval receipt or apply path, including no no-op apply.
+There is no approval receipt or apply path for `--plan`, including no no-op apply.
+The separate bounded `--setup` increment below is not a complete installer.
 
 The ordering is a logical prerequisite overview, not commands for deploying the
 shared identity project twice. Current Compose definitions remain authoritative
@@ -381,3 +382,73 @@ onboarding/private administration board ACLs, safe resume, final read-back,
 archive packaging and disposable-VM qualification remain release work. No usable
 homepage or successful release is claimed by this slice. Recovery remains
 incomplete until off-host backups and a demonstrated restore exist.
+
+## Guided identity/routing increment (not the full installer)
+
+For controlled qualification on a host with **already installed, qualified
+prerequisites**, a local root operator can run:
+
+```bash
+python3 -B -m bootstrap.install --setup --policy /path/to/qualified-policy.json
+```
+
+This requires an interactive terminal. It runs existing strict preflight before
+any mutation and checks installed Git, SOPS, age-keygen, OpenSSL and Docker.
+Qualified policy comes from the maintainer's qualification process, **not** the
+schema fixture; a successful parse does not establish provenance or qualification.
+This increment does not install packages, resolve the outstanding signed Git/
+other acquisition policy, or qualify arbitrary preinstalled tool versions.
+Clean-host prerequisite acquisition and release-owned policy bundling remain
+separate release work. Missing prerequisites refuse with instructions, not an
+alternate installer or fabricated pass.
+
+The wizard collects only the fixed LAN profile's ingress IPv4, nonoverlapping
+routing CIDR and reviewed numeric Caddy/Arcane ownership. Production paths are
+canonical; there is no alternate-root runtime option. It displays the real
+`foundation.plan` result (exact-input/config-byte-bound approval, file/state paths,
+image digests, ownership, secret artifact names, custody and outstanding gates),
+validated ingress, routes and ports. Then three **separate** exact confirmations
+control real existing APIs:
+
+1. `prepare`: `foundation.prepare`, then `foundation.verify` read-back. This
+   includes complete secret generation/projection and may run/remove the pinned
+   private-PTY Authelia digest helper container. It configures all four projects
+   but does not start their services.
+2. `start`: `foundation.start` creates/verifies routing, starts LLDAP → Caddy →
+   Authelia without recreation, reads back health, exports only the public CA root
+   and verifies trusted issuer discovery/JWKS. Arcane/Homarr remain configured only.
+3. `create-owner`: after collecting nonsecret username/email/display name,
+   `foundation.first_owner` delegates to the existing canonical-path account CLI.
+   Only that workflow reads a password privately from `/dev/tty` when required;
+   this installer accepts no password argument or environment input. Existing
+   exact completed accounts do not reset passwords; pending/conflicting state
+   uses the approved identity workflow, not a second account implementation.
+
+Decline/EOF before preparation approval has no effects. Declining or interrupting
+later leaves previously approved work intact; the summary distinguishes verified
+stages from attempted/unknown work. Known startup failure stages report only
+read-backs guaranteed by the foundation API; arbitrary exception/tool details and
+invalid input values are never echoed. Reruns pass through underlying exact-state
+verification and conflict refusal, without a generic journal, reset or rollback.
+A missing runtime secret generation after reboot is still a recovery gate.
+
+Exit `0` means help/preview or cancellation before any mutation, `1` means refusal
+or failed/uncertain execution, `2` means invalid arguments or missing terminal/root
+authority, and `3` means approved partial work was verified or left in place but
+**full installation remains incomplete**, including when identity/routing and the
+first Owner succeed. No status claims five-service/dashboard readiness. Arcane
+startup/local administration, Homarr onboarding/private dashboard ACLs, client
+DNS/trust, boot-time reprojection, reboot qualification, the release archive and
+assembled disposable-VM acceptance remain release gates. Recovery remains
+incomplete without independent key escrow, off-host backup and tested restore.
+
+Source-only wiring verification:
+
+```bash
+python3 -B -m unittest bootstrap.tests.test_install -v
+```
+
+These tests use isolated mocked preparation/runtime/account callbacks with escaped
+filesystem, Docker/process and socket operations guarded. They verify approval
+ordering, actual plan binding, read-back gates, refusal/redaction and partial
+status; they are **not** evidence of real service deployment or full qualification.

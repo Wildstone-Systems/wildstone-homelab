@@ -1,6 +1,132 @@
-"""Read-only foundation scope preview; installation is not implemented."""
+"""Read-only scope preview and bounded identity/routing terminal setup."""
 
 import argparse
+import io
+import json
+import os
+from pathlib import Path
+import sys
+
+
+def _setup(policy):
+    # Imports are deliberately lazy: --plan remains free of inspection/tool calls.
+    from bootstrap import foundation, preflight
+
+    verified = []
+    attempted = 'none'
+    try:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            print('Setup refused: use an interactive local terminal; passwords use private /dev/tty.')
+            return 2
+        if os.geteuid() != 0:
+            print('Setup refused: local root authority is required; no changes made.')
+            return 2
+        print('Identity/routing increment only, NOT a complete installer release.\n'
+              'Requires already installed prerequisites and a maintainer-qualified preflight policy.\n'
+              'No package acquisition or qualification is performed; fixtures are not release policy.')
+        report_output, diagnostics = io.StringIO(), io.StringIO()
+        result = preflight.main(['--policy', policy], stdout=report_output, stderr=diagnostics)
+        if result != 0:
+            print('Setup refused: strict preflight did not pass. Run python3 -m bootstrap.preflight '
+                  '--policy with the qualified policy; resolve its refusals before retrying. '
+                  'Missing Docker/Compose requires the separately reviewed prerequisite path; '
+                  'Git/SOPS/age acquisition is not provided here. No changes made.')
+            return 1
+        report = json.loads(report_output.getvalue())
+        if report['result'] not in ('pass', 'warn'):
+            raise ValueError
+        foundation.Runtime().check_dependencies()
+        ingress = input('Private RFC1918 ingress IPv4 address: ')
+        subnet = input('Nonoverlapping RFC1918 routing subnet (CIDR): ')
+        uid = int(input('Reviewed Caddy/Arcane numeric UID: '))
+        gid = int(input('Reviewed Caddy/Arcane numeric GID: '))
+        settings = foundation.Settings(Path('/'), ingress, subnet, uid, gid)
+        plan = foundation.plan(settings)
+        print('Exact foundation preparation plan (paths, images, custody, ownership and gates):')
+        print(json.dumps(plan, indent=2, sort_keys=True))
+        print('Validated private ingress: ' + settings.ingress)
+        print('Fixed routes: https://auth.wildstone.home.arpa, https://wildstone.home.arpa, '
+              'https://arcane.wildstone.home.arpa. Caddy binds ingress TCP 80/443; '
+              'LLDAP administration stays loopback 127.0.0.1:17170.\n'
+              'Preparation creates/verifies configuration, Git/SOPS/age custody, durable state '
+              'and one complete secret projection. It may pull/run/remove the pinned Authelia '
+              'private-PTY digest helper. It does NOT start the foundation services.\n'
+              'Existing exact state is verified, never silently overwritten or regenerated.')
+        if input('Type prepare to approve ONLY this preparation: ') != 'prepare':
+            print('Declined; no changes made.')
+            return 0
+        attempted = 'preparation'
+        foundation.prepare(settings, approval=plan['approval'])
+        foundation.verify(settings)
+        verified.append('preparation/configuration/current secret generation')
+        print('Preparation verified. Separate startup approval: create/verify wildstone-routing; '
+              'Compose up --no-recreate LLDAP -> Caddy -> Authelia, verify health, '
+              'export public Caddy root, verify trusted issuer discovery/JWKS. '
+              'Arcane/Homarr will NOT be started or onboarded.')
+        if input('Type start to approve identity/routing startup: ') != 'start':
+            return 3
+        attempted = 'identity/routing startup'
+        foundation.start(settings, approval=plan['approval'])
+        verified.append('LLDAP/Caddy/Authelia health and trusted issuer discovery/JWKS')
+        username = input('First Owner username (nonsecret): ')
+        email = input('First Owner email (nonsecret): ')
+        display_name = input('First Owner display name (nonsecret): ')
+        print('The existing first-Owner workflow validates identity, preserves conflicts and '
+              'resumes pending accounts. It reads the password ONLY through private /dev/tty '
+              'when needed, authenticates it before household grants, and verifies account state. '
+              'Household Owner does not grant Arcane/root authority.')
+        if input('Type create-owner to approve this account operation: ') != 'create-owner':
+            return 3
+        attempted = 'first Owner'
+        if foundation.first_owner(settings, approval=plan['approval'], username=username,
+                                  email=email, display_name=display_name) != 0:
+            print('First Owner incomplete; preserve state and rerun with the same identity.')
+            return 1
+        verified.append('first Owner account/authentication or exact already-present account')
+        return 3
+    except (EOFError, KeyboardInterrupt):
+        print('Input cancelled; no further operations attempted.')
+        return 3 if attempted != 'none' else 0
+    except Exception as error:
+        # Decode only the approved start API's closed, redacted stage messages.
+        # Everything else (including arbitrary tool/exception text) stays private.
+        startup_verified = {
+            'network': (), 'lldap': (), 'caddy': ('LLDAP health',),
+            'authelia': ('LLDAP health', 'Caddy health/public root export'),
+            'trusted issuer readback': ('LLDAP health', 'Caddy health/public root export',
+                                       'Authelia health'),
+        }
+        if attempted == 'identity/routing startup' and isinstance(error, foundation.FoundationError):
+            for stage, completed in startup_verified.items():
+                if str(error) == 'startup incomplete at ' + stage + '; existing state preserved':
+                    print('Startup incomplete at: ' + stage)
+                    verified.extend(completed)
+                    break
+        if attempted == 'none' and isinstance(error, foundation.FoundationError):
+            for tool in ('sops', 'age-keygen', 'openssl', 'docker', 'git'):
+                if str(error) == 'reviewed dependency unavailable: ' + tool:
+                    print('Missing installed dependency: ' + tool + '. '
+                          'Resolve through reviewed acquisition/qualification before retrying.')
+                    break
+        # Never echo raw inputs, private paths, tool output or exception details.
+        print('Setup refused or incomplete at ' + (
+            'prerequisite inspection/settings validation (before mutation)' if attempted == 'none'
+            else attempted) + '. '
+              'Preserve existing state; inspect prerequisites/conflicts before rerunning. '
+              'Required installed tools: Docker/Compose, Git, SOPS, age-keygen, OpenSSL. '
+              'Use qualified inputs and reviewed acquisition; no automatic installation/fallback.')
+        return 1
+    finally:
+        print('Verified this run: ' + ('; '.join(verified) if verified else 'none') + '.')
+        if attempted != 'none':
+            print('Attempted through: ' + attempted + '; failed/unknown work is not verified. '
+                  'State is preserved; no automatic rollback or retry.')
+        print('Arcane/Homarr: configured only if preparation verified; startup, onboarding and '
+              'dashboard NOT completed. Full installation incomplete. '
+              'DNS/client CA trust, boot-time secret reprojection/reboot qualification, release '
+              'archive and full five-service qualification remain outstanding. '
+              'Recovery: incomplete until independent age escrow, off-host backup and tested restore. '
+              'SSH/direct Compose remain independent recovery paths.')
 
 
 class _PlanParser(argparse.ArgumentParser):
@@ -13,8 +139,9 @@ def main(argv=None):
     parser = _PlanParser(
         prog='python3 -m bootstrap.install',
         description=(
-            'Foundation plan-only preview: no host inspection or mutation. '
-            'Installation and approval to apply are not implemented.'
+            'Read-only plan-only preview: no host inspection or mutation, or '
+            'guided identity/routing setup with separately approved preparation/start/account steps. '
+            'Full five-service installation is not implemented.'
         ),
         allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -25,9 +152,19 @@ def main(argv=None):
             'and client CA trust. None are verified here. Use --plan for details.'
         ),
     )
-    parser.add_argument('--plan', action='store_true', required=True,
-                        help='inspect foundation scope only; not an executable deployment plan')
-    parser.parse_args(argv)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--plan', action='store_true',
+                      help='inspect foundation scope only; not an executable deployment plan')
+    mode.add_argument('--setup', action='store_true',
+                      help='guided identity/routing increment; full installer not implemented')
+    parser.add_argument('--policy', help='maintainer-qualified preflight policy; required for --setup')
+    arguments = parser.parse_args(argv)
+    if arguments.setup:
+        if not arguments.policy:
+            parser.error('policy required')
+        return _setup(arguments.policy)
+    if arguments.policy is not None:
+        parser.error('policy only allowed with setup')
     print("""Foundation scope preview (plan-only; not an executable deployment plan)
 Preflight: NOT RUN. Services are not installed or verified by this command.
 No packages, files, secrets, networks, accounts or containers are changed.
