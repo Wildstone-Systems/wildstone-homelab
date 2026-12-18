@@ -143,6 +143,15 @@ class ComposeContractTests(unittest.TestCase):
         self.assertNotIn(8080, targets)
         self.assertEqual({80, 443}, targets)
 
+    def test_foundation_canonical_names_resolve_to_ingress_on_routing(self) -> None:
+        # OIDC clients must reach the canonical HTTPS issuer through Caddy,
+        # not depend on the host's optional LAN DNS configuration.
+        self.assertEqual(
+            ["wildstone-caddy", "wildstone.home.arpa", "auth.wildstone.home.arpa",
+             "arcane.wildstone.home.arpa"],
+            self.model["services"]["caddy"]["networks"]["routing"]["aliases"],
+        )
+
     def test_caddy_uses_the_external_routing_network(self) -> None:
         service = self.model["services"]["caddy"]
 
