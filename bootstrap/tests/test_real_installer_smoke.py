@@ -229,6 +229,14 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(module.public_image_error(normalized.encode(), reference), normalized)
 
 
+class PrerequisiteDiagnosticTests(unittest.TestCase):
+    def test_failure_categories_never_export_arbitrary_exception_text(self):
+        module = guest_module()
+        self.assertEqual(module.prerequisite_error_code(RuntimeError('operation changed; review fresh plan')),
+                         'operation changed; review fresh plan')
+        self.assertEqual(module.prerequisite_error_code(RuntimeError('REPLACED-private-detail')), 'RuntimeError')
+
+
 class ArcaneDiagnosticTests(unittest.TestCase):
     def test_http_evidence_contains_status_and_authority_not_session_secrets(self):
         module = guest_module()

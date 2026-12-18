@@ -245,6 +245,64 @@ def load_release():
     return source, foundation, settings
 
 
+def prerequisite_error_code(error):
+    known = ('operation changed; review fresh plan', 'signed package metadata acquisition failed',
+             'tool artifact acquisition or checksum failed; no install attempted',
+             'package simulation failed; no install attempted', 'unrecognized package simulation',
+             'package command failed; no automatic retry', 'OS package changes/removals require policy revision; installation refused')
+    return str(error) if str(error) in known else type(error).__name__
+
+
+def invoke_cli():
+    """Observe only closed prerequisites outcomes around the actual extracted CLI."""
+    load_release()
+    from bootstrap import prerequisites, install
+    trace = []
+    download, execute, apt = prerequisites._download, prerequisites.execute, prerequisites._apt
+    def observed_download(url):
+        row = {'tool': next((n for n, spec in prerequisites.TOOLS.items() if spec['url'] == url), 'other')}
+        trace.append(row)
+        try:
+            data = download(url)
+            row['artifact_bytes'] = len(data)
+            return data
+        except Exception as error:
+            row['error_class'] = type(error).__name__
+            row['http_code'] = getattr(error, 'code', None)
+            raise
+    def observed_apt(runner, argv, config):
+        row = {'apt_operation': 'simulate' if '--simulate' in argv else 'update' if 'update' in argv else 'install'}
+        trace.append(row)
+        try:
+            result = apt(runner, argv, config)
+            row['returncode'] = result.returncode
+            if result.returncode:
+                text = (result.stdout + '\n' + result.stderr).lower()
+                row['error_codes'] = [code for code in ('could not resolve', 'failed to fetch',
+                    'no_pubkey', 'connection failed', 'timed out', 'not signed',
+                    'unmet dependencies', 'could not get lock') if code in text]
+            return result
+        except Exception as error:
+            row['error_code'] = prerequisite_error_code(error)
+            raise
+    def observed_execute(*args, **kwargs):
+        try:
+            result = execute(*args, **kwargs)
+            trace.append({'execute_status': result.status})
+            return result
+        except Exception as error:
+            trace.append({'execute_error': prerequisite_error_code(error)})
+            raise
+    prerequisites._download, prerequisites.execute, prerequisites._apt = observed_download, observed_execute, observed_apt
+    try:
+        return install.main(['--setup'])
+    finally:
+        path = STATE / 'primary-prerequisite-trace.json'
+        if path.exists():
+            path.unlink()
+        write_private(path, json.dumps(trace).encode())
+
+
 def setup(digest):
     import secrets
     import sys
@@ -256,11 +314,9 @@ def setup(digest):
         stream.write('\n10.0.2.15 ' + ' '.join(HOSTS) + '\n')
     password = secrets.token_urlsafe(36)
     write_private(STATE / 'owner-credential', password.encode())
-    invocation = ('import sys;sys.path.insert(0,' + repr(str(source)) + ');'
-                  'from bootstrap.install import main;raise SystemExit(main(["--setup"]))')
     driver = ApprovalDriver(password)
     try:
-        result = private_terminal([sys.executable, '-I', '-B', '-c', invocation], driver, timeout=4700)
+        result = private_terminal([sys.executable, '-I', '-B', __file__, '--mode', 'cli'], driver, timeout=4700)
     except Exception:
         # Preserve only exact approval events, never exception or terminal text.
         return {'status': 'FAIL', 'stage': 'cli-private-tty', 'events': driver.events,
@@ -269,6 +325,8 @@ def setup(digest):
                 'start-arcane', 'start-homarr', 'onboard-homarr', 'homarr-password', 'install-boot'}
     ready = (result['returncode'] in (0, 3) and required <= set(result['events']) and
              result['markers'][MARKERS[2]] and result['markers'][MARKERS[3]])
+    trace_path = STATE / 'primary-prerequisite-trace.json'
+    result['prerequisite_trace'] = json.loads(trace_path.read_text()) if trace_path.exists() else []
     report = dict(result, status='ready-for-readback' if ready else 'FAIL',
                   operator_prerequisites=['isolated-guest-hosts', 'explicit-public-ca-client-context'],
                   workarounds=[])
@@ -563,12 +621,14 @@ def settle():
 def main():
     import argparse
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument('--mode', choices=('baseline', 'setup', 'readback', 'proof', 'settle', 'diagnose-arcane'), required=True)
+    parser.add_argument('--mode', choices=('baseline', 'setup', 'readback', 'proof', 'settle', 'diagnose-arcane', 'cli'), required=True)
     parser.add_argument('--sha256')
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise SystemExit(2)
     try:
+        if args.mode == 'cli':
+            return invoke_cli()
         if args.mode == 'baseline':
             result = baseline()
         elif args.mode == 'setup':
