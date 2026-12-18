@@ -18,6 +18,24 @@ def guest_module():
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_guest_archive_body_read_is_bounded_before_extraction(self):
+        from unittest.mock import patch, Mock
+        module = guest_module()
+        stream = Mock()
+        stream.__enter__ = Mock(return_value=stream)
+        stream.__exit__ = Mock(return_value=False)
+        stream.read.return_value = b'x' * (module.MAX_ARCHIVE + 1)
+        path = Mock()
+        path.open.return_value = stream
+        with patch.object(module, 'Path', return_value=path), \
+                patch.object(module, 'extract_release') as extract, \
+                patch.object(module, 'write_private', side_effect=AssertionError('unbounded input reached state write')):
+            with self.assertRaises(ValueError):
+                module.setup('0' * 64)
+        stream.read.assert_called_once_with(module.MAX_ARCHIVE + 1)
+        path.read_bytes.assert_not_called()
+        extract.assert_not_called()
+
     def test_verified_bytes_only_and_unsafe_members_refused(self):
         module = guest_module()
         with tempfile.TemporaryDirectory() as tmp:

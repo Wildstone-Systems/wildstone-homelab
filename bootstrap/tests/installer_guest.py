@@ -315,7 +315,10 @@ def invoke_cli():
 def setup(digest):
     import secrets
     import sys
-    raw = Path('/home/wildstone/release.tar.gz').read_bytes()
+    with Path('/home/wildstone/release.tar.gz').open('rb') as stream:
+        raw = stream.read(MAX_ARCHIVE + 1)
+    if len(raw) > MAX_ARCHIVE:
+        raise ValueError('archive body bound exceeded')
     source = extract_release(raw, digest, STATE / 'extracted')
     write_private(STATE / 'source', str(source).encode())
     # Operator prerequisite only: isolated guest DNS, not a replacement installer stage.
