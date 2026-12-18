@@ -230,7 +230,7 @@ class HomarrTests(unittest.TestCase):
         current.symlink_to(target)
         self.assertEqual(runtime.mock_calls, [])
 
-    def test_full_four_project_config_and_fourteen_secret_projection_required(self):
+    def test_full_four_project_config_and_thirteen_secret_projection_required(self):
         approval = f.homarr_plan(self.settings, custody=self.custody)['approval']
         runtime = mock.Mock(spec=f.Runtime)
         paths = list(f._configuration(self.settings)) + [

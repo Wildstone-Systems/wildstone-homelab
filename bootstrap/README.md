@@ -560,7 +560,7 @@ Outstanding release gates: actual release-owned prerequisite acquisition through
 the assembled fresh CLI; boot-helper payload integration and actual cold-boot behavior/order;
 exact-head archive closure and extracted entrypoint qualification; assembled
 clean-VM archive install, real LLDAP→Authelia→Homarr Owner login and independent
-Arcane login; real ordinary-user denial, interruption/resume and completed-rerun
+Arcane native first-sign-in handoff; real ordinary-user denial, interruption/resume and completed-rerun
 compatibility; published artifact/checksum readback and operator trial. All real
 VM/Docker/package/live-auth qualification is separate from the fake-only CLI tests.
 No source-only fake test substitutes for those gates.

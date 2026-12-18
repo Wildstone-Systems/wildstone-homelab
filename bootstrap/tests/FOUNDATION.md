@@ -14,7 +14,7 @@ projects are supported. Production uses root `/`; alternate roots are isolated
 filesystem-test fixtures, not an alternate deployment contract.
 
 - `plan(settings)` is read-only. It discloses file/state destinations, image pins,
-  the temporary Authelia digest helper, all fourteen secret paths, ownership,
+  the temporary Authelia digest helper, all thirteen secret paths, ownership,
   custody, startup order, and remaining gates. Its approval token binds the exact
   inputs, configuration bytes and adapter source. The caller must present this
   reviewed token explicitly to `prepare`, `start`, or `first_owner`.
@@ -27,8 +27,9 @@ filesystem-test fixtures, not an alternate deployment contract.
   only the three foundation Caddy routes and exact DNS records. LLDAP has no proxy
   route and remains loopback/SSH-only. The DNS fragment is an operator input; it
   does not change a household resolver.
-- One custody-schema document contains twelve identity artifacts and two Arcane
-  artifacts. The exact Homarr client plaintext feeds the pinned Authelia private
+- One custody-schema document contains twelve identity artifacts and the stable Arcane
+  encryption key. The native initial password stays private in Arcane application
+  state and is not a boot projection artifact. The exact Homarr client plaintext feeds the pinned Authelia private
   PTY digest helper; only its digest enters Authelia. RSA private-key generation
   stays in memory. There is no plaintext secret argument/environment or Git file.
   Existing custody APIs initialize, seal `foundation.sops.json`, verify and

@@ -336,7 +336,7 @@ class BuildReleaseTests(unittest.TestCase):
                          for p in current.rglob('*') if p.is_file()}
                 assert files['identity/homarr-oidc-client-secret-digest'] == hashlib.sha256(
                     files['identity/homarr-oidc-client-secret'].encode()).hexdigest()
-                print('extracted-fake-closure: five pinned images, four projects, fourteen secrets, verified rerun; no real installation')
+                print('extracted-fake-closure: five pinned images, four projects, thirteen secrets, verified rerun; no real installation')
             ''')
             result = subprocess.run([sys.executable, '-I', '-B', '-c', code],
                                     cwd=extracted, env=environment, capture_output=True,

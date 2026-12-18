@@ -107,6 +107,41 @@ class ArcaneTests(unittest.TestCase):
                 os.waitpid(child, 0)
             output.clear()
 
+    def test_private_tty_refuses_unsafe_native_file_without_revealing_it(self):
+        import secrets
+        password = secrets.token_urlsafe(32).encode()
+        path = self.settings.root / 'srv/wildstone/platform/arcane/data/initial-admin-password'
+        path.write_bytes(password + b'\n')
+        original_open = os.open
+        for kind in ('public-mode', 'symlink', 'hardlink', 'missing'):
+            path.chmod(0o600 if kind != 'public-mode' else 0o644)
+            alias = path.with_name('native-fixture')
+            if kind == 'symlink':
+                path.rename(alias)
+                path.symlink_to(alias)
+            elif kind == 'hardlink':
+                os.link(path, alias)
+            elif kind == 'missing':
+                path.rename(alias)
+            try:
+                def opened(target, flags):
+                    return 999 if target == '/dev/tty' else original_open(target, flags)
+                with self.subTest(kind=kind), mock.patch.object(f.os, 'open', side_effect=opened), \
+                        mock.patch.object(f.os, 'isatty', return_value=True), \
+                        mock.patch.object(f.os, 'tcgetpgrp', return_value=os.getpgrp()), \
+                        mock.patch.object(f.os, 'read', side_effect=[bytes([c]) for c in b'reveal\n']), \
+                        mock.patch.object(f.os, 'write') as write, mock.patch.object(f.os, 'close'):
+                    self.assertEqual(f.reveal_arcane_initial_password(self.settings), 'refuse_secret_display')
+                    self.assertFalse(any(password in call.args[1] for call in write.call_args_list))
+            finally:
+                if kind == 'symlink':
+                    path.unlink()
+                    alias.rename(path)
+                elif kind == 'hardlink':
+                    alias.unlink()
+                elif kind == 'missing':
+                    alias.rename(path)
+
     def test_private_tty_handoff_refuses_noninteractive_without_reading_secret(self):
         with mock.patch.object(f.os, 'open', side_effect=OSError), mock.patch.object(
                 f.Path, 'read_text', side_effect=AssertionError('must not acquire secret')):
