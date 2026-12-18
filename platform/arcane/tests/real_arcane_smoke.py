@@ -537,11 +537,19 @@ def prepare_layout(isolation: Isolation, root: Path, sabotage=None):
       routing:
         aliases: [wildstone-arcane]
     environment:
+      # Explicit known-credential diagnostic override, not the installer handoff.
+      ARCANE_DEFAULT_ADMIN_PASSWORD_FILE: /run/secrets/diagnostic_admin_password
       ARCANE_APP_URL: http://arcane.wildstone.home.arpa
       ARCANE_TRUSTED_PROXIES: 0.0.0.0/0
       ARCANE_PROJECTS_DIRECTORY: {root / 'projects'}
       ARCANE_AUTO_UPDATE: {"true" if sabotage == "policy" else "false"}
     volumes: !override
+      - type: bind
+        source: {password}
+        target: /run/secrets/diagnostic_admin_password
+        read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: {root / 'data'}
         target: /app/data
@@ -595,7 +603,6 @@ networks:
     env = {
         "ARCANE_DATA_PATH": str(root / "data"),
         "ARCANE_ENCRYPTION_KEY_FILE": str(encryption),
-        "ARCANE_ADMIN_PASSWORD_FILE": str(password),
         "ARCANE_DEFAULT_ADMIN_USERNAME": "arcane-smoke-admin",
         "ARCANE_TRUSTED_PROXIES": "0.0.0.0/0",
         "PUID": str(os.getuid()), "PGID": str(os.getgid()),

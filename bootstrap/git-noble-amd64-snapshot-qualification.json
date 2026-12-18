@@ -1,0 +1,40 @@
+{
+  "scope": "Disposable release-20261203 image qualification only; not a production Ubuntu source default",
+  "closure_qualified": false,
+  "snapshot_url": "https://snapshot.ubuntu.com/ubuntu/20261203T000000Z",
+  "suite": "noble-updates",
+  "signer_fingerprint": "F6ECB3762474EDA9D21B7022871920D1991BC93C",
+  "inrelease_sha256": "4aa2de1b3e7d0a78aa11c325374bc6b8c9451ec195c13be2dfa2704f7cddc680",
+  "main_amd64_packages_xz_sha256": "461f6f837e98aeea35967a62bc5128f0cb02e642d197bf2e3e79cd7e55f88c9b",
+  "source_file_sha256": "ebcb3067b86dd368f2fedcb04c4cd0a5d126816feba746484cbb89e234b856dc",
+  "preferences_file_sha256": "f27bf62ec6cb6483d4fc2eaa06969bf57db1ff7cfff20083f482aa9b5c7853b8",
+  "noble_inrelease_sha256": "cdb2f31d809f589719a53c6ad15f255b27569c4059542ada282aaa21b8e164b0",
+  "noble_main_amd64_packages_xz_sha256": "2a6a199e1031a5c279cb346646d594993f35b1c03dd4a82aaa0323980dd92451",
+  "additional_packages": [
+    ["git", "1:2.43.0-1ubuntu7.5"],
+    ["git-man", "1:2.43.0-1ubuntu7.5"],
+    ["libcurl3t64-gnutls", "8.5.0-2ubuntu10.16"],
+    ["liberror-perl", "0.17029-2"],
+    ["libgdbm-compat4t64", "1.23-5.1build1"],
+    ["libgdbm6t64", "1.23-5.1build1"],
+    ["libperl5.38t64", "5.38.2-3.2ubuntu0.7"],
+    ["perl", "5.38.2-3.2ubuntu0.7"],
+    ["perl-modules-5.38", "5.38.2-3.2ubuntu0.7"]
+  ],
+  "additional_package_sha256": {
+    "git": "ed3a35ddf6bc131de8153dcbb66ffacb62285504d4fbb9ee8f6ef0507b71b77e",
+    "git-man": "d647180da36836a43e2dbac4a589a6e882dd3b18f96885853aa35f48bfb458bf",
+    "libcurl3t64-gnutls": "f3993897876cd03ea10941c9b364965ff95d0226459f31f6c5f5b93562c80798",
+    "liberror-perl": "1907af6bf33dd8684447c09f216c675d2b8559fadd8ddace29fbf83c6fb2a636",
+    "libgdbm-compat4t64": "fb8564afd7b7d74d55207070ba50339478e22d29a39ec740dc482f069ac7ee65",
+    "libgdbm6t64": "18d6d74a5c038b458d95ba0c0909e0f086cd50bb9a0fee32697902724fc5645e",
+    "libperl5.38t64": "134f2d9341d97b8a3582df4d646f8da19d505aa75eb42e67cefb7570c42be7cc",
+    "perl": "5e95eaa0db06b3eb4c669c033a6a9347f47c2923c8fd1297c7d9c553c4f8d153",
+    "perl-modules-5.38": "8d2652aa897458aa2482be38d1d0fb26745e87450ab5b620b33180ab0078190c"
+  },
+  "snapshot_package_sha256": {
+    "libperl5.38t64": "134f2d9341d97b8a3582df4d646f8da19d505aa75eb42e67cefb7570c42be7cc",
+    "perl": "5e95eaa0db06b3eb4c669c033a6a9347f47c2923c8fd1297c7d9c553c4f8d153",
+    "perl-modules-5.38": "8d2652aa897458aa2482be38d1d0fb26745e87450ab5b620b33180ab0078190c"
+  }
+}

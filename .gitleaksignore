@@ -76,3 +76,11 @@ d9e06bee8f76ae45f5a7e1efbcca341383d5a06d:keystone/butler/fixtures_test.go:generi
 # test's "IMMICH_API_KEY=abc123", in a commit whose successors no longer
 # carry it.
 b144b5f0ef51512484bd7d0c47f14937fd7b58c6:keystone/butler/hardening_test.go:generic-api-key:25
+
+# Public signing-key provenance, not credentials: these two historical lines
+# record the SHA-256 of Docker's official Ubuntu public GPG key and its signing
+# subkey fingerprint. Verified against https://download.docker.com/linux/ubuntu/gpg
+# with SHA-256 and GPG show-only inspection. Each exception is pinned to exactly
+# one commit, file, rule and line; no rule or path-wide suppression is added.
+bf019da20644d0db63d31a4d91f69b2af779c73e:bootstrap/docker-noble-amd64-qualification.json:generic-api-key:3
+bf019da20644d0db63d31a4d91f69b2af779c73e:bootstrap/tests/PREREQUISITE-VM.md:generic-api-key:16

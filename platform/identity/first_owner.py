@@ -983,7 +983,7 @@ def _tty_password_reader() -> str:
             os.close(descriptor)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, _client_opener=None) -> int:
     try:
         arguments = build_parser().parse_args(argv)
     except CLIUsageError:
@@ -992,7 +992,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         request = OwnerRequest(arguments.username, arguments.email, arguments.display_name)
         _validate_request(request)
-        client = LLDAPHTTPClient(arguments.base_url)
+        client = LLDAPHTTPClient(arguments.base_url, opener=_client_opener)
         bind_cache: list[str] = []
 
         def bind_reader() -> str:

@@ -130,10 +130,9 @@ class ArcaneRunbookContracts(unittest.TestCase):
         self.assertIn(common + "verify", commands)
         self.assertIn(common + "project arcane", commands)
         self.assertIn('"arcane/encryption-key"', commands)
-        self.assertIn('"arcane/initial-admin-password"', commands)
+        self.assertNotIn('"arcane/initial-admin-password"', commands)
         for path in (
             "/run/wildstone/secrets/current/arcane/encryption-key",
-            "/run/wildstone/secrets/current/arcane/initial-admin-password",
         ):
             self.assertIn(path, text)
         self.assertIn("root:root 600", text)
@@ -151,7 +150,7 @@ class ArcaneRunbookContracts(unittest.TestCase):
         self.assertIn(f"docker compose --env-file /srv/wildstone/config/platform/arcane/compose.env -f platform/arcane/compose.yaml cp arcane:/app/data/initial-admin-password {path}", commands)
         self.assertIn(f"chown root:root {path}", commands)
         self.assertIn(f"chmod 0600 {path}", commands)
-        self.assertIn(f"cat {path}", commands)
+        self.assertIn(f"cat {path} > /dev/tty", commands)
         self.assertIn(f"truncate -s 0 {path}", commands)
         self.assertIn(f"rm -f {path}", commands)
         self.assertRegex(text, r"(?is)private terminal.{0,300}change.{0,120}password.{0,200}(?:sign out|log out).{0,120}(?:sign in|login)")

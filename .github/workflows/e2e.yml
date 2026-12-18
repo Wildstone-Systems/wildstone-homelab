@@ -4,12 +4,18 @@ name: e2e
 # (ADR-W002 — hosted CI never reaches Proxmox).
 on:
   workflow_dispatch:
+    inputs:
+      installer_only:
+        description: Run only fresh Python installer archive acceptance (KVM required)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   smoke-local:
+    if: ${{ !inputs.installer_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -37,6 +43,7 @@ jobs:
         run: go test -v -run TestSmoke -timeout 35m ./...
 
   engine-local:
+    if: ${{ !inputs.installer_only }}
     name: signed engine bootstrap (QEMU)
     runs-on: ubuntu-latest
     timeout-minutes: 95
@@ -66,3 +73,136 @@ jobs:
           WILDSTONE_E2E_IMAGE: /tmp/noble.img
           WILDSTONE_E2E_PLAYBOOK_BIN: /tmp/wild-playbooks
         run: go test -v -run '^TestEngine$' -timeout 85m ./...
+
+  installer-acceptance:
+    if: ${{ inputs.installer_only }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+      - name: Create private job scratch
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d "${RUNNER_TEMP:?}/installer.XXXXXX")
+          chmod 700 "$scratch"
+          echo "TMPDIR=$scratch" >> "$GITHUB_ENV"
+      - name: Install guest harness dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils openssh-client python3
+      - name: Enable hosted KVM access
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Check resources and usable KVM before image acquisition
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os
+          from pathlib import Path
+          from bootstrap.tests.real_installer_smoke import check_kvm
+          fs = os.statvfs(os.environ['TMPDIR'])
+          if fs.f_bavail * fs.f_frsize < 28 * 1024**3:
+              raise SystemExit('Installer requires at least 28 GiB real free scratch; no runner cleanup attempted')
+          available = next(int(line.split()[1]) * 1024 for line in
+                           Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))
+          if available < 5 * 1024**3:
+              raise SystemExit('Installer requires 3 GiB guest RAM plus 2 GiB available runner headroom')
+          try:
+              check_kvm()
+          except ValueError:
+              raise SystemExit('Required KVM unavailable or unusable; no TCG fallback or image acquisition')
+          PY
+      - name: Build exact checkout development archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          source_commit=$(git rev-parse HEAD)
+          test "$source_commit" = "$GITHUB_SHA"
+          git archive --format=tar "$source_commit" > "$TMPDIR/source.tar"
+          mkdir "$TMPDIR/source" "$TMPDIR/evidence"
+          # Public payload modes are required by the builder; parent stays private.
+          (umask 022; tar -xf "$TMPDIR/source.tar" -C "$TMPDIR/source")
+          cd "$TMPDIR"
+          printf '%s\n' "$source_commit" > evidence/source-commit.txt
+          sha256sum source.tar > evidence/source.sha256
+          cd source
+          sha256sum bootstrap/tests/installer_guest.py > "$TMPDIR/evidence/driver.sha256"
+          archive=$(python3 -B -m bootstrap.build_release \
+            --version "0.0.0-dev.${GITHUB_RUN_ID}" --output "$TMPDIR/build")
+          echo "INSTALLER_ARCHIVE=$archive" >> "$GITHUB_ENV"
+          (cd "$TMPDIR/build"; sha256sum "$(basename "$archive")") > "$TMPDIR/evidence/archive.sha256"
+      - name: Accept extracted installer including boot gate and reboot
+        shell: bash
+        env:
+          WILDSTONE_INSTALLER_VM: "1"
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$TMPDIR/source"
+          # Keep raw stdout/tracebacks private, never in hosted logs or artifacts.
+          python3 -B -m bootstrap.tests.real_installer_smoke \
+            --require-kvm --archive "$INSTALLER_ARCHIVE" \
+            --checksum "$INSTALLER_ARCHIVE.sha256" --output "$TMPDIR/acceptance" \
+            > "$TMPDIR/acceptance-private.log" 2>&1
+      - name: Export sanitized verdict
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${TMPDIR:-}" ]]; then
+            echo 'No private scratch or installer report was created'
+            exit 0
+          fi
+          umask 077
+          mkdir -p "$TMPDIR/evidence"
+          python3 -B - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          root = Path(os.environ['TMPDIR'])
+          source = root / 'acceptance/report.json'
+          result = {'status': 'NO-REPORT', 'stage': 'not-reported'}
+          if not source.is_file():
+              print('No installer report: preparation/preflight failed or acceptance was interrupted')
+          else:
+              report = json.loads(source.read_text())
+              stages = {'image', 'boot', 'baseline', 'extracted-cli', 'application-readback',
+                        'one-reboot', 'failed-cli-diagnostic-held'}
+              if report.get('status') not in {'PASS', 'FAIL'} or report.get('stage') not in stages:
+                  raise SystemExit('unknown report schema refused')
+              result = {key: report[key] for key in ('status', 'stage')}
+              if report.get('accelerator') != 'kvm':
+                  raise SystemExit('non-KVM evidence refused')
+              result['accelerator'] = 'kvm'
+              for key in ('archive_sha256', 'driver_sha256', 'image_sha256'):
+                  value = report.get(key)
+                  if not isinstance(value, str) or not re.fullmatch('[0-9a-f]{64}', value):
+                      raise SystemExit('invalid digest evidence refused')
+                  result[key] = value
+              for key in ('cleanup_verified', 'reboot_verified'):
+                  if type(report.get(key)) is not bool:
+                      raise SystemExit('invalid boolean evidence refused')
+                  result[key] = report[key]
+          # Never copy nested guest results, runtime identities, logs or terminal data.
+          (root / 'evidence/report.json').write_text(json.dumps(result, indent=2) + '\n')
+          print(json.dumps(result, sort_keys=True))
+          PY
+      - name: Retain only sanitized evidence
+        if: ${{ always() && env.TMPDIR != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: installer-acceptance-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            ${{ env.TMPDIR }}/evidence/report.json
+            ${{ env.TMPDIR }}/evidence/source-commit.txt
+            ${{ env.TMPDIR }}/evidence/source.sha256
+            ${{ env.TMPDIR }}/evidence/archive.sha256
+            ${{ env.TMPDIR }}/evidence/driver.sha256
