@@ -75,6 +75,22 @@ class OwnerTransportTests(unittest.TestCase):
             with self.assertRaises(f.FoundationError), opener(Request('http://127.0.0.1:17170/api/graphql', data=b'{}'), timeout=5):
                 pass
 
+    def test_redirect_is_not_followed_even_with_proxy_environment(self):
+        opener = self.transport()
+        owner = f._module('owner_transport_test_client', f.SOURCE / 'platform/identity/first_owner.py')
+        response = mock.Mock(status=302)
+        with mock.patch.object(f.os, 'geteuid', return_value=0), mock.patch.object(
+                self.runtime, 'run', side_effect=self.run_inspect), mock.patch.dict(
+                f.os.environ, {'HTTP_PROXY': 'http://192.0.2.99:8080'}), mock.patch.object(
+                f.http.client, 'HTTPConnection') as connection:
+            connection.return_value.getresponse.return_value = response
+            client = owner.LLDAPHTTPClient(opener=opener)
+            with self.assertRaises(owner.OwnerInventoryError):
+                client.login_admin('admin', 'REPLACED-bind-secret')
+        connection.assert_called_once_with('172.28.1.2', 17170, timeout=5)
+        self.assertEqual(1, connection.return_value.request.call_count)
+        response.read.assert_not_called()
+
     def test_nonroot_refused(self):
         with mock.patch.object(f.os, 'geteuid', return_value=1000):
             with self.assertRaises(f.FoundationError):

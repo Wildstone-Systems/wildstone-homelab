@@ -64,7 +64,7 @@ def _owner():
         os.close(master)
     settings = _settings()
     owner = foundation._module('foundation_guest_owner', foundation.SOURCE / 'platform/identity/first_owner.py')
-    client = owner.LLDAPHTTPClient()
+    client = owner.LLDAPHTTPClient(opener=foundation.Runtime().owner_opener(settings))
     client.login_admin('admin', owner.read_bind_secret(owner.DEFAULT_BIND_SECRET_PATH))
     if not client.authenticate('fixture-owner', password):
         raise RuntimeError('real first Owner password authentication failed')
