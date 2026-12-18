@@ -107,7 +107,10 @@ Run only the packaging fixture suite:
 python3 -m unittest bootstrap.tests.test_build_release -v
 ```
 
-The exact closure is 26 payload files, plus `MANIFEST.json` and `SHA256SUMS`.
+The exact payload closure is the allowlist in `bootstrap/build_release.py`,
+mirrored by the boot verifier, plus `MANIFEST.json` and `SHA256SUMS`. It includes
+`bootstrap/OPERATOR.md`, the basic operator runbook referenced by the final CLI
+handoff; platform and recovery READMEs outside that allowlist are not shipped.
 The suite checks deterministic bytes, exact membership, metadata, source hashes,
 manifest/checksums and refusal boundaries. Extracted CLI help/plan and imports run
 outside the checkout under Python isolated mode with empty tool PATH and poisoned
