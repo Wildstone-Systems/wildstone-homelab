@@ -191,7 +191,36 @@ failed before the harness correction and passed afterward. QEMU was reaped,
 the runtime removed and the forwarded port released after the failed attempt;
 it is not counted as service/reboot acceptance.
 
-### Latest bounded outcome: Arcane gate remains blocked
+### Native Arcane handoff fresh-archive attempt
+
+Implementation `9a1385a8` and documentation/refusal-test follow-up `adba5f40`
+build byte-identical `0.0.0-dev.8` development archives (SHA-256
+`a67b62d7726bd939e50d644387e7c68473bcb92a836d7773fd1d4011d835516e`).
+One new clean guest exercised that exact archive without manual prerequisites,
+manual image pulls or an administrator-login bypass. The run took **2000.84 seconds**
+and returned **FAIL**, with verified owned cleanup and no reboot.
+
+The CLI completed approved prerequisites, pinned image acquisition, preparation,
+identity/routing and first Owner setup. It passed the new Arcane startup gate
+(health, exact image/configuration, trusted HTTPS public local-auth/OIDC settings)
+and offered/accepted `start-homarr`. It then returned 1 at **Homarr startup**.
+Homarr onboarding, dashboard/SSO ACL proof, boot installation, final private-TTY
+credential reveal and reboot were not reached. These remain release blockers.
+
+Before cleanup, the existing bounded diagnostic reverified canonical foundation
+bytes and Arcane project/image/mount identity, and observed Arcane healthy with
+zero restarts and successful recent health exit codes. Its later public HTTPS
+probe failed before an HTTP request was recorded; it is not a second successful
+route proof. The current failure diagnostics identify only Homarr startup, not
+its health-versus-HTTPS substage; no more specific cause is inferred. A bounded
+Homarr-specific failure diagnostic is needed before another expensive retry.
+No native credential, raw application logs or terminal transcript was exported.
+The owned QEMU was stopped/reaped with return code 0; runtime disk/seed/SSH
+material was removed and the forwarded loopback port was independently released.
+This is progress beyond the former administrator-login gate, **not** full
+installation, final handoff, reboot or release qualification.
+
+### Earlier bounded outcome: Arcane gate blocked
 
 With the installer-only 8 GiB VA bound, the unchanged `9c6dce75` archive ran
 for **1522.99 seconds** and returned **FAIL**, not qualification. The real CLI
