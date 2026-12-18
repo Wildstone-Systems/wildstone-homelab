@@ -1,0 +1,295 @@
+"""Fake-only Arcane foundation adapter tests: no Docker, HTTP or package writes.
+
+All process/network boundaries fail closed unless replaced by explicit fakes.
+"""
+import json
+import re
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from bootstrap import foundation as f
+from bootstrap.tests.test_secret_custody import FakeRunner
+
+
+class ArcaneTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.settings = f.Settings(Path(self.temporary.name), '192.168.50.10',
+                                   '172.28.0.0/24', os.getuid(), os.getgid())
+        self.custody = FakeRunner()
+        crypto = mock.Mock()
+        crypto.signing_key.return_value = 'REPLACED-runtime-signing-key'
+        crypto.client_digest.return_value = 'REPLACED-runtime-digest'
+        # Preparation uses local fixture Git custody only; crypto is fake.
+        f.prepare(self.settings, approval=f.plan(self.settings)['approval'],
+                  crypto=crypto, custody=self.custody)
+        self.process = mock.patch.object(f.Runtime, 'run', side_effect=AssertionError('real process forbidden'))
+        self.process.start()
+        self.addCleanup(self.process.stop)
+        self.network = mock.patch.object(f.socket, 'create_connection', side_effect=AssertionError('real HTTP forbidden'))
+        self.network.start()
+        self.addCleanup(self.network.stop)
+
+    def test_start_reads_health_then_independent_login_and_rerun_never_resets(self):
+        self.assertTrue(hasattr(f.Runtime, 'probe_arcane'), 'Arcane login verification missing')
+        runtime = mock.Mock(spec=f.Runtime)
+        # The supported login probe returns only public proof, never credentials.
+        runtime.probe_arcane.return_value = {'admin_verified': True}
+        approval = f.arcane_plan(self.settings, custody=self.custody)['approval']
+        before = self.snapshot()
+        for _ in range(2):
+            runtime.reset_mock()
+            report = f.start_arcane(self.settings, approval=approval,
+                                    runtime=runtime, custody=self.custody)
+            self.assertEqual(report['status'], 'arcane-ready')
+            self.assertFalse(report['reboot_qualified'])
+            self.assertEqual(runtime.mock_calls, [
+                mock.call.check_projects(self.settings, projects=('arcane',)),
+                mock.call.ensure_network(self.settings),
+                mock.call.start_service(self.settings, 'arcane', 'arcane'),
+                mock.call.check_projects(self.settings, projects=('arcane',)),
+                mock.call.probe_arcane(self.settings)])
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(self.custody.generate_count, 1)
+
+    def test_arcane_guard_checks_canonical_hash_image_and_no_published_ports(self):
+        import copy
+        import inspect
+        self.assertIn('projects', inspect.signature(f.Runtime.check_projects).parameters,
+                      'Arcane conflict inspection missing')
+        runtime = f.Runtime()
+        image = re.search(r'^    image: (\S+)$',
+            (f.SOURCE / 'platform/arcane/compose.yaml').read_text(), re.M).group(1)
+        good = {'Config': {'Image': image, 'Labels': {
+            'com.docker.compose.project': 'wildstone-arcane',
+            'com.docker.compose.service': 'arcane',
+            'com.docker.compose.config-hash': 'REPLACED-hash'}},
+            'Image': 'REPLACED-image-id', 'HostConfig': {'PortBindings': {}},
+            'NetworkSettings': {'Ports': {'3552/tcp': None}}}
+        for conflict in ('none', 'hash', 'image-ref', 'image-id', 'host-port', 'runtime-port'):
+            entry = copy.deepcopy(good)
+            if conflict == 'hash': entry['Config']['Labels']['com.docker.compose.config-hash'] = 'REPLACED-other'
+            if conflict == 'image-ref': entry['Config']['Image'] = 'REPLACED-other'
+            if conflict == 'image-id': entry['Image'] = 'REPLACED-other'
+            if conflict == 'host-port': entry['HostConfig']['PortBindings'] = {'3552/tcp': [{'HostPort': '3552'}]}
+            if conflict == 'runtime-port': entry['NetworkSettings']['Ports']['3552/tcp'] = [{'HostPort': '3552'}]
+            with self.subTest(conflict=conflict), mock.patch.object(runtime, 'compose', side_effect=[
+                    b'arcane REPLACED-hash\n', b'REPLACED-container']) as compose, mock.patch.object(
+                    runtime, 'run', side_effect=[json.dumps([entry]).encode(),
+                    json.dumps([{'Id': 'REPLACED-image-id'}]).encode()]):
+                if conflict == 'none':
+                    runtime.check_projects(self.settings, projects=('arcane',))
+                else:
+                    with self.assertRaises(f.FoundationError):
+                        runtime.check_projects(self.settings, projects=('arcane',))
+                self.assertFalse(any('up' in call.args for call in compose.mock_calls))
+
+    def test_arcane_start_uses_only_canonical_service_and_readback_health(self):
+        runtime = f.Runtime()
+        state = {'State': {'Running': True, 'Health': {'Status': 'healthy'}}}
+        with mock.patch.object(runtime, 'run', side_effect=[b'', b'REPLACED-container',
+                json.dumps([state]).encode()]) as run:
+            runtime.start_service(self.settings, 'arcane', 'arcane')
+        command = run.call_args_list[0].args[0]
+        self.assertEqual(command[-10:], ('up', '-d', '--no-recreate', '--wait',
+            '--wait-timeout', '180', '--no-deps', '--pull', 'never', 'arcane'))
+        self.assertEqual(run.call_args_list[-1].args[0], ('docker', 'inspect', 'REPLACED-container'))
+
+    def test_supported_login_uses_private_projection_trusted_origin_and_admin_me(self):
+        password = (f._layout(self.settings).runtime / 'current/arcane/initial-admin-password').read_text()
+        public = {'settings': [{'key': 'oidcEnabled', 'value': 'false'}]}
+        me = {'data': {'username': 'wildstone-operator', 'isGlobalAdmin': True,
+                       'permissionsByEnv': {'global': ['*']}}}
+        for session in ('cookie', 'token'):
+            login = {'success': True, 'data': {'success': True, 'status': 'authenticated'}}
+            if session == 'token': login['data']['token'] = 'REPLACED-runtime-session'
+            response_headers = [('Set-Cookie', '__Host-token=REPLACED-runtime-session; Secure; HttpOnly; Path=/')] if session == 'cookie' else []
+            connections = []
+            def connection(host, port, **kwargs):
+                self.assertEqual((host, port), ('arcane.wildstone.home.arpa', 443))
+                self.assertEqual(kwargs['timeout'], 10)
+                item = mock.Mock()
+                item.getresponse.return_value.status = 200
+                item.getresponse.return_value.read.return_value = json.dumps((public, login, me)[len(connections)]).encode()
+                item.getresponse.return_value.getheaders.return_value = response_headers if len(connections) == 1 else []
+                connections.append(item)
+                return item
+            with mock.patch.object(f.ssl, 'create_default_context') as tls, mock.patch.object(
+                    f.http.client, 'HTTPSConnection', side_effect=connection), mock.patch.object(
+                    f.socket, 'create_connection') as connect:
+                result = f.Runtime().probe_arcane(self.settings)
+            self.assertEqual(result, {'admin_verified': True})
+            tls.assert_called_once_with(cafile=str(f._layout(self.settings).repo / 'platform/caddy/wildstone-local-root.crt'))
+            self.assertEqual(connect.call_count, 3)
+            for call in connect.call_args_list:
+                self.assertEqual(call.args[0], (self.settings.ingress, 443))
+            for call in tls.return_value.wrap_socket.call_args_list:
+                self.assertEqual(call.kwargs['server_hostname'], 'arcane.wildstone.home.arpa')
+            self.assertEqual(connections[0].request.call_args.args[:2], ('GET', '/api/agents/0/settings/public'))
+            call = connections[1].request.call_args
+            self.assertEqual(call.args[:2], ('POST', '/api/auth/login'))
+            self.assertEqual(json.loads(call.kwargs['body']), {'username': 'wildstone-operator', 'password': password})
+            call = connections[2].request.call_args
+            self.assertEqual(call.args[:2], ('GET', '/api/auth/me'))
+            key = 'Cookie' if session == 'cookie' else 'Authorization'
+            self.assertIn('REPLACED-runtime-session', call.kwargs['headers'][key])
+            self.assertNotIn(password, repr(result))
+            self.assertTrue(all(item.close.called for item in connections))
+
+    def test_absent_container_still_requires_local_pinned_image_before_start(self):
+        runtime = f.Runtime()
+        with mock.patch.object(runtime, 'compose', side_effect=[b'arcane REPLACED-hash\n', b'']), mock.patch.object(
+                runtime, 'run', side_effect=f.FoundationError('REPLACED-image-unavailable')) as run:
+            with self.assertRaises(f.FoundationError):
+                runtime.check_projects(self.settings, projects=('arcane',))
+        self.assertEqual(run.call_count, 1)
+
+    def test_failure_stages_preserve_files_and_redact_uncertain_writes(self):
+        approval = f.arcane_plan(self.settings, custody=self.custody)['approval']
+        before = self.snapshot()
+        for stage in ('check_projects', 'ensure_network', 'start_service', 'probe_arcane'):
+            runtime = mock.Mock(spec=f.Runtime)
+            getattr(runtime, stage).side_effect = f.FoundationError('REPLACED-sensitive-diagnostic')
+            with self.subTest(stage=stage), self.assertRaises(f.FoundationError) as caught:
+                f.start_arcane(self.settings, approval=approval, runtime=runtime, custody=self.custody)
+            self.assertIn('existing state preserved', str(caught.exception))
+            self.assertNotIn('REPLACED-sensitive-diagnostic', str(caught.exception))
+            if stage == 'check_projects':
+                runtime.ensure_network.assert_not_called()
+                runtime.start_service.assert_not_called()
+            if stage in ('check_projects', 'ensure_network', 'start_service'):
+                runtime.probe_arcane.assert_not_called()
+            self.assertEqual(before, self.snapshot())
+        # A changed existing project is refused without any runtime call or repair.
+        project = f._layout(self.settings).repo / 'projects/arcane/compose.yaml'
+        project.write_bytes(project.read_bytes() + b'\n# REPLACED-operator-edit\n')
+        runtime = mock.Mock(spec=f.Runtime)
+        with self.assertRaises(f.FoundationError):
+            f.start_arcane(self.settings, approval=approval, runtime=runtime, custody=self.custody)
+        self.assertEqual(runtime.mock_calls, [])
+        self.assertTrue(project.read_bytes().endswith(b'# REPLACED-operator-edit\n'))
+
+    def test_oidc_numeric_false_is_not_an_independent_auth_proof(self):
+        response = mock.Mock(status=200)
+        response.read.return_value = json.dumps({'settings': [{'key': 'oidcEnabled', 'value': 0}]}).encode()
+        connection = mock.Mock()
+        connection.getresponse.return_value = response
+        with mock.patch.object(f.ssl, 'create_default_context'), mock.patch.object(
+                f.http.client, 'HTTPSConnection', return_value=connection), mock.patch.object(
+                f.socket, 'create_connection'), self.assertRaises(f.FoundationError):
+            f.Runtime().probe_arcane(self.settings)
+        self.assertEqual(connection.request.call_count, 1, 'credential sent without exact OIDC-off proof')
+
+    def test_login_failures_are_bounded_redacted_and_never_reset(self):
+        public = {'settings': [{'key': 'oidcEnabled', 'value': 'false'}]}
+        login = {'success': True, 'data': {'success': True, 'status': 'authenticated',
+                                         'token': 'REPLACED-runtime-session'}}
+        me = {'data': {'username': 'wildstone-operator', 'isGlobalAdmin': True,
+                       'permissionsByEnv': {'global': ['*']}}}
+        scenarios = [
+            [(200, {'settings': [{'key': 'oidcEnabled', 'value': True}]})],
+            [(200, public), (401, {'detail': 'REPLACED-private-diagnostic'})],
+            [(200, public), (302, {})],
+            [(200, public), (200, {'success': True, 'data': {'status': 'mfa_required'}})],
+            [(200, public), (200, {'success': True, 'data': {'success': True, 'status': 'authenticated'}})],
+            [(200, public), (200, login), (403, {})],
+            [(200, public), (200, login), (200, {'data': {'username': 'wildstone-operator', 'isGlobalAdmin': False, 'permissionsByEnv': {'global': []}}})],
+            [(200, public), (200, login), (200, {'data': {'username': 'fixture-owner', 'isGlobalAdmin': True, 'permissionsByEnv': {'global': ['*']}}})],
+            [(200, public), (200, b'{"data":{},"data":{}}')],
+            [(200, public), (200, b' ' * 65537)],
+        ]
+        before = self.snapshot()
+        for scenario in scenarios:
+            connections = []
+            def connection(*args, **kwargs):
+                status, body = scenario[len(connections)]
+                item = mock.Mock()
+                response = item.getresponse.return_value
+                response.status = status
+                response.read.return_value = body if isinstance(body, bytes) else json.dumps(body).encode()
+                response.getheaders.return_value = []
+                connections.append(item)
+                return item
+            with self.subTest(scenario=scenarios.index(scenario)), mock.patch.object(
+                    f.ssl, 'create_default_context'), mock.patch.object(f.http.client,
+                    'HTTPSConnection', side_effect=connection), mock.patch.object(
+                    f.socket, 'create_connection'), self.assertRaises(f.FoundationError) as caught:
+                f.Runtime().probe_arcane(self.settings)
+            self.assertNotIn('REPLACED-private-diagnostic', str(caught.exception))
+            self.assertEqual(len(connections), len(scenario))
+            for item in connections:
+                self.assertEqual(item.request.call_count, 1)
+                self.assertNotIn('password', item.request.call_args.args[1])
+                self.assertTrue(item.close.called)
+            self.assertEqual(before, self.snapshot())
+        with mock.patch.object(f.ssl, 'create_default_context', side_effect=OSError('REPLACED-private-diagnostic')), mock.patch.object(
+                f.http.client, 'HTTPSConnection') as connection, self.assertRaises(f.FoundationError):
+            f.Runtime().probe_arcane(self.settings)
+        connection.assert_not_called()
+
+    def test_unhealthy_or_missing_container_readback_never_succeeds(self):
+        for observed in ([], [{'State': {'Running': False, 'Health': {'Status': 'healthy'}}}],
+                         [{'State': {'Running': True, 'Health': {'Status': 'unhealthy'}}}]):
+            runtime = f.Runtime()
+            with mock.patch.object(runtime, 'run', side_effect=[b'', b'REPLACED-container',
+                    json.dumps(observed).encode()]), self.assertRaises(f.FoundationError):
+                runtime.start_service(self.settings, 'arcane', 'arcane')
+
+    def test_arcane_plan_discloses_canonical_image_and_zero_host_ports_without_runtime(self):
+        runtime = mock.Mock()
+        with mock.patch.object(f, 'Runtime', return_value=runtime):
+            report = f.arcane_plan(self.settings, custody=self.custody)
+        self.assertEqual(runtime.mock_calls, [])
+        self.assertEqual(report.get('published_ports'), [], 'Arcane host-port boundary absent from plan')
+        self.assertTrue(report.get('requires_existing_image'), 'hidden image acquisition must be excluded')
+        self.assertIn('@sha256:', report['image'])
+        self.assertEqual(report['project_path'], str(f._layout(self.settings).repo / 'projects/arcane'))
+
+    def test_malformed_session_cookie_is_a_redacted_preserving_failure(self):
+        documents = [
+            {'settings': [{'key': 'oidcEnabled', 'value': 'false'}]},
+            {'success': True, 'data': {'success': True, 'status': 'authenticated'}}]
+        connections = []
+        def connection(*args, **kwargs):
+            item = mock.Mock()
+            item.getresponse.return_value.status = 200
+            item.getresponse.return_value.read.return_value = json.dumps(documents[len(connections)]).encode()
+            item.getresponse.return_value.getheaders.return_value = [('Set-Cookie', 'a@b=REPLACED-private-cookie')]
+            connections.append(item)
+            return item
+        with mock.patch.object(f.ssl, 'create_default_context'), mock.patch.object(
+                f.http.client, 'HTTPSConnection', side_effect=connection), mock.patch.object(
+                f.socket, 'create_connection'), self.assertRaises(f.FoundationError) as caught:
+            f.Runtime().probe_arcane(self.settings)
+        self.assertNotIn('REPLACED-private-cookie', str(caught.exception))
+        self.assertEqual(len(connections), 2)
+
+    def snapshot(self):
+        return {str(p): (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_mode)
+                for p in self.settings.root.rglob('*') if p.is_file()}
+
+    def test_missing_and_stale_approval_have_zero_runtime_effects(self):
+        self.assertTrue(hasattr(f, 'arcane_plan'), 'prepared-state Arcane approval missing')
+        approval = f.arcane_plan(self.settings, custody=self.custody)['approval']
+        runtime = mock.Mock()
+        before = self.snapshot()
+        for value in (None, 'REPLACED-wrong', f.plan(self.settings)['approval']):
+            with self.assertRaises(f.FoundationError):
+                f.start_arcane(self.settings, approval=value, runtime=runtime, custody=self.custody)
+        self.assertEqual(runtime.mock_calls, [])
+        self.assertEqual(before, self.snapshot())
+        # Even identical projected bytes in another generation require fresh approval.
+        import shutil
+        layout = f._layout(self.settings)
+        current = layout.runtime / 'current'
+        target = 'generations/' + 'a' * 24
+        shutil.copytree(current.resolve(), layout.runtime / target)
+        current.unlink()
+        current.symlink_to(target)
+        with self.assertRaises(f.FoundationError):
+            f.start_arcane(self.settings, approval=approval, runtime=runtime, custody=self.custody)
+        self.assertEqual(runtime.mock_calls, [])

@@ -1,7 +1,8 @@
-"""Bounded fixed-LAN foundation preparation (not the released installer).
+"""Bounded fixed-LAN foundation operations (not the released installer).
 
-Arcane and Homarr are configured, never claimed onboarded. No boot-time secret
-projection is installed here; a missing current generation requires recovery.
+Preparation alone configures Arcane/Homarr; explicit Arcane startup separately
+requires healthy-container and independent administrator-login readback. No
+boot-time projection is installed; a missing generation requires recovery.
 """
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,7 @@ import time
 import ssl
 import socket
 import http.client
+from http.cookies import CookieError, SimpleCookie
 from urllib.parse import urlsplit
 
 SAFE_ENV = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
@@ -180,8 +182,9 @@ class Runtime:
                          *arguments), timeout=240)
 
     def start_service(self, settings, project, service):
+        bounded = ('--no-deps', '--pull', 'never') if project == 'arcane' else ()
         self.compose(settings, project, 'up', '-d', '--no-recreate', '--wait',
-                     '--wait-timeout', '180', service)
+                     '--wait-timeout', '180', *bounded, service)
         identifier = self.compose(settings, project, 'ps', '-q', service).decode().strip()
         if not identifier or len(identifier.split()) != 1:
             raise FoundationError('service readback missing')
@@ -193,17 +196,21 @@ class Runtime:
         except (KeyError, TypeError, ValueError):
             raise FoundationError('service health readback failed') from None
 
-    def check_projects(self, settings):
-        for project in ('identity', 'caddy'):
+    def check_projects(self, settings, *, projects=('identity', 'caddy')):
+        for project in projects:
             try:
                 hashes = dict(line.split() for line in self.compose(
                     settings, project, 'config', '--hash', '*').decode().splitlines())
                 identifiers = self.compose(settings, project, 'ps', '-a', '-q').decode().split()
-                if not identifiers:
-                    continue
-                observed = json.loads(self.run(('docker', 'inspect', *identifiers)))
+                observed = json.loads(self.run(('docker', 'inspect', *identifiers))) if identifiers else []
                 if len(observed) != len(identifiers):
                     raise ValueError
+                if project == 'arcane':
+                    image = re.search(r'^    image: (\S+)$', (
+                        SOURCE / 'platform/arcane/compose.yaml').read_text(), re.M).group(1)
+                    local = json.loads(self.run(('docker', 'image', 'inspect', image)))
+                    if len(local) != 1 or not isinstance(local[0]['Id'], str) or not local[0]['Id']:
+                        raise ValueError
                 seen = set()
                 for entry in observed:
                     labels = entry['Config']['Labels']
@@ -212,6 +219,12 @@ class Runtime:
                             or labels['com.docker.compose.project'] != 'wildstone-' + project
                             or labels['com.docker.compose.config-hash'] != hashes[service]):
                         raise ValueError
+                    if project == 'arcane':
+                        if (service != 'arcane' or entry['Config']['Image'] != image
+                                or entry['Image'] != local[0]['Id']
+                                or entry['HostConfig']['PortBindings'] not in ({}, None)
+                                or any(entry['NetworkSettings']['Ports'].values())):
+                            raise ValueError
                     seen.add(service)
             except (ValueError, TypeError, KeyError):
                 raise FoundationError('existing Compose container conflict') from None
@@ -300,6 +313,84 @@ class Runtime:
             return {'issuer': issuer, 'jwks_verified': True}
         except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException):
             raise FoundationError('trusted issuer discovery/JWKS readback failed') from None
+
+    def probe_arcane(self, settings):
+        """Supported v3.2.1 login + authenticated /me, never password mutation.
+
+        Source: getarcaneapp/arcane tag v3.2.1 (commit e48ad82dc0ff0531e909bf86006a251b4112b416),
+        backend/internal/auth/{module,handler}.go and types/{auth,user}.go.
+        The existing real_arcane_smoke uses these same login/me endpoints.
+        Login writes session/last-login/activity state; an uncertain response
+        is not retried here and never authorizes a reset or database repair.
+        """
+        host = 'arcane.wildstone.home.arpa'
+        try:
+            trust = _layout(settings).repo / 'platform/caddy/wildstone-local-root.crt'
+            context = ssl.create_default_context(cafile=str(trust))
+
+            def unique(pairs):
+                value = {}
+                for key, item in pairs:
+                    if key in value:
+                        raise ValueError
+                    value[key] = item
+                return value
+
+            def request(method, path, *, body=None, auth=None):
+                connection = http.client.HTTPSConnection(host, 443, context=context, timeout=10)
+                try:
+                    with socket.create_connection((settings.ingress, 443), timeout=10) as raw:
+                        connection.sock = context.wrap_socket(raw, server_hostname=host)
+                        headers = {'Accept': 'application/json', **(auth or {})}
+                        if body is not None:
+                            headers['Content-Type'] = 'application/json'
+                        connection.request(method, path, body=body, headers=headers)
+                        response = connection.getresponse()
+                        payload = response.read(65537)
+                        if response.status != 200 or len(payload) > 65536:
+                            raise ValueError
+                        document = json.loads(payload, object_pairs_hook=unique,
+                            parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+                        if not isinstance(document, dict):
+                            raise ValueError
+                        return document, response.getheaders()
+                finally:
+                    connection.close()
+
+            # Verify the independent auth boundary before sending any credential.
+            public, _ = request('GET', '/api/agents/0/settings/public')
+            rows = [row for row in public['settings'] if row.get('key') == 'oidcEnabled']
+            if len(rows) != 1 or not (rows[0].get('value') is False or rows[0].get('value') == 'false'):
+                raise ValueError
+            password = (_layout(settings).runtime / 'current/arcane/initial-admin-password').read_text()
+            if not password or len(password) > 4096:
+                raise ValueError
+            document, headers = request('POST', '/api/auth/login', body=json.dumps({
+                'username': 'wildstone-operator', 'password': password}).encode())
+            data = document['data']
+            if (not isinstance(data, dict) or document.get('success') is not True
+                    or data.get('success') is not True or data.get('status') != 'authenticated'):
+                raise ValueError
+            token = data.get('token')
+            cookies = SimpleCookie()
+            for key, value in headers:
+                if key.lower() == 'set-cookie':
+                    cookies.load(value)
+            # Only access-session cookies, not refresh cookies or arbitrary headers.
+            session = '; '.join(name + '=' + morsel.coded_value for name, morsel in cookies.items()
+                if re.fullmatch(r'(?:__Host-token|token)(?:\.[1-3])?', name) and morsel.value)
+            auth = ({'Cookie': session} if session else
+                    {'Authorization': 'Bearer ' + token} if isinstance(token, str) and token else None)
+            if auth is None:
+                raise ValueError
+            me, _ = request('GET', '/api/auth/me', auth=auth)
+            user = me['data']
+            if (user['username'] != 'wildstone-operator' or user['isGlobalAdmin'] is not True
+                    or not isinstance(user['permissionsByEnv']['global'], list)):
+                raise ValueError
+            return {'admin_verified': True}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, CookieError, http.client.HTTPException):
+            raise FoundationError('Arcane administrator login readback failed; inspect before retry') from None
 
     def check_dependencies(self):
         for name in ('sops', 'age-keygen', 'openssl', 'docker', 'git'):
@@ -542,6 +633,53 @@ def start(settings, *, approval, runtime=None, custody=None):
     return {'status': 'identity-routing-started', 'configured_only': ['arcane', 'homarr'],
             'reboot_qualified': False, 'first_owner_required': True,
             'gates': plan(settings)['gates']}
+
+
+def arcane_plan(settings, *, custody=None):
+    """Approve this verified, same-boot preparation, not a generic service start.
+
+    No runtime probes or login writes. Changing the projection or ciphertext
+    invalidates approval even when canonical project bytes remain unchanged.
+    """
+    verify(settings, custody=custody)
+    layout = _layout(settings)
+    binding = plan(settings)['approval'].encode()
+    binding += os.readlink(layout.runtime / 'current').encode()
+    binding += (layout.repo / 'secrets/foundation.sops.json').read_bytes()
+    binding += repr((layout.identity.stat().st_dev, layout.identity.stat().st_ino)).encode()
+    return {'approval': hashlib.sha256(binding).hexdigest(),
+            'startup': ['arcane'], 'route': 'https://arcane.wildstone.home.arpa',
+            'image': re.search(r'^    image: (\S+)$', (
+                layout.repo / 'projects/arcane/compose.yaml').read_text(), re.M).group(1),
+            'project_path': str(layout.repo / 'projects/arcane'),
+            'published_ports': [], 'requires_existing_image': True,
+            'authority': 'separate local administrator; host-root-equivalent',
+            'login_effects': 'session creation and login metadata; no password reset',
+            'reboot_qualified': False}
+
+
+def start_arcane(settings, *, approval, runtime=None, custody=None):
+    """Fail closed without exact prepared-state approval; preserve partial state."""
+    if approval is None or approval != arcane_plan(settings, custody=custody)['approval']:
+        raise FoundationError('explicit matching Arcane approval required')
+    runtime = Runtime() if runtime is None else runtime
+    stage = 'container conflict inspection'
+    try:
+        runtime.check_projects(settings, projects=('arcane',))
+        stage = 'network'
+        runtime.ensure_network(settings)
+        stage = 'container health'
+        runtime.start_service(settings, 'arcane', 'arcane')
+        runtime.check_projects(settings, projects=('arcane',))
+        stage = 'administrator login readback'
+        if runtime.probe_arcane(settings) != {'admin_verified': True}:
+            raise FoundationError('administrator proof missing')
+    except (FoundationError, OSError, ValueError):
+        raise FoundationError('Arcane startup incomplete at ' + stage +
+                              '; existing state preserved; inspect before retry') from None
+    return {'status': 'arcane-ready', 'route': 'https://arcane.wildstone.home.arpa',
+            'authority': 'separate local administrator; host-root-equivalent',
+            'reboot_qualified': False}
 
 
 def first_owner(settings, *, approval, username, email, display_name, custody=None):
