@@ -171,8 +171,10 @@ WILDSTONE_INSTALLER_VM=1 python3 -B -m bootstrap.tests.real_installer_smoke \
 ```
 
 `--require-kvm` selects exactly `-machine accel=kvm,usb=off -cpu host`; there is
-no accelerator list, retry, or TCG fallback. Before reading the archive, creating
-output/cache/disks, or launching any subprocess, it opens `/dev/kvm`, verifies
+no accelerator list, retry, or TCG fallback. Development mode checks KVM before
+reading the archive; alpha mode first validates the archive's expected release
+identity and digest. In both modes, before creating output/cache/disks or
+launching a subprocess, it opens `/dev/kvm`, verifies
 KVM API version 12 and tests permission to create an empty kernel VM, closing
 both descriptors immediately (no memory, vCPUs or guest execution). Missing or
 denied KVM, incompatible API, or refused VM creation fails closed with
