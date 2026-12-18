@@ -207,12 +207,14 @@ distinct identity, ciphertext is restricted to exactly that recipient, and the
 identity is separately escrowed using the recovery procedure in
 [`recovery/README.md`](../recovery/README.md).
 
-## Approved Docker prerequisite adapter (not CLI-wired or VM-qualified)
+## Approved Docker prerequisite adapter (not CLI-wired)
 
 `bootstrap.host_packages` implements one bounded **Ubuntu 24.04 amd64** apt
 acquisition path. `bootstrap.install --plan` remains the read-only scope preview;
 it does not invoke this adapter, offer package approval, or claim installation.
-There is no qualified default package policy or released installer yet.
+There is no automatic package-policy default or released installer yet. A
+release-owned exact-image qualification input and opt-in real VM smoke are
+specified in [`tests/PREREQUISITE-VM.md`](tests/PREREQUISITE-VM.md).
 
 ### Source and version authority
 
@@ -246,10 +248,12 @@ Callers must supply a `PackagePolicy`; every field is required:
   the existing apt configuration/keyrings as part of qualification; this is not
   hostile-root/host attestation. No unrelated source is rewritten.
 
-Tests use deliberately synthetic package versions and a nonfunctional public-key
-placeholder. **They are not a deployable/production-qualified policy.** Selecting
-real package/dependency versions, the signing-key digest, and the supported clean
-Ubuntu image/source configuration remains disposable-VM release qualification.
+The adapter unit tests use deliberately synthetic package versions and a
+nonfunctional public-key placeholder. **Those fixtures are not a deployable
+policy.** Separate release-owned `docker-signing-key.asc` and
+`docker-noble-amd64-qualification.json` supply the real official key and exact
+package/source closure for the one pinned Ubuntu minimal image documented in the
+VM smoke. They do not silently select packages for another host or image.
 Missing packages, TLS prerequisites, repository availability or dependency pins
 fail closed rather than triggering another installation method.
 
@@ -321,16 +325,19 @@ python3 -B -m unittest discover -s tools/architecture -p 'test_*.py' -v
 git diff --check
 ```
 
-Recorded verification: focused adapter **19 passed**; bootstrap **199 passed**;
+Recorded verification of the original adapter slice: focused adapter **19 passed**;
+bootstrap **199 passed**;
 architecture **56 passed**; boundary checker **0 violations**; Compose checker
 **0 violations across 7 projects**; whitespace check passed.
 
-Package execution in these tests is **simulated in disposable filesystem
-fixtures**, not an actual apt installation on a clean VM. No agent or household
-host packages are changed. Real signed apt acquisition, exact dependency closure,
-partial-install/reboot qualification, CLI approval wiring and all foundation
-installation/release acceptance remain unproven. See the scope preview below for
-the remaining install-to-dashboard work.
+Package execution in those unit tests is **simulated in disposable filesystem
+fixtures**, not actual apt. The separate
+[clean-VM prerequisite smoke](tests/PREREQUISITE-VM.md) exercises real signed apt,
+exact package/runtime readback, strict preflight, refusal/rerun and reboot without
+changing agent or household host packages. Its evidence is prerequisite-only;
+real partial-install/interruption qualification, CLI approval wiring and all
+five-service installation/release acceptance remain unproven. See the scope
+preview below for the remaining install-to-dashboard work.
 
 ## Foundation scope preview (not an installer release)
 
