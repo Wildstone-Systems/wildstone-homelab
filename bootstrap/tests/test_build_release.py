@@ -448,6 +448,11 @@ class BuildReleaseTests(unittest.TestCase):
             self.assertEqual(artifact.parent, output)
             self.assertTrue(artifact.is_file())
             before = artifact.read_bytes()
+            explicit_output = Path(directory) / 'explicit-development'
+            explicit = subprocess.run([*command[:-1], str(explicit_output), '--mode', 'development'],
+                                      cwd=ROOT, capture_output=True, text=True, timeout=20)
+            self.assertEqual(explicit.returncode, 0, explicit.stderr)
+            self.assertEqual(Path(explicit.stdout.strip()).read_bytes(), before)
             refused = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=20)
             self.assertEqual(refused.returncode, 2)
             self.assertIn('build refused', refused.stderr)

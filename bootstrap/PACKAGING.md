@@ -1,136 +1,160 @@
-# Development archive (not a released installer)
+# Development snapshots and foundation alpha archives
 
-This unsigned source snapshot is for development inspection only. It is not a
-qualified five-service installer and has no published download URL, release tag,
-or advertised installation command. Building it does not install anything.
+Building either archive does not install, qualify or publish anything. Both are
+unsigned source archives. Checksums provide integrity, not authenticity or signing.
+The development builder is the default; an alpha requires explicit selection and
+immutable Git source identity. Never rename a development archive as a release.
 
-## Build and inspect locally
+## Development mode (unchanged)
 
-From the checkout, with Python 3 (standard library only):
+From a trusted checkout, with Python 3 (standard library only):
 
 ```text
 python3 -m bootstrap.build_release --version 0.0.0-dev.1 --output /absolute/new-development-output
 ```
 
-The output directory must not exist, must have an existing parent, and must be
-outside (and not an ancestor of) the checkout. No existing output is overwritten.
-Use a new directory for each build. Build from a stable reviewed source snapshot;
-if other workers are editing the checkout, use a separate snapshot of the intended
-commit so unrelated uncommitted changes cannot silently enter the artifact.
-The manifest binds file bytes, not a claim that the working tree equals Git HEAD.
-The version must explicitly be a development
-version (`MAJOR.MINOR.PATCH-dev` or `MAJOR.MINOR.PATCH-dev.NUMBER`). A failed build
-returns nonzero and may leave its new partial output directory for inspection;
-it never cleans or replaces unexpected files. Do not treat partial output as a
-completed artifact, and choose another new directory after resolving the error.
+The existing `build(source, output, version)` API and CLI default read allowlisted
+working-tree bytes. Versions are `MAJOR.MINOR.PATCH-dev` or
+`MAJOR.MINOR.PATCH-dev.NUMBER`. Output is
+`wildstone-development-VERSION.tar.gz` with a matching archive root and an
+exact-filename `.tar.gz.sha256` sidecar. Schema 1 retains its development-only
+status and qualification limits. Those historical limits are not evidence about
+any alpha, nor does a development manifest claim its bytes equal Git HEAD.
+Build a stable reviewed snapshot; other workers' edits can otherwise enter it.
 
-The directory contains `wildstone-development-VERSION.tar.gz` and its `.sha256`
-sidecar. The archive has a single `wildstone-development-VERSION/` root, a
-schema-versioned `MANIFEST.json` with version, per-file SHA-256/size and explicit
-qualification limits, plus `SHA256SUMS` covering payload and manifest. Checksums
-provide integrity, not authenticity or signing. Compare the sidecar before
-extracting; verify the internal checksums from the extracted root. The checksum
-list does not recursively hash itself. No build timestamp, checkout path, Git
-metadata or host identity is recorded. Tar metadata and gzip timestamps/names are
-normalized. Identical allowlisted bytes and version produce identical bytes with
-the same Python/zlib implementation; cross-toolchain compression identity is not
-claimed. File modification times and source permission differences do not enter
-archive metadata (all archived files are non-executable mode 0644).
+## Explicit foundation-alpha mode
 
-After extraction into an isolated directory outside the checkout, the safe CLI
-checks, from that extracted root, are:
+Only after the intended source is merged into main and the maintainer has created
+the immutable foundation tag, select the alpha builder explicitly:
 
 ```text
-python3 -I -B -c "import runpy,sys; sys.path.insert(0,'.'); sys.argv=['bootstrap.install','--help']; runpy.run_module('bootstrap.install',run_name='__main__')"
-python3 -I -B -c "import runpy,sys; sys.path.insert(0,'.'); sys.argv=['bootstrap.install','--plan']; runpy.run_module('bootstrap.install',run_name='__main__')"
+python3 -m bootstrap.build_release --mode foundation-alpha --tag foundation-v0.1.0-alpha.1 --expected-commit FULL_LOWERCASE_40_HEX_COMMIT --output /absolute/new-alpha-output
 ```
 
-These are development preview checks, not installation instructions. Do not run
-setup on a real host to test packaging.
+The placeholder is required to be replaced with the exact expected full Git SHA-1
+commit, not an abbreviation or a caller's descriptive annotation. The equivalent
+API is `build_foundation_alpha(source, output, tag, expected_commit)`. No tag is
+created, moved or fetched by the builder. `--version` is forbidden in alpha mode:
+version is derived from `foundation-vMAJOR.MINOR.PATCH-alpha.NUMBER`. Development
+mode refuses alpha identity arguments.
+
+The builder peels the exact local `refs/tags/<tag>` to a commit, compares the full
+expected commit, and requires that commit to be an ancestor of local
+`refs/heads/main`. The maintainer must supply a current merged-main checkout/ref;
+this local reachability check does not query GitHub or certify branch protection.
+Annotated and lightweight tags work. Missing history, missing main, unmerged
+commits and mismatched identities refuse before output creation. This namespace
+does not match the independent legacy `v*` release trigger; do not use that trigger
+or change the existing legacy latest release for foundation publication.
+
+Every selected file comes from Git objects at the peeled commit, never mutable
+checkout files, the index or a later HEAD. Git subprocesses use argument arrays,
+no shell, a fixed deadline and bounded reads. Git regular blobs are required;
+symlinks, missing files, private-key material and files over 1 MiB refuse, with an
+8 MiB total payload bound matching the boot consumer. The toolchain and local
+maintainer are trusted; this is not malicious Python/toolchain containment or a
+generic Git manager.
+
+Output is `wildstone-foundation-VERSION.tar.gz` with the single
+`wildstone-foundation-VERSION/` archive root and an exact-filename
+`.tar.gz.sha256` sidecar. The closed schema 2 `MANIFEST.json` contains exactly:
+
+- `schema_version`: integer `2`;
+- `product`: `wildstone-foundation`;
+- `version`: the numeric alpha version, without the tag prefix;
+- `tag`: exactly `foundation-v` followed by that version;
+- `source_commit`: the peeled full lowercase commit;
+- `scope`: `basic-native-setup`;
+- `files`: the exact runtime allowlist, with each file's `size` and `sha256`.
+
+There are no self-asserted qualification booleans. The boot verifier accepts this
+explicit identity in addition to the existing schema 1 path; unknown schemas,
+extra alpha fields, mismatched identity/version and development masquerading as
+alpha refuse even if the internal checksum list is recomputed. It still applies
+all file bounds, exact membership and hash checks. Boot copy ownership, collision
+preservation, exact approval, offline enable and readback rules are unchanged.
+Checksums and a syntactically valid source SHA alone do not authenticate an
+archive: acceptance/publication must independently bind expected source and digest.
+
+## Shared deterministic archive and output contract
+
+Both modes use the same literal `PAYLOAD` in `bootstrap/build_release.py` and the
+same deterministic writer, not another package catalog or recursive discovery.
+`bootstrap/boot_install.py` mirrors the shipped runtime closure without importing
+the unshipped builder. `MANIFEST.json` and `SHA256SUMS` are added to that closure.
+The latter covers every payload file and the manifest, not itself. Verify the
+external sidecar before extracting, then internal checksums from the extracted root.
+
+The output directory must be new, have an existing parent, and neither contain nor
+be contained by the source directory. Symlink path components and parent traversal
+are refused. Existing files are never replaced; directory and artifact creation
+are exclusive. Failure may retain partial own output for inspection. Do not reuse
+it as a completed artifact: choose a new directory after resolving the failure.
+
+Tar metadata and gzip timestamps/names are normalized; every file has mode 0644,
+zero uid/gid/mtime and empty owner names. Identical selected bytes, manifest identity
+and version produce identical bytes on the same Python/zlib implementation.
+Cross-toolchain compression identity is not claimed. Development writer byte
+compatibility is independent of intentional changes to shipped source/doc bytes.
 
 ## Runtime closure and exclusions
 
-`build_release.py` uses a literal file allowlist, not recursive discovery:
+The authoritative inventory is `PAYLOAD`, not a file count in prose. It includes:
 
-- `bootstrap/__init__.py`, `install.py`, `preflight.py`, `foundation.py` and
-  `secret_custody.py` provide the current terminal entrypoint, host inspection,
-  fixed foundation configuration and SOPS/age custody. `host_packages.py` retains
-  the separate reviewed prerequisite adapter. `prerequisites.py`, its
-  `ubuntu-24.04-amd64-policy.json` supported profile and `PREREQUISITES.md`
-  are included from the reviewed source closure; inclusion does not qualify
-  clean-host acquisition or imply CLI wiring.
-- `platform/caddy/routes.py` is dynamically imported by foundation; the four
-  platform `compose.yaml` files supply the exact digest-pinned five service
-  images; the maintenance-only Arcane `image.lock` is not read by this runtime.
-  Identity's `config/configuration.yml` is copied into generated config.
-- `platform/identity/first_owner.py` is foundation's lazy first-Owner workflow;
-  it has standard-library imports only. No test helper is a runtime dependency.
-- `bootstrap/boot_install.py` verifies the exact 26-file manifest closure and
-  provides the explicitly approved, offline-only fixed-unit installer. The
-  builder and installer allowlists must agree exactly; unknown files are never
-  admitted as runtime dependencies. Run all extracted commands with `-B`:
-  isolated mode alone does not suppress bytecode writes into a trusted release.
-- `bootstrap/foundation_boot.py` supplies fixed-profile runtime reprojection;
-  `bootstrap/systemd/wildstone-foundation-secrets.service.in` is an unrendered,
-  uninstalled Docker dependency template. `bootstrap/BOOT.md` documents its
-  custody, installation and recovery boundary. Packaging neither enables the
-  unit nor qualifies cold boot.
-- `platform/homarr/onboarding.py` supplies the approved foundation onboarding
-  adapter; `platform/homarr/session.py` supplies its current private in-memory
-  HTTPS session transport. Session specification review is pending. Inclusion is
-  development-only, not review approval, live login evidence or CLI stage wiring.
-  Load these files with `importlib.util.spec_from_file_location`, not
-  `import platform.homarr`: Python's standard-library `platform` module conflicts
-  with that namespace. No Homarr test/fixture is a runtime dependency.
-- `bootstrap/docker-signing-key.asc` is a public signing key, and
-  `docker-noble-amd64-qualification.json` records prerequisite-only pins/evidence.
-  Neither is a qualified full-install/default preflight policy. No fixture policy
-  is packaged or promoted to production authority.
-- `LICENSE` and this document accompany the snapshot. The builder, tests,
-  development fixtures, Git metadata, caches, home directories, credentials,
-  runtime projections/state, catalog and unrelated administration helpers are
-  not in the closure. Future CLI imports/resources require an explicit allowlist
-  update and extracted-fixture coverage; this is not a generic dependency scanner.
+- The installer, preflight, supported prerequisite policy/acquisition adapters,
+  foundation configuration, secret custody and image acquisition modules.
+- The four canonical platform Compose projects (five service images), Caddy routes,
+  identity configuration, and retained optional Owner/Homarr commissioning modules.
+  Inclusion of those optional utilities does not make them part of basic setup.
+- The boot helper, offline boot installer, fixed unit template and `BOOT.md`.
+  Run extracted commands with `-B`; isolated mode alone does not prevent caches.
+- The public Docker signing key and prerequisite qualification metadata, which do
+  not by themselves qualify a full installation.
+- `LICENSE`, this document, `PREREQUISITES.md` and the bounded basic `OPERATOR.md`
+  runbook referenced by the final CLI handoff. Other platform/recovery READMEs are
+  not shipped.
 
-Source is a trusted developer checkout, not an adversarial concurrently changing
-filesystem. Selected source paths must be regular single-link public-readable
-files with no symlink components; private-key material is refused. These checks
-are accidental-inclusion safeguards, not a full secret scanner or malicious-root
-containment. Review selected source bytes and run the repository secret checks
-before any actual distribution. Unselected private files are never read.
+The builder, tests, development fixtures, Git metadata, caches, credentials,
+runtime state/projections, catalog and unrelated administration helpers are not
+shipped. Future runtime imports/resources require an explicit allowlist update and
+extracted-artifact coverage. Dynamic platform modules are loaded by file path;
+Python's standard-library `platform` module conflicts with that package name.
+Development selected inputs remain public-readable single-link regular files with
+no symlink components. Private-key checks are accidental-inclusion safeguards, not
+a full secret scanner. Review selected bytes and run repository secret checks
+before distribution; unselected private files are never read.
 
-## Evidence and remaining release gates
+## Evidence and release gates
 
-Run only the packaging fixture suite:
+Fixture commands (no actual installation):
 
 ```text
-python3 -m unittest bootstrap.tests.test_build_release -v
+python3 -m unittest bootstrap.tests.test_build_release bootstrap.tests.test_foundation_release bootstrap.tests.test_boot_install -v
 ```
 
-The exact payload closure is the allowlist in `bootstrap/build_release.py`,
-mirrored by the boot verifier, plus `MANIFEST.json` and `SHA256SUMS`. It includes
-`bootstrap/OPERATOR.md`, the basic operator runbook referenced by the final CLI
-handoff; platform and recovery READMEs outside that allowlist are not shipped.
-The suite checks deterministic bytes, exact membership, metadata, source hashes,
-manifest/checksums and refusal boundaries. Extracted CLI help/plan and imports run
-outside the checkout under Python isolated mode with empty tool PATH and poisoned
-PYTHONPATH. Fake preparation resolves all four canonical Compose projects and the
-identity configuration, verifies a same-boot rerun, then exercises boot reprojection
-and fixed startup callbacks. Homarr coverage reaches the authentication callback
-with a deliberately interrupted fake session, checks redaction/pending evidence,
-and exercises session fetch serialization with TLS/request seams replaced. It is
-not a successful login, completed dashboard, real certificate validation or boot.
-The unit is inspected as template text only; this suite does not run systemd tools.
-It never invokes Docker, apt, a VM, SOPS or age, opens a live network connection,
-or prompts for credentials. Fake custody is not encryption or installation
-qualification.
+Packaging fixtures check metadata, exact inventory, deterministic bytes, checksums,
+source identity/refusals and extracted runtime closure. Alpha fixtures use only
+disposable Git repositories with their own main/tags. Extracted boot planning runs
+outside the checkout with isolated Python, `-B`, empty tool PATH and poisoned
+PYTHONPATH. Existing boot tests exercise systemd tools only against disposable
+offline roots; they never restart Docker or contact the system manager. Fake
+custody/startup/onboarding coverage is not encryption, real login or installation
+evidence. Safe extracted CLI `--help`/`--plan` checks are described in `OPERATOR.md`;
+never run setup on a real host merely to test packaging.
 
-The product contract remains the complete agent-free five-service installation.
-This artifact does not establish complete CLI assembly, clean-host Git/SOPS/age
-acquisition, Homarr/Arcane startup/onboarding/dashboard/ACLs, real browser SSO,
-rerun/interruption/reboot safety or independent backup/restore. Git acquisition
-qualification remains blocked; no full-install qualification/default preflight
-policy is supplied. Existing Docker-only prerequisite evidence is not full
-qualification. Publication, trusted release delivery and clean disposable-VM
-acceptance using the final archive are still required. Primary VM/operator trial
-must wait for the release gates; no build authorizes mutating that VM.
+The alpha scope is the five-service basic native-setup contract: healthy private
+services/routes, technical custody and native credential handoffs plus mandatory
+boot gate. Personal accounts, household SSO commissioning, Homarr boards/ACLs,
+upgrades, automatic adoption and off-host recovery remain outside this scope.
+`BASIC-DEPLOYMENT-READY` means account setup PENDING, not commissioned household
+identity or proven recovery.
+
+Qualification evidence is external to this manifest. Publication still requires
+exact-head CI/reviews and merged source, full candidate-archive acceptance on a
+clean disposable KVM guest (including reboot and cleanup), then publication of
+those exact accepted bytes as an explicit prerelease with `latest=false`. A fresh
+download of the named published archive/sidecar must undergo full acceptance again.
+Record exact source/archive digests and run/attempt evidence; never overwrite a
+published tag or asset. A failed release needs a new alpha tag. This slice provides
+no published download URL, no new acceptance workflow and no live-host permission.
+A historical development-archive PASS is not qualification of a new alpha's bytes.
