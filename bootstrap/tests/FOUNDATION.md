@@ -156,3 +156,68 @@ directory containing SSH keys/seed/disk was removed. Independent follow-up check
 confirmed the PID absent, runtime directory absent, and SSH port bindable. Only
 public cached image/tools and evidence remain. No shared-host or household
 package/container mutation was used.
+
+## Git closure follow-up: policy review required; capacity pause
+
+A later disposable-guest **discovery-only** attempt reused the same fixed Ubuntu
+image, Docker key and Docker package pins. It acquired signed Ubuntu/Docker
+indices in the existing isolated guest cache and simulated the existing exact
+pins plus `git`; it did not execute adapter acquisition or install any package.
+This was research input, not a newly approved mutable Git install path.
+
+The real simulation selected Git/Git-man `1:2.43.0-1ubuntu7.5`, with nine additional
+new packages beyond the fourteen reviewed Docker prerequisites:
+
+| Additional package | Observed version, not an approved pin |
+| --- | --- |
+| `git` | `1:2.43.0-1ubuntu7.5` |
+| `git-man` | `1:2.43.0-1ubuntu7.5` |
+| `libcurl3t64-gnutls` | `8.5.0-2ubuntu10.16` |
+| `liberror-perl` | `0.17029-2` |
+| `libgdbm-compat4t64` | `1.23-5.1build1` |
+| `libgdbm6t64` | `1.23-5.1build1` |
+| `libperl5.38t64` | `5.38.2-3.2ubuntu0.8` |
+| `perl` | `5.38.2-3.2ubuntu0.8` |
+| `perl-modules-5.38` | `5.38.2-3.2ubuntu0.8` |
+
+Crucially, apt also proposed **one existing-package upgrade**:
+
+```text
+perl-base: 5.38.2-3.2ubuntu0.7 -> 5.38.2-3.2ubuntu0.8
+1 upgraded, 23 newly installed, 0 to remove and 32 not upgraded.
+```
+
+`--no-upgrade` does not prevent every dependency-driven upgrade in this
+simulation. Existing safety checks correctly prevent treating this as an
+additional-new-packages-only closure: the discovery parser rejects the upgrade's
+`Inst ... [old-version] ...` syntax, and explicitly pinning the replacement would
+hit the production adapter's `existing package would change` refusal. The wrapper
+therefore recorded `status: blocked` with a JSON-decoding error after the guest
+raised `closure discovery requires review`; the retained raw apt simulation,
+not that wrapper error, identifies the concrete dependency-policy blocker.
+
+No expanded policy was committed. A test-first candidate for separate foundation
+policy selection reached its expected RED before implementation; that candidate
+was discarded when real discovery exposed this upgrade. The narrow next decision
+is whether an exact, signed, **no-existing-package-change** Git/Perl closure can
+be obtained for the fixed image and reviewed sources. If not, a separately
+reviewed image/source-snapshot refresh is needed; neither an upgrade exception,
+unsigned download nor a new resolver framework is justified. Older package
+availability and an alternative closure have **not** been qualified.
+
+The sole already-running guest was allowed to finish its bounded discovery after
+a capacity-pause instruction arrived. No second guest or full foundation retry
+was started. SSH took **174.31 seconds**; discovery and cleanup took **304.71
+seconds**. The owned QEMU exited `0`; independent checks found its PID absent,
+its runtime directory absent, and its loopback SSH port bindable. Existing guest
+resources were not increased. No intended primary VM, Proxmox or shared host was
+changed.
+
+Private evidence is retained in `${TMPDIR}/foundation-git-discovery-01/`:
+`report.json`, `guest.stderr`, `discovery-update.log`, `discovery-simulate.log`,
+`source-hashes.json`, `git-discovery-summary.json`, `cleanup-verification.json`,
+public input archive and console log. Package adapter/preflight archive hashes
+match the unchanged worktree bytes. The summary records 23 proposed new packages,
+one upgrade and **no adapter installation executed**. The complete foundation
+smoke remains paused pending capacity confirmation and resolution of the Git
+closure; no next production foundation runtime stage was reached.
