@@ -22,7 +22,9 @@ PAYLOAD = {
     'platform/caddy/routes.py', 'platform/caddy/compose.yaml',
     'platform/identity/first_owner.py', 'platform/identity/compose.yaml',
     'platform/identity/config/configuration.yml', 'platform/arcane/compose.yaml',
-    'platform/homarr/compose.yaml',
+    'platform/homarr/compose.yaml', 'platform/homarr/onboarding.py',
+    'platform/homarr/session.py', 'bootstrap/foundation_boot.py',
+    'bootstrap/systemd/wildstone-foundation-secrets.service.in', 'bootstrap/BOOT.md',
 }
 
 
@@ -179,8 +181,20 @@ class BuildReleaseTests(unittest.TestCase):
                 here = Path.cwd()
                 for module in (install, f, preflight, host_packages, secret_custody, f.routes):
                     assert Path(module.__file__).is_relative_to(here), module.__file__
+                from bootstrap import foundation_boot as boot
+                # stdlib platform is a module, not our namespace package.
+                import platform
+                assert not hasattr(platform, '__path__')
                 owner = f._module('archive_owner', here / 'platform/identity/first_owner.py')
-                assert callable(owner.main)
+                onboarding = f._module('archive_onboarding', here / 'platform/homarr/onboarding.py')
+                session = f._module('archive_session', here / 'platform/homarr/session.py')
+                for module in (boot, owner, onboarding, session):
+                    assert Path(module.__file__).is_relative_to(here), module.__file__
+                assert callable(owner.main) and callable(boot.main)
+                unit = (here / 'bootstrap/systemd/wildstone-foundation-secrets.service.in').read_text()
+                assert 'RequiredBy=docker.service' in unit and 'Before=docker.service' in unit
+                assert '@RELEASE_ROOT@/bootstrap/foundation_boot.py' in unit
+                assert (here / 'bootstrap/BOOT.md').is_file()
                 policy = host_packages.PackagePolicy(
                     key=(here / 'bootstrap/docker-signing-key.asc').read_text(),
                     **json.loads((here / 'bootstrap/docker-noble-amd64-qualification.json').read_text()))
@@ -227,6 +241,70 @@ class BuildReleaseTests(unittest.TestCase):
                     f.verify(settings, custody=custody)
                     repeated = f.prepare(settings, approval=plan['approval'], crypto=Crypto(), custody=custody)
                     assert repeated['status'] == 'verified-existing'
+                    layout = f._layout(settings)
+                    # Fake-only cold runtime loss; no running service exists.
+                    import shutil
+                    shutil.rmtree(layout.runtime)
+                    assert boot.reproject(layout, custody).status == 'ok'
+                    generation = os.readlink(layout.runtime / 'current')
+                    assert boot.reproject(layout, custody).status == 'ok'
+                    assert os.readlink(layout.runtime / 'current') == generation
+                    f.verify(settings, custody=custody)
+                    runtime = mock.Mock()
+                    runtime.probe_arcane.return_value = {'admin_verified': True}
+                    runtime.probe_homarr.return_value = {'available_verified': True}
+                    assert f.start(settings, approval=plan['approval'], runtime=runtime,
+                                   custody=custody)['status'] == 'identity-routing-started'
+                    approved = f.arcane_plan(settings, custody=custody)['approval']
+                    assert f.start_arcane(settings, approval=approved, runtime=runtime,
+                                          custody=custody)['status'] == 'arcane-ready'
+                    # Deliberately fake PEM envelope for fixture-only plan parsing.
+                    trust = layout.repo / 'platform/caddy/wildstone-local-root.crt'
+                    trust.write_text('-----BEGIN CERTIFICATE-----\\nUkVQTEFDRUQ=\\n-----END CERTIFICATE-----\\n')
+                    trust.chmod(0o644)
+                    approved = f.homarr_plan(settings, custody=custody)['approval']
+                    result = f.start_homarr(settings, approval=approved, runtime=runtime, custody=custody)
+                    assert result['status'] == 'homarr-available-unonboarded'
+                    assert result['dashboard_ready'] is False
+                    assert runtime.start_service.call_args_list == [
+                        mock.call(settings, 'identity', 'lldap'), mock.call(settings, 'caddy', 'caddy'),
+                        mock.call(settings, 'identity', 'authelia'), mock.call(settings, 'arcane', 'arcane'),
+                        mock.call(settings, 'homarr', 'homarr')]
+                    # Exercise actual fetch serialization with private TLS creation
+                    # replaced; no TLS handshake, password prompt or login occurs.
+                    with mock.patch.object(session, '_trusted_context', return_value=object()), \\
+                         mock.patch.object(session.Session, '_request', return_value=(200, '{}', {})) as request:
+                        with session.Session(trust, settings.ingress, 'testowner') as transport:
+                            assert transport.fetch('/api/auth/session') == {'status': 200, 'body': '{}'}
+                            request.assert_called_once_with(session.HOME + '/api/auth/session', 'GET', None,
+                                                            {'Content-Type': 'application/json'})
+                    assert transport._closed
+                    receipt_dir = here.parent / 'fake-receipts'
+                    receipt_dir.mkdir(mode=0o700)
+                    stage_calls = []
+                    def fetch(path, *, method='GET', value=None):
+                        stage_calls.append((method, path))
+                        if path == '/api/onboarding/claim':
+                            data = {'status': 'issued'}
+                        else:
+                            data = {'result': {'data': {'json': {'current':
+                                'start' if len(stage_calls) == 1 else 'group'}}}}
+                        return {'status': 200, 'body': json.dumps(data)}
+                    def authenticate():
+                        stage_calls.append(('callback', 'authenticate'))
+                        raise RuntimeError('REPLACED-private-callback-detail')
+                    adapter = onboarding.Onboarding(fetch, receipt_dir / 'receipt.json', 'testowner')
+                    assert adapter.apply() == 'refused' and stage_calls == []
+                    try:
+                        adapter.apply(approved=True, installed_routes=onboarding.ROUTES, authenticate=authenticate)
+                        raise AssertionError('fake callback must interrupt onboarding')
+                    except onboarding.RecoveryRequired as error:
+                        assert 'REPLACED-private-callback-detail' not in str(error)
+                    assert stage_calls == [('GET', '/api/trpc/onboard.currentStep'),
+                        ('POST', '/api/onboarding/claim'), ('POST', '/api/trpc/onboard.nextStep'),
+                        ('GET', '/api/trpc/onboard.currentStep'),
+                        ('POST', '/api/trpc/group.createInitialExternalGroup'), ('callback', 'authenticate')]
+                    assert json.loads(adapter.receipt.read_text()) == {'state': 'pending'}
                 assert calls == ['fake-git-init'] and custody.generated == 1
                 repo = root / 'srv/wildstone/config'
                 for project in ('identity', 'caddy', 'homarr', 'arcane'):

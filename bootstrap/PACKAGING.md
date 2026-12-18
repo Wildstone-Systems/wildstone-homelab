@@ -62,6 +62,18 @@ setup on a real host to test packaging.
   Identity's `config/configuration.yml` is copied into generated config.
 - `platform/identity/first_owner.py` is foundation's lazy first-Owner workflow;
   it has standard-library imports only. No test helper is a runtime dependency.
+- `bootstrap/foundation_boot.py` supplies fixed-profile runtime reprojection;
+  `bootstrap/systemd/wildstone-foundation-secrets.service.in` is an unrendered,
+  uninstalled Docker dependency template. `bootstrap/BOOT.md` documents its
+  custody, installation and recovery boundary. Packaging neither enables the
+  unit nor qualifies cold boot.
+- `platform/homarr/onboarding.py` supplies the approved foundation onboarding
+  adapter; `platform/homarr/session.py` supplies its current private in-memory
+  HTTPS session transport. Session specification review is pending. Inclusion is
+  development-only, not review approval, live login evidence or CLI stage wiring.
+  Load these files with `importlib.util.spec_from_file_location`, not
+  `import platform.homarr`: Python's standard-library `platform` module conflicts
+  with that namespace. No Homarr test/fixture is a runtime dependency.
 - `bootstrap/docker-signing-key.asc` is a public signing key, and
   `docker-noble-amd64-qualification.json` records prerequisite-only pins/evidence.
   Neither is a qualified full-install/default preflight policy. No fixture policy
@@ -87,10 +99,20 @@ Run only the packaging fixture suite:
 python3 -m unittest bootstrap.tests.test_build_release -v
 ```
 
-It checks deterministic bytes, manifest/checksums, refusal boundaries and isolated
-extracted imports/config/secret-schema behavior with fake crypto and custody. It
-never invokes Docker, apt, a VM, SOPS or age. Fake custody is not encryption or
-installation qualification.
+The exact closure is 22 payload files, plus `MANIFEST.json` and `SHA256SUMS`.
+The suite checks deterministic bytes, exact membership, metadata, source hashes,
+manifest/checksums and refusal boundaries. Extracted CLI help/plan and imports run
+outside the checkout under Python isolated mode with empty tool PATH and poisoned
+PYTHONPATH. Fake preparation resolves all four canonical Compose projects and the
+identity configuration, verifies a same-boot rerun, then exercises boot reprojection
+and fixed startup callbacks. Homarr coverage reaches the authentication callback
+with a deliberately interrupted fake session, checks redaction/pending evidence,
+and exercises session fetch serialization with TLS/request seams replaced. It is
+not a successful login, completed dashboard, real certificate validation or boot.
+The unit is inspected as template text only; this suite does not run systemd tools.
+It never invokes Docker, apt, a VM, SOPS or age, opens a live network connection,
+or prompts for credentials. Fake custody is not encryption or installation
+qualification.
 
 The product contract remains the complete agent-free five-service installation.
 This artifact does not establish complete CLI assembly, clean-host Git/SOPS/age

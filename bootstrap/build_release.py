@@ -19,7 +19,9 @@ PAYLOAD = (
     'platform/caddy/routes.py', 'platform/caddy/compose.yaml',
     'platform/identity/first_owner.py', 'platform/identity/compose.yaml',
     'platform/identity/config/configuration.yml', 'platform/arcane/compose.yaml',
-    'platform/homarr/compose.yaml',
+    'platform/homarr/compose.yaml', 'platform/homarr/onboarding.py',
+    'platform/homarr/session.py', 'bootstrap/foundation_boot.py',
+    'bootstrap/systemd/wildstone-foundation-secrets.service.in', 'bootstrap/BOOT.md',
 )
 
 
