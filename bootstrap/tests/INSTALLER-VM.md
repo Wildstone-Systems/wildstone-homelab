@@ -188,3 +188,28 @@ archive, product timeouts/policy or the catalog helper. A focused bound regressi
 failed before the harness correction and passed afterward. QEMU was reaped,
 the runtime removed and the forwarded port released after the failed attempt;
 it is not counted as service/reboot acceptance.
+
+### Latest bounded outcome: Arcane gate remains blocked
+
+With the installer-only 8 GiB VA bound, the unchanged `9c6dce75` archive ran
+for **1522.99 seconds** and returned **FAIL**, not qualification. The real CLI
+completed default signed prerequisite acquisition/post-readback, all five pinned
+image acquisitions/readbacks, approved foundation preparation/identity receipt,
+LLDAP/Caddy/Authelia startup/trusted issuer gates, and the private first-Owner
+operation. Its last accepted approval was `start-arcane`; the CLI then returned 1
+before offering `start-homarr`. There was no package/image/application workaround.
+
+An Arcane process was observed running in the guest, but that does **not** prove
+container health or administrator authentication. This attempt's sanitized event
+report cannot distinguish the Arcane health/configuration check from its
+administrator HTTPS readback. No raw transcript was retained and no missing
+substage is invented. The current driver additionally exports only closed,
+source-defined CLI failure diagnostics so the next attempt can identify that
+substage without exposing terminal output or credentials.
+
+Homarr startup/onboarding, Owner-to-Homarr SSO/dashboard ACL proof, boot installation
+and the guest reboot were **not reached**. Full five-service/reboot acceptance and
+release readiness remain blocked on resolving this real Arcane gate. The owned
+QEMU was stopped/reaped with return code 0; runtime disk/seed/SSH material was
+removed and its loopback port independently released. All prior attempts likewise
+reported verified cleanup. Never use these partial results as an installer PASS.

@@ -26,6 +26,15 @@ SAFE_ENV = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bi
 MARKERS = ('private-proof', 'ACCEPTANCE-READBACK-PASS',
            'Homarr: Owner login, boards/links/private ACL readback verified this run.',
            'Boot gate files and required Docker dependency verified offline; cold boot remains unqualified.')
+CLI_DIAGNOSTICS = tuple('Arcane incomplete at: ' + stage + '.' for stage in (
+    'container conflict inspection', 'network', 'container health', 'administrator login readback')) + tuple(
+    'Startup incomplete at: ' + stage for stage in (
+        'network', 'lldap', 'caddy', 'authelia', 'trusted issuer readback')) + tuple(
+    'Setup refused or incomplete at ' + stage + '.' for stage in (
+        'prerequisite inspection/settings validation', 'prerequisite acquisition',
+        'foundation image acquisition', 'preparation', 'installation receipt',
+        'identity/routing startup', 'first Owner', 'Arcane startup', 'Homarr startup',
+        'Homarr onboarding', 'boot gate installation'))
 
 
 class ApprovalDriver:
@@ -132,6 +141,7 @@ def private_terminal(argv, driver, *, timeout):
         if driver.password.encode() in output:
             raise ValueError('credential echo detected; transcript discarded')
         return {'returncode': os.waitstatus_to_exitcode(status), 'events': driver.events,
+                'diagnostics': [known for known in CLI_DIAGNOSTICS if known.encode() in output],
                 'approvals': driver.approvals,
                 'markers': {marker: marker.encode() in output for marker in MARKERS}}
     finally:

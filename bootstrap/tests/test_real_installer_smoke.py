@@ -65,6 +65,16 @@ class TerminalTests(unittest.TestCase):
         self.assertNotIn(secret, repr(result))
         self.assertTrue(result['markers']['private-proof'])
 
+    def test_private_terminal_exports_only_closed_failure_diagnostics(self):
+        import sys
+        module = guest_module()
+        script = ('print("Arcane incomplete at: administrator login readback. inspect privately");'
+                  'print("REPLACED-private-error-detail")')
+        result = module.private_terminal([sys.executable, '-c', script],
+                                        module.ApprovalDriver('REPLACED-private-input', readback=True), timeout=5)
+        self.assertEqual(result['diagnostics'], ['Arcane incomplete at: administrator login readback.'])
+        self.assertNotIn('REPLACED-private-error-detail', repr(result))
+
     def test_private_terminal_deadline_kills_and_reaps_owned_child(self):
         import sys
         module = guest_module()
