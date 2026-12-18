@@ -104,6 +104,75 @@ qualified this adapter. Caller/CLI browser-session wiring, actual LLDAP ->
 Authelia -> Homarr login, ordinary-user denial and complete clean-VM/reboot
 qualification remain later gates; this module is not a delivered installer.
 
+## Private CLI session transport (source-qualified, fake-tested)
+
+`session.py` supplies `Session(public_root_path, rfc1918_ingress, owner)`;
+pass its bound `fetch` and `authenticate` methods to the existing `Onboarding`.
+Keep it in a `with Session(...) as session:` block around the approved operation.
+The caller still owns plan approval, installed-route attestation and receipt
+handling. This slice does not wire the CLI or change completed-receipt refusal.
+The canonical home origin remains `https://wildstone.home.arpa` (not a new
+`home.` alias); the other foundation origins are `auth.` and `arcane.` beneath
+that hostname. API fetches are home-only and reject every redirect. OIDC
+navigation is limited to home/auth, never Arcane or an external origin.
+
+Connections go directly to the explicit RFC1918 IPv4 ingress on port 443 while
+retaining canonical Host, TLS SNI and hostname verification against the supplied
+Caddy **public** root. No proxy environment, insecure TLS option, DNS override,
+CA private key, browser dependency or provider implementation is used. Separate
+in-memory origin cookie jars retain the claim, CSRF, PKCE and session cookies
+without exposing Authelia's parent-domain cookie to Homarr. Cookies are not
+persisted; close/exceptions clear cookie state. Requests/responses are capped at
+2 MiB, cookie state at 64 entries/64 KiB (8 KiB each), each wire request at 30
+seconds with at most 15 seconds per I/O, and navigation at 12 requests per chain.
+No credential-bearing POST is retried or redirected. TLS key logging from
+`SSLKEYLOGFILE` is not enabled.
+
+`authenticate()` follows the pinned server/client flow: Homarr CSRF GET and
+form-encoded OIDC sign-in POST; Authelia authorization redirect carrying
+`flow=openid_connect&flow_id=<server UUID>`; JSON first-factor POST; explicit
+consent GET/POST for only `homarr`, `openid profile email groups` and the approved
+identity claims, without saved preconfiguration; then the original authorization
+URL and Homarr callback/session readback. The actual servers own PKCE, state,
+nonce, code/token/signature validation and user/group synchronization. This
+transport never generates/exchanges/verifies OIDC tokens itself. Onboarding
+independently checks Owner identity, permissions and group membership afterward.
+
+Password input defaults to non-echoing controlling `/dev/tty` only; missing TTY
+or getpass echo fallback refuses. Tests may supply a one-shot ephemeral
+`password_callback`; no password argument, environment variable, disk file or
+logging interface exists. The callback is released after use. Python memory is
+not a forensic zeroization boundary. Authentication is single-attempt; errors
+are static/redacted and uncertain remote effects require receipt recovery.
+Only the current fresh-session **one-factor, explicit-consent** foundation
+profile is supported. A 2FA response (`status: OK` without a redirect/data),
+reauthentication, changed consent, passkey/device flow or unexpected portal state
+fails closed, never succeeds on a boolean callback or cookie presence. A human
+browser cannot continue this private in-memory jar merely by opening a printed
+URL. Supporting those interactions needs a separately reviewed same-session
+handoff or bounded second-factor protocol, not cookie export or disabling CSRF.
+
+Source inspection: Homarr v2.15.0 resolves to
+[`ae07400d304f5ed2f36763cfbc6b1d3f5565f957`](https://github.com/homarr-labs/homarr/tree/ae07400d304f5ed2f36763cfbc6b1d3f5565f957):
+`packages/auth/{configuration.ts,session.ts,providers/oidc/oidc-provider.ts}`,
+`packages/api/src/onboarding-claim.ts` and the claim route. Its `bun.lock` pins
+NextAuth `5.0.0-beta.32` / `@auth/core` `0.41.3`; inspected core
+`lib/{index.js,actions/signin/authorization-url.js,actions/callback/oauth/callback.js,utils/cookie.js}`.
+Homarr overrides default Auth.js cookie names (`__Host-homarr.csrf-token`,
+`__Secure-homarr.pkce.cooldown`, `homarr.session-token`); production code does not
+hardcode cookie names. Authelia v4.39.28 resolves to
+[`8da42b2348b0351c6284a2940a9c5eec3d4cd3fd`](https://github.com/authelia/authelia/tree/8da42b2348b0351c6284a2940a9c5eec3d4cd3fd):
+`internal/server/handlers.go`, `internal/handlers/{handler_firstfactor_password.go,response.go,handler_oauth2_authorization_consent_core.go,handler_oauth2_consent.go}`,
+`internal/oidc/{client.go,types.go}`, and UI services `Password.ts` /
+`ConsentOpenIDConnect.ts` plus `DecisionFormView.tsx` establish the exact DTOs,
+flow redirects and consent selection. No production service was contacted.
+
+Run `python3 -m unittest discover -s platform/homarr/tests -p test_session.py -v`.
+These are fake HTTPS/HTTP-parser fixtures, not real TLS handshake or SSO evidence.
+Actual LLDAP → Authelia → Homarr login, ordinary-user denial and clean-VM/reboot
+qualification remain explicit later gates; no new live authentication run is
+claimed here.
+
 ## Host preparation and operation
 
 These commands are a reviewed runbook; they do not authorize deployment.
