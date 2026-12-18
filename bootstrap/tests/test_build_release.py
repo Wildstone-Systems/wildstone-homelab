@@ -25,7 +25,7 @@ PAYLOAD = {
     'platform/homarr/compose.yaml', 'platform/homarr/onboarding.py',
     'platform/homarr/session.py', 'bootstrap/foundation_boot.py',
     'bootstrap/systemd/wildstone-foundation-secrets.service.in', 'bootstrap/BOOT.md',
-    'bootstrap/boot_install.py', 'bootstrap/prerequisites.py',
+    'bootstrap/boot_install.py', 'bootstrap/prerequisites.py', 'bootstrap/foundation_images.py',
     'bootstrap/ubuntu-24.04-amd64-policy.json', 'bootstrap/PREREQUISITES.md',
 }
 
@@ -183,7 +183,7 @@ class BuildReleaseTests(unittest.TestCase):
                 here = Path.cwd()
                 for module in (install, f, preflight, host_packages, secret_custody, f.routes):
                     assert Path(module.__file__).is_relative_to(here), module.__file__
-                from bootstrap import foundation_boot as boot, boot_install, prerequisites
+                from bootstrap import foundation_boot as boot, boot_install, prerequisites, foundation_images
                 assert boot_install.PAYLOAD == frozenset(__import__("json").loads((here / "MANIFEST.json").read_text())["files"])
                 assert boot_install.plan(here)["status"] == "planned-not-installed"
                 assert prerequisites.default_policy()
@@ -193,7 +193,7 @@ class BuildReleaseTests(unittest.TestCase):
                 owner = f._module('archive_owner', here / 'platform/identity/first_owner.py')
                 onboarding = f._module('archive_onboarding', here / 'platform/homarr/onboarding.py')
                 session = f._module('archive_session', here / 'platform/homarr/session.py')
-                for module in (boot, boot_install, prerequisites, owner, onboarding, session):
+                for module in (boot, boot_install, prerequisites, foundation_images, owner, onboarding, session):
                     assert Path(module.__file__).is_relative_to(here), module.__file__
                 assert callable(owner.main) and callable(boot.main)
                 unit = (here / 'bootstrap/systemd/wildstone-foundation-secrets.service.in').read_text()
@@ -241,6 +241,18 @@ class BuildReleaseTests(unittest.TestCase):
                 with mock.patch.object(subprocess, 'run', side_effect=fake_git), \\
                      mock.patch.object(subprocess, 'Popen', side_effect=AssertionError('no processes')), \\
                      mock.patch.object(socket, 'socket', side_effect=AssertionError('no network')):
+                    class Images:
+                        def run(self, argv, *, timeout):
+                            assert argv[:3] == ('docker', 'image', 'inspect') and timeout == 30
+                            repository, digest = argv[-1].split('@')
+                            repository = repository.rsplit(':', 1)[0]
+                            return subprocess.CompletedProcess(argv, 0, json.dumps([{
+                                'Id': 'sha256:' + 'a' * 64, 'Os': 'linux', 'Architecture': 'amd64',
+                                'RepoDigests': [repository + '@' + digest]}]).encode(), b'')
+                    image_plan = foundation_images.plan(here, runtime=Images())
+                    assert len(image_plan['images']) == 5 and image_plan['missing'] == []
+                    assert foundation_images.acquire(here, image_plan,
+                        approval=image_plan['approval'], runtime=Images())['status'] == 'verified'
                     report = f.prepare(settings, approval=plan['approval'], crypto=Crypto(), custody=custody)
                     assert report['status'] == 'configured'
                     f.verify(settings, custody=custody)

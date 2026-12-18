@@ -102,7 +102,7 @@ class Runtime:
         created = False
         output = bytearray()
         try:
-            self.run(('docker', 'create', '--name', name, '-i', '-t', '--platform',
+            self.run(('docker', 'create', '--pull', 'never', '--name', name, '-i', '-t', '--platform',
                       'linux/amd64', '--entrypoint', '/app/authelia', image,
                       'crypto', 'hash', 'generate', 'argon2', '--no-confirm',
                       '--profile', 'low-memory'), timeout=180)
@@ -185,7 +185,7 @@ class Runtime:
                          *arguments), timeout=240)
 
     def start_service(self, settings, project, service):
-        bounded = ('--no-deps', '--pull', 'never') if project in ('arcane', 'homarr') else ()
+        bounded = ('--no-deps', '--pull', 'never')
         self.compose(settings, project, 'up', '-d', '--no-recreate', '--wait',
                      '--wait-timeout', '180', *bounded, service)
         identifier = self.compose(settings, project, 'ps', '-q', service).decode().strip()

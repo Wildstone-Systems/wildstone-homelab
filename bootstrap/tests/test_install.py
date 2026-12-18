@@ -301,7 +301,7 @@ class GuidedSetupTests(unittest.TestCase):
                   preflight_status=0, dependencies_error=None, verify_error=None,
                   terminal_available=True, effective_uid=0, arcane_error=None,
                   arcane_result=None, arcane_callbacks=None, homarr_callbacks=None, start_result=None,
-                  receipt_error=None):
+                  receipt_error=None, images_callback=None):
         from bootstrap import install, foundation, preflight, prerequisites
         from types import SimpleNamespace
         policy_text = (ROOT / 'bootstrap/ubuntu-24.04-amd64-policy.json').read_text()
@@ -383,6 +383,8 @@ class GuidedSetupTests(unittest.TestCase):
             stack.enter_context(mock.patch('os.geteuid', return_value=effective_uid))
             stack.enter_context(mock.patch.object(preflight, 'run_preflight', side_effect=inspect))
             stack.enter_context(mock.patch.object(preflight, '_load_policy_text', return_value=policy_text))
+            stack.enter_context(mock.patch.object(install, '_acquire_images',
+                side_effect=images_callback, return_value='present', create=True))
             stack.enter_context(mock.patch.object(install, '_acquire_prerequisites', return_value=True))
             stack.enter_context(mock.patch.object(install, '_identity_creation_allowed', return_value=True, create=True))
             stack.enter_context(mock.patch.object(install, '_installation_identity',

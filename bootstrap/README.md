@@ -433,8 +433,24 @@ to consume root-owned mode-`0600` file secrets; its direct Docker socket already
 confers host-root authority. The preparation plan discloses this runtime identity.
 Production paths are canonical; there is no alternate-root runtime option.
 
-After prerequisite acquisition, seven separate, exact confirmations gate the
-existing APIs (boot installation is optional):
+Before preparation, `foundation_images` reads the four canonical Compose files
+and deduplicates exactly five literal digest-pinned image references; no second
+catalog or repaired reference is used. Read-only Docker inspection verifies
+`linux/amd64` and repository digest availability. The displayed plan lists missing
+and present images, exact pull argv, source-byte hashes and the operation ID.
+Missing images require typing that **exact image operation ID**. Approval covers
+registry network downloads and Docker disk-cache growth (unknown size, shared
+layers may be reused), not service startup. Source bytes and missing state are
+revalidated before effects; only missing exact references are pulled with
+`--platform linux/amd64` (900-second command limit; inspection: 30 seconds), then
+each digest/platform is read back. Existing images/containers are preserved;
+there is no prune, reset, tag fallback, hidden startup pull or automatic retry.
+All-present state needs no download approval. Interrupted/failed downloads may
+leave cached images/layers; verified earlier acquisitions remain reported even
+if later preparation is declined. Inspect a new plan before retrying.
+
+After prerequisite and image acquisition, seven separate, exact confirmations
+gate the existing APIs (boot installation is optional):
 
 1. `prepare`: display `foundation.plan`, invoke `foundation.prepare`, then
    `foundation.verify`. Configure all projects and complete secret generation/

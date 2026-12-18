@@ -101,6 +101,7 @@ class BootInstallTests(unittest.TestCase):
         self.assertEqual(boot.PAYLOAD, frozenset(build_release.PAYLOAD))
         self.assertIn('bootstrap/boot_install.py', boot.PAYLOAD)
         self.assertIn('bootstrap/prerequisites.py', boot.PAYLOAD)
+        self.assertIn('bootstrap/foundation_images.py', boot.PAYLOAD)
         self.assertIn('bootstrap/ubuntu-24.04-amd64-policy.json', boot.PAYLOAD)
 
     def test_unit_disables_bytecode_before_any_import(self):

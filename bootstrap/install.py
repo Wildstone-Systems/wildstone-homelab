@@ -170,9 +170,28 @@ def _acquire_prerequisites(policy) -> str | None:
     return 'acquired'
 
 
+def _acquire_images():
+    from bootstrap import foundation_images
+    source = Path(__file__).resolve().parents[1]
+    proposed = foundation_images.plan(source)
+    print('Exact foundation image acquisition plan (canonical Compose sources and local availability):')
+    print(json.dumps(proposed, indent=2, sort_keys=True))
+    if not proposed['missing']:
+        print('All five pinned linux/amd64 images verified locally; no image downloads needed.')
+        return 'present'
+    if input('Type the exact image operation ID ' + proposed['approval'] + ' to approve: ') != proposed['approval']:
+        print('Foundation image acquisition declined; no image pulls attempted.')
+        return None
+    result = foundation_images.acquire(source, proposed, approval=proposed['approval'])
+    if result.get('status') != 'verified':
+        raise foundation_images.Error('image post-readback missing')
+    print('Acquired and verified pinned foundation images: ' + '; '.join(result['acquired']))
+    return 'acquired'
+
+
 def _setup(policy_path=None):
     # Imports are deliberately lazy: --plan remains free of inspection/tool calls.
-    from bootstrap import foundation, preflight
+    from bootstrap import foundation, foundation_images, preflight
 
     verified = []
     arcane_verified = False
@@ -181,6 +200,7 @@ def _setup(policy_path=None):
     boot_verified = False
     attempted = 'none'
     prerequisites_acquired = False
+    images_acquired = False
     try:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             print('Setup refused: use an interactive local terminal; passwords use private /dev/tty.')
@@ -223,6 +243,14 @@ def _setup(policy_path=None):
         uid = int(input('Reviewed Caddy/Arcane numeric UID: '))
         gid = int(input('Reviewed Caddy/Arcane numeric GID: '))
         settings = foundation.Settings(Path('/'), ingress, subnet, uid, gid)
+        attempted = 'foundation image acquisition'
+        image_result = _acquire_images()
+        if not image_result:
+            return 3 if prerequisites_acquired else 0
+        images_acquired = image_result == 'acquired'
+        if images_acquired:
+            verified.append('foundation image acquisition/digest/platform readback')
+        attempted = 'none'
         plan = foundation.plan(settings)
         print('Exact foundation preparation plan (paths, images, custody, ownership and gates):')
         print(json.dumps(plan, indent=2, sort_keys=True))
@@ -231,7 +259,7 @@ def _setup(policy_path=None):
               'https://arcane.wildstone.home.arpa. Caddy binds ingress TCP 80/443; '
               'LLDAP administration stays loopback 127.0.0.1:17170.\n'
               'Preparation creates/verifies configuration, Git/SOPS/age custody, durable state '
-              'and one complete secret projection. It may pull/run/remove the pinned Authelia '
+              'and one complete secret projection. It may run/remove the already-local pinned Authelia '
               'private-PTY digest helper. It does NOT start the foundation services.\n'
               'Existing exact state is verified, never silently overwritten or regenerated.')
         print('Installer receipt after successful preparation verification only: ' +
@@ -240,8 +268,8 @@ def _setup(policy_path=None):
               'Existing receipts must match and remain byte-identical; foreign/missing existing '
               'installation receipts are never repaired. This is installer metadata, not user data.')
         if input('Type prepare to approve ONLY this preparation: ') != 'prepare':
-            print('Foundation preparation declined; earlier approved prerequisite effects are preserved.')
-            return 3 if prerequisites_acquired else 0
+            print('Foundation preparation declined; earlier approved prerequisite/image effects are preserved.')
+            return 3 if prerequisites_acquired or images_acquired else 0
         attempted = 'preparation'
         foundation.prepare(settings, approval=plan['approval'])
         foundation.verify(settings)
@@ -347,8 +375,14 @@ def _setup(policy_path=None):
         return 3
     except (EOFError, KeyboardInterrupt):
         print('Input cancelled; no further operations attempted.')
-        return 3 if attempted != 'none' or prerequisites_acquired else 0
+        return 3 if attempted != 'none' or prerequisites_acquired or images_acquired else 0
     except Exception as error:
+        if attempted == 'foundation image acquisition' and isinstance(error, foundation_images.Error):
+            if error.acquired:
+                verified.append('acquired image digest/platform readback: ' + '; '.join(error.acquired))
+            print('Image acquisition incomplete. Already verified images are preserved; attempted pulls '
+                  'may leave cached images/layers, including unknown completion. Inspect a new plan '
+                  'before retrying; no automatic retry, removal or fallback.')
         # Decode only the approved start API's closed, redacted stage messages.
         # Everything else (including arbitrary tool/exception text) stays private.
         startup_verified = {

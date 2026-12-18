@@ -205,6 +205,7 @@ class FoundationTests(unittest.TestCase):
         self.assertTrue(digest.startswith('$argon2id$'))
         create, remove = run.call_args_list
         self.assertEqual(create.args[0][:2], ('docker', 'create'))
+        self.assertEqual(create.args[0][create.args[0].index('--pull') + 1], 'never')
         name = create.args[0][create.args[0].index('--name') + 1]
         self.assertEqual(remove.args[0], ('docker', 'rm', '-f', name))
         self.assertNotIn(secret, repr(run.call_args_list))
@@ -288,7 +289,7 @@ class FoundationTests(unittest.TestCase):
                 '/srv/wildstone/config/projects/identity', '--env-file',
                 '/srv/wildstone/config/projects/identity/.env', '-f',
                 '/srv/wildstone/config/projects/identity/compose.yaml', 'up', '-d',
-                '--no-recreate', '--wait', '--wait-timeout', '180', 'lldap'))
+                '--no-recreate', '--wait', '--wait-timeout', '180', '--no-deps', '--pull', 'never', 'lldap'))
             self.assertEqual(run.call_args_list[-1].args[0], ('docker', 'inspect', 'REPLACED-id'))
 
     def test_existing_container_configuration_conflict_is_never_recreated(self):

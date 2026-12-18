@@ -28,6 +28,7 @@ PAYLOAD = frozenset((
     'platform/homarr/compose.yaml', 'platform/homarr/onboarding.py',
     'platform/homarr/session.py', 'bootstrap/foundation_boot.py', TEMPLATE,
     'bootstrap/BOOT.md', 'bootstrap/boot_install.py', 'bootstrap/prerequisites.py',
+    'bootstrap/foundation_images.py',
     'bootstrap/ubuntu-24.04-amd64-policy.json', 'bootstrap/PREREQUISITES.md',
 ))
 
