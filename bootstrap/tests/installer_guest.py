@@ -1,0 +1,428 @@
+"""Private disposable-guest release acceptance driver (standard library only).
+
+No captured terminal or HTTP bytes leave this process. Reports contain only
+closed event names, booleans and public source digests. Never import a checkout.
+"""
+import hashlib
+import io
+from pathlib import Path, PurePosixPath
+import tarfile
+
+import errno
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import signal
+import struct
+import termios
+import time
+
+MAX_ARCHIVE = 16 * 1024 * 1024
+SAFE_ENV = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+            'HOME': '/root', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+MARKERS = ('private-proof', 'ACCEPTANCE-READBACK-PASS',
+           'Homarr: Owner login, boards/links/private ACL readback verified this run.',
+           'Boot gate files and required Docker dependency verified offline; cold boot remains unqualified.')
+
+
+class ApprovalDriver:
+    """Only reviewed prompts; never an interactive yes-to-all or secret transcript."""
+    def __init__(self, password, *, readback=False):
+        self.password = password
+        self.readback = readback
+        self.events = []
+        self.approvals = []
+
+    def answer(self, prompt):
+        if prompt in ('Owner password: ', 'First Owner password: '):
+            event = 'owner-password' if prompt == 'Owner password: ' else 'homarr-password'
+            answer = self.password
+        elif self.readback:
+            raise ValueError('unexpected readback prompt')
+        else:
+            match = re.fullmatch(r'Type the exact (prerequisite|image) operation ID ([a-f0-9]{64}) to approve: ', prompt)
+            if match:
+                event, answer = ('prerequisites' if match[1] == 'prerequisite' else 'images'), match[2]
+            else:
+                fixed = {
+                    'Private RFC1918 ingress IPv4 address: ': ('ingress', '10.0.2.15'),
+                    'Nonoverlapping RFC1918 routing subnet (CIDR): ': ('subnet', '172.29.240.0/24'),
+                    'Reviewed Caddy/Arcane numeric UID: ': ('uid', '1000'),
+                    'Reviewed Caddy/Arcane numeric GID: ': ('gid', '1000'),
+                    'First Owner username (nonsecret): ': ('username', 'acceptance-owner'),
+                    'First Owner email (nonsecret): ': ('email', 'owner@example.invalid'),
+                    'First Owner display name (nonsecret): ': ('display', 'Acceptance Owner'),
+                }
+                for token, purpose in (
+                    ('prepare', 'ONLY this preparation'),
+                    ('start', 'identity/routing startup'),
+                    ('create-owner', 'this account operation'),
+                    ('start-arcane', 'ONLY this Arcane operation'),
+                    ('start-homarr', 'ONLY this Homarr startup'),
+                    ('onboard-homarr', 'ONLY this fresh onboarding'),
+                    ('install-boot', 'ONLY this boot gate installation'),
+                ):
+                    fixed['Type ' + token + ' to approve ' + purpose + ': '] = (token, token)
+                if prompt not in fixed:
+                    raise ValueError('unreviewed prompt')
+                event, answer = fixed[prompt]
+        if event in self.events:
+            raise ValueError('repeated prompt refused')
+        self.events.append(event)
+        if prompt.startswith('Type '):
+            self.approvals.append({'event': event, 'approval': answer})
+        return answer
+
+
+def private_terminal(argv, driver, *, timeout):
+    """Controlling private PTY with bounded memory/time and kill/reap on every exit."""
+    child, master = pty.fork()
+    if child == 0:
+        try:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 160, 0, 0))
+            attrs = termios.tcgetattr(0)
+            attrs[3] &= ~termios.ECHO
+            termios.tcsetattr(0, termios.TCSANOW, attrs)
+            os.execvpe(argv[0], argv, SAFE_ENV)
+        finally:
+            os._exit(127)
+    output = bytearray()
+    pending = ''
+    status = None
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            if time.monotonic() >= deadline:
+                raise ValueError('private terminal deadline exceeded')
+            if select.select([master], [], [], min(0.2, deadline - time.monotonic()))[0]:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    chunk = b''
+                if chunk:
+                    output.extend(chunk)
+                    if len(output) > 2 * 1024 * 1024:
+                        raise ValueError('private terminal output bound exceeded')
+                    pending += chunk.decode('utf-8', 'replace').replace('\r', '')
+                    # Prompts have no newline. Consume each once; preserve split reads.
+                    matches = list(re.finditer(r'(?:^|\n)([^\n]*: )', pending))
+                    if matches:
+                        match = matches[-1]
+                        prompt = match[1]
+                        if (prompt.startswith(('Type ', 'Private RFC1918 ', 'Nonoverlapping ',
+                                               'Reviewed ', 'First Owner ', 'Owner password:'))):
+                            answer = driver.answer(prompt)
+                            if 'password' in prompt and termios.tcgetattr(master)[3] & termios.ECHO:
+                                raise ValueError('private terminal echo refused')
+                            os.write(master, answer.encode() + b'\n')
+                            pending = pending[match.end():]
+                else:
+                    if status is None:
+                        _, status = os.waitpid(child, 0)
+                    break
+            if status is None:
+                waited, observed = os.waitpid(child, os.WNOHANG)
+                if waited:
+                    status = observed
+        if driver.password.encode() in output:
+            raise ValueError('credential echo detected; transcript discarded')
+        return {'returncode': os.waitstatus_to_exitcode(status), 'events': driver.events,
+                'approvals': driver.approvals,
+                'markers': {marker: marker.encode() in output for marker in MARKERS}}
+    finally:
+        os.close(master)
+        if status is None:
+            try:
+                os.killpg(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.waitpid(child, 0)
+        output.clear()
+
+
+def extract_release(raw, digest, target):
+    """Authenticate the immutable archive before inspecting or writing its members."""
+    if len(raw) > MAX_ARCHIVE or hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError('archive checksum mismatch')
+    with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as archive:
+        members = archive.getmembers()
+        seen = set()
+        for member in members:
+            path = PurePosixPath(member.name)
+            if (not member.isfile() or path.is_absolute() or '..' in path.parts
+                    or len(path.parts) < 2 or member.name in seen
+                    or str(path) != member.name or member.size > MAX_ARCHIVE):
+                raise ValueError('unsafe archive member')
+            seen.add(member.name)
+        roots = {PurePosixPath(m.name).parts[0] for m in members}
+        if len(roots) != 1 or sum(m.size for m in members) > MAX_ARCHIVE:
+            raise ValueError('archive shape refused')
+        target.mkdir(mode=0o700)
+        for member in members:
+            path = target / member.name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open('xb') as stream:
+                stream.write(archive.extractfile(member).read())
+            path.chmod(0o644)
+        return target / roots.pop()
+
+
+STATE = Path('/var/lib/wildstone-installer-acceptance')
+SERVICES = {'lldap': 'identity', 'authelia': 'identity', 'caddy': 'caddy',
+            'arcane': 'arcane', 'homarr': 'homarr'}
+HOSTS = ('wildstone.home.arpa', 'auth.wildstone.home.arpa', 'arcane.wildstone.home.arpa')
+
+
+def validate_proof(proof):
+    if (set(proof['services']) != set(SERVICES) or
+            any(value is not True for value in proof['services'].values()) or
+            any(proof.get(key) is not True for key in (
+                'arcane_admin', 'owner_sso', 'dashboard_acl', 'boot_installed', 'dns', 'client_ca'))):
+        raise ValueError('incomplete actual proof')
+
+
+def command(argv, *, timeout=60, allowed=(0,)):
+    import subprocess
+    result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=timeout, env=SAFE_ENV, check=False)
+    if result.returncode not in allowed or len(result.stdout) > 4 * 1024 * 1024:
+        raise ValueError('guest command refused')
+    return result.stdout
+
+
+def write_private(path, raw):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'wb') as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(raw)
+
+
+def baseline():
+    import shutil
+    import platform
+    status = Path('/var/lib/dpkg/status').read_bytes()
+    os_release = dict(line.split('=', 1) for line in Path('/etc/os-release').read_text().splitlines() if '=' in line)
+    available = {name: shutil.which(name) is not None for name in ('git', 'docker', 'sops', 'age', 'age-keygen')}
+    clean = (os_release.get('ID') == 'ubuntu' and os_release.get('VERSION_ID') == '"24.04"'
+             and platform.machine() == 'x86_64' and not available['docker']
+             and not Path('/srv/wildstone').exists() and not STATE.exists())
+    # Save the ACTUAL full inventory, never reconstruct package status for apt.
+    if clean:
+        STATE.mkdir(mode=0o700)
+        STATE.chmod(0o700)
+        write_private(STATE / 'initial-dpkg-status', status)
+    return {'status': 'clean' if clean else 'refused', 'tools_present': available,
+            'dpkg_status_sha256': hashlib.sha256(status).hexdigest(),
+            'free_bytes': shutil.disk_usage('/').free,
+            'os_version': os_release.get('VERSION_ID'), 'architecture': platform.machine()}
+
+
+def load_release():
+    import sys
+    source = Path((STATE / 'source').read_text())
+    if not source.is_relative_to(STATE / 'extracted') or not source.is_dir():
+        raise ValueError('source boundary refused')
+    sys.path.insert(0, str(source))
+    from bootstrap import foundation
+    if Path(foundation.__file__).resolve() != source / 'bootstrap/foundation.py':
+        raise ValueError('nonartifact runtime refused')
+    settings = foundation.Settings(Path('/'), '10.0.2.15', '172.29.240.0/24', 1000, 1000)
+    return source, foundation, settings
+
+
+def setup(digest):
+    import secrets
+    import sys
+    raw = Path('/home/wildstone/release.tar.gz').read_bytes()
+    source = extract_release(raw, digest, STATE / 'extracted')
+    write_private(STATE / 'source', str(source).encode())
+    # Operator prerequisite only: isolated guest DNS, not a replacement installer stage.
+    with Path('/etc/hosts').open('a') as stream:
+        stream.write('\n10.0.2.15 ' + ' '.join(HOSTS) + '\n')
+    password = secrets.token_urlsafe(36)
+    write_private(STATE / 'owner-credential', password.encode())
+    invocation = ('import sys;sys.path.insert(0,' + repr(str(source)) + ');'
+                  'from bootstrap.install import main;raise SystemExit(main(["--setup"]))')
+    driver = ApprovalDriver(password)
+    try:
+        result = private_terminal([sys.executable, '-I', '-B', '-c', invocation], driver, timeout=4700)
+    except Exception:
+        # Preserve only exact approval events, never exception or terminal text.
+        return {'status': 'FAIL', 'stage': 'cli-private-tty', 'events': driver.events,
+                'approvals': driver.approvals, 'workarounds': []}
+    required = {'prerequisites', 'images', 'prepare', 'start', 'create-owner', 'owner-password',
+                'start-arcane', 'start-homarr', 'onboard-homarr', 'homarr-password', 'install-boot'}
+    ready = (result['returncode'] in (0, 3) and required <= set(result['events']) and
+             result['markers'][MARKERS[2]] and result['markers'][MARKERS[3]])
+    return dict(result, status='ready-for-readback' if ready else 'FAIL',
+                operator_prerequisites=['isolated-guest-hosts', 'explicit-public-ca-client-context'],
+                workarounds=[])
+
+
+def observe_health(foundation, settings):
+    runtime = foundation.Runtime()
+    health, images = {}, {}
+    for service, project in SERVICES.items():
+        identifier = runtime.compose(settings, project, 'ps', '-q', service).decode().strip()
+        if not re.fullmatch('[a-f0-9]{64}', identifier):
+            raise ValueError('missing service identity')
+        observed = json.loads(runtime.run(('docker', 'inspect', identifier)))
+        if len(observed) != 1:
+            raise ValueError('ambiguous service')
+        entry = observed[0]
+        health[service] = (entry['State']['Running'] is True and
+            entry['State']['Health']['Status'] == 'healthy' and
+            entry['Config']['Labels']['com.docker.compose.service'] == service and
+            entry['Config']['Labels']['com.docker.compose.project'] == 'wildstone-' + project)
+        images[service] = entry['Image']
+    return health, images
+
+
+PROOF_STEPS = []
+
+
+def proof():
+    import socket
+    source, foundation, settings = load_release()
+    PROOF_STEPS.append('artifact-import')
+    foundation.verify(settings)
+    PROOF_STEPS.append('foundation-config-secrets')
+    runtime = foundation.Runtime()
+    health, images = observe_health(foundation, settings)
+    PROOF_STEPS.append('five-service-health')
+    runtime.probe_issuer(settings)
+    PROOF_STEPS.append('trusted-issuer')
+    arcane = runtime.probe_arcane(settings)
+    PROOF_STEPS.append('arcane-independent-admin')
+    runtime.probe_homarr(settings)
+    PROOF_STEPS.append('homarr-live-ready')
+    session = foundation._module('acceptance_homarr_session', source / 'platform/homarr/session.py')
+    onboarding = foundation._module('acceptance_homarr_onboarding', source / 'platform/homarr/onboarding.py')
+    receipt = Path('/var/lib/wildstone/homarr-onboarding/receipt.json')
+    ca = Path('/srv/wildstone/config/platform/caddy/wildstone-local-root.crt')
+    with session.Session(ca, settings.ingress, 'acceptance-owner') as private:
+        private.authenticate()  # Actual LLDAP -> Authelia -> OIDC -> Homarr session.
+        PROOF_STEPS.append('owner-sso')
+        reader = onboarding.Onboarding(private.fetch, receipt, 'acceptance-owner')
+        user, everyone, owners = reader._owner()
+        snapshot = reader._snapshot()  # No getBoardByName: pinned upstream repairs on that GET.
+        selected = dict(snapshot, apps=[a for a in snapshot['apps'] if a['href'] in {href for _, href in onboarding.LINKS}])
+        reader._verify(selected, user, everyone, owners)
+        recorded = json.loads(receipt.read_text())
+        if recorded['state'] != 'complete' or reader._digest(snapshot) != recorded['digest']:
+            raise ValueError('onboarding inventory changed')
+    PROOF_STEPS.append('dashboard-links-acl')
+    unit = Path('/etc/systemd/system/wildstone-foundation-secrets.service')
+    edge = Path('/etc/systemd/system/docker.service.requires/wildstone-foundation-secrets.service')
+    if unit.is_symlink() or not unit.is_file() or unit.stat().st_uid != 0 or not edge.is_symlink():
+        raise ValueError('boot unit dependency missing')
+    if edge.resolve() != unit:
+        raise ValueError('wrong boot dependency')
+    unit_bytes = unit.read_bytes()
+    if b'Before=docker.service' not in unit_bytes or b'ExecStart=' not in unit_bytes:
+        raise ValueError('boot graph missing')
+    from bootstrap import boot_install
+    proposed = boot_install.plan(source)
+    _, _, content = boot_install._bundle(source)
+    boot_install._release_matches(Path(proposed['release']), content, Path('/'))
+    boot_install._same_file(unit, content[boot_install.TEMPLATE].replace(
+        b'@RELEASE_ROOT@', proposed['release'].encode()))
+    active = command(['systemctl', 'is-active', 'wildstone-foundation-secrets.service'], allowed=(0, 3, 4)).strip() == b'active'
+    boot_order = False
+    if active:
+        requires = command(['systemctl', 'show', 'docker.service', '-p', 'Requires', '--value']).decode().split()
+        after = command(['systemctl', 'show', 'docker.service', '-p', 'After', '--value']).decode().split()
+        gate_end = int(command(['systemctl', 'show', boot_install.UNIT, '-p', 'ExecMainExitTimestampMonotonic', '--value']))
+        docker_start = int(command(['systemctl', 'show', 'docker.service', '-p', 'ExecMainStartTimestampMonotonic', '--value']))
+        boot_order = boot_install.UNIT in requires and boot_install.UNIT in after and 0 < gate_end <= docker_start
+    durable = hashlib.sha256()
+    paths = [Path('/var/lib/wildstone/custody/age.key'), receipt]
+    paths += sorted(p for p in Path('/srv/wildstone/config').rglob('*') if p.is_file() and '.git' not in p.parts)
+    for path in paths:
+        durable.update(str(path).encode() + b'\0' + path.read_bytes() + b'\0')
+    result = {'status': 'verified', 'services': health, 'image_ids': images,
+              'arcane_admin': arcane == {'admin_verified': True}, 'owner_sso': True,
+              'dashboard_acl': True, 'boot_installed': True, 'boot_gate_active': active,
+              'boot_order_verified': boot_order,
+              'dns': all(socket.gethostbyname(host) == settings.ingress for host in HOSTS),
+              'client_ca': True, 'durable_digest': durable.hexdigest(),
+              'dashboard_digest': reader._digest(snapshot),
+              'generation': os.readlink('/run/wildstone/secrets/current'),
+              'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+              'machine_id': Path('/etc/machine-id').read_text().strip()}
+    validate_proof(result)
+    # Evidence private in guest too; no remote response/session/credential persisted.
+    target = STATE / 'proof.json'
+    if target.exists():
+        target.unlink()
+    write_private(target, json.dumps(result).encode())
+    print('ACCEPTANCE-READBACK-PASS', flush=True)
+
+
+def readback():
+    import sys
+    password = (STATE / 'owner-credential').read_text()
+    driver = ApprovalDriver(password, readback=True)
+    result = private_terminal([sys.executable, '-I', '-B', __file__, '--mode', 'proof'], driver, timeout=330)
+    if result['returncode'] != 0 or not result['markers']['ACCEPTANCE-READBACK-PASS']:
+        failure = STATE / 'proof-failure.json'
+        return {'status': 'FAIL', 'stage': 'readback', 'events': driver.events,
+                'proof_steps': json.loads(failure.read_text()) if failure.exists() else []}
+    return json.loads((STATE / 'proof.json').read_text())
+
+
+def settle():
+    _, foundation, settings = load_release()
+    deadline = time.monotonic() + 210
+    while time.monotonic() < deadline:
+        try:
+            health, _ = observe_health(foundation, settings)
+            if all(health.values()) and command(['systemctl', 'is-active', 'wildstone-foundation-secrets.service']).strip() == b'active':
+                return {'status': 'settled'}
+        except Exception:
+            pass
+        time.sleep(5)
+    raise ValueError('service settling deadline')
+
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('--mode', choices=('baseline', 'setup', 'readback', 'proof', 'settle'), required=True)
+    parser.add_argument('--sha256')
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        raise SystemExit(2)
+    try:
+        if args.mode == 'baseline':
+            result = baseline()
+        elif args.mode == 'setup':
+            if not re.fullmatch('[a-f0-9]{64}', args.sha256 or ''):
+                raise ValueError('archive digest required')
+            result = setup(args.sha256)
+        elif args.mode == 'readback':
+            result = readback()
+        elif args.mode == 'settle':
+            result = settle()
+        else:
+            proof()
+            return 0
+    except Exception:
+        result = {'status': 'FAIL', 'stage': args.mode, 'failure': 'private evidence withheld; no workaround applied'}
+        if args.mode == 'proof':
+            failure = STATE / 'proof-failure.json'
+            if failure.exists():
+                failure.unlink()
+            write_private(failure, json.dumps(PROOF_STEPS).encode())
+            return 1
+    print(json.dumps(result), flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

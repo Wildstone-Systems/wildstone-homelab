@@ -1,0 +1,195 @@
+"""Offline harness contracts; never starts QEMU or contacts Docker."""
+import hashlib
+import importlib.util
+import io
+import os
+from pathlib import Path
+import tarfile
+import tempfile
+import unittest
+
+
+def guest_module():
+    path = Path(__file__).with_name('installer_guest.py')
+    spec = importlib.util.spec_from_file_location('installer_guest', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class ArchiveTests(unittest.TestCase):
+    def test_verified_bytes_only_and_unsafe_members_refused(self):
+        module = guest_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('release/bootstrap/install.py', '../escape', '/absolute', 'release/link'):
+                buffer = io.BytesIO()
+                with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+                    member = tarfile.TarInfo(name)
+                    if name.endswith('/link'):
+                        member.type = tarfile.SYMTYPE
+                        member.linkname = '/etc/passwd'
+                    else:
+                        member.size = 1
+                    archive.addfile(member, io.BytesIO(b'x'))
+                raw = buffer.getvalue()
+                target = root / ('out' + str(len(list(root.iterdir()))))
+                if name == 'release/bootstrap/install.py':
+                    result = module.extract_release(raw, hashlib.sha256(raw).hexdigest(), target)
+                    self.assertEqual((result / 'bootstrap/install.py').read_bytes(), b'x')
+                else:
+                    with self.assertRaises(ValueError):
+                        module.extract_release(raw, hashlib.sha256(raw).hexdigest(), target)
+                    self.assertFalse(target.exists())
+            with self.assertRaises(ValueError):
+                module.extract_release(raw, '0' * 64, root / 'mismatch')
+            self.assertFalse((root / 'mismatch').exists())
+
+
+class TerminalTests(unittest.TestCase):
+    def test_private_controlling_tty_with_nonzero_size_and_no_secret_capture(self):
+        import secrets
+        import sys
+        module = guest_module()
+        secret = secrets.token_urlsafe(24)
+        script = ('import os,termios,fcntl,struct; '
+                  't=open("/dev/tty","r"); '
+                  'assert struct.unpack("HHHH",fcntl.ioctl(t,termios.TIOCGWINSZ,b"\\0"*8))[:2]==(40,160); '
+                  'a=termios.tcgetattr(t); a[3]&=~termios.ECHO; termios.tcsetattr(t,termios.TCSANOW,a); '
+                  'print("Owner password: ",end="",flush=True); '
+                  'assert len(t.readline().strip())>20; print("private-proof")')
+        driver = module.ApprovalDriver(secret, readback=True)
+        result = module.private_terminal([sys.executable, '-c', script], driver, timeout=5)
+        self.assertEqual(result['returncode'], 0)
+        self.assertIn('owner-password', result['events'])
+        self.assertNotIn(secret, repr(result))
+        self.assertTrue(result['markers']['private-proof'])
+
+    def test_approval_is_exact_one_shot_and_unknown_prompt_fails_closed(self):
+        module = guest_module()
+        driver = module.ApprovalDriver('REPLACED-runtime-only')
+        operation = hashlib.sha256(b'operation').hexdigest()
+        self.assertEqual(driver.answer('Type the exact prerequisite operation ID ' + operation + ' to approve: '), operation)
+        with self.assertRaises(ValueError):
+            driver.answer('Type the exact prerequisite operation ID ' + operation + ' to approve: ')
+        self.assertEqual(len(driver.approvals), 1)
+        self.assertEqual(driver.answer('Type the exact image operation ID ' + operation + ' to approve: '), operation)
+        self.assertEqual(driver.approvals[-1]['event'], 'images')
+        with self.assertRaises(ValueError):
+            driver.answer('Type erase-disk to approve: ')
+        self.assertNotIn('REPLACED-runtime-only', repr(driver.events))
+
+
+class HostBoundsTests(unittest.TestCase):
+    def test_owned_resource_bounds_and_cloud_init_contains_no_installer_packages(self):
+        import resource
+        from bootstrap.tests import real_installer_smoke as harness
+        from catalog.tests import real_audiobookshelf_reboot_smoke as vm
+        before = vm.qemu_resource_limits()
+        limits = harness.resource_limits()
+        self.assertEqual(limits[resource.RLIMIT_FSIZE], (24 * 1024**3,) * 2)
+        self.assertEqual(limits[resource.RLIMIT_CORE], (0, 0))
+        self.assertEqual(vm.qemu_resource_limits(), before)
+        config = harness.cloud_config('ssh-ed25519 ' + 'A' * 32)
+        self.assertNotIn('packages:', config)
+        self.assertNotIn('runcmd:', config)
+        self.assertIn('package_update: false', config)
+        command = harness.qemu_command(10, 11, 22000)
+        self.assertEqual(command[command.index('-m') + 1], '3072')
+        self.assertEqual(command[command.index('-smp') + 1], '1')
+        self.assertIn('hostfwd=tcp:127.0.0.1:22000-:22', ' '.join(command))
+
+    def test_root_image_over_bound_or_wrong_format_never_creates_disk(self):
+        from unittest.mock import Mock, patch
+        from bootstrap.tests import real_installer_smoke as harness
+        image, lease, budget = Mock(), Mock(), Mock()
+        for metadata in ({'format': 'raw', 'virtual-size': 1024},
+                         {'format': 'qcow2', 'virtual-size': harness.DISK_BYTES + 1},
+                         {'format': 'qcow2', 'virtual-size': True}):
+            with patch.object(harness.vm, '_qemu_image_info', return_value=metadata):
+                with self.assertRaises(ValueError):
+                    harness.prepare_disk(lease, image, budget)
+            lease.create_file.assert_not_called()
+
+    def test_linked_archive_inputs_are_refused(self):
+        from bootstrap.tests import real_installer_smoke as harness
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            public = root / 'public'
+            public.write_bytes(b'archive')
+            linked = root / 'linked'
+            linked.symlink_to(public)
+            with self.assertRaises(ValueError):
+                harness.public_bytes(linked, 1024)
+            duplicate = root / 'duplicate'
+            os.link(public, duplicate)
+            with self.assertRaises(ValueError):
+                harness.public_bytes(public, 1024)
+
+    def test_archive_checksum_input_must_match_exact_original_filename(self):
+        from bootstrap.tests import real_installer_smoke as harness
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / 'release.tar.gz'
+            archive.write_bytes(b'public-artifact')
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            checksum = root / 'release.sha256'
+            checksum.write_text(digest + '  ' + archive.name + '\n')
+            self.assertEqual(harness.read_archive(archive, checksum), (b'public-artifact', digest))
+            checksum.write_text(digest + '  other.tar.gz\n')
+            with self.assertRaises(ValueError):
+                harness.read_archive(archive, checksum)
+            checksum.write_text('0' * 64 + '  ' + archive.name + '\n')
+            with self.assertRaises(ValueError):
+                harness.read_archive(archive, checksum)
+
+
+class ProofContractTests(unittest.TestCase):
+    def test_proof_requires_each_real_health_and_authentication_readback(self):
+        module = guest_module()
+        proof = {'services': {name: True for name in ('lldap', 'caddy', 'authelia', 'arcane', 'homarr')},
+                 'arcane_admin': True, 'owner_sso': True, 'dashboard_acl': True,
+                 'boot_installed': True, 'dns': True, 'client_ca': True}
+        module.validate_proof(proof)
+        for name in proof['services']:
+            broken = dict(proof, services=dict(proof['services'], **{name: False}))
+            with self.assertRaises(ValueError):
+                module.validate_proof(broken)
+        for name in ('arcane_admin', 'owner_sso', 'dashboard_acl', 'boot_installed', 'dns', 'client_ca'):
+            with self.assertRaises(ValueError):
+                module.validate_proof(dict(proof, **{name: False}))
+
+
+class CleanupTests(unittest.TestCase):
+    def test_early_failure_redacts_exception_and_cleans_only_owned_runtime(self):
+        from unittest.mock import patch
+        from bootstrap.tests import real_installer_smoke as harness
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            unrelated = scratch / 'unrelated'
+            unrelated.write_text('preserve')
+            with patch.dict(os.environ, TMPDIR=tmp, WILDSTONE_INSTALLER_VM='1'):
+                with patch.object(harness.vm, 'acquire_image', side_effect=RuntimeError('REPLACED-secret-error')):
+                    report = harness.execute(scratch / 'own', baseline_only=True)
+            self.assertEqual(report['status'], 'FAIL')
+            self.assertTrue(report['cleanup_verified'])
+            self.assertEqual(unrelated.read_text(), 'preserve')
+            self.assertNotIn('REPLACED-secret-error', repr(report))
+
+    def test_existing_or_outside_scratch_output_is_refused_before_image_acquisition(self):
+        from unittest.mock import patch
+        from bootstrap.tests import real_installer_smoke as harness
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            existing = scratch / 'existing'
+            existing.mkdir()
+            with patch.dict(os.environ, TMPDIR=tmp, WILDSTONE_INSTALLER_VM='1'):
+                with patch.object(harness.vm, 'acquire_image') as acquire:
+                    for target in (existing, scratch.parent / 'not-owned'):
+                        with self.assertRaises((ValueError, FileExistsError)):
+                            harness.execute(target, baseline_only=True)
+                    acquire.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()
