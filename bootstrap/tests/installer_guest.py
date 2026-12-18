@@ -16,6 +16,7 @@ import pty
 import re
 import select
 import signal
+import stat
 import struct
 import termios
 import time
@@ -665,6 +666,48 @@ def diagnose_arcane():
     return result
 
 
+def homarr_native_welcome(settings, transport):
+    """Observe native welcome only, never claim or authenticate an instance.
+
+    Homarr v2.15.0 / ae07400d304f5ed2f36763cfbc6b1d3f5565f957:
+    onboard-router.ts currentStep -> onboard-queries.ts getOnboardingOrFallbackAsync
+    only selects onboarding; publicProcedure has no claim/repair middleware.
+    This does NOT prove no active claim or no personal users (including LLDAP):
+    currentStep does not inspect either, and normalizes unknown stored steps.
+    Reuse the artifact's trusted transport: canonical Host/SNI, explicit ingress,
+    public CA only, 30s absolute wire deadline and bounded underlying reads.
+    """
+    try:
+        def unique_object(pairs):
+            value = dict(pairs)
+            if len(value) != len(pairs):
+                raise ValueError()
+            return value
+
+        connection = transport._Connection('wildstone.home.arpa',
+            context=transport._trusted_context('/srv/wildstone/config/platform/caddy/wildstone-local-root.crt'),
+            ingress=settings.ingress, timeout=10)
+        response = None
+        try:
+            connection.request('GET', '/api/trpc/onboard.currentStep',
+                               headers={'Accept': 'application/json'})
+            response = connection.getresponse()
+            raw = response.read(4097)
+            expected = {'result': {'data': {'json': {'current': 'start', 'previous': None}}}}
+            if (response.status != 200 or len(raw) > 4096 or
+                    json.loads(raw, object_pairs_hook=unique_object) != expected):
+                raise ValueError()
+            return {'native_welcome_pending': True}
+        finally:
+            try:
+                if response is not None:
+                    response.close()
+            finally:
+                connection.close()
+    except Exception:
+        raise ValueError('Homarr native welcome readback failed') from None
+
+
 PROOF_STEPS = []
 
 
@@ -692,6 +735,10 @@ def proof(*, _emit=True):
     PROOF_STEPS.append('lldap-private-operator-access')
     if Path('/var/lib/wildstone/homarr-onboarding/receipt.json').exists():
         raise ValueError('basic installer unexpectedly commissioned Homarr')
+    transport = foundation._module('wildstone_acceptance_homarr_transport',
+                                   source / 'platform/homarr/session.py')
+    homarr_welcome = homarr_native_welcome(settings, transport)
+    PROOF_STEPS.append('homarr-native-welcome-pending')
     unit = Path('/etc/systemd/system/wildstone-foundation-secrets.service')
     edge = Path('/etc/systemd/system/docker.service.requires/wildstone-foundation-secrets.service')
     if unit.is_symlink() or not unit.is_file() or unit.stat().st_uid != 0 or not edge.is_symlink():
@@ -721,8 +768,12 @@ def proof(*, _emit=True):
     for path in paths:
         durable.update(str(path).encode() + b'\0' + path.read_bytes() + b'\0')
     result = {'status': 'verified', 'services': health, 'image_ids': images,
-              'arcane_handoff': arcane == {'local_auth_enabled': True, 'oidc_disabled': True}, 'homarr_handoff': True,
-              'account_setup_pending': True, 'lldap_operator_access': lldap['private_ui_verified'], 'boot_installed': True, 'boot_gate_active': active,
+              'arcane_handoff': arcane == {'local_auth_enabled': True, 'oidc_disabled': True},
+              'homarr_native_welcome': homarr_welcome,
+              'homarr_handoff': homarr_welcome['native_welcome_pending'],
+              # Pending native Homarr welcome, NOT an inventory of directory users.
+              'account_setup_pending': homarr_welcome['native_welcome_pending'],
+              'lldap_operator_access': lldap['private_ui_verified'], 'boot_installed': True, 'boot_gate_active': active,
               'boot_order_verified': boot_order,
               'dns': all(socket.gethostbyname(host) == settings.ingress for host in HOSTS),
               'client_ca': True, 'durable_digest': durable.hexdigest(),
