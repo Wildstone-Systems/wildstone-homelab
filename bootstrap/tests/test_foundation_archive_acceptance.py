@@ -67,7 +67,7 @@ class FoundationArchiveTests(unittest.TestCase):
                 patch.object(harness.vm, 'acquire_image') as image, \
                 patch.object(harness, 'prepare_disk') as disk, \
                 patch.object(harness.subprocess, 'Popen') as process, \
-                patch.object(tarfile, '_safe_read', side_effect=AssertionError('metadata parsed before expansion bound')) as metadata:
+                patch.object(tarfile, 'open', side_effect=AssertionError('tar parser reached before expansion bound')) as parser:
             archive = Path(tmp) / self.archive.name
             archive.write_bytes(raw)
             checksum = archive.with_name(archive.name + '.sha256')
@@ -76,7 +76,7 @@ class FoundationArchiveTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'expanded tar bound exceeded'):
                 harness.execute(output, archive=archive, checksum=checksum, tag=TAG,
                                 expected_commit=self.commit, require_kvm=True)
-            for effect in (metadata, kvm, image, disk, process):
+            for effect in (parser, kvm, image, disk, process):
                 effect.assert_not_called()
             self.assertFalse(output.exists())
 
