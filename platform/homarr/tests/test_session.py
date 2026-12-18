@@ -78,6 +78,44 @@ class SessionTests(unittest.TestCase):
         self.enterContext(patch.object(self.module, "_trusted_context", return_value=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)))
         return self.module.Session("public-root.crt", "192.168.56.10", "fixtureowner", password_callback=lambda: "REPLACED-runtime-password")
 
+    def test_new_navigation_statuses_keep_origin_and_redirect_bounds(self):
+        for code in (307, 308):
+            for location in ("https://outside.invalid/", "http://wildstone.home.arpa/",
+                             "https://arcane.wildstone.home.arpa/", "/loop"):
+                session = self.session([Response(code, headers=[("Location", location)]) for _ in range(12)])
+                with self.subTest(code=code, location=location), self.assertRaises(self.module.SessionError):
+                    session._navigate(self.module.HOME + "/")
+                self.assertLessEqual(len(self.wire.calls), 12)
+                self.assertTrue(all(c[0] == "wildstone.home.arpa" and c[1] == "GET" and c[3] is None for c in self.wire.calls))
+
+    def test_preference_exception_does_not_allow_insecure_auth_or_other_origins(self):
+        for name in ("homarr.session-token", "__Host-homarr.csrf-token", "homarr.locale-extra"):
+            session = self.session([Response(headers=[("Set-Cookie", name + "=REPLACED-cookie; Path=/")])])
+            with self.subTest(name=name), self.assertRaises(self.module.SessionError):
+                session.fetch("/")
+        session = self.session([Response(headers=[("Set-Cookie", "homarr.locale=en; Path=/")])])
+        with self.assertRaises(self.module.SessionError):
+            session._request(self.module.AUTH + "/")
+
+    def test_navigation_accepts_bounded_trusted_get_307_and_308(self):
+        session = self.session([Response(307, headers=[("Location", "/init")]),
+                                Response(308, headers=[("Location", "/init/setup")]), Response()])
+        self.assertEqual(session._navigate(self.module.HOME + "/"), self.module.HOME + "/init/setup")
+        self.assertTrue(all(c[1] == "GET" and c[3] is None for c in self.wire.calls))
+
+    def test_known_insecure_preferences_are_discarded_not_sent(self):
+        session = self.session([Response(headers=[
+            ("Set-Cookie", "homarr.color-scheme=dark; Path=/"),
+            ("Set-Cookie", "homarr.locale=en; Path=/"),
+            ("Set-Cookie", "homarr.session-token=REPLACED-session; Secure; Path=/"),
+        ]), Response()])
+        session.fetch("/")
+        session.fetch("/api/auth/session")
+        cookie = self.wire.calls[-1][4]["Cookie"]
+        self.assertNotIn("homarr.locale", cookie)
+        self.assertNotIn("homarr.color-scheme", cookie)
+        self.assertIn("homarr.session-token", cookie)
+
     def test_fetch_preserves_claim_cookie_and_exact_onboarding_shape(self):
         session = self.session([
             Response(headers=[("Set-Cookie", "homarr-onboarding-claim=REPLACED-claim; Secure; HttpOnly; Path=/")]),

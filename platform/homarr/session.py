@@ -170,6 +170,12 @@ class Session:
             if len(raw) > MAX_BODY:
                 raise SessionError("HTTPS response exceeds bound")
             jar.extract_cookies(response, request)
+            # Pinned Homarr emits these non-authentication preferences without
+            # Secure. Discard them rather than sending any insecure cookie.
+            if origin == HOME:
+                for cookie in list(jar):
+                    if not cookie.secure and cookie.name in {"homarr.color-scheme", "homarr.locale"}:
+                        jar.clear(cookie.domain, cookie.path, cookie.name)
             cookies = [cookie for private_jar in self._jars.values() for cookie in private_jar]
             if (len(cookies) > 64 or sum(len(c.name) + len(c.value or "") for c in cookies) > 65536
                     or any(not c.secure or len(c.name) + len(c.value or "") > 8192
@@ -223,7 +229,7 @@ class Session:
             status, _, headers = self._request(url)
             if status == 200:
                 return url
-            if status not in {302, 303} or not headers.get("Location"):
+            if status not in {302, 303, 307, 308} or not headers.get("Location"):
                 raise SessionError("OIDC navigation refused")
             url = urljoin(url, headers["Location"])
         raise SessionError("OIDC redirect limit exceeded")
