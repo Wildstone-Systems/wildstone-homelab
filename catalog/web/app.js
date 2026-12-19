@@ -1,5 +1,5 @@
 'use strict';
-// Only the read-only DTO is fetched. No installer, credentials or host-path API.
+// Descriptive catalog plus a separately approved local basic-install client.
 const $ = (id) => document.getElementById(id);
 const state = { data: null, category: 'All', view: 'catalog', opener: null };
 const escapeHTML = (value) => String(value).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -10,11 +10,10 @@ function render() {
   $('search').disabled = installed;
   $('filters').hidden = installed;
   $('results').setAttribute('aria-labelledby', installed ? 'installed-tab' : 'catalog-tab');
-  $('intro').textContent = installed ? 'Installation inventory is not connected.' : `${state.data.catalog_id} · catalog revision ${state.data.catalog_version} · Candidate visibility is not installation readiness.`;
+  $('intro').textContent = installed ? 'Only fresh status for the submitted request; not a full-host inventory.' : `${state.data.catalog_id} · catalog revision ${state.data.catalog_version} · Candidate visibility is not installation readiness.`;
   if (installed) {
     $('count').textContent = 'Installed count unknown';
-    $('results').innerHTML = '<div class="empty"><h2>Installed state is unknown</h2><p>No installation inventory or runtime backend is connected. This is not evidence that no applications are installed.</p><button id="back-catalog">Browse catalog</button></div>';
-    $('back-catalog').addEventListener('click', () => { setView('catalog'); $('catalog-tab').focus(); });
+    $('results').innerHTML = window.catalogInstall.installedHTML();
     return;
   }
   const query = $('search').value.trim().toLocaleLowerCase();
@@ -29,9 +28,9 @@ function render() {
       <div class="app-identity"><span class="app-mark" aria-hidden="true">${escapeHTML(app.mark)}</span><div><p class="eyebrow">${escapeHTML(app.category)}</p><h2 id="name-${escapeHTML(app.id)}">${escapeHTML(app.name)}</h2><p class="muted">${escapeHTML(app.description)}</p></div></div>
       <div class="requirements"><p class="mobile-label eyebrow">MINIMAL SETUP</p>${list(app.requirements)}</div>
       <div class="availability"><span class="pill ${app.bundled ? '' : 'pending'}">${app.bundled ? 'Bundled definition' : 'Candidate · pending'}</span><p class="muted">${app.bundled ? `Catalog entry revision ${escapeHTML(app.catalog_revision)}. Host qualification not observed.` : 'Not shipped in the selected catalog.'}</p><p class="unknown">Installed: unknown<br>Runtime: unknown</p></div>
-      <div class="row-actions"><button class="details" data-app="${escapeHTML(app.id)}" aria-label="View ${escapeHTML(app.name)} details">View details <span aria-hidden="true">↗</span></button><button disabled aria-describedby="reason-${escapeHTML(app.id)}">Install unavailable</button><p id="reason-${escapeHTML(app.id)}" class="reason">${escapeHTML(app.disabled_reason)}</p></div>
+      <div class="row-actions"><button class="details" data-app="${escapeHTML(app.id)}" aria-label="View ${escapeHTML(app.name)} details">View details <span aria-hidden="true">↗</span></button><button class="configure" data-app="${escapeHTML(app.id)}" ${app.install_enabled ? '' : 'disabled'} aria-label="Configure ${escapeHTML(app.name)}" aria-describedby="reason-${escapeHTML(app.id)}">${app.install_enabled ? 'Configure & install' : 'Install unavailable'}</button><p id="reason-${escapeHTML(app.id)}" class="reason">${escapeHTML(app.disabled_reason || 'Backend configured · exact plan approval required')}</p></div>
     </article>`).join('');
-  document.querySelectorAll('.details').forEach((button) => button.addEventListener('click', () => openDetails(button.dataset.app, button)));
+  document.querySelectorAll('.details, .configure').forEach((button) => button.addEventListener('click', () => openDetails(button.dataset.app, button)));
 }
 
 function setView(view) {
@@ -48,7 +47,8 @@ function openDetails(id, opener) {
   const app = state.data.apps.find((item) => item.id === id);
   state.opener = opener;
   const bindings = app.bindings.length ? `<h3>Declared storage policy</h3><p class="muted">From the selected bundled metadata. Container targets below are not host selections; no filesystem is inspected.</p><div class="binding-list">${app.bindings.map((binding) => `<div class="binding"><strong>${escapeHTML(binding.id)}</strong><code>${escapeHTML(binding.target)}</code><span>${escapeHTML(binding.kind)} · ${binding.read_only ? 'read-only' : 'writable'} · ${escapeHTML(binding.create_policy)}</span><span>Owner ${escapeHTML(binding.uid)}:${escapeHTML(binding.gid)} · mode ${escapeHTML(binding.mode)}${binding.mountpoint_required ? ' · existing mountpoint required' : ''}</span></div>`).join('')}</div>` : '<p class="muted">No reviewed storage policy is shipped for this candidate. The requirements above are descriptive, not a deployable specification.</p>';
-  $('drawer-content').innerHTML = `<span class="pill ${app.bundled ? '' : 'pending'}">${app.bundled ? 'Bundled definition' : 'Candidate · pending'}</span><h2 id="drawer-title">${escapeHTML(app.name)}</h2><p>${escapeHTML(app.description)}</p><h3>Minimal setup requirements</h3>${list(app.requirements)}${bindings}<h3>Native first-run handoff</h3><p>${escapeHTML(app.handoff)}</p><h3>Qualification & observations</h3><p>${escapeHTML(app.qualification)}</p><p>Installed: unknown · Runtime: unknown. ${escapeHTML(state.data.observation_reason)}</p><h3>Configure & review</h3><p>No host, storage paths or approval inputs can be submitted in this read-only browser. No OIDC, user provisioning or household dashboard integration is an installation prerequisite.</p><div class="notice"><strong>Installation unavailable</strong><p id="drawer-reason">${escapeHTML(app.disabled_reason)}</p></div><div class="drawer-actions"><button disabled aria-describedby="drawer-reason">Review publication plan</button><button disabled aria-describedby="drawer-reason">Approve deployment</button></div><p class="muted">Publication and deployment will require separate approvals through the shared backend. No approval is recorded here.</p><a href="${escapeHTML(app.source)}" target="_blank" rel="noopener noreferrer">Upstream documentation ↗</a>`;
+  $('drawer-content').innerHTML = `<span class="pill ${app.bundled ? '' : 'pending'}">${app.bundled ? 'Bundled definition' : 'Candidate · pending'}</span><h2 id="drawer-title">${escapeHTML(app.name)}</h2><p>${escapeHTML(app.description)}</p><h3>Minimal setup requirements</h3>${list(app.requirements)}${bindings}<h3>Native first-run handoff</h3><p>${escapeHTML(app.handoff)}</p><h3>Qualification & observations</h3><p>${escapeHTML(app.qualification)}</p><p>Installed: unknown · Runtime: unknown. ${escapeHTML(state.data.observation_reason)}</p>${app.install_enabled ? '<section id="installation" aria-label="Basic installation wizard"></section>' : `<h3>Configure & review</h3><div class="notice"><strong>Installation unavailable</strong><p>${escapeHTML(app.disabled_reason)}</p></div>`}<a href="${escapeHTML(app.source)}" target="_blank" rel="noopener noreferrer">Upstream documentation ↗</a>`;
+  window.catalogInstall.mount(app);
   $('drawer').showModal();
   $('close-drawer').focus();
   $('drawer').scrollTop = 0;
@@ -75,6 +75,9 @@ async function loadCatalog() {
     const data = await response.json();
     if (data.schema_version !== 1 || !Array.isArray(data.apps)) throw new Error('unsupported');
     state.data = data;
+    window.catalogInstall.init(data, () => { if (state.view === 'installed') render(); });
+    $('mode').textContent = data.backend_configured ? 'Local administrator installer' : 'Read-only browser';
+    $('connection').textContent = data.backend_configured ? 'Local · Backend configured' : 'Local · Read-only';
     const categories = ['All', ...new Set(data.apps.map((app) => app.category))];
     for (const category of categories) {
       const button = document.createElement('button');

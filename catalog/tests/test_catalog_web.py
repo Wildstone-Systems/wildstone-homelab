@@ -83,7 +83,7 @@ class TransportTests(unittest.TestCase):
         return result
 
     def test_public_assets_and_dto(self):
-        for path, content_type in [('/', 'text/html'), ('/app.js', 'text/javascript'), ('/style.css', 'text/css'), ('/api/catalog', 'application/json')]:
+        for path, content_type in [('/', 'text/html'), ('/app.js', 'text/javascript'), ('/install.js', 'text/javascript'), ('/style.css', 'text/css'), ('/api/catalog', 'application/json')]:
             with self.subTest(path=path):
                 status, headers, body = self.request(path)
                 self.assertEqual(status, 200)

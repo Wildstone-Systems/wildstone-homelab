@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Wildstone · Application catalog</title>
   <link rel="stylesheet" href="/style.css">
+  <script src="/install.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -14,10 +15,10 @@
     <div class="brand">◈ Wildstone</div>
     <p class="eyebrow">ADMINISTRATOR WORKSPACE</p>
     <div class="nav-item" aria-current="page">▦ &nbsp; Application catalog</div>
-    <p class="rail-note muted">Local · Read-only<br>No host connection</p>
+    <p id="connection" class="rail-note muted">Local · Loading</p>
   </aside>
   <main id="main">
-    <header><div><p class="eyebrow">MAKE ROOM FOR WHAT MATTERS</p><h1>Application catalog</h1><p class="muted">A considered starter set for your household.</p></div><span class="pill">Read-only browser</span></header>
+    <header><div><p class="eyebrow">MAKE ROOM FOR WHAT MATTERS</p><h1>Application catalog</h1><p class="muted">A considered starter set for your household.</p></div><span id="mode" class="pill">Loading catalog</span></header>
     <div class="notice"><strong>Explore what’s shipped, and what’s next.</strong> Candidate descriptions are not installable packages. No host inventory is connected; installed state and runtime health are unknown. Hermes Agent comes later.</div>
     <div class="toolbar">
       <div class="tabs" role="tablist" aria-label="Application view">
@@ -30,7 +31,7 @@
     <div class="section-head"><p id="intro" class="muted">Loading the selected catalog…</p><span id="count" role="status" aria-live="polite"></span></div>
     <section id="results" role="tabpanel" aria-labelledby="catalog-tab" tabindex="0" aria-busy="true"></section>
     <noscript><p class="notice">JavaScript is required to browse this local catalog. No installation is available.</p></noscript>
-    <footer>One reviewed definition. Separate human approvals for publication and deployment. This browser cannot plan, approve or install anything.</footer>
+    <footer>One reviewed definition. Separate human approvals for publication and deployment. Configured local operators can review and explicitly approve each stage. URL readiness and full-host inventory are not inferred.</footer>
   </main>
 </div>
 <dialog id="drawer" aria-labelledby="drawer-title">

@@ -1,86 +1,182 @@
-# Local catalog browser (read-only)
+# Local comparison-row catalog and basic installer
 
-From the repository root:
+From the repository root, browse without runtime access:
 
 ```sh
 python3 -B -m catalog.web_server --port 8765
 ```
 
-Open the exact printed `http://127.0.0.1:8765` URL. Stop with Ctrl-C. No package
-installation or frontend build is required; Python standard library and browser
-JavaScript are sufficient. The browser is not bundled into the foundation installer.
-
-This transport binds only to literal IPv4 loopback. It has no remote-bind flag,
-Docker socket, credentials, installer execution or mutation endpoints. It is a
-local operator tool, not an authenticated multi-user administration service. Do
-not publish it through a proxy or port forward. Local account access is the trust
-boundary; no login framework is introduced for public descriptive data.
-
-## Authority and observations
-
-- `candidates.json` supplies six descriptive starter candidates and concrete
-  reasons why unshipped entries are unavailable. These requirements describe
-  intended minimal profiles, not qualified deployment specifications.
-- The selected bundled catalog determines whether an entry is shipped and its
-  **catalog-entry revision**, not an invented upstream application version.
-  The current default catalog ships only Audiobookshelf. Its six storage-policy
-  rows are read from the bundled project metadata, not duplicated in the UI.
-- The DTO reports installed and runtime state as **unknown**. It neither scans
-  the filesystem nor reads receipts, Git deployment repositories or a daemon.
-  Bundled definitions do not establish successful installation or current-host
-  qualification. This browser does not assert new live qualification evidence.
-- Search and categories work locally over the DTO. The Installed tab explains
-  that the inventory is unavailable; it does not equate unknown with zero.
-- All install, plan and approval controls are disabled with a reason. Native
-  first-run setup, private exposure and backup handoffs remain explicit. There
-  is no simulated progress, completion, host selection, OIDC, provisioning,
-  dashboard prerequisite, update or uninstall workflow.
-
-An operator can select a reviewed catalog using trusted command-line
-`--catalog-path /absolute/catalog.json --source-root /absolute/bundled` options.
-No HTTP query or request body can select a file, source root, host or backend.
-The catalog is schema-validated and loaded **before** the listener is created;
-restart the server to pick up catalog changes. The API is a startup snapshot.
-
-## Read-only HTTP contract
-
-Only `GET /`, `GET /app.js`, `GET /style.css` and `GET /api/catalog` exist.
-The JSON DTO has `schema_version: 1`, catalog identity/revision, six `apps`,
-explicit unknown observation fields and an observation reason. Each app exposes
-only descriptive metadata, selected catalog-entry revision, projected storage
-policy, unknown observations and disabled-action reasons. It does not expose
-host paths, secret references, credentials or deployment evidence. Assets use
-an exact allowlist, not a general directory server. Even `candidates.json` is
-not separately served.
-
-Unknown paths and all query-bearing routes return 404; write methods return
-405. The exact local Host and same-origin Origin/Fetch-Site are checked. There
-is no permissive CORS. Responses disable caching, forbid framing, and apply a
-self-only CSP. These read-only protections are **not** qualification for future
-privileged install endpoints; those require separate backend integration and
-approval/CSRF review.
-
-## Verification
+For actual **Audiobookshelf-only** installation, use the same trusted backend
+JSON as the shared terminal installer:
 
 ```sh
-python3 -B -m unittest catalog.tests.test_catalog_web -v
+python3 -B -m catalog.web_server --port 8765 --backend-config /absolute/private/backend.json
+```
+
+Open exactly `http://127.0.0.1:8765`. Stop with Ctrl-C. No frontend build is
+required. The UI is **not bundled into the foundation installer**. Read-only
+browsing uses the Python standard library; configured installation additionally
+requires the backend dependencies and prerequisites in
+[`../INSTALLATION.md`](../INSTALLATION.md), including PyYAML 6.0.3 and direct
+Compose 2.40.3. Starting the UI does not install tools, prepare storage, create
+networks or prove host qualification.
+
+## Operator and configuration boundary
+
+This is a foreground **trusted-local-operator tool**, not an authenticated
+multi-user administration service. Access to the backend/Docker is effectively
+host administration. Run it only where local OS accounts and the browser are
+trusted administrators. Do not expose it on LAN/public listeners, reverse
+proxies or shared port forwards. There is no OIDC, household account login or
+claim that loopback authenticates an individual OS user. Stop the listener when
+finished. A deployment requiring untrusted local users or remote multi-user
+access needs a separate narrow operator-authentication design before use.
+
+The backend file must be an absolute, current-user-owned regular `0600` file,
+using the existing catalog CLI's bounded private-file and closed-JSON loader.
+The CLI currently has no public configuration-loader function; the HTTP module
+reuses its existing helpers, not a new permissive parser. Backend paths, tools,
+Docker endpoint, credentials and credential selectors cannot be configured over
+HTTP and are never serialized into the frontend configuration DTO. Basic v2
+requires no Homarr credential or provider. Supply the existing private `0700`
+`install_state_root` for deployment and keep that same root on every restart.
+
+A configured backend selects **its own** catalog/source. Combining
+`--backend-config` with `--catalog-path` or `--source-root` refuses. Without a
+backend, those latter trusted CLI options can select a descriptive catalog;
+all installer controls remain disabled and all operation endpoints refuse.
+The catalog is loaded before binding and is a startup snapshot. Restart after
+reviewed catalog changes; stale request revisions still refuse in the backend.
+
+## Human workflow
+
+1. Choose **Configure & install** on the Audiobookshelf comparison row. Only
+   this bundled controller selection executes. The other five candidates remain
+   disabled with concrete reasons; visibility is not qualification.
+2. Supply canonical absolute host paths for **every declared binding ID** and
+   a supported canonical timezone. Paths are not silently normalized. The
+   observing host and catalog-declared application origin are read-only. Four
+   app-owned leaves and two existing read-only archive mountpoints retain their
+   catalog owner/mode/mount requirements. No account, library or integration
+   setup is a prerequisite.
+3. **Review publication plan** performs backend preflight. Read the entire
+   returned artifact, including exact file hashes/modes, Git, images, paths,
+   route and recovery limitations. The browser displays the original JSON text,
+   preserving 64-bit filesystem facts rather than rounding them through
+   JavaScript Numbers. It does not modify or recalculate the plan/digest.
+4. Check **I reviewed this exact plan…**, then click **Approve publication
+   only**. The approval is constructed only by this separate explicit click,
+   using that displayed stage/request/plan digest. Editing configuration
+   invalidates review. Publication never deploys and never installs Caddy routes.
+5. The client fetches fresh request status after execution. Only an observed
+   `published` request enables **Review fresh deployment plan**. Click it to
+   obtain a new plan bound to the exact publication/current facts.
+6. Review that complete fresh plan, check its separate confirmation and click
+   **Approve deployment only**. A publication approval cannot deploy. There is
+   no combined action, automatic next-stage plan or implicit approval.
+7. Read the separate operation response and fresh status. `complete` means
+   basic runtime readiness, **not URL readiness or account setup**. The handoff
+   keeps the planned URL **unverified**, manual setup **pending**, app-owned
+   backup roots and external media inventory visible. Configure and verify
+   private ingress/DNS/TLS manually before visiting the URL and completing
+   native first-run setup. Off-host backup and tested restore are separate work.
+
+The backend revalidates approvals under its existing lock. Changes require a
+new plan/approval. A refused plan can be corrected without writes. An unknown
+transport outcome disables further writes until fresh status; an observed
+`recovery_required` stops the workflow. Preserve receipts, configuration, data
+and publisher evidence. There is no automatic retry, repair, rollback, update,
+uninstall or evidence deletion.
+
+The nonsecret last submitted request (including its stable request/service IDs,
+selected paths and options) is saved in browser local storage, **not approvals,
+plans, secrets or claimed outcomes**. Reloading restores the request and requires
+fresh status before planning again. A request handoff is also visible in the
+drawer. Copy it to a private `0600` file to use the shared CLI's `install-status`
+if browser storage is unavailable. Keep the same backend/state root. Do not
+create a new request or delete receipts to bypass uncertain recovery.
+
+## Observations and HTTP contract
+
+`candidates.json` is descriptive. The selected bundled catalog controls shipped
+membership, revision/digest, declared binding IDs/policy and origin. The catalog
+DTO does not inspect the daemon or infer an installation count. The Installed
+tab shows only **actual fresh status for this page's submitted request**, with
+an observation timestamp, never a fabricated full-host inventory. Unknown is
+not healthy, absent or zero. Old observations can become stale.
+
+Exact GET routes: `/`, `/app.js`, `/install.js`, `/style.css`, `/api/catalog`.
+There is no directory server, arbitrary file route or query configuration.
+Exact POST routes:
+
+| Route | Closed body | Effect |
+| --- | --- | --- |
+| `/api/install/plan/publish` | Existing v2 request | Publication preflight/plan |
+| `/api/install/plan/deploy` | Same v2 request | Fresh deployment preflight/plan |
+| `/api/install/execute` | `{"request": <v2 request>, "approval": <v1 approval>}` only | One explicitly approved stage |
+| `/api/install/status` | Same v2 request | Fresh request-scoped observation |
+
+The server binds only literal IPv4 loopback and requires exactly one
+`Host: 127.0.0.1:<bound-port>`. Mutations/status POSTs additionally require the
+exact same-origin `Origin` and the custom **non-simple**
+`X-Wildstone-Operator: 1` header. `Sec-Fetch-Site`, when supplied, must be exactly
+`same-origin`; native non-browser clients may omit it but cannot omit Origin or
+the custom header. This header is CSRF protection, **not an authentication
+credential**. Cross-site and same-site-other-origin requests refuse. No CORS or
+preflight access is provided. GETs also reject foreign Origin/Fetch-Site.
+
+POSTs require exactly one `Content-Type: application/json` and positive decimal
+Content-Length, no transfer encoding. Bodies have a total five-second read
+deadline. Requests are at most 16 KiB; execute envelopes at most 20 KiB, with
+separate 16 KiB request / 2 KiB approval bounds and closed duplicate-rejecting
+JSON. No browser field selects a command, executable, adapter, authority file
+or credential path. The controller/backend enforce exact request/approval
+schemas and selected policy. Responses forbid caching/framing, use a self-only
+CSP, and provide no permissive CORS. Backend exceptions return redacted unknown
+outcomes rather than private details or fabricated success.
+
+## Repeatable verification (synthetic runtime only)
+
+Fast transport/read-only coverage:
+
+```sh
+python3 -B -m unittest catalog.tests.test_catalog_web catalog.tests.test_web_install_http.HTTPTests -v
 node --check catalog/web/app.js
+node --check catalog/web/install.js
 python3 tools/architecture/check_boundaries.py
 git diff --check
 ```
 
-Tests use temporary catalogs and owned loopback HTTP servers only; no runtime
-tools, live containers or household services are accessed. They cover selected
-catalog authority, pending/unknown semantics, storage-policy projection,
-invalid catalog refusal before binding, allowlisted assets/API, disabled
-controls, request-path rejection, write-method rejection and local origin/bind
-restrictions.
+Bounded real-controller HTTP workflow, **disposable Git + real Compose render +
+explicitly synthetic Docker/Compose execution**, no live daemon:
 
-Browser exercise on the real Python server: six comparison rows; search for
-`music` returns Navidrome; Video category returns Jellyfin and Seerr; no-match
-empty state; Installed tab explicitly unknown; detail drawer shows all six ABS
-storage policies; keyboard tab arrows, native Enter activation, Escape dismissal
-and opener focus restoration; initial Tab moves to the drawer documentation
-link. Layouts at 1440, 768, 390 and 320 CSS pixels showed no horizontal document
-overflow. This was a Chromium exercise, not cross-browser/screen-reader or live
-installer qualification. No shared runtime was changed.
+```sh
+python3 -B -m unittest catalog.tests.test_web_install_http.WorkflowTests.test_real_controller_http_basic_workflow_with_synthetic_runtime -v
+```
+
+Optional Chromium tests require Playwright (tested with 1.66.1), PyYAML 6.0.3,
+and Chromium. Install these in a disposable test environment, not production.
+`python -m playwright install chromium` can supply its browser; alternatively
+set `CATALOG_CHROMIUM` to an already installed Chromium executable:
+
+```sh
+CATALOG_BROWSER_TEST=1 python3 -B -m unittest catalog.tests.test_web_install_http.BrowserSafetyTests -v
+CATALOG_BROWSER_TEST=1 python3 -B -m unittest catalog.tests.test_web_install_http.WorkflowTests.test_browser_separate_approvals_reload_and_fresh_status -v
+```
+
+`CATALOG_SCREENSHOT=/absolute/scratch/evidence.png` optionally saves the full
+workflow screenshot. The browser workflow drives the actual Python HTTP server
+and unchanged controller: configure, exact JSON/digest review (including 64-bit
+facts), two explicit approvals, publication without Compose up, reload with
+stable request ID, fresh deployment review, synthetic runtime completion, fresh
+status/handoff and unhealthy-runtime recovery stop. Browser safety fixtures
+exercise refusal/correction, redacted unknown outcomes, recovery stop, installed
+observation limits, read-only search and 390px layout.
+
+Run publication fixtures sequentially in bounded batches. They can fail closed
+under load; do not widen production deadlines to make them pass. **These tests
+are not live application qualification.** The existing real software-QEMU
+publisher deadline blocker remains unresolved; no real ABS health, reachable
+application URL, shared-host mutation, household installation or full-host
+inventory is claimed. Independent spec/quality review of the assembled HTTP/UI
+slice and isolated real qualification remain release/PR gates.
