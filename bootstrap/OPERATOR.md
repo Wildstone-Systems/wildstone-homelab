@@ -1,0 +1,214 @@
+# Basic foundation operator runbook
+
+This is the archive-local walkthrough for the basic CLI installer. It deploys
+Caddy, LLDAP, Authelia, Arcane and Homarr; **account setup PENDING** is expected.
+It does not create personal accounts, grant groups, claim Homarr, seed boards or
+prove household SSO. Custom dashboard setup is later work. Keep native initial
+setup on a trusted private LAN; never publish unclaimed administration online.
+Development archives (`wildstone-development-*`) are not qualified published
+installers. Explicit foundation alpha archives use `wildstone-foundation-*` and
+schema-2 product/tag/version/source identity, but the name alone is not evidence.
+Passing local tests or offline boot checks does not establish clean-VM or reboot
+qualification.
+
+## 0. Obtain a verified, pinned alpha (only after release acceptance)
+
+The intended first tag is `foundation-v0.1.0-alpha.1`. These commands describe
+that exact version; they are **not a claim that it is published or ready now**.
+Before installation, require the maintainer's persistent verification record for
+this tag: candidate and fresh published acceptance must both show KVM PASS,
+reboot and cleanup, the same archive digest, exact merged source commit, driver
+identity and run/attempt URLs. Compare the record with the release assets and
+manifest. Missing/failed evidence means stop. A checksum is integrity evidence,
+not a signature or proof of provenance; trust the repository/release channel
+separately. Never substitute a development snapshot, moving latest URL, or an
+archive rebuilt after acceptance.
+
+On the intended clean host, using GitHub CLI and ordinary checksum/tar tools:
+
+```sh
+mkdir -m 700 wildstone-foundation-download-alpha.1
+cd wildstone-foundation-download-alpha.1
+tag=foundation-v0.1.0-alpha.1
+archive=wildstone-foundation-0.1.0-alpha.1.tar.gz
+gh release download "$tag" --repo Wildstone-Systems/wildstone-homelab \
+  --pattern "$archive" --pattern "$archive.sha256"
+sha256sum --check "$archive.sha256"
+# Continue only after the digest matches the trusted verification record.
+tar -xzf "$archive" --no-same-owner
+cd wildstone-foundation-0.1.0-alpha.1
+```
+
+The foundation alpha is an explicit prerelease, never latest; the legacy release
+selection remains separate. Do not use the legacy installer for this foundation.
+Follow the plan and separately approved setup below from the verified extraction.
+
+## 1. Inspect and approve basic deployment
+
+Use supported clean Ubuntu Server 24.04 LTS x86-64, working SSH/console access,
+reviewed storage/network/time and an interactive private root terminal. Verify
+the archive's external checksum and release provenance before extraction. Internal
+checksums alone are not authentication. Do not run from an incomplete checkout.
+From the verified extracted archive root:
+
+```sh
+python3 -B -m bootstrap.install --help
+python3 -B -m bootstrap.install --plan
+sudo python3 -B -m bootstrap.install --setup
+```
+
+`--plan` only describes scope; it does not inspect the host. `--setup` uses the
+bundled Ubuntu policy; `--policy /path/to/reviewed-policy.json` is an optional
+reviewed override, not required package research. Review the inventory and exact
+prerequisite operation ID before approving acquisition, then the exact image
+operation ID before digest-pinned image downloads. These approvals are separate
+from startup; signed metadata inspection may use network/private scratch before
+approval. Package maintainer scripts can start Docker. See
+[PREREQUISITES.md](PREREQUISITES.md) for sources, pins and limitations.
+
+After strict preflight and dependency checks, supply the reviewed ingress IPv4,
+nonoverlapping routing CIDR and displayed numeric ownership settings. Inspect each
+plan; type only its exact confirmation when intended:
+
+1. `prepare`: canonical projects, technical keys/configuration, secret custody and
+   installer receipt. No personal user is provisioned.
+2. `start`: LLDAP, then Caddy, then Authelia; health and trusted issuer readback.
+3. `start-arcane`: health and private HTTPS local-auth handoff, not admin login.
+4. `start-homarr`: private HTTPS availability, not a claimed dashboard.
+5. `install-boot`: install/enable the checksum-bound fixed secret gate offline.
+   This is required for basic completion; declining leaves deployment incomplete.
+
+No automated Owner/Homarr commissioning confirmation belongs to this public flow.
+`BASIC-DEPLOYMENT-READY` means this run verified the basic deployment, not personal
+account setup, client DNS/trust, off-host recovery or a release cold-boot test.
+Exit 0 can also mean help/preview or cancellation before installed changes: read
+the summary, not just the exit code. Exit 1 is refusal/failure/uncertainty, 2 is
+invalid invocation or missing root/terminal, and 3 leaves approved partial work
+in place. No automatic rollback, reset or retry follows.
+
+## 2. Set client DNS and trust
+
+Point all three names at the reviewed private ingress:
+
+- `https://wildstone.home.arpa` — Homarr native setup/household hub.
+- `https://auth.wildstone.home.arpa` — Authelia household authentication.
+- `https://arcane.wildstone.home.arpa` — separate local infrastructure admin.
+
+Export/trust only the public certificate
+`/srv/wildstone/config/platform/caddy/wildstone-local-root.crt` on intended clients.
+Verify its provenance/fingerprint through your trusted SSH/console channel. Never
+export Caddy's private key/data tree or bypass certificate verification with `-k`.
+Server-side TLS checks do not configure a browser's DNS or trust store.
+
+## 3. Retrieve Arcane credentials privately, with consent
+
+Use only a private, nonrecorded controlling terminal. The installer asks explicit
+consent: type `reveal` at the `/dev/tty` prompt to display the native initial
+password there, or skip. Secrets never belong in stdout/stderr capture, chat,
+Git, URLs, process arguments or environment. Terminal recording/scrollback is
+outside the installer's control. Arcane username is `wildstone-operator`; sign
+in at its HTTPS URL and perform the native forced first-password change.
+Administrator authentication remains untested by installation.
+
+If reveal was skipped, the root operator can deliberately retrieve it later from
+a private SSH/TTY session (do not record or redirect the session):
+
+```sh
+sudo sh -c 'cat /srv/wildstone/platform/arcane/data/initial-admin-password > /dev/tty'
+```
+
+This is opt-in secret disclosure, not a reset command. Existing accounts use their
+current password; absence/staleness of this bootstrap file is not permission to
+regenerate credentials or change the database. Arcane's direct rootful Docker
+socket makes its administrator host-root equivalent. It is separate from
+household membership and is not contained by Caddy or a read-only project bind.
+
+## 4. Reach LLDAP and create household identity manually
+
+Use the CLI's **runtime-discovered and verified** private SSH forwarding command.
+It inspects the canonical running LLDAP container and verifies its actual UI
+endpoint. Docker internal-network publication can suppress the nominal host
+loopback binding: do not assume the SSH destination is `127.0.0.1:17170` on the
+server. The displayed command has this shape (not a literal runnable endpoint):
+
+```text
+ssh -N -L 127.0.0.1:17170:<verified-container-address>:17170 SSH_USER@<reviewed-ingress>
+```
+
+Replace `SSH_USER` with your authorized SSH login, use the displayed verified
+container address/ingress, and run the tunnel on your client. Open
+`http://127.0.0.1:17170` on that client; keep the tunnel loopback-only and close
+it after use. Container addresses can change: rediscover and verify after
+recreation, never reuse a guessed/stale address. If discovery or authentication
+fails, stop and inspect over SSH; do not expose a new public directory route or
+rerun installation solely to obtain a tunnel.
+
+LLDAP's technical username is `admin`. Accept its separate private `reveal`
+prompt if desired, or deliberately retrieve the existing technical bind password
+through a private root terminal:
+
+```sh
+sudo sh -c 'cat /run/wildstone/secrets/current/identity/lldap-bind-password > /dev/tty'
+```
+
+Preserve this technical bind credential; it also serves Authelia. Do not rotate it
+casually in the UI or confuse it with a personal account. Use LLDAP's native UI
+to create your personal user and the `wildstone_owners` group/membership as needed
+for the prepared Homarr OIDC admin mapping. Choose personal passwords privately.
+The installer has not created these people or granted household authority.
+
+## 5. Complete Homarr native setup
+
+Only after directory users/groups exist, visit `https://wildstone.home.arpa` and
+follow Homarr's native OIDC onboarding. Authenticate the intended directory user
+through Authelia and review the initial external administrator group mapping
+(`wildstone_owners`) before completing setup. If onboarding was already claimed,
+use the existing administrator and preserve state; do not force a fresh claim.
+Account/SSO proof and any board/link/ACL customization are operator commissioning,
+not installation success. A custom built-in dashboard is not delivered by this
+basic flow. Verify household permissions separately before inviting other users;
+Arcane always keeps its independent local login.
+
+## 6. Boot, recovery and refusal/rerun limits
+
+[BOOT.md](BOOT.md) describes the fixed gate, exact custody, offline installation,
+interruption limits and SSH recovery. The enabled required dependency reprojects
+existing encrypted secrets before Docker starts; it does not create new keys,
+repair configuration or perform account onboarding. Offline unit verification is
+not reboot qualification. Do not restart Docker or reboot a shared host merely
+to test it; cold-boot acceptance belongs in an authorized disposable VM.
+
+For read-only SSH diagnosis:
+
+```sh
+systemctl status wildstone-foundation-secrets.service docker.service
+journalctl -b -u wildstone-foundation-secrets.service
+systemctl cat docker.service wildstone-foundation-secrets.service
+```
+
+Gate failure leaves Docker startup blocked. Keep Docker stopped, inspect required
+mounts, ownership, the existing ciphertext/key and the installed trusted release.
+Never bypass the gate to recover the UI. Do not clear/reproject live bind-mounted
+secrets; stop/fence affected containers first under deliberate operator approval.
+Stop Arcane and verify it stopped before custody/reset/restore. Direct Compose
+uses `/srv/wildstone/config/projects/<project>/compose.yaml` and its `.env`;
+SSH and Compose recovery require neither Caddy, Authelia, Homarr nor Arcane.
+Review the exact project before any state-changing Compose command.
+
+Back up configuration Git/SOPS ciphertext, durable application state and Arcane
+state with separate custody; escrow the age identity independently off-host.
+Do not back up `/run` plaintext as ordinary data. Recovery remains incomplete
+until off-host backup and a demonstrated restore; this runbook is not proof of a
+site-loss drill or an automatic restore/reset procedure.
+
+On refusal/interruption, preserve all existing data and read the last verified
+stage. Acquired packages/images and partial own files can remain. Matching state
+may be verified/reused, but this is not arbitrary resume or repair: a root created
+without its verified installation receipt, changed configuration, partial trusted
+release, foreign ownership, unexpected files, unit overrides or dependency
+collisions require diagnosis. No credential rotation, identity regeneration,
+project adoption or cleanup is implicit. Never delete receipts to force a rerun.
+Parked commissioning utilities can refuse both pending and completed receipts
+before HTTP because pinned Homarr reads can repair state; refusal is not successful
+idempotency. They are not public basic-install gates. Follow private recovery
+evidence after ambiguous writes and seek review rather than replaying them.

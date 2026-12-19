@@ -92,6 +92,9 @@ services:
       routing:
         aliases:
           - wildstone-caddy
+          - wildstone.home.arpa
+          - auth.wildstone.home.arpa
+          - arcane.wildstone.home.arpa
 
 networks:
   routing:

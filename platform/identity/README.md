@@ -396,6 +396,19 @@ persistent data in place and escalate for reviewed recovery.
 
 ## First household Owner
 
+Docker Engine 29 may suppress host publication when LLDAP is attached only to
+its internal bridge, even though Compose declares `127.0.0.1:17170`. The
+foundation setup's private first-Owner adapter handles this case without
+changing Compose or exposing another listener: host root verifies the canonical
+LLDAP container and its sole internal identity bridge, pins its inspected IPv4
+endpoint and port 17170, and rechecks that binding before each bounded request.
+Only the login and GraphQL POSTs are accepted; proxy environment and redirects
+are not used. Ambiguous endpoints fail closed. No container address is accepted
+as configuration, and the standalone CLI's literal-loopback validation remains
+unchanged. This is a bootstrap transport, **not** proof that an operator's SSH
+tunnel or the loopback administration UI works on that Engine version. Do not
+attach LLDAP to routing or add a Caddy route to work around missing publication.
+
 Run this only from an interactive host TTY after LLDAP is healthy. The password
 reader must open `/dev/tty`; there is no stdin fallback, and inability to open or
 read that TTY fails closed with a redacted error. Echo is disabled only for the

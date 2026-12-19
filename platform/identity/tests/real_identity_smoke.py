@@ -8,6 +8,7 @@ only the public W3C WebDriver HTTP protocol and Python's standard library.
 from __future__ import annotations
 
 import base64
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -235,7 +236,10 @@ def generate_client_digest(password: str, isolation: Isolation, *, force_failure
             ready, _, _ = select.select([master], [], [], 1)
             if ready:
                 try: chunk = os.read(master, 4096)
-                except OSError: chunk = b""
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise SmokeError("client digest terminal read failed") from None
+                    chunk = b""
                 if not chunk: break
                 output.extend(chunk)
                 if len(output) > 65536: raise SmokeError("client digest output exceeds limit")
@@ -243,8 +247,16 @@ def generate_client_digest(password: str, isolation: Isolation, *, force_failure
                 if not sent and b"Password" in normalized:
                     os.write(master, password.encode() + b"\r"); sent = True
             if process.poll() is not None: break
+        # PTY EOF/EIO can precede child exit; it is not a deadline expiry.
         if process.poll() is None:
-            process.kill(); process.wait(timeout=5); raise SmokeError("client digest generation timed out")
+            remaining = deadline - time.monotonic()
+            try:
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(process.args, 180)
+                process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                process.kill(); process.wait(timeout=5)
+                raise SmokeError("client digest generation timed out") from None
         if process.returncode != 0 or not sent: raise SmokeError("client digest generation failed")
         matches = re.findall(rb"\$argon2id\$[^\s\r\n]+", output)
         if len(matches) != 1 or password.encode() in output: raise SmokeError("client digest generation failed")
