@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Wildstone · Application catalog</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to catalog</a>
+<div class="shell">
+  <aside class="rail" aria-label="Workspace">
+    <div class="brand">◈ Wildstone</div>
+    <p class="eyebrow">ADMINISTRATOR WORKSPACE</p>
+    <div class="nav-item" aria-current="page">▦ &nbsp; Application catalog</div>
+    <p class="rail-note muted">Local · Read-only<br>No host connection</p>
+  </aside>
+  <main id="main">
+    <header><div><p class="eyebrow">MAKE ROOM FOR WHAT MATTERS</p><h1>Application catalog</h1><p class="muted">A considered starter set for your household.</p></div><span class="pill">Read-only browser</span></header>
+    <div class="notice"><strong>Explore what’s shipped, and what’s next.</strong> Candidate descriptions are not installable packages. No host inventory is connected; installed state and runtime health are unknown. Hermes Agent comes later.</div>
+    <div class="toolbar">
+      <div class="tabs" role="tablist" aria-label="Application view">
+        <button id="catalog-tab" role="tab" aria-controls="results" aria-selected="true">Catalog</button>
+        <button id="installed-tab" role="tab" aria-controls="results" aria-selected="false" tabindex="-1">Installed · Unknown</button>
+      </div>
+      <label class="search">Search catalog<input id="search" type="search" autocomplete="off" placeholder="Name, purpose, prerequisite…"></label>
+    </div>
+    <div class="filters" id="filters" role="group" aria-label="Filter by category"></div>
+    <div class="section-head"><p id="intro" class="muted">Loading the selected catalog…</p><span id="count" role="status" aria-live="polite"></span></div>
+    <section id="results" role="tabpanel" aria-labelledby="catalog-tab" tabindex="0" aria-busy="true"></section>
+    <noscript><p class="notice">JavaScript is required to browse this local catalog. No installation is available.</p></noscript>
+    <footer>One reviewed definition. Separate human approvals for publication and deployment. This browser cannot plan, approve or install anything.</footer>
+  </main>
+</div>
+<dialog id="drawer" aria-labelledby="drawer-title">
+  <div class="drawer-top"><span class="eyebrow">APPLICATION DETAILS</span><button id="close-drawer" aria-label="Close application details">Close ×</button></div>
+  <div id="drawer-content"></div>
+</dialog>
+</body>
+</html>
