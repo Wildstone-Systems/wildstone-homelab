@@ -6,7 +6,7 @@
     {
       "catalog_project_id": "audiobookshelf",
       "catalog_project_version": "3",
-      "catalog_project_digest": "7851190b3f7bf5e6f6c08915cea46eeed121f925f4f3687bdc225c21ac2f1c2d",
+      "catalog_project_digest": "a5d291f24778d45ff5863571c53c8906ea4d4affea1d1d0de8169dea102e2837",
       "template_root": "projects/audiobookshelf",
       "metadata_template": "project.metadata.json"
     }

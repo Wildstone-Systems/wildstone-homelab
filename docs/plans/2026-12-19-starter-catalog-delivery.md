@@ -1,0 +1,39 @@
+# Starter catalog and comparison-row UI implementation plan
+
+> **For Hermes:** Use subagent-driven-development for implementation and specification-first, quality-second review.
+
+**Goal:** Deliver a runnable administrator catalog with comparison-row layout B and a real approved application-install path, then open a PR for owner testing.
+
+**Architecture:** Continue the committed #391 shared plan/execute/status backend; use one reviewed Compose representation and existing publication custody. A small independent Catalog UI is a thin client, not a revival of legacy Keystone. Six starter candidates are Immich, Audiobookshelf, Jellyfin, Seerr, Home Assistant Container and Navidrome; Hermes Agent is deferred. Displaying a candidate never asserts it is installable or qualified.
+
+**Tech stack:** Existing Python catalog backend; dependency-light browser UI and local administrator transport chosen after inspecting repository guidance. Use approved scratch prototype only as visual inspiration.
+
+## Superseding product authority
+
+The user approved minimal app installation: reviewed image/version pins, required runtime dependencies, app-owned persistence, expected first-run readiness, URL/backup inventory/manual setup handoff, safe reruns. No OIDC, initial user provisioning, libraries, cross-app integrations or Homarr dashboard/tile is a prerequisite or completion gate. Initial setup wizards are valid first-run states. Required service startup credentials remain private backend concerns.
+
+Preserve existing Homarr receipt semantics and historical behavior; add an explicit basic path with no Homarr inputs, credential reads or calls rather than silently accepting historical complete receipts as basic evidence. Separate publication and deployment approvals, stale-plan refusal, one installation lock, exact configuration authority, private safe first-run exposure and honest recovery_required remain mandatory. No automatic repair, deletion, rollback, update or uninstall.
+
+Trust administrator/backend, checked-in catalog and installed tools. Validate browser/request input. Do not expand into hostile-root verification, exhaustive fleet observation, custom Git-index parsing or Python-object attestation.
+
+## Workspace and preservation
+
+Dedicated implementation worktree, branch `agent/starter-catalog`, starts with committed #391 HEAD 04ce879b1e2b1ed15b3259c06d797f0caf6b7048 merged with current main ceb07ad049a372a9d3e1bfd8fe418422cfd93353 (includes #394). Original #391 worktree and four parked dirty files remain untouched. No destructive Git, shared Docker mutations, household deployment, production credentials/media or host reboot. No production deadlines widened to manufacture qualification.
+
+Read CONTRIBUTING.md, docs/architecture/README.md, ADR-W052, current product contract, #391 scope-reset/delivery-assessment, catalog/INSTALLATION.md and relevant code before editing. This document supersedes older Homarr-required basic-install promises only.
+
+## Sequential delivery slices
+
+1. **Homarr-free basic backend:** Reproducer first; explicit basic input/API semantics, plan/execute/fresh status and duplicate behavior through existing ABS adapter; zero Homarr credentials/GET/POST. Preserve legacy behavior and receipts. Own backend/parser/adapter tests, minimal docs. Do not build a new transaction engine.
+2. **Comparison-row catalog surface:** Independent `catalog/web/` assets; authoritative candidate metadata; actual read-only catalog/installed/qualification data transport. Pending entries disabled with concrete reason, not simulated success. Search/categories, prerequisite rows and accessible detail/config/review drawer. No calls to old console APIs, browser secrets or Docker socket. Implement in disjoint files while slice 1 runs; execution wiring follows slice 1.
+3. **Real UI-to-backend vertical slice:** Bind trusted backend configuration outside browser, enforce administrator-only local access and CSRF/origin protections proportionate to local privileged UI, closed endpoints invoking same plan/execute/status, separate human approvals, status/read-back. CLI/UI contract tests plus real browser tests. UI unknown/unavailable must not imply healthy or absent. Do not offer installation without a usable configured backend.
+4. **Additional minimal entries:** Add and qualify one independently reusable entry (Navidrome preferred), then Jellyfin, Seerr, HA Container, Immich as bounded slices. Review upstream release pins and essential dependencies; no invented image digests. HA has no Supervisor/add-ons; hardware acceleration excluded from initial Jellyfin/Immich profiles. Six visible candidates can precede six qualified installers but must say so.
+5. **Owner-test packaging and PR:** Document exact start/access/installer commands and what is or is not bundled by foundation installer. Run focused owning regression and architecture gates; spec review then quality review on current assembled artifact. Open a draft PR if isolated real qualification remains blocked, with explicit missing acceptance and no merge-ready claim. Parent verifies remote branch and PR head/body before reporting URL. Do not close issues or merge.
+
+## Verification and known blocker
+
+Use RED/GREEN tests for new behavior, safe fixture execution, actual browser exercise, canonical CLI/UI plan/approval checks and no-Homarr regressions. Never claim mocks qualify live application installation. The recorded real #391 QEMU run exhausted inherited publisher 30s elapsed allowance; no approved faster runner is currently established. Discover a safe permitted alternative or clearly disclose the blocker; do not retry software QEMU repeatedly or provision privileged Docker on shared host. A working catalog browser alone does not satisfy requested capability installation.
+
+## Review and completion
+
+Every accepted slice receives independent spec review then code-quality review. Fix actual in-scope findings and rerun dependent tests/reviews. No publishing unreviewed code as merge-ready. Parent owns GitHub write and verification. User requested a PR/link and intended testing tomorrow; no guarantee of readiness until execution evidence supports it.
