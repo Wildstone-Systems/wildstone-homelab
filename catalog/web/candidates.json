@@ -1,0 +1,50 @@
+[
+  {
+    "id": "immich", "name": "Immich", "category": "Photos", "mark": "Im",
+    "description": "A private home for photos and videos, with timeline browsing, mobile backup and search.",
+    "requirements": ["Dedicated photo upload storage and app database persistence", "Reviewed PostgreSQL, cache and machine-learning service dependencies", "CPU-only initial profile; hardware acceleration is not included"],
+    "handoff": "Complete the native administrator setup, then configure mobile backup. Existing photo libraries are not imported automatically.",
+    "pending_reason": "No reviewed Immich entry, image pins or dependency profile is shipped in the selected catalog.",
+    "source": "https://docs.immich.app/install/requirements/"
+  },
+  {
+    "id": "audiobookshelf", "name": "Audiobookshelf", "category": "Books & audio", "mark": "Ab",
+    "description": "Listen to audiobooks and podcasts with progress tracking, library browsing and dedicated upload and download storage.",
+    "requirements": ["Docker Engine, reviewed Compose and the existing private routing network", "Four app-owned writable roots; two existing read-only archive mountpoints", "Exact ownership and permissions are checked by the installer; this browser does not inspect the host"],
+    "handoff": "Open the private application URL and complete native first-run administrator setup. Library configuration is manual. Back up all four writable roots; an off-host restore is not yet verified.",
+    "pending_reason": "Audiobookshelf is not shipped in the selected catalog.",
+    "source": "https://www.audiobookshelf.org/docs/"
+  },
+  {
+    "id": "jellyfin", "name": "Jellyfin", "category": "Video", "mark": "Jf",
+    "description": "A personal media server for watching films, television and other videos from your own library.",
+    "requirements": ["Persistent configuration and cache storage", "Existing media directories with an explicit access policy", "CPU-only initial profile; GPU devices and hardware transcoding are excluded"],
+    "handoff": "Complete the native setup wizard, create users and choose libraries manually.",
+    "pending_reason": "No reviewed Jellyfin entry, immutable image pin or runtime qualification is shipped in the selected catalog.",
+    "source": "https://jellyfin.org/docs/general/installation/container/"
+  },
+  {
+    "id": "seerr", "name": "Seerr", "category": "Video", "mark": "Se",
+    "description": "Discover films and shows and collect household media requests. Requests do not themselves supply media.",
+    "requirements": ["Persistent application configuration", "Reviewed image and private first-run exposure", "Media-server and request-automation integrations are separate manual setup, not installation gates"],
+    "handoff": "Complete native setup and connect any desired media and request services manually; no cross-app credentials are provisioned here.",
+    "pending_reason": "No reviewed Seerr entry, image pin or first-run qualification is shipped in the selected catalog.",
+    "source": "https://docs.seerr.dev/"
+  },
+  {
+    "id": "home-assistant", "name": "Home Assistant Container", "category": "Home", "mark": "Ha",
+    "description": "A local home-automation hub for devices, dashboards and automations using the Container installation method.",
+    "requirements": ["Persistent configuration storage and a reviewed networking profile", "Any device access must be explicitly reviewed; no automatic USB passthrough", "Container only: no Supervisor or add-ons"],
+    "handoff": "Create the native administrator account and add devices manually. Existing devices and automations are not discovered by this catalog browser.",
+    "pending_reason": "No reviewed Home Assistant Container entry, networking profile or image pin is shipped in the selected catalog.",
+    "source": "https://www.home-assistant.io/installation/linux#install-home-assistant-container"
+  },
+  {
+    "id": "navidrome", "name": "Navidrome", "category": "Books & audio", "mark": "Na",
+    "description": "Stream your own music collection through a lightweight personal music server and compatible clients.",
+    "requirements": ["Persistent application database and configuration storage", "An existing music library with reviewed read-only access", "A reviewed image pin and private first-run route"],
+    "handoff": "Create the initial administrator in the native interface and configure clients manually. Music files are not moved or imported by Wildstone.",
+    "pending_reason": "No reviewed Navidrome entry, image pin or runtime qualification is shipped in the selected catalog.",
+    "source": "https://www.navidrome.org/docs/installation/docker/"
+  }
+]

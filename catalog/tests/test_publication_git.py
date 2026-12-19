@@ -21,7 +21,7 @@ from catalog.publication import (
 )
 from catalog import publication as publication_module
 from catalog.render import RenderBindings, canonical_project_digest, render_catalog_project
-from catalog.schema import CatalogReference, OperationBudget, OperationLimits
+from catalog.schema import CatalogProject, CatalogReference, OperationBudget, OperationLimits
 from catalog.tests.test_render import catalog_entry
 from catalog.tests import test_publication as publication_tests
 
@@ -123,6 +123,220 @@ class PublicationGitTests(unittest.TestCase):
             catalog_path=catalog_path,
             catalog_source_root=catalog_root,
         )
+
+    def _v3_managed_request(self, *, timezone="UTC", strict_external=False):
+        bundled_root = Path(__file__).resolve().parents[1] / "bundled"
+        catalog_root = self.fixture.root / "v3-catalog"
+        if catalog_root.exists():
+            shutil.rmtree(catalog_root)
+        shutil.copytree(bundled_root, catalog_root)
+        catalog = json.loads((catalog_root / "catalog-v1.json").read_text())
+        catalog_item = catalog["projects"][0]
+        if strict_external:
+            template_root = catalog_root / catalog_item["template_root"]
+            metadata_path = template_root / catalog_item["metadata_template"]
+            metadata = json.loads(metadata_path.read_text())
+            policy = next(
+                item for item in metadata["installation"]["bindings"]
+                if item["id"] == "audiobook-archive"
+            )
+            policy.update(
+                expected_mount_source="/dev/mapper/reviewed-audiobooks",
+                allowed_filesystems=["ext4", "xfs"],
+                minimum_free_bytes=1073741824,
+            )
+            metadata_path.write_text(
+                json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n"
+            )
+            catalog_item["catalog_project_digest"] = canonical_project_digest(
+                (
+                    path.relative_to(template_root).as_posix(),
+                    bool(path.stat().st_mode & 0o111),
+                    path.read_bytes(),
+                )
+                for path in sorted(template_root.rglob("*")) if path.is_file()
+            )
+            (catalog_root / "catalog-v1.json").write_text(
+                json.dumps(catalog, sort_keys=True, separators=(",", ":")) + "\n"
+            )
+        entry = CatalogProject(
+            catalog_item["catalog_project_id"], catalog_item["catalog_project_version"],
+            catalog_item["catalog_project_digest"], catalog_item["template_root"],
+            catalog_item["metadata_template"],
+        )
+        template = catalog_root / entry.template_root
+        selections = (
+            ("config", "/srv/selected/audiobookshelf/config"),
+            ("metadata", "/srv/selected/audiobookshelf/metadata"),
+            ("audiobooks", "/srv/selected/audiobookshelf/audiobooks"),
+            ("podcasts", "/srv/selected/audiobookshelf/podcasts"),
+            ("audiobook-archive", "/mnt/selected/audiobooks"),
+            ("podcast-archive", "/mnt/selected/podcasts"),
+        )
+        rendered = render_catalog_project(
+            entry,
+            RenderBindings(
+                publication_tests.SERVICE_ID, publication_tests.HOST_ID,
+                selections, timezone,
+            ),
+            template,
+        )
+        shutil.rmtree(self.fixture.source)
+        self.fixture.source.mkdir()
+        for item in rendered.inventory:
+            path = self.fixture.source / item.path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(item.content)
+            path.chmod(0o640)
+        self.fixture.allowlist.write_text("".join(
+            item.path + "\n" for item in rendered.inventory
+            if item.path != "compose.fixture.env"
+        ))
+        self.fixture.allowlist.chmod(0o600)
+        request = self.fixture._request(
+            project_name="audiobookshelf",
+            known_hosts={publication_tests.HOST_ID: ("audiobookshelf",)},
+            catalog_ref=CatalogReference(
+                entry.catalog_project_id, entry.catalog_project_version,
+                entry.catalog_project_digest,
+            ),
+            catalog_path=catalog_root / "catalog-v1.json",
+            catalog_source_root=catalog_root,
+        )
+        return request, rendered
+
+    def test_v3_fresh_nondefault_bindings_publish_as_managed(self) -> None:
+        request, rendered = self._v3_managed_request()
+        publisher = Publication()
+
+        plan = publisher.prepare(request)
+        result = publisher.publish(plan)
+
+        self.assertEqual(plan.expected_state, "managed")
+        self.assertEqual(result.state, "managed")
+        self.assertEqual(plan.desired_configuration_sha256, rendered.desired_configuration_sha256)
+
+    def test_v3_existing_nondefault_bindings_remain_managed(self) -> None:
+        request, _rendered = self._v3_managed_request()
+        publisher = Publication()
+        publisher.publish(publisher.prepare(request))
+
+        plan = publisher.prepare(request)
+
+        self.assertEqual(plan.expected_state, "managed")
+
+    def test_v3_existing_candidate_cannot_weaken_owned_identity_or_mode(self) -> None:
+        request, _rendered = self._v3_managed_request()
+        publisher = Publication()
+        publisher.publish(publisher.prepare(request))
+        path = self.fixture.source / "project.metadata.json"
+        metadata = json.loads(path.read_text())
+        policy = next(
+            item for item in metadata["installation"]["bindings"]
+            if item["id"] == "config"
+        )
+        policy.update(uid=0, gid=0, mode="0777")
+        path.write_text(json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n")
+        path.chmod(0o640)
+
+        with self.assertRaises(PublicationError):
+            publisher.prepare(request)
+
+    def test_v3_existing_candidate_cannot_weaken_external_mount_evidence(self) -> None:
+        request, _rendered = self._v3_managed_request(strict_external=True)
+        publisher = Publication()
+        publisher.publish(publisher.prepare(request))
+        path = self.fixture.source / "project.metadata.json"
+        metadata = json.loads(path.read_text())
+        policy = next(
+            item for item in metadata["installation"]["bindings"]
+            if item["id"] == "audiobook-archive"
+        )
+        policy.update(
+            mountpoint_required=False,
+            expected_mount_source=None,
+            allowed_filesystems=[],
+            minimum_free_bytes=None,
+        )
+        path.write_text(json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n")
+        path.chmod(0o640)
+
+        with self.assertRaises(PublicationError):
+            publisher.prepare(request)
+
+    def test_v3_catalog_reset_preserves_nondefault_bindings(self) -> None:
+        request, rendered = self._v3_managed_request()
+        publisher = Publication()
+        publisher.publish(publisher.prepare(request))
+        settings = self.fixture.source / "settings.json"
+        settings.write_text('{"feature":"modified"}\n')
+        settings.chmod(0o640)
+        with self.fixture.allowlist.open("a") as stream:
+            stream.write("settings.json\n")
+        self.fixture.allowlist.chmod(0o600)
+        self._refresh_source_desired(include_catalog_fixture=True)
+        self.assertEqual("modified", publisher.publish(publisher.prepare(request)).state)
+
+        private = self.fixture.root / "private-v3-catalog-diffs"
+        private.mkdir(mode=0o700)
+        reference = request.catalog_ref
+        source_text = "catalog:" + ":".join(
+            (reference.id, reference.version, reference.digest)
+        )
+        action = publisher.prepare_reset(ActionIntent(
+            CustodyAction.RESET, request.project_name, request.service_id,
+            request.observing_host, source_text,
+        ), ResetRequest(
+            project_name=request.project_name, service_id=request.service_id,
+            observing_host=request.observing_host, known_hosts=request.known_hosts,
+            source=CatalogResetSource(reference), catalog_path=request.catalog_path,
+            catalog_source_root=request.catalog_source_root,
+            repository_root=request.repository_root,
+            transaction_root=request.transaction_root,
+            private_diff_root=private,
+            prohibited_roots=(self.fixture.application_data,),
+        ))
+
+        result = publisher.publish_action(action)
+
+        self.assertEqual("managed", result.state)
+        destination = self.fixture.repo / "projects" / request.project_name
+        self.assertEqual(
+            json.loads(rendered.file_bytes("project.metadata.json")),
+            json.loads((destination / "project.metadata.json").read_bytes()),
+        )
+        self.assertEqual(
+            json.loads(rendered.file_bytes("compose.rendered.json")),
+            json.loads((destination / "compose.rendered.json").read_bytes()),
+        )
+
+    def test_v3_candidate_metadata_model_and_timezone_disagreement_refuses(self) -> None:
+        mutations = ("metadata", "model", "timezone")
+        for mutation in mutations:
+            with self.subTest(mutation=mutation):
+                request, _rendered = self._v3_managed_request()
+                if mutation == "metadata":
+                    path = self.fixture.source / "project.metadata.json"
+                    value = json.loads(path.read_text())
+                    value["persistent_storage"][0]["source"] = "/srv/disagrees/config"
+                    path.write_text(json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n")
+                elif mutation == "model":
+                    path = self.fixture.source / "compose.rendered.json"
+                    value = json.loads(path.read_text())
+                    value["services"]["audiobookshelf"]["volumes"][0]["source"] = "/srv/disagrees/config"
+                    path.write_text(json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n")
+                else:
+                    path = self.fixture.source / "compose.fixture.env"
+                    path.write_text(path.read_text().replace("TZ=UTC", "TZ=America/Chicago"))
+                path.chmod(0o640)
+                with self.assertRaises(PublicationError):
+                    Publication().prepare(request)
+
+    def test_v3_incomplete_candidate_inventory_refuses(self) -> None:
+        request, _rendered = self._v3_managed_request()
+        (self.fixture.source / "compose.rendered.json").unlink()
+        with self.assertRaises(PublicationError):
+            Publication().prepare(request)
 
     def _prepare_existing_update(self):
         destination = self.fixture.repo / "projects" / "custom-app"

@@ -143,6 +143,8 @@ class IndexEntry:
 class GitRepository:
     path: Path
     fd: int
+    # Explicit read-only observation transport; never a module-global patch.
+    read_command: object | None = None
 
 
 def canonical_project_digest(files: Iterable[tuple[str, bool, bytes]]) -> str:
@@ -258,6 +260,9 @@ def _git(
     arguments: list[str],
     budget: GitBudget,
 ) -> bytes:
+    if isinstance(repo, GitRepository) and repo.read_command is not None:
+        budget.remaining()
+        return repo.read_command(tuple(arguments))
     owned_fd: int | None = None
     repo_path = repo.path if isinstance(repo, GitRepository) else repo
     if isinstance(repo, GitRepository):
@@ -271,6 +276,9 @@ def _git(
         "--no-optional-locks", "--literal-pathspecs",
         "-c", "core.quotepath=false", "-c", "core.autocrlf=false",
         "-c", "core.filemode=true", "-c", "core.fsmonitor=false",
+        "-c", "log.showSignature=false", "-c", "gpg.program=/bin/false",
+        "-c", "gpg.openpgp.program=/bin/false", "-c", "gpg.ssh.program=/bin/false",
+        "-c", "gpg.x509.program=/bin/false",
         *arguments,
     ]
     environment = {
@@ -1584,14 +1592,34 @@ def build_report(
                     )
                     if entry is None:
                         raise OwnershipError("unknown catalog provenance")
-                    from catalog.render import RenderBindings, render_catalog_project
+                    from catalog.render import (
+                        RenderedFile,
+                        candidate_render_bindings_from_inventory,
+                        render_catalog_project,
+                        require_reviewed_installation_policy,
+                    )
                     try:
+                        candidate_render_inventory = tuple(
+                            RenderedFile(path, executable, content)
+                            for path, executable, content in (
+                                committed if committed is not None else candidate_inventory
+                            )
+                        )
+                        render_bindings = candidate_render_bindings_from_inventory(
+                            metadata.service_id,
+                            metadata.designated_host,
+                            candidate_render_inventory,
+                        )
                         rendered = render_catalog_project(
                             entry,
-                            RenderBindings(metadata.service_id, metadata.designated_host),
+                            render_bindings,
                             Path("/"),
                             source_loader=catalog_authority.source_loader,
                             operation_budget=operation_budget,
+                        )
+                        require_reviewed_installation_policy(
+                            candidate_render_inventory,
+                            rendered.inventory,
                         )
                     except ValidationError as error:
                         raise OwnershipError("catalog provenance cannot be rendered") from error

@@ -23,7 +23,13 @@ from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Callable, Mapping, Protocol
 
-from catalog.render import RenderBindings, canonical_project_digest, render_catalog_project
+from catalog.render import (
+    candidate_render_bindings_from_inventory,
+    canonical_project_digest,
+    compose_fixture_environment_from_inventory,
+    render_catalog_project,
+    require_reviewed_installation_policy,
+)
 from catalog.schema import (
     MAX_COLLECTION_ITEMS,
     MAX_HOST_ASSIGNMENTS,
@@ -571,6 +577,9 @@ class PublicationPlan:
     _catalog_authority: "ownership.CatalogAuthoritySnapshot" = field(
         repr=False, compare=False,
     )
+    _compose_environment: tuple[tuple[str, str], ...] = field(
+        repr=False, compare=False,
+    )
     _source_snapshot: "_TreeSnapshot" = field(repr=False, compare=False)
     _candidate_snapshot: "_TreeSnapshot" = field(repr=False, compare=False)
     _destination_snapshot: "_TreeSnapshot | None" = field(repr=False, compare=False)
@@ -687,10 +696,11 @@ class _PathChainSnapshot:
     descriptors: tuple[int, ...]
     records: tuple[tuple[int, int, int, int, int], ...]
     closed: bool = False
+    directory: bool = False
 
     @classmethod
     def capture(
-        cls, path: Path, budget: OperationBudget | None = None,
+        cls, path: Path, budget: OperationBudget | None = None, *, directory: bool = False,
     ) -> "_PathChainSnapshot":
         if type(path) is not _CONCRETE_PATH_TYPE or not path.is_absolute():
             raise _action_refused()
@@ -705,7 +715,7 @@ class _PathChainSnapshot:
                 if budget is not None:
                     budget.charge_filesystem_entry()
                 flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
-                if index < len(parts) - 1:
+                if directory or index < len(parts) - 1:
                     flags |= os.O_DIRECTORY
                 current = os.open(component, flags, dir_fd=current)
                 descriptors.append(current)
@@ -718,7 +728,7 @@ class _PathChainSnapshot:
             canonical = Path("/").joinpath(*parts)
             if path != canonical or path.resolve(strict=True) != path:
                 raise _action_refused()
-            return cls(path, tuple(descriptors), records)
+            return cls(path, tuple(descriptors), records, directory=directory)
         except BaseException:
             for descriptor in reversed(descriptors):
                 try:
@@ -741,7 +751,7 @@ class _PathChainSnapshot:
                 retained.append(_ancestry_identity(os.fstat(descriptor)))
             if self.closed or tuple(retained) != self.records:
                 raise _action_refused()
-            fresh = self.capture(self.path, budget)
+            fresh = self.capture(self.path, budget, directory=self.directory)
             try:
                 if fresh.records != self.records:
                     raise _action_refused()
@@ -1319,6 +1329,7 @@ class _TransactionRoot:
     descriptor: int
     identity: tuple[int, int, int, int, int]
     closed: bool = False
+    borrowed: bool = False
 
     @staticmethod
     def _identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -1328,10 +1339,17 @@ class _TransactionRoot:
         )
 
     @classmethod
-    def open(cls, path: Path) -> "_TransactionRoot":
-        descriptor = os.open(path, _OPEN_DIRECTORY)
+    def open(cls, path: Path, authority: "_TransactionRoot | None" = None) -> "_TransactionRoot":
+        # Duplicate the backend's held lock description, never reacquire it.
+        # Standalone publication/recovery retain their existing locking.
+        if authority is not None:
+            authority.revalidate()
+            if authority.path != path:
+                raise PublicationError("publication preparation refused")
+        descriptor = os.open(path, _OPEN_DIRECTORY) if authority is None else os.dup(authority.descriptor)
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if authority is None:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             info = os.fstat(descriptor)
             identity = cls._identity(info)
             if (
@@ -1340,7 +1358,7 @@ class _TransactionRoot:
                 or identity[4] != os.geteuid()
             ):
                 raise PublicationError("publication preparation refused")
-            root = cls(path, descriptor, identity)
+            root = cls(path, descriptor, identity, borrowed=authority is not None)
             root.revalidate()
             return root
         except BaseException:
@@ -1960,6 +1978,7 @@ def _overlap(left: Path, right: Path) -> bool:
 
 def _validate_request(
     request: PublicationRequest, operation_budget: OperationBudget,
+    lock_authority: _TransactionRoot | None = None,
 ) -> tuple[Path, Path, _ProjectsNamespace, _TransactionRoot, Path]:
     if type(request) is not PublicationRequest:
         raise PublicationError("publication preparation refused")
@@ -1984,7 +2003,7 @@ def _validate_request(
     projects_namespace: _ProjectsNamespace | None = None
     transaction_root: _TransactionRoot | None = None
     try:
-        transaction_root = _TransactionRoot.open(transaction)
+        transaction_root = _TransactionRoot.open(transaction, lock_authority)
         projects_namespace = _ProjectsNamespace.open(repository, operation_budget)
         destination = repository / "projects" / request.project_name
         for left, right in (
@@ -2095,12 +2114,13 @@ def _bounded_existing_projects(
 
 def _canonical_compose_model(
     candidate: Path, destination: Path, *, directory_fds: tuple[int, ...] = (),
+    environment: dict[str, str] | None = None,
     operation_budget: OperationBudget | None = None,
 ) -> bytes:
     try:
         model = compose_bind_guard.render(
             candidate / "compose.yaml", candidate, destination, raw_paths=False,
-            directory_fds=directory_fds,
+            environment=environment, directory_fds=directory_fds,
             operation_budget=operation_budget,
         )
         return (
@@ -2249,7 +2269,23 @@ def _run_git_process(
     read_chunk: Callable[[int, int], bytes] | None = None,
     input_bytes: bytes | None = None,
 ) -> bytes:
-    """Stream one Git-compatible child under one deadline and output ceiling."""
+    """Compatibility wrapper retaining Git accounting and historical behavior."""
+    return _run_bounded_process(command, pass_fds, environment, budget,
+        read_chunk=read_chunk, input_bytes=input_bytes)
+
+
+def _run_bounded_process(
+    command: tuple[str, ...] | list[str], pass_fds: tuple[int, ...],
+    environment: dict[str, str], budget: OperationBudget, *,
+    read_chunk: Callable[[int, int], bytes] | None = None,
+    input_bytes: bytes | None = None,
+    account_git: bool = True, require_empty_stderr: bool = False,
+) -> bytes:
+    """Internal shared supervisor; callers own closed command grammars.
+
+    Runtime observation rejects even successful stderr without retaining or
+    exposing its contents. Both streams always consume the same output budget.
+    """
     if read_chunk is None:
         read_chunk = os.read
     if type(read_chunk) not in (types.FunctionType, types.BuiltinFunctionType):
@@ -2290,6 +2326,7 @@ def _run_git_process(
             else:
                 process.stdin.close()
         stdout = bytearray()
+        stderr_present = False
         total = 0
         while selector.get_map():
             remaining = deadline - budget.clock()
@@ -2327,6 +2364,8 @@ def _run_git_process(
                     raise PublicationError("publication refused")
                 if key.data == "stdout":
                     stdout.extend(chunk)
+                else:
+                    stderr_present = True
         child_status = None
         while child_status is None:
             if deadline - budget.clock() <= 0:
@@ -2336,8 +2375,10 @@ def _run_git_process(
             )
             if child_status is None:
                 time.sleep(0.001)
-        budget.charge_git(total)
-        if child_status.si_code != os.CLD_EXITED or child_status.si_status != 0:
+        if account_git:
+            budget.charge_git(total)
+        if (child_status.si_code != os.CLD_EXITED or child_status.si_status != 0
+                or (require_empty_stderr and stderr_present)):
             raise PublicationError("publication refused")
         return bytes(stdout)
     except BaseException as exc:
@@ -2383,7 +2424,10 @@ def _git_command(
         "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
         "-c", "tag.gpgSign=false", "-c", "credential.helper=",
         "-c", "credential.interactive=false", "-c", "core.askPass=/bin/false",
-        "-c", "protocol.allow=never", *arguments,
+        "-c", "protocol.allow=never", "-c", "log.showSignature=false",
+        "-c", "gpg.program=/bin/false", "-c", "gpg.openpgp.program=/bin/false",
+        "-c", "gpg.ssh.program=/bin/false", "-c", "gpg.x509.program=/bin/false",
+        *arguments,
     ]
     environment = {
         "PATH": "/usr/bin:/bin",
@@ -2806,7 +2850,10 @@ def _clean_git_baseline(
     try:
         branch = _git_text(repository_fd, ("symbolic-ref", "-q", "HEAD"), budget)
         head = _git_text(repository_fd, ("rev-parse", "--verify", "HEAD^{commit}"), budget)
-        tree = _git_text(repository_fd, ("write-tree",), budget)
+        # A clean status/conflict check establishes index == HEAD. Reading the
+        # committed tree avoids write-tree's cache-tree/index/object mutation
+        # during preparation (including a dirty-index refusal).
+        tree = _git_text(repository_fd, ("rev-parse", "--verify", "HEAD^{tree}"), budget)
         status = _git_command(
             repository_fd,
             _STATUS_ARGUMENTS,
@@ -2817,7 +2864,7 @@ def _clean_git_baseline(
         again = (
             _git_text(repository_fd, ("symbolic-ref", "-q", "HEAD"), budget),
             _git_text(repository_fd, ("rev-parse", "--verify", "HEAD^{commit}"), budget),
-            _git_text(repository_fd, ("write-tree",), budget),
+            _git_text(repository_fd, ("rev-parse", "--verify", "HEAD^{tree}"), budget),
             _git_command(
                 repository_fd,
                 _STATUS_ARGUMENTS,
@@ -3129,7 +3176,7 @@ def _derived_application_roots(inventory, project: str) -> tuple[Path, ...]:
         metadata = json.loads(metadata_items[0].content)
         compose = json.loads(compose_items[0].content)
         schema_version = metadata["schema_version"]
-        if type(schema_version) is not int or schema_version not in {1, 2}:
+        if type(schema_version) is not int or schema_version not in {1, 2, 3}:
             raise _action_refused()
         storage = metadata["persistent_storage"]
         artifacts = metadata["backup"].get("artifacts")
@@ -3150,7 +3197,7 @@ def _derived_application_roots(inventory, project: str) -> tuple[Path, ...]:
                 or not Path(item["source"]).is_absolute()
             ):
                 raise _action_refused()
-            if schema_version == 2 and (
+            if schema_version in {2, 3} and (
                 item["role"] not in {"application-state", "bulk-media"}
                 or item["continuity"] not in {"backup-restore", "require-existing"}
                 or item["create_host_path"] is not False
@@ -3190,7 +3237,7 @@ def _derived_application_roots(inventory, project: str) -> tuple[Path, ...]:
                         if source_path.exists() else source_path.resolve(strict=False)
                     )
                     observed.add(canonical_source)
-                    if schema_version == 2:
+                    if schema_version in {2, 3}:
                         if type(volume.get("read_only", False)) is not bool:
                             raise _action_refused()
                         if volume.get("read_only", False) is False:
@@ -3201,7 +3248,7 @@ def _derived_application_roots(inventory, project: str) -> tuple[Path, ...]:
                     observed.add(Path("/var/lib/docker/volumes") / source / "_data")
         if not roots.issubset(observed):
             raise _action_refused()
-        if schema_version == 2:
+        if schema_version in {2, 3}:
             if roots != observed_writable:
                 raise _action_refused()
             return tuple(sorted(roots, key=str))
@@ -4058,10 +4105,18 @@ class Publication:
                 ) == (reference.id, reference.version, reference.digest)]
                 if len(matches) != 1:
                     raise _action_refused()
+                render_bindings = candidate_render_bindings_from_inventory(
+                    request.service_id,
+                    request.observing_host,
+                    old_inventory,
+                )
                 rendered = render_catalog_project(
-                    matches[0], RenderBindings(request.service_id, request.observing_host),
+                    matches[0], render_bindings,
                     Path("/"), source_loader=authority.source_loader,
                     private_root=reset_root, operation_budget=budget,
+                )
+                require_reviewed_installation_policy(
+                    old_inventory, rendered.inventory,
                 )
                 source_inventory = tuple(
                     PlanFile(item.path, item.executable, item.content, 0o600)
@@ -4977,6 +5032,23 @@ class Publication:
         if type(plan) is not PublicationPlan:
             raise PublicationError("publication refused")
         if (
+            type(plan._compose_environment) is not tuple
+            or len(plan._compose_environment) > MAX_COLLECTION_ITEMS
+            or any(
+                type(item) is not tuple
+                or len(item) != 2
+                or type(item[0]) is not str
+                or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", item[0]) is None
+                or type(item[1]) is not str
+                or "\x00" in item[1]
+                for item in plan._compose_environment
+            )
+            or tuple(sorted(plan._compose_environment)) != plan._compose_environment
+            or len({key for key, _value in plan._compose_environment})
+            != len(plan._compose_environment)
+        ):
+            raise PublicationError("publication refused")
+        if (
             plan._action_intent.action is not CustodyAction.PUBLISH
             and _capability is not _ACTION_PUBLISH_CAPABILITY
         ):
@@ -4990,8 +5062,9 @@ class Publication:
         lock_acquired = False
         try:
             try:
-                fcntl.flock(plan._session.root.descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                lock_acquired = True
+                if not plan._session.root.borrowed:
+                    fcntl.flock(plan._session.root.descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_acquired = True
             except OSError as exc:
                 raise PublicationError("publication refused") from exc
             plan._session.root.revalidate()
@@ -5022,6 +5095,7 @@ class Publication:
                 plan.storage_baseline,
                 directory_fds=(plan._session.session_fd,),
                 baseline_directory_fd=plan._session.session_fd,
+                environment=dict(plan._compose_environment) or None,
                 operation_budget=budget,
             )
             plan._source_snapshot.revalidate()
@@ -5340,6 +5414,7 @@ class Publication:
     def prepare(
         self, request: PublicationRequest, *,
         _operation_budget: OperationBudget | None = None,
+        _lock_authority: _TransactionRoot | None = None,
     ) -> PublicationPlan:
         try:
             request = _sanitize_request(request)
@@ -5373,7 +5448,7 @@ class Publication:
         candidate_parent_fd = -1
         try:
             source, allowlist, projects_namespace, transaction_root, destination = _validate_request(
-                request, operation_budget,
+                request, operation_budget, _lock_authority,
             )
             catalog_authority = _load_catalog_authority(request, operation_budget)
             catalog = catalog_authority.catalog
@@ -5382,6 +5457,8 @@ class Publication:
             )
             catalog_entry = None
             rendered_catalog = None
+            candidate_bindings = None
+            catalog_environment = None
             if request.catalog_ref is not None:
                 catalog_entry = next(
                     (
@@ -5397,6 +5474,14 @@ class Publication:
             source_snapshot = _TreeSnapshot.capture(
                 source, operation_budget=operation_budget,
             )
+            if catalog_entry is not None:
+                source_inventory = inventory_project_files(
+                    source, operation_budget=operation_budget,
+                )
+                source_snapshot.revalidate()
+                candidate_bindings = candidate_render_bindings_from_inventory(
+                    request.service_id, request.observing_host, source_inventory,
+                )
             _bounded_existing_projects(
                 projects_namespace, request.project_name, request.service_id,
                 request.known_hosts, operation_budget,
@@ -5451,12 +5536,22 @@ class Publication:
             if catalog_entry is not None:
                 rendered_catalog = render_catalog_project(
                     catalog_entry,
-                    RenderBindings(request.service_id, request.observing_host),
+                    candidate_bindings,
                     Path("/"),
                     source_loader=catalog_authority.source_loader,
                     private_root=owned_session.path,
                     private_root_fd=owned_session.session_fd,
                     operation_budget=operation_budget,
+                )
+                require_reviewed_installation_policy(
+                    source_inventory, rendered_catalog.inventory,
+                )
+                fixture_items = [
+                    item for item in rendered_catalog.inventory
+                    if item.path == "compose.fixture.env"
+                ]
+                catalog_environment = compose_fixture_environment_from_inventory(
+                    fixture_items,
                 )
             candidate_parent = session / "projects"
             operation_budget.charge_namespace_entry()
@@ -5478,6 +5573,7 @@ class Publication:
             compose_bind_guard.preflight(
                 source / "compose.yaml", source, destination, baseline,
                 baseline_directory_fd=owned_session.session_fd,
+                environment=catalog_environment,
                 operation_budget=operation_budget,
             )
             if self._after_preflight_hook is not None:
@@ -5520,6 +5616,7 @@ class Publication:
                 self._after_copy_hook(candidate)
             actual_model = _canonical_compose_model(
                 candidate, destination, directory_fds=(owned_session.session_fd,),
+                environment=catalog_environment,
                 operation_budget=operation_budget,
             )
             if self._after_render_hook is not None:
@@ -5579,6 +5676,7 @@ class Publication:
                 candidate / "compose.yaml", candidate, destination, baseline,
                 directory_fds=(owned_session.session_fd,),
                 baseline_directory_fd=owned_session.session_fd,
+                environment=catalog_environment,
                 operation_budget=operation_budget,
             )
             if self._after_verify_hook is not None:
@@ -5683,6 +5781,7 @@ class Publication:
                 operation_budget,
                 tuple(sorted(request.known_hosts.items())),
                 catalog_authority,
+                tuple(sorted((catalog_environment or {}).items())),
                 source_snapshot,
                 candidate_snapshot,
                 destination_snapshot,

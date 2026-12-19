@@ -198,7 +198,7 @@ class ContractCheckpointTests(unittest.TestCase):
         ):
             self.assertIsNotNone(re.fullmatch(pattern, valid))
 
-    def test_production_catalog_is_v3_with_audiobookshelf_v2(self):
+    def test_production_catalog_is_v3_with_audiobookshelf_v3(self):
         self.assertEqual(self.production_catalog["schema_version"], 1)
         self.assertEqual(self.production_catalog["catalog_id"], "wildstone-bundled")
         self.assertEqual(self.production_catalog["catalog_version"], "3")
@@ -206,7 +206,7 @@ class ContractCheckpointTests(unittest.TestCase):
             [project["catalog_project_id"] for project in self.production_catalog["projects"]],
             ["audiobookshelf"],
         )
-        self.assertEqual(self.production_catalog["projects"][0]["catalog_project_version"], "2")
+        self.assertEqual(self.production_catalog["projects"][0]["catalog_project_version"], "3")
 
     def test_scrubbed_fixtures_preserve_exact_key_sets(self):
         self.assertEqual(set(self.catalog_fixture), CATALOG_KEYS)

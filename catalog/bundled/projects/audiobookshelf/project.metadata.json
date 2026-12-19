@@ -1,12 +1,12 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "service_id": "$SERVICE_ID",
   "project_name": "audiobookshelf",
   "designated_host": "$DESIGNATED_HOST",
   "desired_configuration_sha256": "$DESIRED_CONFIGURATION_SHA256",
   "catalog": {
     "id": "audiobookshelf",
-    "version": "2",
+    "version": "3",
     "digest": "$CATALOG_PROJECT_DIGEST"
   },
   "routes": [
@@ -19,8 +19,8 @@
     }
   ],
   "required_mounts": [
-    {"source": "/srv/wildstone/media/audiobooks", "target": "/archives/audiobooks", "read_only": true, "create_host_path": false},
-    {"source": "/srv/wildstone/media/podcasts", "target": "/archives/podcasts", "read_only": true, "create_host_path": false}
+    {"id": "audiobook-archive", "source": "/srv/wildstone/media/audiobooks", "target": "/archives/audiobooks", "read_only": true, "create_host_path": false},
+    {"id": "podcast-archive", "source": "/srv/wildstone/media/podcasts", "target": "/archives/podcasts", "read_only": true, "create_host_path": false}
   ],
   "persistent_storage": [
     {"id": "config", "kind": "bind", "role": "application-state", "source": "/srv/wildstone/apps/audiobookshelf/config", "target": "/config", "create_host_path": false, "continuity": "backup-restore"},
@@ -28,6 +28,16 @@
     {"id": "audiobooks", "kind": "bind", "role": "bulk-media", "source": "/srv/wildstone/apps/audiobookshelf/audiobooks", "target": "/audiobooks", "create_host_path": false, "continuity": "backup-restore"},
     {"id": "podcasts", "kind": "bind", "role": "bulk-media", "source": "/srv/wildstone/apps/audiobookshelf/podcasts", "target": "/podcasts", "create_host_path": false, "continuity": "backup-restore"}
   ],
+  "installation": {
+    "bindings": [
+      {"id": "config", "target": "/config", "kind": "application-owned", "read_only": false, "create_policy": "create-leaf", "uid": 1000, "gid": 1000, "mode": "0750", "mountpoint_required": false, "expected_mount_source": null, "allowed_filesystems": [], "minimum_free_bytes": null},
+      {"id": "metadata", "target": "/metadata", "kind": "application-owned", "read_only": false, "create_policy": "create-leaf", "uid": 1000, "gid": 1000, "mode": "0750", "mountpoint_required": false, "expected_mount_source": null, "allowed_filesystems": [], "minimum_free_bytes": null},
+      {"id": "audiobooks", "target": "/audiobooks", "kind": "application-owned", "read_only": false, "create_policy": "create-leaf", "uid": 1000, "gid": 1000, "mode": "0750", "mountpoint_required": false, "expected_mount_source": null, "allowed_filesystems": [], "minimum_free_bytes": null},
+      {"id": "podcasts", "target": "/podcasts", "kind": "application-owned", "read_only": false, "create_policy": "create-leaf", "uid": 1000, "gid": 1000, "mode": "0750", "mountpoint_required": false, "expected_mount_source": null, "allowed_filesystems": [], "minimum_free_bytes": null},
+      {"id": "audiobook-archive", "target": "/archives/audiobooks", "kind": "external", "read_only": true, "create_policy": "require-existing", "uid": 1000, "gid": 1000, "mode": "0750", "mountpoint_required": true, "expected_mount_source": null, "allowed_filesystems": [], "minimum_free_bytes": null},
+      {"id": "podcast-archive", "target": "/archives/podcasts", "kind": "external", "read_only": true, "create_policy": "require-existing", "uid": 1000, "gid": 1000, "mode": "0750", "mountpoint_required": true, "expected_mount_source": null, "allowed_filesystems": [], "minimum_free_bytes": null}
+    ]
+  },
   "secret_references": [],
   "health_checks": [{"service": "audiobookshelf", "kind": "compose-health"}],
   "recovery": {
