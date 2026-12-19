@@ -160,7 +160,7 @@ def _input_roots(inputs):
 def installer_config_bytes(inputs):
     digest = _receipt_input_digest(inputs)
     values = (
-        ("WILDSTONE_SCHEMA_VERSION", "1"),
+        ("WILDSTONE_SCHEMA_VERSION", "2" if inputs.get("installationMode") == "basic" else "1"),
         ("WILDSTONE_INPUT_SHA256", digest),
         ("HOST_ID", inputs["hostId"]),
         ("CONFIG_PATH", _input_roots(inputs)["config"]),
@@ -171,8 +171,8 @@ def installer_config_bytes(inputs):
         ("PODCAST_ARCHIVE_PATH", inputs["podcastArchive"]),
         ("TZ", inputs["timezone"]),
         ("PUBLIC_URL", inputs["url"]),
-        ("HOMARR_URL", inputs["homarrUrl"]),
-        ("HOMARR_BOARD", inputs["board"]),
+        *(( ("HOMARR_URL", inputs["homarrUrl"]), ("HOMARR_BOARD", inputs["board"]) )
+          if inputs.get("installationMode") != "basic" else ()),
     )
     return "".join(f"{key}={_config_value(value, key)}\n" for key, value in values).encode("ascii")
 
@@ -560,7 +560,8 @@ class PublishedAdapter:
     configuration, Compose invocation, health/mount checks and Homarr receipts.
     """
     def __init__(self, project_directory, roots, options, host_id, model,
-                 docker_base, compose_executable, environment, credential_provider):
+                 docker_base, compose_executable, environment, credential_provider, *, basic=False):
+        self.basic = basic
         self.project = canonical_path(str(project_directory), "published project")
         if not self.project.is_dir(): raise InstallerError("published project missing")
         self.roots = {key: canonical_path(value, "storage") for key, value in roots.items()}
@@ -586,8 +587,11 @@ class PublishedAdapter:
         self.config_root = self.roots["config"]
         self.inputs = {"audiobookArchive": str(self.roots["audiobook-archive"]),
             "podcastArchive": str(self.roots["podcast-archive"]), "url": options["application_origin"],
-            "timezone": options["timezone"], "hostId": host_id,
-            "homarrUrl": options["homarr_origin"], "board": options["homarr_board"]}
+            "timezone": options["timezone"], "hostId": host_id}
+        if basic:
+            self.inputs["installationMode"] = "basic"
+        else:
+            self.inputs.update(homarrUrl=options["homarr_origin"], board=options["homarr_board"])
         parent = self.config_root.parent
         if all(self.roots[name] == parent / name for name in APP_DIRECTORIES):
             self.inputs["appRoot"] = str(parent)  # exact legacy bytes/digest, not a common-parent guess
@@ -608,15 +612,32 @@ class PublishedAdapter:
             "-f", str(self.project / "compose.yaml")]
 
     def review(self):
-        header_value = self.provider()
-        if type(header_value) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,128}\.[A-Za-z0-9_-]{16,1024}", header_value) is None:
-            raise InstallerError("server-side credential provider refused")
         expected = installer_config_bytes(self.inputs)
         for name in (INSTALL_CONFIG, HOMARR_RECEIPT):
             partial = self.config_root / (name + ".new")
             if partial.exists() or partial.is_symlink():
                 raise InstallerError("interrupted installer state requires manual recovery")
         ensure_installer_config(self.config_root, self.inputs, config_root=self.config_root, verify_only=True)
+        if self.basic:
+            # Do not adopt or reinterpret historical integration evidence.
+            previous = self.config_root / HOMARR_RECEIPT
+            if previous.exists() or previous.is_symlink():
+                raise InstallerError("existing integration state requires manual recovery")
+            files = []
+            if self.config.exists():
+                info = self.config.lstat()
+                files.append({"path": str(self.config), "sha256": hashlib.sha256(self.config.read_bytes()).hexdigest(),
+                              "mode": stat.S_IMODE(info.st_mode), "uid": info.st_uid, "gid": info.st_gid})
+            else:
+                files.append({"path": str(self.config), "state": "absent"})
+            return {"config": {"path": str(self.config), "content": expected.decode("ascii"),
+                               "sha256": hashlib.sha256(expected).hexdigest(), "mode": "0640", "uid": 1000, "gid": 1000},
+                    "existing_files": files,
+                    "runtime_effect": "pinned image pull; compose up -d --wait; exact health and mount read-back",
+                    "manual_setup": "pending; native first-run accounts, libraries and integrations are operator work"}
+        header_value = self.provider()
+        if type(header_value) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,128}\.[A-Za-z0-9_-]{16,1024}", header_value) is None:
+            raise InstallerError("server-side credential provider refused")
         receipt = _verify_receipt_inputs(self.config_root, self.inputs["homarrUrl"], self.inputs,
                                          config_root=self.config_root)
         if receipt is not None and receipt["phase"] != "complete":
@@ -662,6 +683,7 @@ class PublishedAdapter:
         verify_health(self.environment, {v["target"]: (v["source"], not v.get("read_only", False))
             for v in self.model["services"]["audiobookshelf"]["volumes"]},
             compose_base=self.compose, docker_base=self.docker, image=self.image, project=self.project.name)
+        if self.basic: return None
         return configure_homarr(self.config_root, self.inputs["homarrUrl"], self.inputs["board"], None,
             self.inputs, config_root=self.config_root, credential_provider=self.provider, verify_only=True)
 
@@ -697,9 +719,10 @@ class PublishedAdapter:
         verify_health(self.environment, {v["target"]: (v["source"], not v.get("read_only", False))
             for v in self.model["services"]["audiobookshelf"]["volumes"]},
             compose_base=self.compose, docker_base=self.docker, image=self.image, project=self.project.name)
-        checkpoint("homarr")
-        configure_homarr(self.config_root, self.inputs["homarrUrl"], self.inputs["board"], None,
-            self.inputs, config_root=self.config_root, credential_provider=self.provider)
+        if not self.basic:
+            checkpoint("homarr")
+            configure_homarr(self.config_root, self.inputs["homarrUrl"], self.inputs["board"], None,
+                self.inputs, config_root=self.config_root, credential_provider=self.provider)
         checkpoint("verification")
         return self.verify()
 

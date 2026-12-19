@@ -214,7 +214,7 @@ def _prepared(raw, config, authority):
                 # modified trees require a later explicit update/adoption flow.
                 if plan._destination_snapshot is not None:
                     raise ValidationError('installation: existing target refused')
-                document = {'schema_version': 1, 'result': 'planned', 'stage': 'publish',
+                document = {'schema_version': request.schema_version, 'result': 'planned', 'stage': 'publish',
                     'request': request.as_dict(), 'request_digest': request.request_sha256,
                     'publication': {'repository_root': str(plan._projects_namespace.repository),
                                     'namespace': str(plan.destination.parent),
@@ -228,12 +228,21 @@ def _prepared(raw, config, authority):
                     'images': {key: value['image'] for key, value in model['services'].items()},
                     'route': metadata['routes'][0], 'backup': metadata['backup'],
                     'recovery': metadata['recovery'], 'restore_evidence': metadata['evidence']['latest_restore_evidence'],
-                    'homarr': {'origin': request.options.homarr_origin, 'board': request.options.homarr_board,
-                               'intent': 'deferred; no writes in publication'},
                     'arcane': {'origin': config.arcane_origin, 'project': request.project_name,
                                'host': request.designated_host, 'action': 'admin navigation only; no mutation'},
                     'storage': storage_evidence, 'runtime': runtime,
                     'deployment': 'not performed; separate fresh deploy plan and approval required'}
+                if request.schema_version == 1:
+                    document['homarr'] = {'origin': request.options.homarr_origin, 'board': request.options.homarr_board,
+                                          'intent': 'deferred; no writes in publication'}
+                else:
+                    document['installation_mode'] = 'basic'
+                    document['route'] = {k: v for k, v in document['route'].items() if k != 'homarr'}
+                    # Preserve historical catalog artifacts in Git, not optional
+                    # navigation fields in the basic DTO. Exact catalog file
+                    # hashes/modes remain bound by the reviewed approval.
+                    for item in document['files']:
+                        item.pop('content')
                 document['digest'] = _sha(_canonical(document))
                 yield document, publication, plan, request, transport, policy, bindings
     except pub.PublicationRecoveryRequired:
@@ -296,8 +305,8 @@ def execute(request_json: str | bytes, approval_json: str | bytes, config: Backe
                 if _runtime_evidence(readback, request.project_name, model) != document['runtime']:
                     raise ValidationError('installation: changed prerequisites')
             result = publication.publish(candidate)
-            return {'result': 'published', 'commit': result.commit, 'parent': result.parent_commit,
-                    'state': result.state, 'project': result.project_name}
+            return _result(request, {'result': 'published', 'commit': result.commit, 'parent': result.parent_commit,
+                    'state': result.state, 'project': result.project_name})
     except pub.compose_bind_guard.GuardError:
         # The inherited publisher can surface a bounded Compose refusal after
         # entering execution. Do not expose a traceback or assert unchanged:
@@ -329,8 +338,8 @@ def _published(config, request, rendered):
         parent = pub._git_text(fd, ('rev-parse', commit + '^'), budget)
     finally:
         os.close(fd)
-    return ({'result': 'published', 'commit': commit, 'parent': parent,
-             'state': 'managed', 'project': request.project_name},
+    return (_result(request, {'result': 'published', 'commit': commit, 'parent': parent,
+             'state': 'managed', 'project': request.project_name}),
             {'repository_root': str(repository), 'destination': str(destination),
              'commit': commit, 'head': head, 'index_tree': index})
 
@@ -344,6 +353,22 @@ def status(request_json: str | bytes, config: BackendConfig) -> dict:
 
 
 _INSTALL_PHASES = {'approved', 'directories', 'configuration', 'compose', 'homarr', 'verification', 'complete'}
+_BASIC_INSTALL_PHASES = (_INSTALL_PHASES - {'homarr', 'complete'}) | {'basic_ready'}
+
+
+def _result(request, value, metadata=None):
+    if request.schema_version == 2:
+        value = dict(value, schema_version=2, installation_mode='basic')
+        if value['result'] == 'complete':
+            kinds = {b['id']: b['kind'] for b in metadata['installation']['bindings']}
+            value['handoff'] = {
+                'url': request.options.application_origin, 'url_status': 'unverified',
+                'manual_setup': 'pending',
+                'instructions': 'Configure private ingress/DNS/CA, then use native first-run setup; accounts and integrations are manual.',
+                'backup_roots': [b.path for b in request.bindings if kinds[b.id] == 'application-owned'],
+                'external_media': [b.path for b in request.bindings if kinds[b.id] == 'external'],
+                'recovery': 'incomplete; off-host backup and tested restore are operator work'}
+    return value
 
 
 def _receipt_path(config, request):
@@ -377,8 +402,9 @@ def _read_install_receipt(config, request):
     value = load_bounded_json(_read(path))
     if (type(value) is not dict or set(value) !=
             {'schema_version', 'request_digest', 'publication', 'plan_digest', 'phase'}
-            or type(value['schema_version']) is not int or value['schema_version'] != 1
-            or type(value['phase']) is not str or value['phase'] not in _INSTALL_PHASES
+            or type(value['schema_version']) is not int or value['schema_version'] != request.schema_version
+            or type(value['phase']) is not str or value['phase'] not in
+                (_INSTALL_PHASES if request.schema_version == 1 else _BASIC_INSTALL_PHASES)
             or type(value['publication']) is not dict
             or set(value['publication']) != {'repository_root', 'destination', 'commit', 'head', 'index_tree'}
             or any(type(v) is not str for v in value['publication'].values())
@@ -439,7 +465,7 @@ def _deployment_document(config, transport, selection, publication):
     paths = _storage_evidence(policy, bindings)
     adapter = Adapter(request.catalog.id, config, request, model, transport)
     effects = adapter.review()
-    document = {'schema_version': 1, 'result': 'planned', 'stage': 'deploy',
+    document = {'schema_version': request.schema_version, 'result': 'planned', 'stage': 'deploy',
         'request': request.as_dict(), 'request_digest': request.request_sha256,
         'publication': identity, 'desired_configuration_sha256': metadata['desired_configuration_sha256'],
         'model_sha256': _sha(rendered.file_bytes('compose.rendered.json')),
@@ -452,9 +478,13 @@ def _deployment_document(config, transport, selection, publication):
         'runtime': runtime, 'application': effects, 'route': metadata['routes'][0],
         'backup': metadata['backup'], 'recovery': metadata['recovery'],
         'restore_evidence': metadata['evidence']['latest_restore_evidence'],
-        'homarr': {'origin': request.options.homarr_origin, 'board': request.options.homarr_board},
         'arcane': {'origin': config.arcane_origin, 'project': request.project_name,
                    'host': request.designated_host, 'action': 'admin navigation only; no mutation'}}
+    if request.schema_version == 1:
+        document['homarr'] = {'origin': request.options.homarr_origin, 'board': request.options.homarr_board}
+    else:
+        document['installation_mode'] = 'basic'
+        document['route'] = {k: v for k, v in document['route'].items() if k != 'homarr'}
     document['digest'] = _sha(_canonical(document))
     return document, published, request, adapter, policy, bindings, rendered
 
@@ -486,10 +516,10 @@ def _deployment_status_locked(raw, config, transport, approval=None):
         if approval is not None and (approval['plan_digest'] != receipt['plan_digest'] or
                 approval['request_digest'] != request.request_sha256 or approval['request_id'] != request.request_id):
             return dict(published, result='refused', published=True)
-        if receipt['phase'] != 'complete':
+        if receipt['phase'] != ('complete' if request.schema_version == 1 else 'basic_ready'):
             return dict(published, result='recovery_required', published=True, install_phase=receipt['phase'])
         _verify_complete(config, request, rendered, metadata, bindings, transport)
-        return dict(published, result='complete', published=True, install_phase='complete')
+        return _result(request, dict(published, result='complete', published=True, install_phase=receipt['phase']), metadata)
     except (ValidationError, pub.PublicationError, pub.ownership.OwnershipError, OSError, ValueError):
         return dict(published, result='recovery_required', published=True, install_phase='unknown')
 
@@ -517,7 +547,7 @@ def _deploy_execute(raw, approval, config):
                 _published(config, request, rendered)[1] != document['publication'] or
                 adapter.review() != document['application']):
                 return dict(published, result='refused', published=True)
-            receipt = {'schema_version': 1, 'phase': 'approved', 'request_digest': request.request_sha256,
+            receipt = {'schema_version': request.schema_version, 'phase': 'approved', 'request_digest': request.request_sha256,
                        'publication': document['publication'], 'plan_digest': document['digest']}
             started = True
             def checkpoint(phase):
@@ -535,11 +565,11 @@ def _deploy_execute(raw, approval, config):
             if final_runtime['networks'] != document['runtime']['networks']:
                 raise ValidationError('installation: routing network changed during deployment')
             _published(config, request, rendered)
-            checkpoint('complete')
+            checkpoint('complete' if request.schema_version == 1 else 'basic_ready')
             # Exact durable marker read-back; all external app writes were read
             # back by the adapter before marking complete.
             if _read_install_receipt(config, request) != receipt: raise ValueError('receipt read-back differs')
-            return dict(published, result='complete', published=True, install_phase='complete')
+            return _result(request, dict(published, result='complete', published=True, install_phase=receipt['phase']), selection[4])
     except BaseException as error:
         if not isinstance(error, Exception): raise
         if published is not None:

@@ -100,6 +100,148 @@ else: sys.exit(9)
         self.assertEqual(2, len(list(self.paths.iterdir())))
         return result
 
+    def test_v2_basic_publication_deployment_fresh_status_and_duplicate_without_hub(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from catalog.application_adapters import _module
+        self.fixture()
+        self.request['schema_version'] = 2
+        self.request['options'] = {key: self.request['options'][key]
+                                   for key in ('application_origin', 'timezone')}
+        # Neither an absent server-side key nor an unusable provider may matter.
+        Path(self.config_values.pop('homarr_key_file')).unlink()
+        module = self.module()
+        adapter = _module('audiobookshelf')
+        def forbidden():
+            self.fail('basic installation read dashboard credentials')
+        config = replace(self.config(), credential_provider=forbidden)
+        with patch.object(adapter, '_homarr_request', side_effect=AssertionError('dashboard HTTP forbidden')) as http:
+            publish_plan = module.plan(self.raw(), config)
+            self.assertEqual('planned', publish_plan['result'], publish_plan)
+            self.assertNotIn('homarr', canonical(publish_plan).decode().lower())
+            self.assertEqual(2, publish_plan['schema_version'])
+            self.assertEqual('basic', publish_plan['installation_mode'])
+            published = module.execute(self.raw(), self.approval(publish_plan), config)
+            self.assertEqual('published', published['result'], published)
+            self.assertEqual('published', module.status(self.raw(), config)['result'])
+            plan = module.plan(self.raw(), config, stage='deploy')
+            self.assertEqual('planned', plan['result'], plan)
+            self.assertNotIn('homarr', canonical(plan).decode().lower())
+            self.assertEqual('basic', plan['installation_mode'])
+            self.assertEqual([], list((self.root / 'install-state').iterdir()))
+            self.assertEqual(2, len(list(self.paths.iterdir())))
+            # Publishing approval must never acquire deployment authority.
+            self.assertEqual('refused', module.execute(self.raw(), self.approval(publish_plan, stage='deploy'), config)['result'])
+            approval = self.approval(plan, stage='deploy')
+            result = module.execute(self.raw(), approval, config)
+            self.assertEqual('complete', result['result'], result)
+            self.assertEqual(2, result['schema_version'])
+            self.assertEqual('basic', result['installation_mode'])
+            self.assertEqual('pending', result['handoff']['manual_setup'])
+            self.assertEqual('unverified', result['handoff']['url_status'])
+            self.assertEqual(self.request['options']['application_origin'], result['handoff']['url'])
+            self.assertEqual(4, len(result['handoff']['backup_roots']))
+            self.assertEqual(2, len(result['handoff']['external_media']))
+            code, fresh = self.cli('install-status')
+            self.assertEqual((0, result), (code, fresh))
+            def effects():
+                calls = [json.loads(line) for line in self.compose_log.read_text().splitlines()]
+                return ([args for args in calls if any(action in args for action in
+                         ('up', 'down', 'pull', 'create', 'rm', 'start', 'stop', 'restart'))],
+                        self.runtime_state.read_bytes())
+            before = effects()
+            self.assertEqual(result, module.execute(self.raw(), approval, config))
+            self.assertEqual(result, module.plan(self.raw(), config, stage='deploy'))
+            self.assertEqual((0, result), self.cli('install-execute', approval))
+            self.assertEqual((0, result), self.cli('install-plan', stage='deploy'))
+            self.assertEqual(before, effects())
+            state_bytes = self.runtime_state.read_bytes()
+            state = json.loads(state_bytes)
+            state['health'] = 'unhealthy'
+            self.runtime_state.write_bytes(canonical(state))
+            self.assertEqual('recovery_required', module.status(self.raw(), config)['result'])
+            self.assertEqual('recovery_required', module.execute(self.raw(), approval, config)['result'])
+            self.runtime_state.write_bytes(state_bytes)
+            self.assertEqual(result, module.status(self.raw(), config))
+            http.assert_not_called()
+        self.assertEqual([], self.homarr.posts)
+        env = (self.paths / 'config/.wildstone-audiobookshelf.env').read_bytes()
+        self.assertNotIn(b'HOMARR', env)
+        self.assertIn(b'WILDSTONE_SCHEMA_VERSION=2\n', env)
+        receipt = json.loads(next((self.root / 'install-state').glob('*.json')).read_bytes())
+        self.assertEqual(2, receipt['schema_version'])
+        self.assertEqual('basic_ready', receipt['phase'])
+        # A formerly complete v1 receipt cannot be relabeled as basic readiness.
+        path = next((self.root / 'install-state').glob('*.json'))
+        receipt.update(schema_version=1, phase='complete')
+        path.write_bytes(canonical(receipt))
+        self.assertEqual('recovery_required', module.status(self.raw(), config)['result'])
+        self.assertEqual(before, effects())
+
+    def test_v2_basic_stale_approval_and_interrupted_receipt_never_replay(self):
+        self.fixture()
+        self.request['schema_version'] = 2
+        self.request['options'] = {key: self.request['options'][key]
+                                   for key in ('application_origin', 'timezone')}
+        self.config_values.pop('homarr_key_file')
+        published = self.publish()
+        module, config = self.module(), self.config()
+        plan = module.plan(self.raw(), config, stage='deploy')
+        self.assertEqual('planned', plan['result'], plan)
+        approval = self.approval(plan, stage='deploy')
+        state_bytes = self.runtime_state.read_bytes()
+        state = json.loads(state_bytes)
+        state['network'] = 'e' * 64
+        self.runtime_state.write_bytes(canonical(state))
+        self.assertEqual('refused', module.execute(self.raw(), approval, config)['result'])
+        self.assertEqual(2, len(list(self.paths.iterdir())))
+        self.assertEqual([], list((self.root / 'install-state').iterdir()))
+        self.runtime_state.write_bytes(state_bytes)
+        receipt = dict(schema_version=2, phase='configuration', request_digest=plan['request_digest'],
+                       publication=plan['publication'], plan_digest=plan['digest'])
+        module._write_install_receipt(config, module.InstallRequestV1.from_json(self.raw()), receipt)
+        path = next((self.root / 'install-state').glob('*.json'))
+        evidence = path.read_bytes()
+        for operation in (lambda: module.status(self.raw(), config),
+                          lambda: module.execute(self.raw(), approval, config),
+                          lambda: module.plan(self.raw(), config, stage='deploy')):
+            result = operation()
+            self.assertEqual('recovery_required', result['result'], result)
+            self.assertEqual(published['commit'], result['commit'])
+            self.assertEqual(2, result['schema_version'])
+            self.assertEqual('configuration', result['install_phase'])
+            self.assertEqual(evidence, path.read_bytes())
+            self.assertEqual(2, len(list(self.paths.iterdir())))
+        self.assertEqual(state_bytes, self.runtime_state.read_bytes())
+        self.assertFalse(any('up' in json.loads(line) for line in self.compose_log.read_text().splitlines()))
+        self.assertEqual([], self.homarr.posts)
+
+    def test_v2_basic_refuses_legacy_application_config_without_repair(self):
+        from catalog.application_adapters import _module
+        self.fixture()
+        legacy_options = dict(self.request['options'])
+        self.request['schema_version'] = 2
+        self.request['options'] = {key: self.request['options'][key]
+                                   for key in ('application_origin', 'timezone')}
+        self.config_values.pop('homarr_key_file')
+        self.publish()
+        installer = _module('audiobookshelf')
+        project = self.repo / 'projects/audiobookshelf'
+        model = json.loads((project / 'compose.rendered.json').read_bytes())
+        old = installer.PublishedAdapter(project, {b['id']: b['path'] for b in self.request['bindings']},
+            legacy_options, self.request['designated_host'], model, [], '/unused', {}, lambda: TEST_API_KEY)
+        config_root = self.paths / 'config'
+        config_root.mkdir(mode=0o750)
+        config_file = config_root / installer.INSTALL_CONFIG
+        content = installer.installer_config_bytes(old.inputs)
+        config_file.write_bytes(content)
+        config_file.chmod(0o640)
+        self.assertEqual('refused', self.module().plan(self.raw(), self.config(), stage='deploy')['result'])
+        self.assertEqual(content, config_file.read_bytes())
+        self.assertEqual(3, len(list(self.paths.iterdir())))
+        self.assertEqual([], list((self.root / 'install-state').iterdir()))
+        self.assertEqual([], self.homarr.posts)
+
     def test_storage_inside_repository_refuses_publication_before_any_effect(self):
         import copy
         self.fixture()

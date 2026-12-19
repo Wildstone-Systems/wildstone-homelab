@@ -63,7 +63,7 @@ _catalog_states: weakref.WeakKeyDictionary[Any, tuple[str, str, str]] = (
 _binding_states: weakref.WeakKeyDictionary[Any, tuple[str, str]] = (
     weakref.WeakKeyDictionary()
 )
-_options_states: weakref.WeakKeyDictionary[Any, tuple[str, str, str, str]] = (
+_options_states: weakref.WeakKeyDictionary[Any, tuple[str, ...]] = (
     weakref.WeakKeyDictionary()
 )
 _request_states: weakref.WeakKeyDictionary[Any, tuple[Any, ...]] = (
@@ -559,9 +559,9 @@ def _validate_binding_state(value: Any) -> tuple[str, str]:
         raise ValidationError(_INVALID_REQUEST) from None
 
 
-def _validate_options_state(value: Any) -> tuple[str, str, str, str]:
+def _validate_options_state(value: Any) -> tuple[str, ...]:
     try:
-        if type(value) is not tuple or len(value) != 4:
+        if type(value) is not tuple or len(value) not in (2, 4):
             raise ValidationError(_INVALID_REQUEST)
         if (
             _origin(
@@ -571,13 +571,13 @@ def _validate_options_state(value: Any) -> tuple[str, str, str, str]:
             )
             != value[0]
             or _timezone(value[1]) != value[1]
-            or _origin(
+            or (len(value) == 4 and (_origin(
                 value[2],
                 "options.homarr_origin",
                 allow_loopback_http=True,
             )
             != value[2]
-            or _text(value[3], "options.homarr_board") != value[3]
+            or _text(value[3], "options.homarr_board") != value[3]))
         ):
             raise ValidationError(_INVALID_REQUEST)
         return value
@@ -603,7 +603,7 @@ def _validated_binding_snapshot(value: Any) -> tuple[str, str]:
     return _registered_state(_binding_states, value, BindingSelection)
 
 
-def _validated_options_snapshot(value: Any) -> tuple[str, str, str, str]:
+def _validated_options_snapshot(value: Any) -> tuple[str, ...]:
     return _registered_state(_options_states, value, ReviewedOptions)
 
 
@@ -640,8 +640,8 @@ def _request_dict(values: tuple[Any, ...]) -> dict[str, Any]:
         "options": {
             "application_origin": options.application_origin,
             "timezone": options.timezone,
-            "homarr_origin": options.homarr_origin,
-            "homarr_board": options.homarr_board,
+            **({"homarr_origin": options.homarr_origin,
+                "homarr_board": options.homarr_board} if values[0] == 1 else {}),
         },
     }
 
@@ -661,7 +661,7 @@ def _parse_request(raw: str | bytes) -> "InstallRequestV1":
         },
         "install request",
     )
-    if type(document["schema_version"]) is not int or document["schema_version"] != 1:
+    if type(document["schema_version"]) is not int or document["schema_version"] not in (1, 2):
         raise ValidationError("unsupported schema_version")
     catalog_value = _closed_object(
         document["catalog"], {"id", "version", "digest"}, "catalog"
@@ -696,7 +696,8 @@ def _parse_request(raw: str | bytes) -> "InstallRequestV1":
         raise ValidationError("duplicate or overlapping bindings")
     options_value = _closed_object(
         document["options"],
-        {"application_origin", "timezone", "homarr_origin", "homarr_board"},
+        ({"application_origin", "timezone", "homarr_origin", "homarr_board"}
+         if document["schema_version"] == 1 else {"application_origin", "timezone"}),
         "options",
     )
     options = ReviewedOptions(
@@ -708,16 +709,17 @@ def _parse_request(raw: str | bytes) -> "InstallRequestV1":
                 allow_loopback_http=False,
             ),
             _timezone(options_value["timezone"]),
-            _origin(
+            *((_origin(
                 options_value["homarr_origin"],
                 "options.homarr_origin",
                 allow_loopback_http=True,
             ),
-            _text(options_value["homarr_board"], "options.homarr_board"),
+            _text(options_value["homarr_board"], "options.homarr_board"))
+              if document["schema_version"] == 1 else ()),
         ),
     )
     values = (
-        1,
+        document["schema_version"],
         _matching_text(document["request_id"], _REQUEST_ID, "request_id"),
         catalog,
         validate_project_name(document["project_name"]),
@@ -737,7 +739,7 @@ def _validate_request_state(value: Any) -> tuple[Any, ...]:
     try:
         if type(value) is not tuple or len(value) != 10:
             raise ValidationError(_INVALID_REQUEST)
-        if type(value[0]) is not int or value[0] != 1:
+        if type(value[0]) is not int or value[0] not in (1, 2):
             raise ValidationError(_INVALID_REQUEST)
         _matching_text(value[1], _REQUEST_ID, "request_id")
         _validated_catalog_snapshot(value[2])
@@ -756,7 +758,9 @@ def _validate_request_state(value: Any) -> tuple[Any, ...]:
             raise ValidationError(_INVALID_REQUEST)
         if not _bindings_are_unique_and_disjoint(list(bindings)):
             raise ValidationError(_INVALID_REQUEST)
-        _validated_options_snapshot(value[7])
+        options = _validated_options_snapshot(value[7])
+        if len(options) != (4 if value[0] == 1 else 2):
+            raise ValidationError(_INVALID_REQUEST)
         if type(value[8]) is not bytes or type(value[9]) is not str:
             raise ValidationError(_INVALID_REQUEST)
         canonical = json.dumps(
@@ -777,6 +781,11 @@ def _validated_request_snapshot(value: Any) -> tuple[Any, ...]:
 
 
 class InstallRequestV1(_OpaqueRecord):
+    """Compatibility-named parser for closed legacy v1 and basic v2 requests.
+
+    Version 1 canonical bytes/digests remain unchanged. Version 2 has exactly
+    two application options and cannot represent dashboard integration inputs.
+    """
     __slots__ = ("__weakref__",)
 
     def __new__(cls, *args: Any, **kwargs: Any):

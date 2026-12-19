@@ -28,8 +28,9 @@ class Adapter:
     def __init__(self, identifier, config, request, model, transport):
         module = _module(identifier)
         self._error = module.InstallerError
-        provider = config.credential_provider
-        if provider is None:
+        basic = request.schema_version == 2
+        provider = None if basic else config.credential_provider
+        if not basic and provider is None:
             if config.homarr_key_file is None:
                 # Credentials are an adapter requirement, not a coordinator
                 # prerequisite for every future application. ABS consumes this
@@ -44,7 +45,8 @@ class Adapter:
                 {b.id: b.path for b in request.bindings}, request.as_dict()['options'],
                 request.designated_host, model,
                 [config.docker_executable, '--config', transport._private, '--host', config.docker_endpoint],
-                config.compose_executable, dict(transport._environment), provider)
+                config.compose_executable, dict(transport._environment), provider,
+                **({'basic': True} if basic else {}))
         except Exception:
             raise ValidationError('installation: application prerequisites refused') from None
 

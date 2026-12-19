@@ -60,6 +60,26 @@ def refresh_timezone_cache():
 
 
 class InstallRequestV1Tests(unittest.TestCase):
+    def test_v2_basic_request_has_only_application_options_and_distinct_canonical_identity(self):
+        legacy = valid_document()
+        basic = copy.deepcopy(legacy)
+        basic['schema_version'] = 2
+        basic['options'] = {key: basic['options'][key] for key in ('application_origin', 'timezone')}
+        request = installation.InstallRequestV1.from_json(json.dumps(basic))
+        self.assertEqual(2, request.schema_version)
+        self.assertEqual(basic, request.as_dict() | {'bindings': basic['bindings']})
+        self.assertNotIn(b'homarr', request.canonical_json)
+        self.assertNotEqual(request.request_sha256,
+                            installation.InstallRequestV1.from_json(json.dumps(legacy)).request_sha256)
+        schema = json.loads((ROOT / 'catalog/schemas/install-request-v2.schema.json').read_bytes())
+        validate(basic, schema)
+        for version, options in ((1, basic['options']), (2, legacy['options'])):
+            with self.subTest(version=version), self.assertRaises(ValidationError):
+                installation.InstallRequestV1.from_json(json.dumps(dict(basic, schema_version=version, options=options)))
+        for extra in ('homarr_origin', 'homarr_board', 'credentials', 'mode'):
+            with self.subTest(extra=extra), self.assertRaises(ValidationError):
+                installation.InstallRequestV1.from_json(json.dumps(dict(basic, options=dict(basic['options'], **{extra: 'unused'}))))
+
     def test_parses_closed_request_and_produces_known_canonical_digest(self):
         document = valid_document()
         request = installation.InstallRequestV1.from_json(

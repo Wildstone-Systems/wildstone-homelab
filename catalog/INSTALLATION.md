@@ -6,9 +6,70 @@ and [delivery assessment](../docs/plans/2026-12-17-issue-391-delivery-assessment
 `catalog.install_operation.plan(request_json, backend_config, stage="publish")`,
 `execute(request_json, approval_json, backend_config)` and
 `status(request_json, backend_config)` are the shared terminal/admin backend.
-Requests retain the closed `InstallRequestV1` schema. Backend configuration is
+Requests use closed versioned schemas: legacy `schema_version: 1`, or explicit
+Homarr-free basic `schema_version: 2`. The compatibility-named `InstallRequestV1`
+parser accepts both; v1 canonical bytes/digests remain unchanged. Backend configuration is
 trusted server-side configuration, **never browser input**. No credential or
 credential-file input is accepted in a request, approval or plan.
+
+## Explicit basic application installation (v2)
+
+The [starter delivery decision](../docs/plans/2026-12-19-starter-catalog-delivery.md)
+supersedes Homarr completion as a basic-install gate, not historical v1 semantics.
+Use the same public operations and separate approvals below, with
+`schema_version: 2` and exactly these request options:
+
+```json
+{
+  "options": {
+    "application_origin": "https://audiobooks.wildstone.home.arpa",
+    "timezone": "America/Chicago"
+  }
+}
+```
+
+All other required request fields and reviewed ABS storage bindings remain the
+same as v1; see `schemas/install-request-v2.schema.json`. There is no board picker,
+Homarr origin/key, initial account, OIDC, library or integration input in basic
+requests. Extra options refuse. `install_state_root` remains mandatory for deploy;
+`homarr_key_file` and `credential_provider` are unnecessary and never consumed by
+basic planning, execution, fresh status or duplicate read-back.
+
+Basic plans and successful publication/deployment/status results explicitly carry
+`schema_version: 2` and `installation_mode: "basic"`. Basic plans have no Homarr
+fields or effects. Publication lists exact reviewed catalog file paths/hashes/modes,
+without inline source contents; the existing catalog's historical optional
+navigation declarations are preserved in the published bytes, not changed or
+shown as basic integration intent. Deployment still shows exact nonsecret runtime
+configuration bytes and the complete selected image/storage/route authority.
+
+A v2 `result: "complete"` means **basic runtime readiness only**, with
+`install_phase: "basic_ready"`, never legacy hub-inclusive completion. Its receipt
+has schema version 2 and the distinct `basic_ready` final phase. Old v1 `complete`
+receipts and config bytes cannot be reused, relabeled or migrated into v2. Existing
+integration receipts or partial files refuse without changes. Every incomplete
+basic phase requires manual recovery; no automatic replay or repair is added.
+
+The ABS adapter reuses the pinned Compose, four writable app-owned roots, two
+existing read-only archives, private external network, exact image/mount checks
+and health read-back. Its version-2 durable env has no Homarr values. It does not
+create accounts or inspect/complete the setup wizard. Native first-run state is
+valid; health does not assert whether accounts already exist. Fresh status and
+exact duplicate execution recheck health/config/storage/publication without
+starting Compose again or performing any Homarr GET/POST.
+
+The completion `handoff` contains the planned URL with `url_status: "unverified"`,
+`manual_setup: "pending"`, four app-owned backup roots, external media inventory,
+and recovery limitations. This backend does **not** install Caddy routes or verify
+client DNS/TLS/reachability; configure and verify private ingress before visiting
+the URL and performing native setup. No host port or public exposure is added.
+Off-host backup and tested restore remain separate operator work. Synthetic tests
+prove this contract, not real image/browser/VM qualification; the recorded real
+publisher/QEMU deadline blocker below remains unresolved.
+
+The remaining sections describe the original v1 path unless a paragraph explicitly
+states otherwise. Separate approval, lock, custody, storage and conservative
+recovery rules apply equally to v2.
 
 ## Terminal and separate approvals
 
