@@ -34,7 +34,7 @@ def _read(argv):
 
 def inspect():
     try:
-        addresses = json.loads(_read(['ip', '-j', 'address', 'show']))
+        addresses = json.loads(_read(['ip', '-j', '-d', 'address', 'show']))
         routes = json.loads(_read(['ip', '-j', '-4', 'route', 'show', 'table', 'all']))
         ids = [json.loads(line) for line in _read(
             ['docker', 'network', 'ls', '--no-trunc', '--format', '{{json .ID}}']).splitlines()]
@@ -54,13 +54,47 @@ def inspect():
         raise Error('Network inspection incomplete or unsupported; cannot prove routing safety.') from None
 
 
-def _relevant(snapshot):
-    # Lease/cache countdowns and container attachments are not routing authority.
+def _endpoint_devices(snapshot):
+    """Only canonical foundation bridges may have addressless endpoint churn."""
+    devices = set()
+    for name in ('wildstone-routing', 'wildstone-identity_identity'):
+        matches = [net for net in snapshot['networks'] if net.get('Name') == name]
+        if len(matches) != 1:
+            continue
+        net = matches[0]
+        if (net.get('Driver') != 'bridge' or
+                not re.fullmatch(r'[0-9a-f]{64}', net.get('Id', ''))):
+            continue
+        labels = net.get('Labels') or {}
+        if name == 'wildstone-routing':
+            if net.get('Internal') is not False or labels.get('wildstone.foundation') != '1':
+                continue
+        elif (net.get('Internal') is not True or
+                labels.get('com.docker.compose.project') != 'wildstone-identity' or
+                labels.get('com.docker.compose.network') != 'identity'):
+            continue
+        devices.add(net.get('Options', {}).get('com.docker.network.bridge.name', 'br-' + net['Id'][:12]))
+    return devices
+
+
+def _is_endpoint(item, devices):
+    # Linux reports Ethernet in link_type; the veth kind requires ip -d.
+    # Names, peer indices and flags alone do not establish endpoint identity.
+    return (item.get('master') in devices and item.get('link_type') == 'ether' and
+            item.get('linkinfo', {}).get('info_kind') == 'veth' and item.get('addr_info') == [])
+
+
+def _relevant(snapshot, *, endpoint_devices=None):
+    # Lease/cache countdowns and proven addressless endpoints are not routing authority.
     _facts(snapshot)
+    devices = _endpoint_devices(snapshot) if endpoint_devices is None else endpoint_devices
     addresses = [{'ifname': item['ifname'], 'flags': sorted(item['flags']),
+                  **{key: item[key] for key in ('master', 'link_type') if key in item},
+                  'link_kind': item.get('linkinfo', {}).get('info_kind'),
                   'addr_info': [{key: value for key, value in address.items()
                     if key in ('family', 'local', 'prefixlen', 'scope', 'flags')}
-                    for address in item['addr_info']]} for item in snapshot['addresses']]
+                    for address in item['addr_info']]} for item in snapshot['addresses']
+                 if not _is_endpoint(item, devices)]
     routes = [{key: value for key, value in route.items() if key not in ('expires', 'cache', 'metrics')}
               for route in snapshot['routes']]
     networks = [{key: value for key, value in network.items() if key in
@@ -73,6 +107,44 @@ def _relevant(snapshot):
 def revalidate(snapshot):
     if _relevant(inspect()) != _relevant(snapshot):
         raise Error('Network facts changed since approval; stop and inspect a fresh plan. No automatic reapproval.')
+
+
+def _bridge_creation(snapshot, network, device):
+    """Validate new bridge self-address/routes before excluding their creation."""
+    config = network['IPAM']['Config']
+    if len(config) != 1:
+        raise ValueError
+    prefix = ipaddress.IPv4Network(config[0]['Subnet'])
+    gateway = ipaddress.IPv4Address(config[0].get('Gateway', str(prefix.network_address + 1)))
+    if gateway not in prefix or gateway in (prefix.network_address, prefix.broadcast_address):
+        raise ValueError
+    interfaces = [item for item in snapshot['addresses'] if item['ifname'] == device]
+    if len(interfaces) != 1:
+        raise ValueError
+    interface = interfaces[0]
+    if (interface.get('master') is not None or len(interface['addr_info']) != 1 or
+            interface.get('link_type', 'ether') != 'ether' or
+            interface.get('linkinfo', {}).get('info_kind', 'bridge') != 'bridge'):
+        raise ValueError
+    address = interface['addr_info'][0]
+    if (address['family'] != 'inet' or address['local'] != str(gateway) or
+            address['prefixlen'] != prefix.prefixlen or address.get('scope') != 'global'):
+        raise ValueError
+    for route in snapshot['routes']:
+        if route.get('dev') != device:
+            continue
+        destination = ipaddress.IPv4Network(route['dst'], strict=False)
+        kind = route.get('type', 'unicast')
+        expected = (kind == 'unicast' and destination == prefix or
+                    kind == 'local' and destination == ipaddress.IPv4Network(str(gateway) + '/32') or
+                    kind == 'broadcast' and destination.prefixlen == 32 and
+                    destination.network_address in (prefix.network_address, prefix.broadcast_address))
+        if (not expected or route.get('gateway') is not None or route.get('via') is not None or
+                route.get('prefsrc', str(gateway)) != str(gateway) or
+                route.get('protocol', 'kernel') != 'kernel' or
+                set(route) - {'dst', 'dev', 'type', 'table', 'protocol', 'scope', 'prefsrc', 'flags'} or
+                route.get('table', 'main') not in ('main', 'local', 254, 255)):
+            raise ValueError
 
 
 def after_start(snapshot, settings):
@@ -97,12 +169,21 @@ def after_start(snapshot, settings):
                     net['Internal'] is True and net['Labels'].get('com.docker.compose.project') == 'wildstone-identity' and
                     net['Labels'].get('com.docker.compose.network') == 'identity'):
                 raise ValueError
-            devices.add(net.get('Options', {}).get('com.docker.network.bridge.name', 'br-' + net['Id'][:12]))
+            device = net.get('Options', {}).get('com.docker.network.bridge.name', 'br-' + net['Id'][:12])
+            if device not in _endpoint_devices(current):
+                raise ValueError
+            _bridge_creation(current, net, device)
+            devices.add(device)
+        if any(item['ifname'] in devices for item in snapshot['addresses']) or any(
+                route.get('dev') in devices for route in snapshot['routes']):
+            raise ValueError
         def unchanged(value, *, remove_added=False):
             return {'addresses': [item for item in value['addresses'] if item['ifname'] not in devices],
                     'routes': [route for route in value['routes'] if route.get('dev') not in devices],
                     'networks': [net for net in value['networks'] if not remove_added or net['Id'] in original_ids]}
-        if _relevant(unchanged(snapshot)) != _relevant(unchanged(current, remove_added=True)):
+        endpoint_devices = _endpoint_devices(current)
+        if (_relevant(unchanged(snapshot), endpoint_devices=endpoint_devices) !=
+                _relevant(unchanged(current, remove_added=True), endpoint_devices=endpoint_devices)):
             raise ValueError
     except (KeyError, TypeError, ValueError):
         raise Error('Unexpected network change during startup; preserve state and inspect a fresh plan.') from None

@@ -16,7 +16,118 @@ def facts():
     }
 
 
+def started_facts():
+    """Synthetic Linux ip -j -d address / route and Docker inspect shapes."""
+    value = facts()
+    for identity, name, subnet, gateway, internal, labels in (
+            ('a', 'wildstone-routing', '10.71.0.0/24', '10.71.0.1', False,
+             {'wildstone.foundation': '1'}),
+            ('b', 'wildstone-identity_identity', '172.20.0.0/16', '172.20.0.1', True,
+             {'com.docker.compose.project': 'wildstone-identity', 'com.docker.compose.network': 'identity'})):
+        device = 'br-' + identity * 12
+        value['networks'].append({'Name': name, 'Id': identity * 64, 'Driver': 'bridge',
+            'Internal': internal, 'Options': {}, 'Labels': labels,
+            'IPAM': {'Driver': 'default', 'Config': [{'Subnet': subnet, 'Gateway': gateway}]}})
+        value['addresses'].append({'ifname': device, 'flags': ['BROADCAST', 'MULTICAST', 'UP', 'LOWER_UP'],
+            'link_type': 'ether', 'linkinfo': {'info_kind': 'bridge'}, 'addr_info': [
+                {'family': 'inet', 'local': gateway, 'prefixlen': int(subnet.split('/')[1]), 'scope': 'global'}]})
+        value['routes'].extend([
+            {'dst': subnet, 'dev': device, 'protocol': 'kernel', 'scope': 'link', 'prefsrc': gateway},
+            {'type': 'local', 'dst': gateway, 'dev': device, 'table': 'local',
+             'protocol': 'kernel', 'scope': 'host', 'prefsrc': gateway}])
+    value['addresses'].extend([endpoint('id-endpoint', 'b'), endpoint('rt-endpoint', 'a')])
+    return value
+
+
+def endpoint(name, bridge):
+    # ip's link_type is Ethernet, NOT "veth"; kind needs detailed linkinfo.
+    index = 100 + sum(name.encode('ascii'))
+    return {'ifindex': index, 'ifname': name, 'link_index': index + 1, 'link_netnsid': 0,
+            'master': 'br-' + bridge * 12, 'link_type': 'ether',
+            'linkinfo': {'info_kind': 'veth'},
+            'flags': ['BROADCAST', 'MULTICAST', 'UP', 'LOWER_UP'], 'addr_info': []}
+
+
 class DiscoveryTests(unittest.TestCase):
+    def test_identity_start_accepts_only_addressless_proven_bridge_endpoints(self):
+        observed, created = facts(), started_facts()
+        with mock.patch.object(network, 'inspect', return_value=created):
+            self.assertEqual(network.after_start(observed, network.select(observed)), created)
+
+    def test_arcane_to_homarr_revalidation_accepts_endpoint_add_remove_recreate(self):
+        observed = started_facts()
+        changed = copy.deepcopy(observed)
+        changed['addresses'] = [item for item in changed['addresses'] if item['ifname'] != 'rt-endpoint']
+        changed['addresses'].append(endpoint('veth1234567', 'a'))
+        with mock.patch.object(network, 'inspect', return_value=changed):
+            network.revalidate(observed)
+
+    def test_canonical_endpoint_churn_also_works_before_start_on_existing_networks(self):
+        observed = started_facts()
+        changed = copy.deepcopy(observed)
+        changed['addresses'].append(endpoint('ep-recreated', 'b'))
+        changed['addresses'][1]['linkinfo']['info_data'] = {'hello_timer': 99}
+        with mock.patch.object(network, 'inspect', return_value=changed):
+            network.revalidate(observed)
+            self.assertEqual(network.after_start(observed, network.select(observed)), changed)
+
+    def test_added_bridge_accepts_kernel_local_broadcast_routes_not_route_injection(self):
+        created = started_facts()
+        created['routes'].extend({'type': 'broadcast', 'dst': destination, 'dev': 'br-' + 'a' * 12,
+            'table': 'local', 'protocol': 'kernel', 'scope': 'link', 'prefsrc': '10.71.0.1', 'flags': []}
+            for destination in ('10.71.0.0', '10.71.0.255'))
+        with mock.patch.object(network, 'inspect', return_value=created):
+            network.after_start(facts(), network.select(facts()))
+        for changes in ({'gateway': '192.0.2.1'}, {'prefsrc': '10.71.0.99'}, {'table': 100},
+                        {'protocol': 'static'}, {'nexthops': []}):
+            changed = copy.deepcopy(created)
+            changed['routes'][-1].update(changes)
+            with self.subTest(changes=changes), mock.patch.object(network, 'inspect', return_value=changed):
+                with self.assertRaises(network.Error):
+                    network.after_start(facts(), network.select(facts()))
+
+    def test_endpoint_exemption_preserves_real_changes_at_both_boundaries(self):
+        identity = started_facts()
+        mutations = {
+            'unknown-master': lambda s: s['addresses'][-1].update(master='br-foreign'),
+            'missing-kind': lambda s: s['addresses'][-1].pop('linkinfo'),
+            'wrong-kind': lambda s: s['addresses'][-1].update(linkinfo={'info_kind': 'dummy'}),
+            'wrong-link-type': lambda s: s['addresses'][-1].update(link_type='veth'),
+            'ipv4-endpoint': lambda s: s['addresses'][-1]['addr_info'].append(
+                {'family': 'inet', 'local': '10.71.0.99', 'prefixlen': 24, 'scope': 'global'}),
+            'ipv6-endpoint': lambda s: s['addresses'][-1]['addr_info'].append(
+                {'family': 'inet6', 'local': 'fe80::99', 'prefixlen': 64, 'scope': 'link'}),
+            'endpoint-route': lambda s: s['routes'].append({'dst': '192.0.2.0/24', 'dev': 'rt-endpoint'}),
+            'lan': lambda s: s['addresses'][0]['addr_info'][0].update(local='192.168.50.11'),
+            'foreign-interface': lambda s: s['addresses'].append(endpoint('veth-impostor', 'c')),
+            'ipam': lambda s: s['networks'][1]['IPAM']['Config'][0].update(Subnet='172.21.0.0/16'),
+            'labels': lambda s: s['networks'][1]['Labels'].update({'com.docker.compose.project': 'foreign'}),
+            'extra-network': lambda s: s['networks'].append({
+                'Name': 'foreign', 'Id': 'c' * 64, 'Driver': 'bridge', 'IPAM': {'Config': [{'Subnet': '172.25.0.0/16'}]}}),
+        }
+        for name, mutate in mutations.items():
+            for boundary in ('identity', 'homarr'):
+                changed = copy.deepcopy(identity)
+                mutate(changed)
+                with self.subTest(change=name, boundary=boundary), mock.patch.object(network, 'inspect', return_value=changed):
+                    with self.assertRaises(network.Error):
+                        if boundary == 'identity':
+                            network.after_start(facts(), network.select(facts()))
+                        else:
+                            network.revalidate(identity)
+
+    def test_added_bridge_cannot_hide_unexpected_addresses_or_routes(self):
+        for kind in ('address', 'route'):
+            changed = started_facts()
+            if kind == 'address':
+                changed['addresses'][1]['addr_info'].append(
+                    {'family': 'inet', 'local': '10.71.0.99', 'prefixlen': 24, 'scope': 'global'})
+            else:
+                changed['routes'].append({'dst': '192.0.2.0/24', 'dev': 'br-' + 'a' * 12})
+            with self.subTest(kind=kind), mock.patch.object(network, 'inspect', return_value=changed):
+                with self.assertRaises(network.Error):
+                    network.after_start(facts(), network.select(facts()))
+
     def test_unambiguous_lan_and_reviewed_ownership_without_operator_input(self):
         with mock.patch('builtins.input', side_effect=AssertionError('unexpected input')):
             selected = network.select(facts())
@@ -44,7 +155,7 @@ class DiscoveryTests(unittest.TestCase):
             observed = network.inspect()
         self.assertEqual(observed, facts())
         self.assertEqual(read.call_args_list, [
-            mock.call(['ip', '-j', 'address', 'show']),
+            mock.call(['ip', '-j', '-d', 'address', 'show']),
             mock.call(['ip', '-j', '-4', 'route', 'show', 'table', 'all']),
             mock.call(['docker', 'network', 'ls', '--no-trunc', '--format', '{{json .ID}}']),
         ])
@@ -80,19 +191,7 @@ class DiscoveryTests(unittest.TestCase):
     def test_post_start_network_snapshot_requires_same_ingress_and_owned_subnet(self):
         observed = facts()
         settings = network.select(observed)
-        created = copy.deepcopy(observed)
-        created['networks'] = [{'Name': 'wildstone-routing', 'Id': 'a' * 64, 'Driver': 'bridge',
-            'IPAM': {'Config': [{'Subnet': settings.routing_subnet}]}, 'Options': {},
-            'Internal': False, 'Labels': {'wildstone.foundation': '1'}}]
-        created['networks'].append({'Name': 'wildstone-identity_identity', 'Id': 'b' * 64,
-            'Driver': 'bridge', 'Internal': True, 'Options': {},
-            'Labels': {'com.docker.compose.project': 'wildstone-identity', 'com.docker.compose.network': 'identity'},
-            'IPAM': {'Config': [{'Subnet': '172.20.0.0/16'}]}})
-        for identity, address, prefix in (('a', '10.71.0.1', 24), ('b', '172.20.0.1', 16)):
-            device = 'br-' + identity * 12
-            created['addresses'].append({'ifname': device, 'flags': ['UP'], 'addr_info': [
-                {'family': 'inet', 'local': address, 'prefixlen': prefix, 'scope': 'global'}]})
-            created['routes'].append({'dst': address + '/' + str(prefix), 'dev': device})
+        created = started_facts()
         with mock.patch.object(network, 'inspect', return_value=created):
             self.assertEqual(network.after_start(observed, settings), created)
         for key in ('routes', 'networks'):
@@ -138,10 +237,10 @@ class DiscoveryTests(unittest.TestCase):
                 kwargs['stdout'].write(payload)
             with mock.patch.object(network.subprocess, 'run', side_effect=run):
                 if payload == b'[]':
-                    self.assertEqual(network._read(['ip', '-j', 'address', 'show']), payload)
+                    self.assertEqual(network._read(['ip', '-j', '-d', 'address', 'show']), payload)
                 else:
                     with self.assertRaises(network.Error):
-                        network._read(['ip', '-j', 'address', 'show'])
+                        network._read(['ip', '-j', '-d', 'address', 'show'])
         with mock.patch.object(network.subprocess, 'run', side_effect=OSError('REPLACED-private')):
             with self.assertRaises(network.Error) as error:
                 network._read(['ip'])

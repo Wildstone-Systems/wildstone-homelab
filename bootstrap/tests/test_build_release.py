@@ -296,7 +296,7 @@ class BuildReleaseTests(unittest.TestCase):
                         assert identity_path.read_text().strip() == self.identity
                         return base64.b64decode(json.loads(ciphertext)['ciphertext'])
                 root = here.parent / 'fake-host'
-                settings = f.Settings(root, '192.168.50.10', '172.28.0.0/24', os.getuid(), os.getgid())
+                settings = f.Settings(root, '192.168.50.10', '10.71.0.0/24', os.getuid(), os.getgid())
                 plan = f.plan(settings)
                 assert len(plan['images']) == 5
                 assert all(re.fullmatch(r'[^\\s]+@sha256:[0-9a-f]{64}', image) for image in plan['images'])
@@ -364,15 +364,37 @@ class BuildReleaseTests(unittest.TestCase):
                     from types import SimpleNamespace
                     from bootstrap import network_discovery, setup_approval
                     assert all(Path(m.__file__).is_relative_to(here) for m in (network_discovery, setup_approval))
-                    observed = {'addresses': [{'ifname': 'ens3', 'flags': ['UP'], 'addr_info': [
+                    observed = {'addresses': [{'ifname': 'ens3', 'flags': ['UP', 'LOWER_UP'], 'addr_info': [
                         {'family': 'inet', 'local': settings.ingress, 'prefixlen': 24, 'scope': 'global'}]}],
                         'routes': [{'dst': 'default', 'dev': 'ens3'}], 'networks': []}
+                    def add_endpoint(s, project, service):
+                        if not observed['networks']:
+                            for identity, name, subnet, gateway, internal, labels in (
+                                ('a', 'wildstone-routing', settings.routing_subnet, '10.71.0.1', False,
+                                 {'wildstone.foundation': '1'}),
+                                ('b', 'wildstone-identity_identity', '172.20.0.0/16', '172.20.0.1', True,
+                                 {'com.docker.compose.project': 'wildstone-identity', 'com.docker.compose.network': 'identity'})):
+                                device = 'br-' + identity * 12
+                                observed['networks'].append({'Name': name, 'Id': identity * 64, 'Driver': 'bridge',
+                                    'Internal': internal, 'Options': {}, 'Labels': labels,
+                                    'IPAM': {'Config': [{'Subnet': subnet, 'Gateway': gateway}]}})
+                                observed['addresses'].append({'ifname': device, 'flags': ['UP', 'LOWER_UP'],
+                                    'link_type': 'ether', 'linkinfo': {'info_kind': 'bridge'}, 'addr_info': [
+                                    {'family': 'inet', 'local': gateway, 'prefixlen': int(subnet.split('/')[1]), 'scope': 'global'}]})
+                                observed['routes'].append({'dst': subnet, 'dev': device, 'protocol': 'kernel',
+                                    'scope': 'link', 'prefsrc': gateway})
+                        bridges = ('b', 'a') if service == 'authelia' else ('b',) if service == 'lldap' else ('a',)
+                        for bridge in bridges:
+                            observed['addresses'].append({'ifname': 'ep-' + service + bridge,
+                                'master': 'br-' + bridge * 12, 'link_type': 'ether',
+                                'linkinfo': {'info_kind': 'veth'}, 'flags': ['UP', 'LOWER_UP'], 'addr_info': []})
                     original_prepare, original_verify = f.prepare, f.verify
                     original_arcane, original_homarr = f.arcane_plan, f.homarr_plan
                     output = io.StringIO(); output.isatty = lambda: True
                     terminal = io.StringIO(); terminal.isatty = lambda: True
                     runtime.lldap_handoff.return_value = {'tunnel_command': 'REPLACED-private-tunnel'}
                     runtime.reset_mock()
+                    runtime.start_service.side_effect = add_endpoint
                     with contextlib.ExitStack() as approved_run:
                         approved_run.enter_context(contextlib.redirect_stdout(output))
                         approved_run.enter_context(mock.patch('sys.stdin', terminal))
@@ -382,9 +404,8 @@ class BuildReleaseTests(unittest.TestCase):
                         approved_run.enter_context(mock.patch.object(install, '_identity_creation_allowed', return_value=False))
                         approved_run.enter_context(mock.patch.object(install, '_installation_identity'))
                         approved_run.enter_context(mock.patch.object(install, '_service_ownership'))
-                        approved_run.enter_context(mock.patch.object(network_discovery, 'inspect', return_value=observed))
+                        approved_run.enter_context(mock.patch.object(network_discovery, 'inspect', side_effect=lambda: json.loads(json.dumps(observed))))
                         approved_run.enter_context(mock.patch.object(network_discovery, 'select', return_value=settings))
-                        approved_run.enter_context(mock.patch.object(network_discovery, 'after_start', side_effect=lambda before, s: before))
                         approved_run.enter_context(mock.patch.object(foundation_images, 'Runtime', return_value=Images()))
                         approved_run.enter_context(mock.patch.object(f, 'Runtime', return_value=runtime))
                         approved_run.enter_context(mock.patch.object(f, 'prepare', side_effect=lambda s, **kw: original_prepare(s, approval=kw['approval'], crypto=Crypto(), custody=custody)))

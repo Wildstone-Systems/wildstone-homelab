@@ -10,13 +10,14 @@ from bootstrap.tests.test_network_discovery import facts
 
 
 class MinimalTests(unittest.TestCase):
-    def run_setup(self, answers, *, network_values=None, missing=False, pull_error=None, **kwargs):
+    def run_setup(self, answers, *, network_values=None, real_network_checks=False, missing=False, pull_error=None, **kwargs):
         available = {'status': 'homarr-available-unonboarded', 'route': 'https://wildstone.home.arpa',
                      **{field: False for field in ('dashboard_ready', 'user_authenticated',
                         'onboarding_verified', 'client_dns_verified', 'client_trust_verified', 'reboot_qualified')}}
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(network_discovery, 'inspect', return_value=facts(), side_effect=network_values))
-            stack.enter_context(mock.patch.object(network_discovery, 'after_start', side_effect=lambda snapshot, settings: snapshot))
+            if not real_network_checks:
+                stack.enter_context(mock.patch.object(network_discovery, 'after_start', side_effect=lambda snapshot, settings: snapshot))
             stack.enter_context(mock.patch.object(boot_install, 'plan', return_value={'approval': 'REPLACED-boot'}))
             stack.enter_context(mock.patch.object(foundation_images, 'plan', return_value={
                 'approval': 'REPLACED-images', 'missing': ['REPLACED-image'] if missing else [], 'images': ['REPLACED-image']}))
@@ -29,6 +30,33 @@ class MinimalTests(unittest.TestCase):
             return cli_fixture.GuidedSetupTests().run_setup(answers, commission=False,
                 homarr_callbacks={'homarr_plan': lambda s: {'approval': 'REPLACED-homarr'},
                                   'start_homarr': lambda *a, **kw: available}, **kwargs)
+
+    def test_setup_crosses_identity_and_arcane_endpoint_churn_with_real_network_guards(self):
+        from bootstrap.tests.test_network_discovery import started_facts, endpoint
+        identity = started_facts()
+        arcane = copy.deepcopy(identity)
+        arcane['addresses'].append(endpoint('veth-arcane', 'a'))
+        status, output, events = self.run_setup(['yes'], real_network_checks=True,
+            network_values=[facts()] * 4 + [identity, identity, arcane])
+        self.assertEqual(status, 0, output)
+        self.assertIn('BASIC-DEPLOYMENT-READY', output)
+        self.assertTrue(any(event[0] == 'start_arcane' for event in events))
+        self.boot.assert_called_once()
+
+    def test_real_network_drift_blocks_identity_or_homarr_continuation(self):
+        from bootstrap.tests.test_network_discovery import started_facts
+        identity = started_facts()
+        for boundary in (4, 6):
+            observations = [facts()] * 4 + [identity, identity, copy.deepcopy(identity)]
+            observations[boundary] = copy.deepcopy(observations[boundary])
+            observations[boundary]['routes'].append({'dst': '192.0.2.0/24', 'dev': 'rt-endpoint'})
+            with self.subTest(boundary=boundary):
+                status, output, events = self.run_setup(['yes'], real_network_checks=True,
+                    network_values=observations)
+                self.assertEqual(status, 1, output)
+                self.assertNotIn('BASIC-DEPLOYMENT-READY', output)
+                self.assertEqual(any(event[0] == 'start_arcane' for event in events), boundary == 6)
+                self.boot.assert_not_called()
 
     def test_prerequisite_approval_is_friendly_and_inventory_is_details_only(self):
         from bootstrap import prerequisites as p
