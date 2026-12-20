@@ -109,6 +109,26 @@ class TerminalTests(unittest.TestCase):
             with self.assertRaises(ChildProcessError):
                 os.waitpid(child, os.WNOHANG)
 
+    def test_friendly_setup_prompts_are_exact_one_shot_not_generic_yes(self):
+        import sys
+        module = guest_module()
+        driver = module.ApprovalDriver()
+        prompts = ('Install these prerequisites with root authority (yes/no)? ',
+                   'Install this foundation (yes/no)? ')
+        for prompt in prompts:
+            self.assertEqual(driver.answer(prompt), 'yes')
+            with self.assertRaises(ValueError):
+                driver.answer(prompt)
+        with self.assertRaises(ValueError):
+            driver.answer('Install something else (yes/no)? ')
+        result = module.private_terminal([sys.executable, '-c',
+            'import time; print("Install Caddy on the private LAN: 192.168.50.10", flush=True); time.sleep(0.1); '
+            'assert input(' + repr(prompts[0]) + ') == "yes"; '
+            'print(); assert input(' + repr(prompts[1]) + ') == "yes"'],
+            module.ApprovalDriver(), timeout=5)
+        self.assertEqual(result['returncode'], 0)
+        self.assertEqual(result['events'], ['prerequisites', 'deployment'])
+
     def test_approval_is_exact_one_shot_and_unknown_prompt_fails_closed(self):
         module = guest_module()
         driver = module.ApprovalDriver('REPLACED-runtime-only')

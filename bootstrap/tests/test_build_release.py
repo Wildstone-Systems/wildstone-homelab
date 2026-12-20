@@ -18,6 +18,7 @@ PAYLOAD = {
     'LICENSE', 'bootstrap/PACKAGING.md', 'bootstrap/OPERATOR.md', 'bootstrap/__init__.py',
     'bootstrap/install.py', 'bootstrap/preflight.py', 'bootstrap/host_packages.py',
     'bootstrap/foundation.py', 'bootstrap/secret_custody.py',
+    'bootstrap/network_discovery.py', 'bootstrap/setup_approval.py',
     'bootstrap/docker-signing-key.asc', 'bootstrap/docker-noble-amd64-qualification.json',
     'platform/caddy/routes.py', 'platform/caddy/compose.yaml',
     'platform/identity/first_owner.py', 'platform/identity/compose.yaml',
@@ -97,6 +98,7 @@ class BuildReleaseTests(unittest.TestCase):
                      mock.patch.object(preflight, 'run_preflight', return_value=SimpleNamespace(result='pass')), \\
                      mock.patch.object(foundation.Runtime, 'check_dependencies'), \\
                      mock.patch.object(install, '_identity_creation_allowed', return_value=True), \\
+                     mock.patch('bootstrap.network_discovery.inspect', side_effect=EOFError), \\
                      mock.patch('builtins.input', side_effect=EOFError):
                     assert install.main(['--setup']) == 0
                 # Include every final-summary branch, not just cancellation.
@@ -115,7 +117,7 @@ class BuildReleaseTests(unittest.TestCase):
                 assert 'bootstrap/OPERATOR.md' in references, references
                 operator = Path('bootstrap/OPERATOR.md').read_text()
                 for text in ('--help', '--plan', '--setup', 'account setup PENDING',
-                             'prepare', 'start-arcane', 'start-homarr', 'install-boot',
+                             '--details', '**yes**', 'numbered LAN', '10001:10001',
                              'SSH_USER', 'container', '127.0.0.1:17170', 'wildstone_owners',
                              'native', 'consent', '/dev/tty', 'wildstone-local-root.crt',
                              'off-host', 'rerun', 'refus'):
@@ -356,6 +358,49 @@ class BuildReleaseTests(unittest.TestCase):
                         mock.call(settings, 'identity', 'lldap'), mock.call(settings, 'caddy', 'caddy'),
                         mock.call(settings, 'identity', 'authelia'), mock.call(settings, 'arcane', 'arcane'),
                         mock.call(settings, 'homarr', 'homarr')]
+                    # Normal public UX from the extracted closure; actual source-bound
+                    # preparation/start adapters, injected runtime/crypto/custody only.
+                    import contextlib, io
+                    from types import SimpleNamespace
+                    from bootstrap import network_discovery, setup_approval
+                    assert all(Path(m.__file__).is_relative_to(here) for m in (network_discovery, setup_approval))
+                    observed = {'addresses': [{'ifname': 'ens3', 'flags': ['UP'], 'addr_info': [
+                        {'family': 'inet', 'local': settings.ingress, 'prefixlen': 24, 'scope': 'global'}]}],
+                        'routes': [{'dst': 'default', 'dev': 'ens3'}], 'networks': []}
+                    original_prepare, original_verify = f.prepare, f.verify
+                    original_arcane, original_homarr = f.arcane_plan, f.homarr_plan
+                    output = io.StringIO(); output.isatty = lambda: True
+                    terminal = io.StringIO(); terminal.isatty = lambda: True
+                    runtime.lldap_handoff.return_value = {'tunnel_command': 'REPLACED-private-tunnel'}
+                    runtime.reset_mock()
+                    with contextlib.ExitStack() as approved_run:
+                        approved_run.enter_context(contextlib.redirect_stdout(output))
+                        approved_run.enter_context(mock.patch('sys.stdin', terminal))
+                        approved_run.enter_context(mock.patch.object(install, 'os', SimpleNamespace(geteuid=lambda: 0)))
+                        approved_run.enter_context(mock.patch.object(install, '_acquire_prerequisites', return_value='existing'))
+                        approved_run.enter_context(mock.patch.object(preflight, 'run_preflight', return_value=SimpleNamespace(result='pass')))
+                        approved_run.enter_context(mock.patch.object(install, '_identity_creation_allowed', return_value=False))
+                        approved_run.enter_context(mock.patch.object(install, '_installation_identity'))
+                        approved_run.enter_context(mock.patch.object(install, '_service_ownership'))
+                        approved_run.enter_context(mock.patch.object(network_discovery, 'inspect', return_value=observed))
+                        approved_run.enter_context(mock.patch.object(network_discovery, 'select', return_value=settings))
+                        approved_run.enter_context(mock.patch.object(network_discovery, 'after_start', side_effect=lambda before, s: before))
+                        approved_run.enter_context(mock.patch.object(foundation_images, 'Runtime', return_value=Images()))
+                        approved_run.enter_context(mock.patch.object(f, 'Runtime', return_value=runtime))
+                        approved_run.enter_context(mock.patch.object(f, 'prepare', side_effect=lambda s, **kw: original_prepare(s, approval=kw['approval'], crypto=Crypto(), custody=custody)))
+                        approved_run.enter_context(mock.patch.object(f, 'verify', side_effect=lambda s, **kw: original_verify(s, custody=custody)))
+                        approved_run.enter_context(mock.patch.object(f, 'arcane_plan', side_effect=lambda s, **kw: original_arcane(s, custody=custody)))
+                        approved_run.enter_context(mock.patch.object(f, 'homarr_plan', side_effect=lambda s, **kw: original_homarr(s, custody=custody)))
+                        boot_installation = approved_run.enter_context(mock.patch.object(install, '_install_boot', return_value=True))
+                        approved_run.enter_context(mock.patch.object(f, 'reveal_arcane_initial_password', return_value='secret_display_skipped'))
+                        approved_run.enter_context(mock.patch.object(f, 'reveal_lldap_admin_password', return_value='secret_display_skipped'))
+                        consent = approved_run.enter_context(mock.patch('builtins.input', return_value='yes'))
+                        assert install.main(['--setup']) == 0, output.getvalue()
+                    assert consent.call_count == 1 and 'yes/no' in consent.call_args.args[0]
+                    assert 'BASIC-DEPLOYMENT-READY' in output.getvalue()
+                    assert boot_installation.call_args.kwargs['approved']['approval'] == boot_install.plan(
+                        here, root=settings.root)['approval']
+                    assert runtime.start_service.call_count == 5
                     # Exercise actual fetch serialization with private TLS creation
                     # replaced; no TLS handshake, password prompt or login occurs.
                     with mock.patch.object(session, '_trusted_context', return_value=object()), \\

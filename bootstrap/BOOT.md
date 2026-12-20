@@ -1,8 +1,8 @@
 # Fixed foundation boot secret gate
 
 `foundation_boot.py` and the fixed unit template now have a bounded installation
-adapter, `boot_install.py`. Guided `--setup` offers it after five-service startup,
-with its own `install-boot` approval; boot installation is required for basic completion.
+adapter, `boot_install.py`. Normal `--setup` includes it in the disclosed foundation
+deployment approval; boot installation is required for basic completion.
 Personal account setup and Homarr native onboarding remain pending, not boot gates.
 See [OPERATOR.md](OPERATOR.md) for the current basic walkthrough. Source tests and
 offline installation do not qualify boot/reboot. Any foundation alpha must carry
@@ -95,9 +95,10 @@ containment or a generic boot manager.
 The callable boundary is `boot_install.plan(extracted_bundle, root=Path('/'))`,
 then `boot_install.install(extracted_bundle, approval=operator_confirmed_digest,
 root=Path('/'))`. Planning only reads public files. The digest binds the manifest
-and exact target root; changed bundle content requires fresh approval. The CLI
-prints the plan and asks for the exact word `install-boot`; no earlier setup
-approval authorizes boot installation.
+and exact target root; changed bundle content requires fresh approval. Normal
+`--setup` captures this exact plan before the friendly deployment approval and
+rechecks it before installation; there is no later hash/word transcription.
+The parked technical commissioning seam retains a separate `install-boot` prompt.
 
 The adapter requires the actual extracted `MANIFEST.json` and exact `SHA256SUMS`
 inventory, checks every manifest file's size/hash, rejects duplicates, unexpected

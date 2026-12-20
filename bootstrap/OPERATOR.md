@@ -11,6 +11,11 @@ schema-2 product/tag/version/source identity, but the name alone is not evidence
 Passing local tests or offline boot checks does not establish clean-VM or reboot
 qualification.
 
+The streamlined setup described here applies to a new reviewed candidate, **not**
+the immutable `foundation-v0.1.0-alpha.1` assets. Do not reuse the old alpha command
+expecting these changes; obtain the maintainer's newly pinned, checksum-verified
+candidate and its explicit qualification status. Never overwrite old release assets.
+
 ## 0. Obtain a verified, pinned alpha (only after release acceptance)
 
 The intended first tag is `foundation-v0.1.0-alpha.1`. These commands describe
@@ -58,25 +63,52 @@ sudo python3 -B -m bootstrap.install --setup
 ```
 
 `--plan` only describes scope; it does not inspect the host. `--setup` uses the
-bundled Ubuntu policy; `--policy /path/to/reviewed-policy.json` is an optional
-reviewed override, not required package research. Review the inventory and exact
-prerequisite operation ID before approving acquisition, then the exact image
-operation ID before digest-pinned image downloads. These approvals are separate
-from startup; signed metadata inspection may use network/private scratch before
-approval. Package maintainer scripts can start Docker. See
-[PREREQUISITES.md](PREREQUISITES.md) for sources, pins and limitations.
+bundled Ubuntu policy; `--policy /path/to/reviewed-policy.json` remains an optional
+reviewed override. Normal setup discovers the active private LAN and a routing
+subnet; it never asks you to type an address, CIDR, UID/GID or operation hash.
+If multiple active private default-route addresses exist, choose a numbered LAN
+candidate. Unknown or conflicting network facts stop installation with a reason;
+there is no guessed address or networking-expert questionnaire fallback.
 
-After strict preflight and dependency checks, supply the reviewed ingress IPv4,
-nonoverlapping routing CIDR and displayed numeric ownership settings. Inspect each
-plan; type only its exact confirmation when intended:
+Read the short summary and answer **yes** only when intended:
 
-1. `prepare`: canonical projects, technical keys/configuration, secret custody and
-   installer receipt. No personal user is provisioned.
-2. `start`: LLDAP, then Caddy, then Authelia; health and trusted issuer readback.
-3. `start-arcane`: health and private HTTPS local-auth handoff, not admin login.
-4. `start-homarr`: private HTTPS availability, not a claimed dashboard.
-5. `install-boot`: install/enable the checksum-bound fixed secret gate offline.
-   This is required for basic completion; declining leaves deployment incomplete.
+1. **Prerequisites**, only when something is missing: approved new packages and
+   pinned tools, with no upgrades/removal or replacement of supported software.
+   Signed metadata inspection can use network/private scratch before approval;
+   package maintainer scripts can start Docker. Already acquired prerequisites
+   are verified/reused without another acquisition prompt. See
+   [PREREQUISITES.md](PREREQUISITES.md).
+2. **Foundation deployment**: digest-pinned image downloads/cache growth (unknown
+   size), canonical configuration/technical keys and secret custody, five-service
+   startup and the required boot gate. The summary covers root authority, LAN
+   ports, host-root-equivalent Arcane access, storage and boot effects. No further
+   normal stage approvals are required while the reviewed plan stays unchanged.
+   Optional private credential `reveal` prompts remain separate explicit consent.
+
+`--setup --details` additionally displays private technical inventory and exact
+plans; it does not change consent or weaken checks. Operation IDs/digests stay
+internal and are still checked by every mutation adapter. Source/bundle changes,
+network changes before preparation/network creation, or changed captured secret
+custody/public CA stop continuation instead of inheriting stale consent. Newly
+generated custody/CA evidence is captured only after this run's approved preceding
+stage verifies successfully. No universal yes-for-all shim is used.
+
+Release-owned application directory policy is **10001:10001** for Caddy and
+Caddy/Arcane durable directories, not the operator login identity. The installation
+root stays root:root; no OS accounts/groups or login homes are modified. Existing
+OS accounts/groups with the reviewed service IDs cause refusal, never an implicit
+access grant or an arbitrary substitute ID. Arcane's
+supported runtime identity remains root to consume root-owned private secrets;
+its direct Docker socket is already host-root equivalent. Automatic subnet
+candidates are `10.71.0.0/24` through `10.71.15.0/24`, checked against all observed
+IPv4 route tables, local address prefixes and Docker IPAM allocations. Existing
+exact release-owned routing networks may be reused, never silently adopted.
+
+Internal stages remain `prepare`, `start`, `start-arcane`, `start-homarr` and
+`install-boot`; these are not words you need to transcribe. Boot installation is
+required for basic completion and enables the verified fixed secret gate offline;
+no Docker restart or reboot occurs now. A development checkout without the full
+manifest/checksum closure is refused before deployment approval/effects.
 
 No automated Owner/Homarr commissioning confirmation belongs to this public flow.
 `BASIC-DEPLOYMENT-READY` means this run verified the basic deployment, not personal

@@ -416,63 +416,53 @@ foundation preparation. Caddy/Arcane durable subdirectory UID/GID is separate.
 The default **10 GiB free-space guard is provisional headroom**, not a qualified
 hardware minimum; CPU/RAM sizing remains unqualified.
 
-Root and interactive-terminal checks precede acquisition. The prerequisite API
-checks the supported platform/runtime before package planning; unknown, partial
-or conflicting installations are refused, not repaired. Missing packages trigger
-**online signed metadata/simulation in private scratch only**, not an install or
-a shared apt-cache write. The wizard displays current package/tool inventory,
-exact new package versions and requests, source hashes, Docker's official source
-and bundled signing-key digest/destinations, and each missing tool URL, artifact
-SHA-256 and `/usr/local/bin` destination. See [PREREQUISITES.md](PREREQUISITES.md)
-for release-owned pins and trust limits. Keep this local inventory output private.
+Root and interactive-terminal checks precede acquisition. Missing packages trigger
+online signed metadata/simulation in private scratch only. The normal interface
+shows the new package/tool closure, sources/destinations and preservation rules,
+not the full installed dpkg inventory. Answer a plain **yes/no** prerequisite
+approval; already supported prerequisites are a read-only no-op. `--details`
+shows private technical inventory and operation plans. Exact operation IDs remain
+internal: execution still rechecks the approved plan and reads installed versions
+back. No upgrade/removal, replacement, implicit repair or automatic retry is added.
+Package maintainer scripts can start Docker. See [PREREQUISITES.md](PREREQUISITES.md).
 
-Before installed changes, type the **exact displayed prerequisite operation ID**.
-No `--yes`, automatic approval, curl-to-shell, replacement, removal, upgrade or
-implicit retry exists. A blocked upgrade/removal diff cannot be approved.
-Execution rechecks the plan, installs only the approved new package closure and
-hash-verified missing tools, then reads actual versions/capabilities back. Package
-maintainer scripts can start Docker. Failure/uncertainty stops the wizard, preserves
-state and requires a fresh inspected plan. Supported already-installed state is
-shown as a read-only no-op, without an acquisition approval or writes.
+After strict post-acquisition preflight and dependency checks, read-only bounded
+`ip` JSON (all IPv4 route tables and active local prefixes) and Docker network
+inspection discover private LAN ingress and unused release-owned routing space.
+One unambiguous LAN requires no choice; genuine ambiguity offers numbered private
+LAN candidates. Missing/malformed inspection or exhausted/conflicting candidates
+refuses with a reason, not an expert-settings fallback. Fixed reviewed UID/GID
+**10001:10001** applies only to application-owned Caddy/Caddy-and-Arcane data paths;
+the root remains root:root, no operator OS account/group is changed, and Arcane's
+supported runtime identity stays `PUID=0, PGID=0` for root-private file secrets.
+Its direct Docker socket already confers host-root authority.
 
-Only after prerequisite readiness does **strict post-acquisition preflight** run,
-followed by installed Git/SOPS/age-keygen/OpenSSL/Docker dependency checks.
-A refusal never reaches foundation settings/preparation/startup.
-The wizard collects ingress IPv4, nonoverlapping routing CIDR and reviewed numeric
-Caddy runtime and Caddy/Arcane durable-directory ownership, then presents exact
-existing adapter plans. Arcane separately runs with supported `PUID=0, PGID=0`
-to consume root-owned mode-`0600` file secrets; its direct Docker socket already
-confers host-root authority. The preparation plan discloses this runtime identity.
-Production paths are canonical; there is no alternate-root runtime option.
+A second plain **yes/no** deployment approval covers the exact manifest-bound
+source, images, settings, technical configuration/custody, five-service startup
+and required boot integration. Only missing literal canonical digest-pinned
+linux/amd64 images are pulled; cache growth has unknown size. Adapter digest/source/
+missing-state checks, no-pull service startup and private optional credential
+reveals remain intact. Boot-gate installation is required for basic completion;
+it installs/enables the fixed gate offline, never restarts Docker or reboots now.
+The source builder and boot adapter share an exact allowlisted closure.
 
-Before preparation, `foundation_images` reads the four canonical Compose files
-and deduplicates exactly five literal digest-pinned image references; no second
-catalog or repaired reference is used. Read-only Docker inspection verifies
-`linux/amd64` and repository digest availability. The displayed plan lists missing
-and present images, exact pull argv, source-byte hashes and the operation ID.
-Missing images require typing that **exact image operation ID**. Approval covers
-registry network downloads and Docker disk-cache growth (unknown size, shared
-layers may be reused), not service startup. Source bytes and missing state are
-revalidated before effects; only missing exact references are pulled with
-`--platform linux/amd64` (900-second command limit; inspection: 30 seconds), then
-each digest/platform is read back. Existing images/containers are preserved;
-there is no prune, reset, tag fallback, hidden startup pull or automatic retry.
-All-present state needs no download approval. Interrupted/failed downloads may
-leave cached images/layers; verified earlier acquisitions remain reported even
-if later preparation is declined. Inspect a new plan before retrying.
-
-After prerequisite and image acquisition, the public basic flow asks separate
-confirmations for `prepare`, `start` (LLDAP → Caddy → Authelia), `start-arcane`,
-`start-homarr` and `install-boot`. Boot-gate installation is required for basic
-completion, not optional and not dependent on account onboarding. Each plan and
-exact confirmation authorizes only that stage; refusal leaves previous approved
-work intact. Canonical state, private receipt, secret and ownership conflicts are
-preserved, not silently repaired/adopted. The source builder and offline boot
-adapter share an exact allowlisted closure; the extracted manifest/checksums are
-required for boot installation. Offline enable is not cold-boot qualification.
+`setup_approval.Approval` is scoped to this disclosed deployment, not arbitrary
+future plans: it freezes the preparation/image/boot plans, revalidates relevant
+network facts before downloads/preparation/network mutation, and stops on
+source/bundle changes. After verified preparation it captures that run's custody
+binding; after verified identity/routing startup it captures the generated public
+CA-bound Homarr plan. Later stages must match these captured exact plans; changed
+custody/CA never receives a fresh token silently. After verified identity startup,
+only the two reviewed owned network additions may advance the snapshot; later
+service stages revalidate it again before touching Docker. Existing host OS
+accounts/groups with the fixed service IDs refuse before directory ownership
+mutation, rather than receiving implicit access. This is trusted-local-admin
+continuation, not hostile-root attestation. Adapter digest checks are unchanged.
+No new prompts are needed for unchanged ordinary stages; cancellation/partial
+acquisition preserves completed work and reports uncertainty without rollback.
 
 The current archive-shipped [operator runbook](OPERATOR.md) is the ordered basic
-walkthrough: inspect/help/plan/setup, separate approvals, DNS/public CA trust,
+walkthrough: inspect/help/plan/setup, friendly bounded approvals, DNS/public CA trust,
 private consent-based Arcane credential retrieval, actual runtime-discovered
 LLDAP SSH endpoint and native personal-account/Homarr setup, then boot/recovery
 and refusal/rerun limits. Follow it rather than older commissioning recipes.

@@ -23,8 +23,8 @@ import termios
 import time
 
 MAX_ARCHIVE = 16 * 1024 * 1024
-# Reviewed closure: 28 payload files plus MANIFEST.json and SHA256SUMS.
-MAX_MEMBERS = 30
+# Reviewed closure: 30 payload files plus MANIFEST.json and SHA256SUMS.
+MAX_MEMBERS = 32
 # Retain the existing file-body budget, allowing one 512-byte header and up
 # to 511 padding bytes per member, plus a final padded tar record.
 MAX_EXPANDED_TAR = MAX_ARCHIVE + MAX_MEMBERS * 1024 + tarfile.RECORDSIZE
@@ -70,6 +70,8 @@ class ApprovalDriver:
                 event, answer = ('prerequisites' if match[1] == 'prerequisite' else 'images'), match[2]
             else:
                 fixed = {
+                    'Install these prerequisites with root authority (yes/no)? ': ('prerequisites', 'yes'),
+                    'Install this foundation (yes/no)? ': ('deployment', 'yes'),
                     'Private RFC1918 ingress IPv4 address: ': ('ingress', '10.0.2.15'),
                     'Nonoverlapping RFC1918 routing subnet (CIDR): ': ('subnet', '172.29.240.0/24'),
                     'Reviewed Caddy/Arcane numeric UID: ': ('uid', '1000'),
@@ -96,7 +98,7 @@ class ApprovalDriver:
         if event in self.events:
             raise ValueError('repeated prompt refused')
         self.events.append(event)
-        if prompt.startswith('Type '):
+        if prompt.startswith(('Type ', 'Install ')):
             self.approvals.append({'event': event, 'approval': answer})
         return answer
 
@@ -134,12 +136,13 @@ def private_terminal(argv, driver, *, timeout):
                         raise ValueError('private terminal output bound exceeded')
                     pending += chunk.decode('utf-8', 'replace').replace('\r', '')
                     # Prompts have no newline. Consume each once; preserve split reads.
-                    matches = list(re.finditer(r'(?:^|\n)([^\n]*: )', pending))
+                    matches = list(re.finditer(r'(?:^|\n)([^\n]*[?:] )', pending))
                     if matches:
                         match = matches[-1]
                         prompt = match[1]
                         if (prompt.startswith(('Type ', 'Private RFC1918 ', 'Nonoverlapping ',
-                                               'Reviewed ', 'First Owner ', 'Owner password:'))):
+                                               'Reviewed ', 'First Owner ', 'Owner password:')) or
+                                (prompt.startswith('Install ') and prompt.endswith('? '))):
                             answer = driver.answer(prompt)
                             if 'password' in prompt and termios.tcgetattr(master)[3] & termios.ECHO:
                                 raise ValueError('private terminal echo refused')
@@ -265,7 +268,9 @@ def load_release():
     from bootstrap import foundation
     if Path(foundation.__file__).resolve() != source / 'bootstrap/foundation.py':
         raise ValueError('nonartifact runtime refused')
-    settings = foundation.Settings(Path('/'), '10.0.2.15', '172.29.240.0/24', 1000, 1000)
+    from bootstrap import network_discovery
+    settings = foundation.Settings(Path('/'), '10.0.2.15', network_discovery.CANDIDATES[0],
+                                   network_discovery.SERVICE_UID, network_discovery.SERVICE_GID)
     return source, foundation, settings
 
 
@@ -346,8 +351,7 @@ def setup(digest):
         # Preserve only exact approval events, never exception or terminal text.
         return {'status': 'FAIL', 'stage': 'cli-private-tty', 'events': driver.events,
                 'approvals': driver.approvals, 'workarounds': []}
-    required = {'prerequisites', 'images', 'prepare', 'start',
-                'start-arcane', 'start-homarr', 'install-boot', 'arcane-handoff', 'lldap-handoff'}
+    required = {'prerequisites', 'deployment', 'arcane-handoff', 'lldap-handoff'}
     ready = (result['returncode'] in (0, 3) and required <= set(result['events']) and
              result['markers'][MARKERS[2]] and result['markers'][MARKERS[3]])
     trace_path = STATE / 'primary-prerequisite-trace.json'

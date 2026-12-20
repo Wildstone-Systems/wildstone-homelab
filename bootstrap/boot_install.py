@@ -21,6 +21,7 @@ PAYLOAD = frozenset((
     'LICENSE', 'bootstrap/PACKAGING.md', 'bootstrap/OPERATOR.md', 'bootstrap/__init__.py',
     'bootstrap/install.py', 'bootstrap/preflight.py', 'bootstrap/host_packages.py',
     'bootstrap/foundation.py', 'bootstrap/secret_custody.py',
+    'bootstrap/network_discovery.py', 'bootstrap/setup_approval.py',
     'bootstrap/docker-signing-key.asc', 'bootstrap/docker-noble-amd64-qualification.json',
     'platform/caddy/routes.py', 'platform/caddy/compose.yaml',
     'platform/identity/first_owner.py', 'platform/identity/compose.yaml',
