@@ -637,8 +637,9 @@ def main(argv=None):
         epilog=(
             'Foundation order: LLDAP -> Caddy -> Authelia -> Arcane -> Homarr\n'
             'Deployment requires Ubuntu Server 24.04 LTS x86-64, Docker Engine,\n'
-            'Docker Compose, Git, SOPS and age; qualified storage/network/DNS/time\n'
-            'and client CA trust. None are verified here. Use --plan for details.'
+            'Docker Compose, Git, SOPS and age; qualified storage/network/time.\n'
+            'Initial IP landing needs no DNS records or client CA trust.\n'
+            'Application HTTPS access can be set up later. None are verified here. Use --plan for details.'
         ),
     )
     mode = parser.add_mutually_exclusive_group(required=True)

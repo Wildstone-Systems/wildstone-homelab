@@ -76,6 +76,16 @@ class LandingTests(unittest.TestCase):
                                    crypto=Crypto(), custody=FakeRunner())
             self.assertEqual(before, snapshot())
 
+    def test_help_defers_dns_and_trust_from_initial_landing(self):
+        from contextlib import redirect_stdout
+        from bootstrap import install
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as error:
+            install.main(['--help'])
+        self.assertEqual(error.exception.code, 0)
+        self.assertIn('IP landing needs no DNS records or client CA trust', output.getvalue())
+        self.assertNotIn('qualified storage/network/DNS/time', output.getvalue())
+
     def test_success_handoff_is_ip_first_and_does_not_require_dns(self):
         output = io.StringIO()
         ui = terminal_ui.Terminal(output, width=100)
