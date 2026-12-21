@@ -289,8 +289,9 @@ jobs:
           ffmpeg -version
       # Keep complete unit discovery ahead of every stateful Docker smoke. A
       # private tmpfs checkout and TMPDIR make unit ancestry independent of the
-      # runner's overlay backing store; setpriv then returns execution to the
-      # runner identity without changing production fail-closed ancestry.
+      # runner's overlay backing store. Units use the reviewed ABS 1000:1000
+      # fixture identity, not arbitrary-UID portability or root execution;
+      # production ownership and fail-closed ancestry guards stay unchanged.
       - name: Isolated unprivileged full catalog unit suite
         run: |
           set -euo pipefail
@@ -298,21 +299,25 @@ jobs:
           unit_docker_root="$RUNNER_TEMP/catalog-unit-docker"
           install -d -m 0755 "$unit_workspace"
           install -d -m 0755 "$unit_docker_root/volumes"
-          runner_uid="$(id -u)"
-          runner_gid="$(id -g)"
           sudo -n env \
-            RUNNER_UID="$runner_uid" RUNNER_GID="$runner_gid" \
-            RUNNER_HOME="$HOME" RUNNER_TEMP="$RUNNER_TEMP" \
+            UNIT_UID=1000 UNIT_GID=1000 RUNNER_TEMP="$RUNNER_TEMP" \
             UNIT_WORKSPACE="$unit_workspace" UNIT_DOCKER_ROOT="$unit_docker_root" \
             unshare --mount --propagation private --fork sh -ceu '
               mount --bind "$UNIT_DOCKER_ROOT" /var/lib/docker
               mount -t tmpfs -o size=1g,mode=0755 tmpfs "$UNIT_WORKSPACE"
               cp -a . "$UNIT_WORKSPACE/repo"
-              mkdir -m 0755 "$UNIT_WORKSPACE/tmp"
-              chown -R "$RUNNER_UID:$RUNNER_GID" "$UNIT_WORKSPACE"
+              mkdir -m 0700 "$UNIT_WORKSPACE/home" "$UNIT_WORKSPACE/tmp"
+              chown -R "$UNIT_UID:$UNIT_GID" "$UNIT_WORKSPACE"
               cd "$UNIT_WORKSPACE/repo"
-              exec setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups \
-                env -u PYTHONPATH HOME="$RUNNER_HOME" TMPDIR="$UNIT_WORKSPACE/tmp" PATH="$RUNNER_TEMP/catalog-venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/catalog-venv/bin/python" -B -m unittest discover -s catalog/tests -p "test_*.py" -v
+              exec setpriv --reuid="$UNIT_UID" --regid="$UNIT_GID" --clear-groups sh -ceu "$1"
+            ' sh '
+              actual_uid="$(id -u)"
+              actual_gid="$(id -g)"
+              printf "Catalog unit identity: uid=%s gid=%s groups=%s\n" "$actual_uid" "$actual_gid" "$(id -G)"
+              test "$actual_uid" = 1000
+              test "$actual_gid" = 1000
+              test "$(id -G)" = 1000
+              exec env -u PYTHONPATH HOME="$UNIT_WORKSPACE/home" TMPDIR="$UNIT_WORKSPACE/tmp" PATH="$RUNNER_TEMP/catalog-venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/catalog-venv/bin/python" -B -m unittest discover -s catalog/tests -p "test_*.py" -v
             '
       - name: Real browser to Audiobookshelf installation qualification
         # Operational CI allocation, not a proven worst-case harness bound:

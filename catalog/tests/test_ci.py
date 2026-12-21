@@ -19,7 +19,7 @@ REQUIRED_JOBS = {
 CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 COMPOSE_SHA256 = "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372"
 CATALOG_UNIT_COMMAND = (
-    'env -u PYTHONPATH HOME="$RUNNER_HOME" TMPDIR="$UNIT_WORKSPACE/tmp" '
+    'env -u PYTHONPATH HOME="$UNIT_WORKSPACE/home" TMPDIR="$UNIT_WORKSPACE/tmp" '
     'PATH="$RUNNER_TEMP/catalog-venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 '
     '"$RUNNER_TEMP/catalog-venv/bin/python" -B -m unittest '
     'discover -s catalog/tests -p "test_*.py" -v'
@@ -28,9 +28,9 @@ CATALOG_UNIT_NAMESPACE = (
     'mount --bind "$UNIT_DOCKER_ROOT" /var/lib/docker',
     'mount -t tmpfs -o size=1g,mode=0755 tmpfs "$UNIT_WORKSPACE"',
     'cp -a . "$UNIT_WORKSPACE/repo"',
-    'chown -R "$RUNNER_UID:$RUNNER_GID" "$UNIT_WORKSPACE"',
+    'chown -R "$UNIT_UID:$UNIT_GID" "$UNIT_WORKSPACE"',
     'cd "$UNIT_WORKSPACE/repo"',
-    'setpriv --reuid="$RUNNER_UID" --regid="$RUNNER_GID" --init-groups',
+    'setpriv --reuid="$UNIT_UID" --regid="$UNIT_GID" --clear-groups',
 )
 REBOOT_BOUNDARY_COMMAND = (
     "python3 -m unittest catalog.tests.test_real_audiobookshelf_reboot_smoke -v"
@@ -233,6 +233,29 @@ class CatalogCIContracts(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIn(command, block)
         self.assertRegex(block, r"WILDSTONE_CATALOG_EVIDENCE:\s*\$\{\{ runner\.temp \}\}/catalog-evidence")
+
+    def test_catalog_units_use_reviewed_abs_identity_without_accounts_or_host_home(self) -> None:
+        block = self.jobs['catalog']
+        step = block.split('- name: Isolated unprivileged full catalog unit suite\n', 1)[1].split(
+            '      - name:', 1)[0]
+        for required in (
+            'UNIT_UID=1000 UNIT_GID=1000',
+            'mkdir -m 0700 "$UNIT_WORKSPACE/home" "$UNIT_WORKSPACE/tmp"',
+            'chown -R "$UNIT_UID:$UNIT_GID" "$UNIT_WORKSPACE"',
+            'setpriv --reuid="$UNIT_UID" --regid="$UNIT_GID" --clear-groups',
+            'actual_uid="$(id -u)"', 'actual_gid="$(id -g)"',
+            'printf "Catalog unit identity: uid=%s gid=%s groups=%s\\n"',
+            'test "$actual_uid" = 1000', 'test "$actual_gid" = 1000',
+            'test "$(id -G)" = 1000',
+            'HOME="$UNIT_WORKSPACE/home"',
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, step)
+        for forbidden in ('RUNNER_UID', 'RUNNER_GID', 'RUNNER_HOME', '--init-groups',
+                          'useradd', 'usermod', 'groupadd', '/home/', 'sudo -n env -u PYTHONPATH'):
+            self.assertNotIn(forbidden, step)
+        self.assertLess(step.index('setpriv '), step.index('actual_uid='))
+        self.assertLess(step.index('test "$(id -G)" = 1000'), step.index(CATALOG_UNIT_COMMAND))
 
     def test_every_catalog_test_module_runs_once_unprivileged_before_stateful_smokes(self) -> None:
         block = self.jobs["catalog"]
