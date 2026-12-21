@@ -576,6 +576,49 @@ class ExecutionFaultTests(unittest.TestCase):
 
 
 class BrowserDriverTests(unittest.TestCase):
+    def test_browser_child_outer_failure_is_class_only_and_not_opaque(self):
+        from catalog.tests import real_web_install_qualification as h
+        import contextlib
+        import io
+        import json
+        with patch.object(h, 'browser_step', side_effect=TypeError('REPLACED-private-path-message')), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(1, h.main(['--browser-step', 'publish', '--spec', '/owned/spec.json']))
+        self.assertEqual({'result': 'browser_failed', 'boundary': 'driver', 'failure_type': 'TypeError'},
+                         json.loads(output.getvalue()))
+        self.assertNotIn('REPLACED', output.getvalue())
+
+    def test_initialization_failures_return_fixed_stage_and_class_without_messages(self):
+        from catalog.tests import real_web_install_qualification as h
+        import contextlib
+        import json
+        import os
+        import tempfile
+        import types
+        from pathlib import Path
+        secret = 'REPLACED-private-url-path-key-message'
+        for fault in ('import', 'launch', 'version', 'context'):
+            def fail(*args, **kwargs): raise TypeError(secret)
+            def new_context(*, storage_state=None, service_workers=None, viewport=None):
+                if fault == 'context': fail()
+                self.fail('unexpected later context')
+            browser = types.SimpleNamespace(version='161.0.8219.4', new_context=new_context, close=lambda: None)
+            def launch(*, headless, chromium_sandbox):
+                if fault == 'launch': fail()
+                return browser
+            @contextlib.contextmanager
+            def playwright(): yield types.SimpleNamespace(chromium=types.SimpleNamespace(launch=launch))
+            fake = types.ModuleType('playwright.sync_api'); fake.sync_playwright = playwright
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                spec = Path(temp) / 'spec.json'; spec.write_text('{"bindings":[]}')
+                with patch.dict('sys.modules', {'playwright.sync_api': None if fault == 'import' else fake}), \
+                     patch.object(h.os, 'geteuid', return_value=1000), patch.dict(os.environ, {'CATALOG_OWNED_BROWSER': '1'}), \
+                     patch.object(h, 'verify_browser_version', side_effect=fail if fault == 'version' else lambda value: value):
+                    observed = h.browser_step('publish', spec)
+                self.assertEqual({'result': 'browser_failed', 'boundary': fault,
+                                  'failure_type': 'ModuleNotFoundError' if fault == 'import' else 'TypeError'}, observed)
+                self.assertNotIn(secret, json.dumps(observed))
+
     def test_native_browser_installs_readonly_routes_before_visiting_documented_url(self):
         from catalog.tests import real_web_install_qualification as h
         import contextlib
@@ -591,19 +634,24 @@ class BrowserDriverTests(unittest.TestCase):
             goto=lambda url, **kw: events.append(('goto', url)), locator=lambda selector: element,
             title=lambda: 'Audiobookshelf')
         response = types.SimpleNamespace(status=200, json=lambda: {'app': 'audiobookshelf', 'serverVersion': '2.38.0', 'isInit': False})
-        context = types.SimpleNamespace(new_page=lambda **kw: page,
+        context_options = []
+        context = types.SimpleNamespace(new_page=lambda *, background=None: page,
             route=lambda pattern, handler: events.append(('route', handler)),
             route_web_socket=lambda pattern, handler: events.append(('websocket', handler)),
             request=types.SimpleNamespace(get=lambda url: events.append(('get', url)) or response))
-        browser = types.SimpleNamespace(version='161.0.8219.4', new_context=lambda **kw: context, close=lambda: None)
+        def new_context(*, storage_state=None, service_workers=None, viewport=None):
+            context_options.append(viewport)
+            return context
+        browser = types.SimpleNamespace(version='161.0.8219.4', new_context=new_context, close=lambda: None)
         @contextlib.contextmanager
-        def playwright(): yield types.SimpleNamespace(chromium=types.SimpleNamespace(launch=lambda **kw: browser))
+        def playwright(): yield types.SimpleNamespace(chromium=types.SimpleNamespace(launch=lambda *, headless, chromium_sandbox: browser))
         fake = types.ModuleType('playwright.sync_api'); fake.sync_playwright = playwright
         with tempfile.TemporaryDirectory() as temp:
             spec = Path(temp) / 'spec.json'; spec.write_text(json.dumps({'native_url': 'http://127.0.0.1:18765'}))
             with patch.dict('sys.modules', {'playwright.sync_api': fake}), patch.object(h.os, 'geteuid', return_value=1000), \
                  patch.dict(os.environ, {'CATALOG_OWNED_BROWSER': '1'}):
                 observed = h.browser_step('native', spec)
+        self.assertEqual([{'width': 1360, 'height': 980}], context_options)
         self.assertEqual(['route', 'websocket', 'goto', 'get'], [event[0] for event in events])
         self.assertEqual('http://127.0.0.1:18765', events[2][1])
         self.assertFalse(observed['first_run']['is_init'])
@@ -624,8 +672,10 @@ class BrowserDriverTests(unittest.TestCase):
         import tempfile
         import types
         from pathlib import Path
-        for stage in ('publish', 'deploy'):
+        import itertools
+        for stage, fault in itertools.product(('publish', 'deploy'), (None, 'navigation', 'plan', 'approval', 'api')):
             events = []
+            def fail(): raise RuntimeError('REPLACED-private-diagnostic')
             plan = dict(schema_version=2, installation_mode='basic', result='planned', stage=stage,
                         filesystem_ns=9876543210123456789)
             plan['digest'] = hashlib.sha256(h.canonical(plan)).hexdigest()
@@ -639,9 +689,12 @@ class BrowserDriverTests(unittest.TestCase):
                 def count(self): return 6 if 'catalog-ready' in events else 0
                 def fill(self, value): events.append('fill')
                 def is_disabled(self): return 'confirmed' not in events
-                def check(self): events.append('confirmed')
+                def check(self):
+                    if fault == 'approval': fail()
+                    events.append('confirmed')
                 def inner_text(self): return json.dumps(plan if self.name == '#plan-json' else result)
                 def click(self):
+                    if fault == 'plan' and self.name.startswith('Review '): fail()
                     if self.name.startswith('Approve '):
                         self_test.assertIn('confirmed', events)
                         self_test.assertIn('reviewed', events)
@@ -649,28 +702,41 @@ class BrowserDriverTests(unittest.TestCase):
             class Page:
                 def set_default_timeout(self, value): pass
                 def on(self, *args): pass
-                def goto(self, url): events.append('navigation')
+                def goto(self, url):
+                    if fault == 'navigation': fail()
+                    events.append('navigation')
                 def locator(self, selector): return Element(selector)
                 def get_by_role(self, role, *, name, **kwargs): return Element(name)
                 def get_by_label(self, name, **kwargs): return Element(name)
                 def wait_for_function(self, *args, **kwargs): events.append('reviewed')
                 @contextlib.contextmanager
                 def expect_response(self, url, **kwargs):
+                    if fault == 'api' and url.endswith('/execute'): fail()
                     value = {'result': 'published'} if url.endswith('/status') else result if url.endswith('/execute') else plan
                     yield types.SimpleNamespace(value=types.SimpleNamespace(json=lambda: value,
                         request=types.SimpleNamespace(post_data_json={'approval': {'stage': stage}} if url.endswith('/execute') else {'request_id': 'stable'})))
             self_test = self
-            context = types.SimpleNamespace(new_page=lambda **kwargs: Page(), storage_state=lambda **kwargs: None)
-            browser = types.SimpleNamespace(version='161.0.8219.4', new_context=lambda **kwargs: context, close=lambda: events.append('closed'))
+            context_options = []
+            context = types.SimpleNamespace(new_page=lambda *, background=None: Page(), storage_state=lambda *, path: None)
+            def new_context(*, storage_state=None, service_workers=None, viewport=None):
+                context_options.append(viewport)
+                return context
+            browser = types.SimpleNamespace(version='161.0.8219.4', new_context=new_context, close=lambda: events.append('closed'))
             @contextlib.contextmanager
             def playwright():
-                yield types.SimpleNamespace(chromium=types.SimpleNamespace(launch=lambda **kwargs: browser))
+                yield types.SimpleNamespace(chromium=types.SimpleNamespace(launch=lambda *, headless, chromium_sandbox: browser))
             fake = types.ModuleType('playwright.sync_api'); fake.sync_playwright = playwright
             with tempfile.TemporaryDirectory() as temp:
                 spec = Path(temp) / 'spec.json'; spec.write_text('{"bindings":[]}')
                 with patch.dict('sys.modules', {'playwright.sync_api': fake}), patch.object(h.os, 'geteuid', return_value=1000), \
                      patch.dict(os.environ, {'CATALOG_OWNED_BROWSER': '1'}):
                     observed = h.browser_step(stage, spec)
+            self.assertEqual([{'width': 1360, 'height': 980}], context_options)
+            if fault is not None:
+                self.assertEqual({'result': 'browser_failed', 'boundary': fault, 'failure_type': 'RuntimeError'}, observed)
+                self.assertNotIn('REPLACED-private-diagnostic', json.dumps(observed))
+                self.assertEqual('closed', events[-1])
+                continue
             self.assertEqual(expected, observed['result']['result'])
             self.assertIn('Approve ' + ('publication' if stage == 'publish' else 'deployment') + ' only', events)
             self.assertEqual('closed', events[-1])

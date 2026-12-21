@@ -479,78 +479,107 @@ def native_request_allowed(method, url, native_url):
 
 def browser_step(step, spec_path):
     """Unprivileged child; only the production HTTP/browser seam is used."""
-    require(os.geteuid() != 0, 'browser must be unprivileged')
-    require(os.environ.get('CATALOG_OWNED_BROWSER') == '1', 'internal browser opt-in required')
-    from playwright.sync_api import sync_playwright
-    spec = json.loads(spec_path.read_bytes())
-    state = spec_path.parent / 'browser-state.json'
-    with sync_playwright() as playwright:
-        # Match the existing opt-in browser tests: unprivileged OS account;
-        # no Chromium user-namespace/sandbox prerequisite is added to Ubuntu CI.
-        browser = playwright.chromium.launch(headless=True, chromium_sandbox=False)
-        try:
-            browser_version = verify_browser_version(browser.version)
-            context = browser.new_context(storage_state=str(state) if state.exists() and step != 'native' else None,
-                                          service_workers='block')
-            page = context.new_page(viewport={'width': 1360, 'height': 980})
-            page.set_default_timeout(90000)
-            errors = []
-            page.on('pageerror', lambda error: errors.append(type(error).__name__))
-            if step == 'native':
-                require(spec['native_url'] == 'http://127.0.0.1:18765', 'documented native URL differs')
-                # A real SSH forward transports bytes, not a filtering HTTP relay.
-                # Keep the qualification browser itself strictly read-only.
-                context.route('**/*', lambda route: route.continue_() if native_request_allowed(
-                    route.request.method, route.request.url, spec['native_url']) else route.abort())
-                context.route_web_socket('**/*', lambda websocket: websocket.close())
-                page.goto(spec['native_url'], wait_until='domcontentloaded')
-                page.locator('input[type=password]').first.wait_for(state='visible')
-                require('audiobookshelf' in page.title().lower(), 'native browser title differs')
-                response = context.request.get(spec['native_url'] + '/status')
-                require(response.status == 200, 'native browser status HTTP differs')
-                observed = verify_first_run(response.json())
-                return {'browser_version': browser_version, 'first_run': observed, 'password_fields': page.locator('input[type=password]').count()}
-            page.goto(URL)
-            page.locator('.app-row').first.wait_for(state='visible')
-            require(page.locator('.app-row').count() == 6, 'catalog rows differ')
-            page.get_by_role('button', name='Configure Audiobookshelf', exact=True).click()
-            if step == 'publish':
-                for binding in spec['bindings']:
-                    page.locator('[name="binding-' + binding['id'] + '"]').fill(binding['path'])
-                page.get_by_label('Timezone', exact=True).fill('America/Chicago')
-            else:
-                with page.expect_response(URL + '/api/install/status') as response:
-                    page.get_by_role('button', name='Fetch fresh status', exact=True).click()
-                observed = response.value.json()
-                if observed.get('result') != ('complete' if step == 'status' else 'published'):
-                    return {'result': 'browser_failed', 'boundary': 'fresh-status', 'backend_result': observed.get('result')}
-                require(not errors, 'browser fresh-status script errors')
-                if step == 'status':
-                    return {'browser_version': browser_version, 'observed': observed}
-            button = 'Review publication plan' if step == 'publish' else 'Review fresh deployment plan'
-            stage = 'publish' if step == 'publish' else 'deploy'
-            with page.expect_response(URL + '/api/install/plan/' + stage) as response:
-                page.get_by_role('button', name=button, exact=True).click()
-            returned = response.value.json()
-            request = response.value.request.post_data_json
-            page.wait_for_function('(stage) => {try{return JSON.parse(document.querySelector("#plan-json").textContent).stage === stage}catch{return false}}', arg=stage)
-            verify_review(page.locator('#plan-json').inner_text(), returned, stage)
-            require(page.locator('#approve-plan').is_disabled(), 'approval enabled before independent confirmation')
-            page.get_by_label('I reviewed this exact plan and approve this stage only.').check()
-            with page.expect_response(URL + '/api/install/execute', timeout=360000) as execution:
-                page.get_by_role('button', name='Approve ' + ('publication' if stage == 'publish' else 'deployment') + ' only', exact=True).click()
-            result = execution.value.json()
-            expected = 'published' if stage == 'publish' else 'complete'
-            if result.get('result') != expected:
-                return {'result': 'browser_failed', 'boundary': 'approved-execute', 'backend_result': result.get('result')}
-            page.wait_for_function('(result) => {try{return JSON.parse(document.querySelector("#observed-json").textContent).result === result}catch{return false}}', arg=expected, timeout=90000)
-            observed = json.loads(page.locator('#observed-json').inner_text())
-            require(observed == result and not errors, 'browser independent status or script errors differ')
-            context.storage_state(path=str(state))
-            return {'browser_version': browser_version, 'request': request, 'plan': returned, 'result': result,
-                    'approval': execution.value.request.post_data_json['approval']}
-        finally:
-            browser.close()
+    substage = 'guard'
+    try:
+        require(os.geteuid() != 0, 'browser must be unprivileged')
+        require(os.environ.get('CATALOG_OWNED_BROWSER') == '1', 'internal browser opt-in required')
+        substage = 'import'
+        from playwright.sync_api import sync_playwright
+        substage = 'specification'
+        spec = json.loads(spec_path.read_bytes())
+        state = spec_path.parent / 'browser-state.json'
+        substage = 'launch'
+        with sync_playwright() as playwright:
+            # Match the existing opt-in browser tests: unprivileged OS account;
+            # no Chromium user-namespace/sandbox prerequisite is added to Ubuntu CI.
+            browser = playwright.chromium.launch(headless=True, chromium_sandbox=False)
+            try:
+                substage = 'version'
+                browser_version = verify_browser_version(browser.version)
+                substage = 'context'
+                context = browser.new_context(storage_state=str(state) if state.exists() and step != 'native' else None,
+                                              service_workers='block', viewport={'width': 1360, 'height': 980})
+                substage = 'page'
+                page = context.new_page()
+                page.set_default_timeout(90000)
+                errors = []
+                page.on('pageerror', lambda error: errors.append(type(error).__name__))
+                substage = 'navigation'
+                if step == 'native':
+                    require(spec['native_url'] == 'http://127.0.0.1:18765', 'documented native URL differs')
+                    # A real SSH forward transports bytes, not a filtering HTTP relay.
+                    # Keep the qualification browser itself strictly read-only.
+                    context.route('**/*', lambda route: route.continue_() if native_request_allowed(
+                        route.request.method, route.request.url, spec['native_url']) else route.abort())
+                    context.route_web_socket('**/*', lambda websocket: websocket.close())
+                    page.goto(spec['native_url'], wait_until='domcontentloaded')
+                    page.locator('input[type=password]').first.wait_for(state='visible')
+                    require('audiobookshelf' in page.title().lower(), 'native browser title differs')
+                    substage = 'api'
+                    response = context.request.get(spec['native_url'] + '/status')
+                    require(response.status == 200, 'native browser status HTTP differs')
+                    observed = verify_first_run(response.json())
+                    return {'browser_version': browser_version, 'first_run': observed, 'password_fields': page.locator('input[type=password]').count()}
+                substage = 'navigation'
+                page.goto(URL)
+                page.locator('.app-row').first.wait_for(state='visible')
+                require(page.locator('.app-row').count() == 6, 'catalog rows differ')
+                substage = 'configuration'
+                page.get_by_role('button', name='Configure Audiobookshelf', exact=True).click()
+                if step == 'publish':
+                    for binding in spec['bindings']:
+                        page.locator('[name="binding-' + binding['id'] + '"]').fill(binding['path'])
+                    page.get_by_label('Timezone', exact=True).fill('America/Chicago')
+                else:
+                    substage = 'api'
+                    with page.expect_response(URL + '/api/install/status') as response:
+                        page.get_by_role('button', name='Fetch fresh status', exact=True).click()
+                    observed = response.value.json()
+                    if observed.get('result') != ('complete' if step == 'status' else 'published'):
+                        return {'result': 'browser_failed', 'boundary': 'fresh-status', 'backend_result': observed.get('result')}
+                    require(not errors, 'browser fresh-status script errors')
+                    if step == 'status':
+                        return {'browser_version': browser_version, 'observed': observed}
+                button = 'Review publication plan' if step == 'publish' else 'Review fresh deployment plan'
+                stage = 'publish' if step == 'publish' else 'deploy'
+                substage = 'plan'
+                with page.expect_response(URL + '/api/install/plan/' + stage) as response:
+                    page.get_by_role('button', name=button, exact=True).click()
+                returned = response.value.json()
+                request = response.value.request.post_data_json
+                page.wait_for_function('(stage) => {try{return JSON.parse(document.querySelector("#plan-json").textContent).stage === stage}catch{return false}}', arg=stage)
+                verify_review(page.locator('#plan-json').inner_text(), returned, stage)
+                substage = 'approval'
+                require(page.locator('#approve-plan').is_disabled(), 'approval enabled before independent confirmation')
+                page.get_by_label('I reviewed this exact plan and approve this stage only.').check()
+                substage = 'api'
+                with page.expect_response(URL + '/api/install/execute', timeout=360000) as execution:
+                    page.get_by_role('button', name='Approve ' + ('publication' if stage == 'publish' else 'deployment') + ' only', exact=True).click()
+                result = execution.value.json()
+                expected = 'published' if stage == 'publish' else 'complete'
+                if result.get('result') != expected:
+                    return {'result': 'browser_failed', 'boundary': 'approved-execute', 'backend_result': result.get('result')}
+                substage = 'readback'
+                page.wait_for_function('(result) => {try{return JSON.parse(document.querySelector("#observed-json").textContent).result === result}catch{return false}}', arg=expected, timeout=90000)
+                observed = json.loads(page.locator('#observed-json').inner_text())
+                require(observed == result and not errors, 'browser independent status or script errors differ')
+                substage = 'state'
+                context.storage_state(path=str(state))
+                return {'browser_version': browser_version, 'request': request, 'plan': returned, 'result': result,
+                        'approval': execution.value.request.post_data_json['approval']}
+            finally:
+                # Preserve an earlier failure's substage/class if close also fails.
+                primary_error = sys.exc_info()[0] is not None
+                try:
+                    browser.close()
+                except BaseException:
+                    if not primary_error:
+                        substage = 'cleanup'
+                        raise
+    except BaseException as error:
+        # Fixed operation label and bounded class only, never exception text.
+        return {'result': 'browser_failed', 'boundary': substage,
+                'failure_type': type(error).__name__[:64]}
 
 
 def load_transport():
@@ -680,7 +709,8 @@ def execute(args):
             if backend_result not in ('refused', 'published', 'complete', 'recovery_required'):
                 backend_result = 'unknown'
             report.setdefault('browser_failures', []).append({'step': step, 'backend_result': backend_result,
-                'boundary': value.get('boundary', 'browser-operation'), 'category': value.get('category', 'bounded browser operation failed')})
+                'boundary': value.get('boundary', 'driver'), 'failure_type': value.get('failure_type', 'none'),
+                'category': 'bounded browser operation failed'})
             raise QualificationError('browser failed; no retry')
         return value
 
@@ -924,10 +954,9 @@ def main(argv=None):
         try:
             result = browser_step(args.browser_step, args.spec)
             print(canonical(result).decode()); return 1 if result.get('result') == 'browser_failed' else 0
-        except QualificationError as error:
-            print(canonical({'result': 'browser_failed', 'category': str(error)}).decode()); return 1
-        except BaseException:
-            print('{"result":"browser_failed"}'); return 1
+        except BaseException as error:
+            print(canonical({'result': 'browser_failed', 'boundary': 'driver',
+                             'failure_type': type(error).__name__[:64]}).decode()); return 1
     try:
         require_hosted_runner(args.allow_hosted_runtime, os.environ)
     except QualificationError as error:
