@@ -15,6 +15,10 @@ on:
         description: Run isolated development browser/SSH experiment (not release qualification)
         type: boolean
         default: false
+      verify_owned_recreation:
+        description: Separately authorize owned-fixture recreation and fresh SSH endpoint rediscovery (development experiment only)
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -468,12 +472,17 @@ jobs:
             -m unittest catalog.tests.test_real_web_install_qualification -v \
             2>&1 | tee "$RUNNER_TEMP/catalog-web-evidence/safety-tests.log"
       - name: Development browser SSH Audiobookshelf experiment
-        # Operational CI allocation, not a proven worst-case harness bound:
-        # five browser children each allow 480s, plus setup/readback/cleanup.
-        # Hosted timing qualification must confirm this fits; never retry green.
+        # Optional recreation adds one bounded direct-Compose action/native browser.
+        # Hosted timing still needs qualification within the unchanged allocation.
         timeout-minutes: 20
+        env:
+          VERIFY_OWNED_RECREATION: ${{ inputs.verify_owned_recreation }}
         run: |
           set -euo pipefail
+          recreation_args=()
+          if [ "$VERIFY_OWNED_RECREATION" = true ]; then
+            recreation_args+=(--verify-owned-recreation)
+          fi
           install -d -m 0755 "$RUNNER_TEMP/catalog-web-evidence"
           # Preserve observed hosted-runner identity, never synthesize guard values.
           # The harness drops only its browser child to the unprivileged runner.
@@ -482,7 +491,7 @@ jobs:
             "$RUNNER_TEMP/catalog-venv/bin/python" -B catalog/tests/real_web_install_qualification.py \
             --allow-hosted-runtime --compose /usr/libexec/docker/cli-plugins/docker-compose \
             --python "$RUNNER_TEMP/catalog-venv/bin/python" --browser-user "$(id -un)" \
-            --browser-cache "$RUNNER_TEMP/catalog-browser-cache" \
+            --browser-cache "$RUNNER_TEMP/catalog-browser-cache" "${recreation_args[@]}" \
             | tee "$RUNNER_TEMP/catalog-web-evidence/report.json"
       - name: Scan development experiment evidence
         id: development_evidence_scan

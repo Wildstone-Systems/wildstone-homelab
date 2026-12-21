@@ -116,8 +116,10 @@ def _inputs(policy, selections, budget):
 
 
 def _identity(metadata):
+    # Directory contents are mutable: entry creation/deletion changes ctime,
+    # not the directory's identity or its reviewed ownership/access policy.
     return (metadata.st_dev, metadata.st_ino, metadata.st_mode,
-            metadata.st_uid, metadata.st_gid, metadata.st_ctime_ns)
+            metadata.st_uid, metadata.st_gid)
 
 
 def _proc_file(name, budget):
@@ -334,9 +336,22 @@ def _inspect(policy, selections, budget):
             raise StorageRefusal("storage: changed mounts")
         if _inputs(policy, selections, budget)[:2] != (authority, selected):
             raise StorageRefusal("storage: changed authority")
-        for fd, identity in retained.values():
+        for path, (fd, identity) in retained.items():
             if _identity(budget.call(os.fstat, fd)) != identity:
                 raise StorageRefusal("storage: changed metadata")
+            if path != "/":
+                # A rename can leave the retained inode unchanged. Recheck its
+                # named edge under the retained parent, without following links;
+                # directory ctime is neither necessary nor sufficient for this.
+                parent, _, name = path.rpartition("/")
+                named = budget.call(os.open, name, os.O_RDONLY | os.O_DIRECTORY |
+                                    os.O_NOFOLLOW | os.O_CLOEXEC,
+                                    dir_fd=retained[parent or "/"][0])
+                try:
+                    if _identity(budget.call(os.fstat, named)) != identity:
+                        raise StorageRefusal("storage: changed path")
+                finally:
+                    os.close(named)
         budget.check()
         return snapshot
     except StorageRefusal:

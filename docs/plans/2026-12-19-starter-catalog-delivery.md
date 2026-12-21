@@ -111,3 +111,47 @@ or read shadow hashes. The temporary key-only listener uses existing Ubuntu PAM
 account policy without editing PAM files, unlocking users, or configuring the
 host SSH service. Native account denial remains a failed experiment before
 application effects; client/host-key trust and loopback restrictions remain.
+
+After the first complete isolated pass, close recreation/rediscovery coverage
+using a separate explicit test-only opt-in for the already-owned fixture.
+Preserve application storage, Git and receipts; verify changed container identity,
+fresh endpoint read-back, native first-run access and idempotent status afterward.
+Do not require the IP address to change, silently reuse installation approval,
+add production runtime controls, initialize accounts, or act on household hosts.
+Per-client connection status remains unverified even when the software handoff
+has passed isolated qualification; UI and documentation must distinguish these.
+
+Storage-observation correction: ordinary namespace activity in mutable storage
+roots or shared ancestors is not path replacement. Directory identity binds
+stable device/inode/type/mode/UID/GID, not content-induced directory ctime.
+Retain no-follow traversal and retained-path revalidation, exact mount/source/
+filesystem/access checks, capacity thresholds, budgets and all wrong-owner/mode
+refusals. Immutable catalog, configuration, Git and receipt file checks keep their
+existing content/ctime protections. This supersedes the storage-directory ctime
+stability wording only; it adds no hostile-root or transient-change attestation.
+Keep public operation-plan identity fields and legacy receipt meaning compatible.
+
+## Qualification checkpoint (2026-12-21)
+
+The earlier “not implemented” access-gap wording above describes the historical
+starting point, not the current implementation. At commit
+`eff3c064da110d3dd85e47a9b895d013cea4d919`, the isolated development job in
+[run 50745779997](https://github.com/Wildstone-Systems/wildstone-homelab/actions/runs/50745779997)
+produced a passing closed report: real browser publication and separately
+approved deployment, pinned healthy Audiobookshelf with six mounts, documented
+loopback SSH access to native first-run (`isInit: false`), fresh status after a
+browser restart, safe duplicate submission, unchanged durable files and one
+Compose up, followed by successful owned cleanup. This is development-job
+proof, not a claim that the entire workflow or release gates passed.
+
+The original intermittent status event remains untraced. A separate controlled
+filesystem reproduction demonstrated ordinary directory-ctime churn causing
+false recovery; the narrow correction passes the parent-reproduced 31 owning
+tests, including fresh API/CLI status and duplicates during namespace activity.
+Independent storage review and current-head hosted qualification remain required.
+The recreation slice has scoped review clearance after modeling only Compose
+2.40.3's exact generated replacement-label addition; actual opted-in recreation
+and endpoint rediscovery remain unexercised. Actual future-client connectivity,
+planned HTTPS, full applicable CI and assembled-product review remain separate
+completion gates. Nothing here authorizes household deployment or foundation
+integration.

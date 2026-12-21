@@ -389,8 +389,16 @@ class DevelopmentExperimentCIContracts(unittest.TestCase):
         self.assertIn('tee "$RUNNER_TEMP/catalog-web-evidence/safety-tests.log"', safety)
         real = steps[focused + 1]
         expected_real = next(step for step in catalog_steps if '--allow-hosted-runtime' in step)
-        self.assertEqual(expected_real.split('        run: |\n')[1].rstrip(),
-                         real.split('        run: |\n')[1].rstrip())
+        expected_run = expected_real.split('        run: |\n')[1].rstrip()
+        expected_run = expected_run.replace('          set -euo pipefail\n',
+            '          set -euo pipefail\n'
+            '          recreation_args=()\n'
+            '          if [ "$VERIFY_OWNED_RECREATION" = true ]; then\n'
+            '            recreation_args+=(--verify-owned-recreation)\n'
+            '          fi\n', 1)
+        expected_run = expected_run.replace('--browser-cache "$RUNNER_TEMP/catalog-browser-cache"',
+            '--browser-cache "$RUNNER_TEMP/catalog-browser-cache" "${recreation_args[@]}"')
+        self.assertEqual(expected_run, real.split('        run: |\n')[1].rstrip())
         self.assertIn('timeout-minutes: 20', real)
         self.assertNotIn('discover -s catalog/tests', block)
         before_scan = block.split('      - name: Scan development experiment evidence\n', 1)[0]
@@ -398,6 +406,25 @@ class DevelopmentExperimentCIContracts(unittest.TestCase):
         for forbidden in ('openssh-server', 'systemctl', 'usermod', 'passwd', 'mkdir -p /run/sshd',
                           'GITHUB_ACTIONS=true', 'env -i', 'WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS'):
             self.assertNotIn(forbidden, block)
+
+    def test_owned_recreation_is_a_separate_default_false_manual_input_only(self) -> None:
+        self.assertRegex(self.text, r"      verify_owned_recreation:\n"
+                         r"        description: [^\n]+\n        type: boolean\n        default: false")
+        block = self.jobs['catalog-development-experiment']
+        steps = re.split(r'(?m)^      - ', block)[1:]
+        real = next(step for step in steps if step.startswith('name: Development browser SSH Audiobookshelf experiment\n'))
+        self.assertIn('VERIFY_OWNED_RECREATION: ${{ inputs.verify_owned_recreation }}', real)
+        self.assertIn('recreation_args=()', real)
+        self.assertIn('if [ "$VERIFY_OWNED_RECREATION" = true ]; then', real)
+        self.assertIn('recreation_args+=(--verify-owned-recreation)', real)
+        self.assertIn('"${recreation_args[@]}"', real)
+        self.assertNotIn('eval ', real)
+        for name in REQUIRED_JOBS:
+            self.assertNotIn('verify_owned_recreation', self.jobs[name])
+            self.assertNotIn('--verify-owned-recreation', self.jobs[name])
+            self.assertNotRegex(self.jobs[name], r'(?m)^    (if|needs):')
+        self.assertIn('timeout-minutes: 20', real)
+        self.assertIn('timeout-minutes: 35', block)
 
     def test_privsep_fixture_creates_only_absent_directory_and_validates_without_repair(self) -> None:
         block = self.jobs['catalog-development-experiment']

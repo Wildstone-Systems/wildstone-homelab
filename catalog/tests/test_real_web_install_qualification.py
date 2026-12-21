@@ -483,6 +483,300 @@ class SSHQualificationFlowTests(unittest.TestCase):
             h.fresh_private_access(lambda action: dict(complete, result='recovery_required'), complete, app)
 
 
+class OwnedRecreationTests(unittest.TestCase):
+    def scenario(self, *, reused_ip=False, drift=None, boundary=3, same_id=False,
+                 bad_status=False, duplicate_up=False, native_init=False, wrong_phase=False,
+                 snapshot_observer=None):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        import copy
+        import types
+        events = []; report = {'private_access': {}}; count = 0
+        base = ['/owned/compose-wrapper', '--env-file', '/owned/env', '--project-directory',
+                '/owned/project', '--project-name', 'audiobookshelf', '-f', '/owned/project/compose.yaml']
+        ledger = [base[1:] + ['up', '-d', '--wait', '--wait-timeout', '180']]
+        before = {'identity': ('a'*64, 'before'), 'address': '172.30.0.5',
+                  'preserved': {key: key for key in ('git', 'project', 'env', 'receipts', 'sentinel',
+                                 'roots', 'archives', 'image', 'binds', 'network')}}
+        before['preserved'].update(name='/audiobookshelf-audiobookshelf-1', config={
+            'Image': 'pin', 'Labels': {'com.docker.compose.container-number': '1'}})
+        state = copy.deepcopy(before)
+        def snapshot():
+            nonlocal count
+            count += 1; events.append('snapshot')
+            value = (snapshot_observer(state, ledger) if snapshot_observer else
+                     copy.deepcopy(dict(state, ups=ledger)))
+            if drift and count == boundary: value['preserved'][drift] = 'changed'
+            return value
+        def run(argv):
+            events.append('recreate'); ledger.append(argv[1:])
+            state['identity'] = ('a'*64 if same_id else 'b'*64, 'after')
+            state['preserved']['config']['Labels']['com.docker.compose.replace'] = 'audiobookshelf-1'
+            state['address'] = '172.30.0.5' if reused_ip else '172.30.0.9'
+        def forward(access):
+            self.assertEqual(fixture.address, access['host_endpoint']['address'])
+            events.append(('new-forward', access['host_endpoint']['address']))
+        fixture = types.SimpleNamespace(config=Path('/owned/ssh-config'), address='172.30.0.5',
+            stop_client=lambda: events.append('close-old-forward'),
+            close=lambda: events.append('close-old-sshd'), forward=forward)
+        def new_fixture(address):
+            fixture.address = address
+            fixture.start = lambda: events.append('start-fresh-sshd')
+            return fixture
+        def cli(action, approval=None):
+            events.append(action)
+            access = SSHHandoffTests().access()
+            ip = state['address']; access['host_endpoint']['address'] = ip
+            access['tunnel_command'] = access['tunnel_command'].replace('172.30.0.5', ip)
+            if action == 'install-execute' and duplicate_up: ledger.append(['up'])
+            return {'result': 'refused' if bad_status else 'complete', 'schema_version': 2,
+                    'install_phase': 'complete' if wrong_phase else 'basic_ready',
+                    'installation_mode': 'basic', 'handoff': {'url_status': 'unverified',
+                    'manual_setup': 'pending', 'private_access': access}}
+        def browser(step, spec):
+            events.append('native-browser')
+            self.assertEqual('native', step)
+            return {'first_run': {'server_version': '2.38.0', 'is_init': native_init}}
+        def execute():
+            h.qualify_owned_recreation(True, snapshot, run, base, fixture, cli,
+                                       {'stage': 'deploy'}, browser, {}, report, new_fixture)
+        return execute, events, report, ledger
+
+    def test_recreation_closes_old_forward_and_rediscovery_accepts_changed_or_reused_ip(self):
+        for reused_ip in (False, True):
+            execute, events, report, ledger = self.scenario(reused_ip=reused_ip)
+            execute()
+            self.assertEqual(['snapshot', 'close-old-forward', 'snapshot', 'recreate', 'snapshot',
+                              'install-status', 'close-old-sshd', 'start-fresh-sshd',
+                              ('new-forward', '172.30.0.5' if reused_ip else '172.30.0.9'),
+                              'native-browser', 'install-execute', 'snapshot'], events)
+            self.assertEqual(['up', '-d', '--force-recreate', '--no-deps', '--no-build', '--pull', 'never',
+                              '--wait', '--wait-timeout', '180', 'audiobookshelf'], ledger[1][-11:])
+            evidence = report['owned_recreation']
+            self.assertTrue(evidence['container_id_changed'])
+            self.assertEqual('reused' if reused_ip else 'changed', evidence['endpoint_address'])
+            self.assertEqual(2, evidence['compose_up_count'])
+            self.assertEqual('verified-in-owned-fixture', report['endpoint_rediscovery_after_recreation'])
+            self.assertNotIn('172.30.', str(report))
+            self.assertNotIn('a'*64, str(report))
+
+    def observed_docker_scenario(self, root, *, mutate=None, reused_ip=False):
+        """Real snapshot code over Docker observations and owned local files only."""
+        from catalog.tests import real_web_install_qualification as h
+        import copy
+        import json
+        project = root / 'repo/projects/audiobookshelf'; project.mkdir(parents=True)
+        compose = project / 'compose.yaml'; compose.write_bytes(b'reviewed compose')
+        (root / 'install-state').mkdir()
+        (root / 'install-state/receipt.json').write_bytes(b'durable receipt')
+        for name in ('config', 'metadata'): (root / name).mkdir()
+        (root / 'config/.wildstone-audiobookshelf.env').write_bytes(b'env')
+        sentinel = root / 'metadata/sentinel'; sentinel.write_bytes(b'continuity')
+        bindings = [{'id': name, 'path': str(root / name)} for name in ('config', 'metadata')]
+        rules = [{'id': name, 'target': '/' + name, 'read_only': False} for name in ('config', 'metadata')]
+        initial = {'Id': 'a'*64, 'Name': '/audiobookshelf-audiobookshelf-1', 'Image': 'sha256:' + 'f'*64,
+            'Config': {'Image': 'pin', 'Hostname': 'a'*12, 'Env': ['TZ=UTC'], 'User': '1000:1000',
+                'Labels': {'com.docker.compose.project.config_files': str(compose),
+                    'com.docker.compose.project': 'audiobookshelf', 'com.docker.compose.service': 'audiobookshelf',
+                    'com.docker.compose.container-number': '1', 'com.docker.compose.version': '2.40.3',
+                    'com.docker.compose.config-hash': 'c'*64, 'org.example.fixture': 'unchanged'}},
+            'State': {'Status': 'running', 'Health': {'Status': 'healthy'}, 'StartedAt': 'before'},
+            'HostConfig': {'PortBindings': {}, 'NetworkMode': 'wildstone-routing'},
+            'NetworkSettings': {'Ports': {}, 'Networks': {'wildstone-routing': {
+                'NetworkID': 'network', 'IPAddress': '172.30.0.5'}}},
+            'Mounts': [{'Type': 'bind', 'Source': b['path'], 'Destination': r['target'], 'RW': True}
+                       for b, r in zip(bindings, rules)]}
+        observations = []
+        def observe(state, ledger):
+            app = copy.deepcopy(initial)
+            app['Id'], app['State']['StartedAt'] = state['identity']
+            app['Config']['Hostname'] = app['Id'][:12]
+            app['NetworkSettings']['Networks']['wildstone-routing']['IPAddress'] = state['address']
+            recreated = len(ledger) > 1
+            if recreated:
+                # v2.40.3 convergence.go recreateContainer adds ContainerReplaceLabel.
+                app['Config']['Labels']['com.docker.compose.replace'] = 'audiobookshelf-1'
+            if mutate: mutate(app, recreated)
+            observations.append(copy.deepcopy(app))
+            def docker(*args):
+                if args == ('ps', '-aq', '--filter', 'label=com.docker.compose.project=audiobookshelf'):
+                    return app['Id']
+                self.assertEqual(('inspect', app['Id']), args)
+                return json.dumps([app])
+            return h.snapshot_owned_recreation(docker, lambda *args: 'clean-git-fact',
+                lambda p: self.fail('unexpected archive observation'), rules, bindings, [], 'pin',
+                str(compose), root, sentinel, lambda: copy.deepcopy(ledger))
+        return (*self.scenario(snapshot_observer=observe, reused_ip=reused_ip), observations)
+
+    def test_pinned_compose_label_addition_passes_actual_snapshot_through_fresh_ssh_and_duplicate(self):
+        from pathlib import Path
+        import tempfile
+        for reused_ip in (False, True):
+            with self.subTest(reused_ip=reused_ip), tempfile.TemporaryDirectory() as temporary:
+                execute, events, report, ledger, observations = self.observed_docker_scenario(
+                    Path(temporary), reused_ip=reused_ip)
+                execute()
+                before, after = observations[0], observations[2]
+                self.assertNotEqual(before['Id'], after['Id'])
+                self.assertNotEqual(before['Config']['Hostname'], after['Config']['Hostname'])
+                self.assertNotEqual(before['State']['StartedAt'], after['State']['StartedAt'])
+                self.assertEqual(dict(before['Config']['Labels'], **{
+                    'com.docker.compose.replace': 'audiobookshelf-1'}), after['Config']['Labels'])
+                self.assertEqual(['snapshot', 'close-old-forward', 'snapshot', 'recreate', 'snapshot',
+                    'install-status', 'close-old-sshd', 'start-fresh-sshd',
+                    ('new-forward', '172.30.0.5' if reused_ip else '172.30.0.9'),
+                    'native-browser', 'install-execute', 'snapshot'], events)
+                self.assertEqual(2, len(ledger))
+                self.assertEqual('complete', report['owned_recreation']['fresh_shared_cli_status'])
+                self.assertEqual('verified-in-owned-fixture', report['owned_recreation']['ssh_forward_status'])
+
+    def test_actual_snapshot_refuses_every_other_label_or_config_transition_before_status(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        import tempfile
+        replacement = 'com.docker.compose.replace'
+        changes = {
+            'missing-replacement': lambda app: app['Config']['Labels'].pop(replacement),
+            **{'wrong-replacement-' + str(index):
+               (lambda app, value=value: app['Config']['Labels'].__setitem__(replacement, value))
+               for index, value in enumerate(('', 'foreign-1', '/audiobookshelf-1',
+                   'audiobookshelf-audiobookshelf-1', 'a'*64, 'audiobookshelf-2', None))},
+            'compose-label-changed': lambda app: app['Config']['Labels'].__setitem__('com.docker.compose.version', 'other'),
+            'hash-changed': lambda app: app['Config']['Labels'].__setitem__('com.docker.compose.config-hash', 'other'),
+            'compose-label-added': lambda app: app['Config']['Labels'].__setitem__('com.docker.compose.unexpected', 'new'),
+            'compose-label-removed': lambda app: app['Config']['Labels'].pop('com.docker.compose.container-number'),
+            'user-label-changed': lambda app: app['Config']['Labels'].__setitem__('org.example.fixture', 'changed'),
+            'user-label-added': lambda app: app['Config']['Labels'].__setitem__('org.example.unexpected', 'new'),
+            'user-label-removed': lambda app: app['Config']['Labels'].pop('org.example.fixture'),
+            'env-changed': lambda app: app['Config'].__setitem__('Env', ['TZ=other']),
+            'user-changed': lambda app: app['Config'].__setitem__('User', '0:0'),
+            'config-added': lambda app: app['Config'].__setitem__('Unexpected', True),
+            'config-removed': lambda app: app['Config'].pop('Env'),
+            'name-changed': lambda app: app.__setitem__('Name', '/foreign'),
+        }
+        for name, change in changes.items():
+            with self.subTest(change=name), tempfile.TemporaryDirectory() as temporary:
+                def mutate(app, recreated):
+                    if recreated: change(app)
+                execute, events, report, ledger, _ = self.observed_docker_scenario(Path(temporary), mutate=mutate)
+                with self.assertRaisesRegex(h.QualificationError, '^owned recreation preservation differs$'):
+                    execute()
+                self.assertIn('recreate', events)
+                self.assertNotIn('install-status', events)
+                self.assertNotIn('install-execute', events)
+                self.assertNotIn('owned_recreation', report)
+                self.assertEqual(2, len(ledger))
+
+    def test_initial_replacement_label_or_noncanonical_name_refuses_before_recreation(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        import tempfile
+        changes = {
+            'already-replaced': lambda app: app['Config']['Labels'].__setitem__('com.docker.compose.replace', 'audiobookshelf-1'),
+            'foreign-replacement': lambda app: app['Config']['Labels'].__setitem__('com.docker.compose.replace', 'foreign-1'),
+            'wrong-name': lambda app: app.__setitem__('Name', '/foreign'),
+            'wrong-index': lambda app: app['Config']['Labels'].__setitem__('com.docker.compose.container-number', '2'),
+        }
+        for name, change in changes.items():
+            with self.subTest(change=name), tempfile.TemporaryDirectory() as temporary:
+                execute, events, report, ledger, _ = self.observed_docker_scenario(
+                    Path(temporary), mutate=lambda app, recreated: change(app))
+                with self.assertRaisesRegex(h.QualificationError, 'initial container name or replacement label differs'):
+                    execute()
+                self.assertEqual(['snapshot'], events)
+                self.assertEqual(1, len(ledger))
+                self.assertNotIn('owned_recreation', report)
+
+    def test_pre_action_drift_refuses_without_recreation(self):
+        from catalog.tests import real_web_install_qualification as h
+        for field in ('git', 'project', 'env', 'receipts', 'sentinel', 'roots', 'archives',
+                      'config', 'image', 'binds', 'network'):
+            execute, events, report, ledger = self.scenario(drift=field, boundary=2)
+            with self.subTest(field=field), self.assertRaises(h.QualificationError): execute()
+            self.assertNotIn('recreate', events)
+            self.assertNotIn('owned_recreation', report)
+            self.assertEqual(1, len(ledger))
+
+    def test_post_action_preservation_changed_id_and_native_evidence_fail_closed(self):
+        from catalog.tests import real_web_install_qualification as h
+        cases = [dict(drift=field) for field in ('git', 'project', 'env', 'receipts', 'sentinel',
+                 'roots', 'archives', 'config', 'image', 'binds', 'network')]
+        cases += [dict(same_id=True), dict(bad_status=True), dict(duplicate_up=True), dict(native_init=True),
+                  dict(native_init=0), dict(native_init=None), dict(wrong_phase=True)]
+        for kwargs in cases:
+            execute, events, report, ledger = self.scenario(**kwargs)
+            with self.subTest(kwargs=kwargs), self.assertRaises(h.QualificationError): execute()
+            self.assertNotIn('owned_recreation', report)
+            self.assertNotIn('endpoint_rediscovery_after_recreation', report)
+
+    def test_snapshot_freezes_real_fixture_files_roots_git_and_runtime_without_app_db_reads(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / 'repo/projects/audiobookshelf'; project.mkdir(parents=True)
+            compose = project / 'compose.yaml'; compose.write_bytes(b'reviewed compose')
+            state = root / 'install-state'; state.mkdir()
+            (state / 'receipt.json').write_bytes(b'durable receipt')
+            for name in ('config', 'metadata'):
+                (root / name).mkdir()
+            env = root / 'config/.wildstone-audiobookshelf.env'; env.write_bytes(b'env')
+            sentinel = root / 'metadata/sentinel'; sentinel.write_bytes(b'continuity')
+            database = root / 'metadata/not-a-qualified-database'; database.write_bytes(b'app data')
+            bindings = [{'id': name, 'path': str(root / name)} for name in ('config', 'metadata')]
+            rules = [{'id': name, 'target': '/' + name, 'read_only': False} for name in ('config', 'metadata')]
+            app = {'Id': 'a'*64, 'Name': '/audiobookshelf-audiobookshelf-1', 'Image': 'sha256:' + 'f'*64,
+                   'Config': {'Image': 'pin', 'Hostname': 'a'*12, 'Env': ['TZ=UTC'], 'Labels': {
+                     'com.docker.compose.project.config_files': str(compose),
+                     'com.docker.compose.project': 'audiobookshelf', 'com.docker.compose.service': 'audiobookshelf'}},
+                   'State': {'Status': 'running', 'Health': {'Status': 'healthy'}, 'StartedAt': 'start'},
+                   'HostConfig': {'PortBindings': {}, 'NetworkMode': 'wildstone-routing'},
+                   'NetworkSettings': {'Ports': {}, 'Networks': {'wildstone-routing': {'NetworkID': 'network', 'IPAddress': '172.30.0.5'}}},
+                   'Mounts': [{'Type': 'bind', 'Source': b['path'], 'Destination': r['target'], 'RW': True}
+                              for b, r in zip(bindings, rules)]}
+            git_calls = []
+            def git(*args): git_calls.append(args); return 'clean-git-fact'
+            def docker(*args):
+                if args[0] == 'ps': return app['Id']
+                self.assertEqual(('inspect', app['Id']), args)
+                return json.dumps([app])
+            def snapshot():
+                return h.snapshot_owned_recreation(docker, git, lambda p: self.fail('unexpected archive'),
+                    rules, bindings, [], 'pin', str(compose), root, sentinel, lambda: [['up']])
+            original = snapshot()
+            self.assertIn(('rev-parse', 'HEAD'), git_calls)
+            self.assertIn(('ls-files', '--stage'), git_calls)
+            # App-owned contents can change normally; no database is read or copied.
+            database.write_bytes(b'normal running app changes')
+            self.assertEqual(original, snapshot())
+            for path in (compose, env, state / 'receipt.json', sentinel):
+                value = path.read_bytes(); path.write_bytes(value + b'changed')
+                self.assertNotEqual(original['preserved'], snapshot()['preserved'])
+                path.write_bytes(value)
+                original = snapshot()
+            app['Config']['Hostname'] = 'b'*12
+            self.assertEqual(original['preserved'], snapshot()['preserved'])
+            app['Image'] = 'sha256:' + 'e'*64
+            self.assertNotEqual(original['preserved'], snapshot()['preserved'])
+            app['Image'] = 'sha256:' + 'f'*64
+            (state / 'unexpected.json').write_bytes(b'extra receipt')
+            self.assertNotEqual(original['preserved'], snapshot()['preserved'])
+            sentinel.unlink(); sentinel.symlink_to(database)
+            with self.assertRaises(h.QualificationError): snapshot()
+
+    def test_separate_opt_in_refuses_before_observation_or_effect(self):
+        from catalog.tests import real_web_install_qualification as h
+        from unittest.mock import Mock
+        forbidden = Mock(side_effect=AssertionError('no effects'))
+        for value in (False, None, 1, 'true'):
+            with self.subTest(value=value), self.assertRaisesRegex(h.QualificationError, 'separate.*opt-in'):
+                h.qualify_owned_recreation(value, forbidden, forbidden, forbidden, forbidden,
+                                           forbidden, forbidden, forbidden, forbidden, forbidden, forbidden)
+        forbidden.assert_not_called()
+
+
 class WorkflowContractTests(unittest.TestCase):
     def test_exact_plan_review_rejects_rounding_wrong_stage_and_digest(self):
         from catalog.tests import real_web_install_qualification as h
@@ -507,6 +801,40 @@ class WorkflowContractTests(unittest.TestCase):
                                        (base, ('id', 'time'), [1], {'file': b'b'})]:
             with self.assertRaises(h.QualificationError):
                 h.verify_continuity(base, fresh, base, ('id', 'time'), after, [1], ups, {'file': b'a'}, files)
+
+    def test_recreation_is_only_a_late_optional_owned_fixture_stage(self):
+        from catalog.tests import real_web_install_qualification as h
+        import inspect
+        source = inspect.getsource(h.execute)
+        self.assertIn("if args.verify_owned_recreation:", source)
+        stage = source.split('if args.verify_owned_recreation:', 1)[1].split("report['result'] = 'passed'", 1)[0]
+        self.assertIn('qualify_owned_recreation(args.verify_owned_recreation', stage)
+        self.assertIn('snapshot_owned_recreation(', stage)
+        self.assertIn("'owned-recreation', timeout=210", stage)
+        self.assertIn("'DOCKER_HOST=unix:///var/run/docker.sock'", stage)
+        self.assertIn("'DOCKER_CONFIG=' + str(root / 'docker-config')", stage)
+        self.assertIn("value['identity'] == after", stage)
+        self.assertLess(source.index("report['native_after_duplicate']"), source.index('if args.verify_owned_recreation:'))
+        self.assertNotIn('unlink(', stage)
+        self.assertNotIn('rmtree(', stage)
+
+    def test_recreation_cli_is_separate_default_false_and_cannot_bypass_host_guard(self):
+        from catalog.tests import real_web_install_qualification as h
+        import contextlib
+        import io
+        with patch.object(h, 'require_hosted_runner'), patch.object(h, 'execute', return_value=0) as execute:
+            self.assertEqual(0, h.main([]))
+            self.assertIs(execute.call_args.args[0].verify_owned_recreation, False)
+            self.assertEqual(0, h.main(['--verify-owned-recreation', '--allow-hosted-runtime']))
+            self.assertIs(execute.call_args.args[0].verify_owned_recreation, True)
+        with patch.dict('os.environ', {}, clear=True), patch('subprocess.Popen', side_effect=AssertionError('runtime forbidden')):
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(2, h.main(['--verify-owned-recreation']))
+            self.assertIn('opt-in', output.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                with self.assertRaises(SystemExit): h.main(['--help'])
+            self.assertIn('--verify-owned-recreation', output.getvalue())
+            self.assertIn('separate', output.getvalue())
 
     def test_execute_cannot_bypass_runtime_guard(self):
         from catalog.tests import real_web_install_qualification as h

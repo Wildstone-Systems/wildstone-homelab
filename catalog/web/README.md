@@ -93,10 +93,16 @@ reviewed catalog changes; stale request revisions still refuse in the backend.
    or changing receipts. Native account setup, off-host backup and tested restore
    remain separate work. See the [full tunnel contract](../INSTALLATION.md#operator-started-private-first-run-tunnel-v2).
 
-The host-side anonymous native status probe is bounded/read-only, but the real
-operator SSH-forward user path is **not yet qualified**. `ssh_forward_status`
-remains `unverified` and `operator_handoff_usable` is `false`; an available endpoint
-is not a claimed usable handoff. A test-only HTTP relay cannot qualify that path.
+The documented loopback SSH-forward software path passed isolated qualification
+(evidence below) and is the supported private first-run path. The host-side
+anonymous native status probe is bounded/read-only, but your
+actual client SSH connection remains unverified. `ssh_forward_status: "unverified"`
+and `operator_handoff_usable: false` are per-client observations, not a software
+qualification failure or a claim that you connected. Software qualification must
+not coerce these fields to success. A test-only HTTP relay alone cannot qualify
+the SSH path. Before connecting, confirm forwarding is authorized and the host key
+is trusted. If denied, stop and ask your host operator;
+do not change server policy or disable trust checks to obtain access.
 No SSH service management, host port, Caddy route, DNS or CA change is performed.
 The planned HTTPS hostname is not the localhost tunnel URL and stays unverified.
 
@@ -154,6 +160,23 @@ schemas and selected policy. Responses forbid caching/framing, use a self-only
 CSP, and provide no permissive CORS. Backend exceptions return redacted unknown
 outcomes rather than private details or fabricated success.
 
+### Isolated basic-install software-path evidence
+
+The first complete opted-in isolated manual development experiment,
+[run 50745779997](https://github.com/Wildstone-Systems/wildstone-homelab/actions/runs/50745779997),
+passed at exact commit
+[`eff3c064da110d3dd85e47a9b895d013cea4d919`](https://github.com/Wildstone-Systems/wildstone-homelab/commit/eff3c064da110d3dd85e47a9b895d013cea4d919).
+This covers the isolated basic installation, real documented loopback SSH
+forward, native first-run access without account initialization, port-conflict
+handling, UI restart/fresh status, duplicate read-back and owned cleanup.
+It is software-path qualification, not evidence that your client connected or
+that the planned HTTPS endpoint works, and not whole-product release clearance.
+Full required CI, endpoint recreation/rediscovery qualification, repeated-run
+reliability and independent spec/quality review remain delivery gates. Recreation
+is the next isolated slice, not a result established by this first pass. Actual
+client SSH access and planned HTTPS remain unverified; no household installation,
+full-host inventory or legacy Homarr integration qualification is claimed.
+
 ## Repeatable verification (synthetic runtime only)
 
 Fast transport/read-only coverage:
@@ -196,8 +219,8 @@ observation limits, read-only search and 390px layout.
 
 Run publication fixtures sequentially in bounded batches. They can fail closed
 under load; do not widen production deadlines to make them pass. **These tests
-are not live application qualification.** The existing real software-QEMU
-publisher deadline blocker remains unresolved; no real ABS health, reachable
-application URL, shared-host mutation, household installation or full-host
-inventory is claimed. Independent spec/quality review of the assembled HTTP/UI
-slice and isolated real qualification remain release/PR gates.
+are not live application qualification.** The earlier legacy v1/Homarr
+software-QEMU publisher deadline blocker is separate from the successful isolated
+basic-install software-path experiment above. No shared-host mutation, household
+installation, full-host inventory, actual operator-client connection or verified
+planned HTTPS URL is claimed. The remaining delivery gates above still apply.

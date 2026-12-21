@@ -122,8 +122,8 @@
     if (!client.observed?.handoff) return '<p>URL remains unverified. Publication does not configure Caddy or deploy the application. No URL readiness is inferred.</p>';
     const access = client.observed.handoff.private_access;
     const privateHTML = access?.status === 'available' ? `<h4>Operator-started private first-run access</h4>
-      <p>The host-side native status probe passed. The real SSH-forward user path is not yet qualified; no usable operator handoff is claimed.</p>
-      <ol><li>On your trusted client, replace SSH_USER@SSH_HOST with your authorized SSH login to this Docker host (never the catalog host ID). Verify the host-key fingerprint through a trusted channel; do not disable host-key checking.</li>
+      <p>The documented loopback SSH-forward software path passed isolated qualification. The host-side native status probe passed, but your actual client SSH connection remains unverified. The fields ssh_forward_status=unverified and operator_handoff_usable=false are per-client observations, not a software qualification failure or a claim that you connected.</p>
+      <ol><li>On your trusted client, replace SSH_USER@SSH_HOST with your authorized SSH login to this Docker host (never the catalog host ID). Verify the host-key fingerprint through a trusted channel; do not disable host-key checking. Require authorized forwarding before connecting; if denied, stop and ask your host operator, do not change server policy or bypass trust checks.</li>
       <li>Run in a foreground terminal: <code>${escape(access.tunnel_command)}</code></li>
       <li>Keep that terminal open and visit <code>${escape(access.local_url)}</code> on the same client. Ctrl-C closes the tunnel. Native account setup is your separate action.</li>
       <li>On a local port conflict, stop this attempt and choose an unused loopback client port, changing only 18765 in the command and local URL. Never bind 0.0.0.0 or kill an unfamiliar process.</li>

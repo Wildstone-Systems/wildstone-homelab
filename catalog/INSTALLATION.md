@@ -74,10 +74,14 @@ environment; publisher and runtime transport deadlines remain unchanged.
 
 On success, `private_access.status` is `available`, with nonsecret `host_endpoint`
 (address, port, network), `native_status: "verified"`, `local_url`, an operator-filled
-`tunnel_command` and instructions. This **does not qualify the SSH-forward user
-path**: `ssh_forward_status` remains `unverified` and `operator_handoff_usable` is
-`false`. Real SSH-forward qualification is still required before claiming a usable
-operator handoff. Synthetic tests and a test-only HTTP relay do not satisfy it.
+`tunnel_command` and instructions. The documented loopback SSH-forward
+software path passed isolated qualification (evidence below), making it the
+supported private first-run path. Your actual client SSH connection remains unverified:
+`ssh_forward_status: "unverified"` and `operator_handoff_usable: false` are
+per-client observations, not a software qualification failure. An available
+host endpoint and verified native status do not prove that your client connected;
+software qualification must not coerce these fields to success. Synthetic tests
+and the earlier test-only HTTP relay alone do not qualify the SSH path.
 
 On missing IP/network authority or any discovery/native-probe failure, access is
 `unavailable`, with no endpoint or tunnel command. Already verified `basic_ready`
@@ -86,6 +90,23 @@ No deployment is replayed, no receipt is rewritten, and no repair is attempted.
 Fresh status and exact duplicate execution rediscover rather than caching container
 addresses. Ephemeral addresses are absent from plans, approvals and receipts.
 Runtime/config/storage failures still retain their existing recovery semantics.
+
+### Isolated basic-install software-path evidence
+
+The first complete opted-in isolated manual development experiment,
+[run 50745779997](https://github.com/Wildstone-Systems/wildstone-homelab/actions/runs/50745779997),
+passed at exact commit
+[`eff3c064da110d3dd85e47a9b895d013cea4d919`](https://github.com/Wildstone-Systems/wildstone-homelab/commit/eff3c064da110d3dd85e47a9b895d013cea4d919).
+This covers the isolated basic installation, real documented loopback SSH
+forward, native first-run access without account initialization, port-conflict
+handling, UI restart/fresh status, duplicate read-back and owned cleanup.
+It is software-path qualification, not evidence that your client connected or
+that the planned HTTPS endpoint works, and not whole-product release clearance.
+Full required CI, endpoint recreation/rediscovery qualification, repeated-run
+reliability and independent spec/quality review remain delivery gates. Recreation
+is the next isolated slice, not a result established by this first pass. Actual
+client SSH access and planned HTTPS remain unverified; no household installation,
+full-host inventory or legacy Homarr integration qualification is claimed.
 
 ### Operator-started private first-run tunnel (v2)
 
@@ -102,7 +123,9 @@ SSH login to this Docker host**; the catalog `host_…` ID is not a login/destin
 An existing reachable SSH server/login and permission to forward to the container
 are operator prerequisites. This tool does not install/manage SSH, collect login
 credentials, or select a remote machine. Verify the SSH host-key fingerprint over
-a trusted channel; do not bypass host-key checking.
+a trusted channel; do not bypass host-key checking. Before connecting, confirm
+forwarding is authorized. If denied, stop and ask your host operator;
+do not change server policy or disable trust checks to obtain access.
 
 Keep the command running in the **foreground** and open `http://127.0.0.1:18765`
 on that same client. Ctrl-C closes the tunnel; closing the terminal ends access.
@@ -320,17 +343,19 @@ It does not add a household catalog entry, client-selectable plugin or productio
 registry entry. Its runtime is explicitly synthetic, not a real application or
 Homarr qualification.
 
-A real isolated driver is available as
+The following is historical **legacy v1/Homarr software-QEMU evidence**, not the
+current basic-install SSH-path result documented above. Its isolated driver is
+available as
 `PYTHONDONTWRITEBYTECODE=1 python3 -B -m catalog.tests.real_install_qualification`.
 It uses the existing checksum-pinned software-QEMU guest, real Docker/Compose,
 real required archive mounts, private fixture credentials and the public CLI.
-**Real qualification remains blocked by the publisher's unchanged 30-second
-aggregate elapsed ceiling on the software-QEMU runner.** A bounded diagnostic
+**That legacy v1 qualification was blocked by the publisher's unchanged
+30-second aggregate elapsed ceiling on the software-QEMU runner.** A bounded diagnostic
 follow-up measured final Compose verification succeeding, followed by a Git
 reader admitted with only 0.002582s and refused after the global deadline. This
 was elapsed exhaustion, not a measured launch, FD, output or natural-exit failure.
-No healthy ABS, real app/item GET, complete status or duplicate execution is
-claimed. The private ownership/evidence roots are preserved; production limits
+That legacy run established no healthy ABS, real app/item GET, complete status
+or duplicate execution. The private ownership/evidence roots are preserved; production limits
 and model checks were not changed and no shared-host Docker fallback was used.
 A qualified faster isolated runner is required before full real qualification.
 See [the bounded measurements and exact cleanup](../docs/plans/2026-12-17-issue-391-bounded-diagnosis.md)

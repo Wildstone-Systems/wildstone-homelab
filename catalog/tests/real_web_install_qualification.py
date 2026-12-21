@@ -23,8 +23,12 @@ browser cache. Automated test clicks authorize ONLY the disposable fixture.
 
 A pass proves the documented private SSH-forward command in this owned fixture
 plus browser/backend/runtime/first-run/continuity, NOT a future operator's SSH
-connection or planned HTTPS URL. Recreation/endpoint-rediscovery remains a
-separate approval gap; no exact-install replay or receipt erasure is permitted. The
+connection or planned HTTPS URL. Only the separate --verify-owned-recreation
+opt-in additionally recreates this already-owned fixture using canonical direct
+Compose (no pull/build/data removal), then verifies changed container identity,
+preserved authority and fresh CLI/native SSH access. IP reuse is valid; it does
+not prove the old address/command became invalid. No exact-install replay or
+receipt erasure is permitted. The
 historical unexplained fresh-status intermittence remains a separate uncertainty;
 a first failure stops this run and is never retried to manufacture green.
 """
@@ -427,6 +431,116 @@ def qualify_private_access(access, address, fixture, browser, spec, report):
         'documented_local_url': 'exercised', 'loopback_listener': 'verified-owned',
         'occupied_port': 'refused', 'unreachable_target': unreachable,
         'endpoint_rediscovery_after_recreation': 'not-exercised; separate recreation approval required'}
+
+
+def snapshot_owned_recreation(docker, git, mount_observation, rules, bindings, mounts,
+                             image, compose_file, root, sentinel, ups):
+    """Read only fixture authority, never the application's database or accounts."""
+    identifiers = docker('ps', '-aq', '--filter', 'label=com.docker.compose.project=audiobookshelf').splitlines()
+    require(len(identifiers) == 1, 'owned recreation container not unique')
+    app = json.loads(docker('inspect', identifiers[0]))[0]
+    identity = verify_runtime(app, image, rules, bindings, compose_file)
+    require(app['Id'].startswith(identifiers[0]), 'owned recreation inspected identity differs')
+    project = Path(compose_file).parent
+    paths = {b['id']: Path(b['path']) for b in bindings}
+    roots = {root, root / 'repo', root / 'install-state', project,
+             *(Path(b['path']) for b in bindings), *(Path(b['path']).parent for b in bindings)}
+    root_facts = {}
+    for path in sorted(roots):
+        info = path.lstat()
+        require(stat.S_ISDIR(info.st_mode), 'owned recreation root is not a directory')
+        root_facts[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid)
+    project_entries = list(project.rglob('*'))
+    receipts = list((root / 'install-state').iterdir())
+    require(len(project_entries) <= 100 and 1 <= len(receipts) <= 100, 'owned recreation file inventory bound')
+    files = {paths['config'] / '.wildstone-audiobookshelf.env', sentinel, *receipts}
+    for path in project_entries:
+        require(not path.is_symlink(), 'owned recreation project link refused')
+        if path.is_file(): files.add(path)
+        else: require(path.is_dir(), 'owned recreation project type refused')
+    file_facts = {}
+    for path in sorted(files):
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 1024 * 1024,
+                'owned recreation durable file refused')
+        file_facts[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                                info.st_size, info.st_mtime_ns, info.st_ctime_ns, path.read_bytes())
+    archives = []
+    for mount in mounts:
+        observed = mount_observation(Path(mount['target']))
+        verify_mount(mount, observed); archives.append(observed)
+    networks = app['NetworkSettings']['Networks']
+    require(set(networks) == {'wildstone-routing'}, 'owned recreation network differs')
+    return {'identity': identity, 'address': networks['wildstone-routing']['IPAddress'], 'ups': ups(),
+            'preserved': {'roots': root_facts, 'files': file_facts, 'project_inventory': sorted(map(str, project_entries)),
+                'archives': archives, 'git': [git('rev-parse', 'HEAD'), git('ls-files', '--stage'),
+                                             git('--no-optional-locks', 'status', '--porcelain')],
+                # Docker assigns a new default hostname from the new container ID.
+                'name': app['Name'],
+                'config': {k: v for k, v in app['Config'].items() if k != 'Hostname'},
+                'host_config': app['HostConfig'], 'image': app['Image'], 'binds': app['Mounts'],
+                'network': networks['wildstone-routing']['NetworkID']}}
+
+
+def qualify_owned_recreation(opt_in, snapshot, run_recreation, compose_base, fixture, cli,
+                             approval, browser, spec, report, new_fixture):
+    require(opt_in is True, 'separate owned-fixture recreation opt-in required')
+    before = snapshot()
+    require(before['ups'] == [compose_base[1:] + ['up', '-d', '--wait', '--wait-timeout', '180']],
+            'owned recreation initial Compose authority differs')
+    # Pinned Compose v2.40.3 pkg/compose/convergence.go recreateContainer:
+    # with no custom container_name, ContainerReplaceLabel is service + '-' +
+    # replica number, not the container ID or project-prefixed Docker name.
+    # pkg/api/labels.go spells this one generated label com.docker.compose.replace.
+    # This fixture permits only fresh creation -> one replacement, not adoption
+    # of a prior replacement or arbitrary changes to other Compose/user labels.
+    replace_label = 'com.docker.compose.replace'
+    labels = before['preserved']['config']['Labels']
+    name = before['preserved']['name']
+    require(name == '/audiobookshelf-audiobookshelf-1' and
+            labels.get('com.docker.compose.container-number') == '1' and replace_label not in labels,
+            'owned recreation initial container name or replacement label differs')
+    expected_preserved = {**before['preserved'], 'config': {
+        **before['preserved']['config'], 'Labels': {
+            **labels, replace_label: name.removeprefix('/audiobookshelf-')}}}
+    fixture.stop_client()  # Retire the old listener before any container action.
+    require(snapshot() == before, 'owned recreation frozen authority changed')
+    argv = compose_base + ['up', '-d', '--force-recreate', '--no-deps', '--no-build', '--pull', 'never',
+                           '--wait', '--wait-timeout', '180', 'audiobookshelf']
+    run_recreation(argv)  # Existing direct Compose, bounded by its 180s health wait + 210s supervisor.
+    after = snapshot()  # Snapshot validates canonical image, binds, health and unique ownership.
+    require(after['identity'][0] != before['identity'][0], 'owned recreation container ID unchanged')
+    require(after['preserved'] == expected_preserved and
+            after['ups'] == before['ups'] + [argv[1:]], 'owned recreation preservation differs')
+    fresh = cli('install-status')  # A new shared CLI process, never the old access result.
+    require(fresh.get('result') == 'complete' and fresh.get('schema_version') == 2 and
+            fresh.get('installation_mode') == 'basic' and fresh.get('install_phase') == 'basic_ready' and
+            fresh.get('handoff', {}).get('url_status') == 'unverified' and
+            fresh.get('handoff', {}).get('manual_setup') == 'pending', 'recreated fresh CLI status differs')
+    access = fresh['handoff']['private_access']
+    handoff_ssh_argv(access, after['address'], fixture.config)
+    # PermitOpen is intentionally endpoint-specific: do not broaden the old
+    # daemon's policy or reuse its stale command. Reuse the same owned fixture
+    # implementation with fresh keys/config pinned to the observed endpoint.
+    fixture.close()
+    fixture = new_fixture(after['address'])
+    fixture.start()
+    fixture.forward(access)
+    spec['native_url'] = access['local_url']
+    native = browser('native', spec)
+    require(native.get('first_run') == {'server_version': '2.38.0', 'is_init': False} and
+            native['first_run']['is_init'] is False, 'recreated SSH native first-run observation differs')
+    duplicate = cli('install-execute', approval)
+    require(duplicate == fresh and snapshot() == after, 'recreated duplicate changed runtime or durable evidence')
+    # No ephemeral IDs, addresses, filesystem paths or native response bodies.
+    report['owned_recreation'] = {'container_id_changed': True, 'image_binds_health': 'verified',
+        'preserved_authority': 'Git/project/env/receipts/sentinel/root-identities/archive-mounts',
+        'endpoint_address': 'reused' if before['address'] == after['address'] else 'changed',
+        'fresh_shared_cli_status': 'complete', 'duplicate': 'complete; no additional Compose up',
+        'compose_up_count': len(after['ups']), 'native_first_run': native['first_run'],
+        'ssh_forward_status': 'verified-in-owned-fixture', 'future_operator_connection': 'unverified'}
+    report['endpoint_rediscovery_after_recreation'] = 'verified-in-owned-fixture'
+    report['private_access']['endpoint_rediscovery_after_recreation'] = 'verified-in-owned-fixture'
 
 
 def require_hosted_runner(opt_in, environment, *, uid=None, capabilities=None):
@@ -901,6 +1015,37 @@ def execute(args):
         report['continuity'] = {'same_container_and_started_at': before == after, 'compose_up_count': len(ups()),
                                 'durable_files_compared': len(durable), 'sentinel': 'byte-identical'}
         report['native_after_duplicate'] = browser('native', spec)
+        if args.verify_owned_recreation:
+            report['stage'] = 'owned-recreation-rediscovery'
+            report['endpoint_rediscovery_after_recreation'] = 'requested; not verified'
+            report['private_access']['endpoint_rediscovery_after_recreation'] = 'requested; not verified'
+            recreated = False
+            def snapshot():
+                require((root.stat().st_dev, root.stat().st_ino) == root_identity,
+                        'owned recreation private root changed')
+                value = snapshot_owned_recreation(docker, git, mount_observation, rules, bindings,
+                                                  mounts, image, compose_file, root, sentinel, ups)
+                require(recreated or value['identity'] == after, 'owned recreation initial container changed')
+                return value
+            def recreate(argv):
+                nonlocal recreated
+                # Reuse the transparent direct-Compose wrapper and canonical project;
+                # no pull/build, storage deletion, receipt reset or installer replay.
+                run(['/usr/bin/env', '-i', *[k + '=' + v for k, v in child_env.items()],
+                     'DOCKER_HOST=unix:///var/run/docker.sock', 'DOCKER_CONFIG=' + str(root / 'docker-config'),
+                     *argv], 'owned-recreation', timeout=210)
+                recreated = True
+            compose_base = [str(wrapper), '--env-file', str(owned['config'] / '.wildstone-audiobookshelf.env'),
+                            '--project-directory', str(Path(compose_file).parent), '--project-name', 'audiobookshelf',
+                            '-f', compose_file]
+            def new_fixture(address):
+                nonlocal ssh_fixture
+                parent = browser_root / 'recreated'
+                parent.mkdir(mode=0o700); os.chown(parent, account.pw_uid, account.pw_gid)
+                ssh_fixture = SSHFixture(parent, account, run, transport, address)
+                return ssh_fixture
+            qualify_owned_recreation(args.verify_owned_recreation, snapshot, recreate, compose_base,
+                                     ssh_fixture, cli, deployment['approval'], browser, spec, report, new_fixture)
         report['result'] = 'passed'
         report['stage'] = 'complete'
     except BaseException as error:
@@ -980,6 +1125,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--print-browser-requirements', action='store_true', help='print hash-locked browser Python wheels without runtime effects')
     parser.add_argument('--allow-hosted-runtime', action='store_true', help='authorize ONLY ephemeral hosted runner runtime effects')
+    parser.add_argument('--verify-owned-recreation', action='store_true',
+                        help='separate test-only opt-in: recreate only this hosted owned fixture, preserving storage/Git/receipts; requires --allow-hosted-runtime')
     parser.add_argument('--compose', default='/usr/libexec/docker/cli-plugins/docker-compose', help='already installed direct Compose 2.40.3')
     parser.add_argument('--python', default=sys.executable, help='absolute qualification venv interpreter accessible to runner account')
     parser.add_argument('--browser-user', default='runner', help='unprivileged browser account')

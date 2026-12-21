@@ -161,9 +161,9 @@ def _storage_evidence(policy, bindings):
     paths = []
     for binding, path, observation in evidence.paths:
         exists, chain, mount, filesystem, read_only = observation
-        # Shared ancestor ctime changes with unrelated siblings. Final target
-        # identity/owner/mode and selected mount remain approval-relevant.
-        stable_chain = [list(i[:5]) for i in chain]
+        # Storage already returns the five stable directory identity fields;
+        # copy all of them, including GID, into the unchanged public plan shape.
+        stable_chain = [list(identity) for identity in chain]
         paths.append({'id': binding, 'path': path, 'exists': exists, 'chain': stable_chain,
                       'mount': list(mount), 'filesystem': filesystem, 'read_only': read_only})
     return paths

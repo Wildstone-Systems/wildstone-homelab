@@ -11,8 +11,8 @@ from catalog.schema import InstallationBindingPolicy, InstallationPolicy
 
 class StoragePreflightTests(unittest.TestCase):
     def setUp(self):
-        # Repo-private fixtures avoid unrelated agent scratch-directory ctime churn.
-        self.temporary = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2])
+        # Ordinary scratch siblings may change directory contents concurrently.
+        self.temporary = tempfile.TemporaryDirectory(prefix="storage-preflight-")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.path = self.root / "state"
@@ -48,6 +48,49 @@ class StoragePreflightTests(unittest.TestCase):
                     self.assertIn(node.func.attr, allowed_os)
         self.assertEqual({node.module for node in tree.body if isinstance(node, ast.ImportFrom)},
                          {"__future__", "dataclasses", "catalog.render", "catalog.schema"})
+
+    def test_namespace_activity_keeps_directory_identity_and_revalidation(self):
+        from unittest.mock import patch
+        from catalog import storage_preflight as storage
+        # Real writes at each existing observation boundary; no forged stat data.
+        for parent in (self.root, self.path):
+            for phase in ("captured", "semantic", "reverse", "final"):
+                with self.subTest(parent=parent.name, phase=phase):
+                    before = parent.stat()
+                    def activity(name):
+                        if name == phase:
+                            marker = parent / "ordinary-app-file"
+                            marker.write_bytes(b"ordinary application data")
+                            marker.unlink()
+                    with patch.object(storage, "_phase", side_effect=activity):
+                        snapshot = storage.inspect(self.policy, self.selections)
+                        storage.revalidate(snapshot, self.policy, self.selections)
+                    self.assertNotEqual(before.st_ctime_ns, parent.stat().st_ctime_ns)
+                    # Ephemeral directory evidence has exactly the public stable fields.
+                    for identity in snapshot.paths[0][2][1]:
+                        self.assertEqual(len(identity), 5)
+                    storage.revalidate(snapshot, self.policy, self.selections)
+        # Absent create-leaf bindings also tolerate ordinary parent siblings.
+        self.path.rmdir()
+        snapshot = storage.inspect(self.policy, self.selections)
+        marker = self.root / "sibling"
+        marker.mkdir()
+        marker.rmdir()
+        storage.revalidate(snapshot, self.policy, self.selections)
+
+    def test_public_storage_chain_keeps_gid_and_legacy_five_field_shape(self):
+        from catalog.install_operation import _storage_evidence, _canonical, _sha
+        result = _storage_evidence(self.policy, self.selections)
+        # This is the old six-field internal identity's published [:5] projection.
+        expected = []
+        for path in (*reversed(self.path.parents), self.path):
+            info = path.stat()
+            expected.append([info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid])
+        self.assertEqual(result[0]["chain"], expected)
+        self.assertTrue(all(len(identity) == 5 for identity in result[0]["chain"]))
+        legacy = [dict(result[0], chain=expected)]
+        self.assertEqual(_canonical(result), _canonical(legacy))
+        self.assertEqual(_sha(_canonical(result)), _sha(_canonical(legacy)))
 
     def test_owned_metadata_and_required_presence(self):
         from dataclasses import replace
@@ -207,13 +250,13 @@ class StoragePreflightTests(unittest.TestCase):
         from catalog import storage_preflight as storage
         self.assertTrue(hasattr(storage, "_phase"), "later phase validation is missing")
         required = {(phase, source) for phase in ("captured", "semantic", "reverse", "final")
-                    for source in ("final", "parent", "metadata-restored", "missing-appears",
+                    for source in ("final", "parent", "metadata", "metadata-restored", "missing-appears",
                                    "missing-restored", "policy", "selection", "mount",
                                    "free-space", "filesystem")}
         executed = set()
         for phase, source in sorted(required):
             with self.subTest(phase=phase, source=source):
-                # Independent fixtures prevent intentional ctime changes carrying across cases.
+                # Independent fixtures keep real replacements/permission changes isolated.
                 with tempfile.TemporaryDirectory(dir=self.root) as directory:
                     parent = Path(directory) / "parent"
                     parent.mkdir()
@@ -248,9 +291,10 @@ class StoragePreflightTests(unittest.TestCase):
                             parent.rename(Path(directory) / "old-parent")
                             parent.mkdir()
                             leaf.mkdir(mode=0o750)
-                        elif source == "metadata-restored":
+                        elif source in ("metadata", "metadata-restored"):
                             leaf.chmod(0o700)
-                            leaf.chmod(0o750)
+                            if source == "metadata-restored":
+                                leaf.chmod(0o750)
                         elif source == "missing-appears":
                             leaf.mkdir(mode=0o750)
                         elif source == "missing-restored":
@@ -267,8 +311,14 @@ class StoragePreflightTests(unittest.TestCase):
                     with patch.object(storage, "_phase", side_effect=mutate), patch.object(
                             storage, "_read_mountinfo", side_effect=mount_read), patch.object(
                             storage.os, "fstatvfs", side_effect=space):
-                        with self.assertRaises(storage.StorageRefusal):
-                            storage.inspect(policy, selected)
+                        # Governing plan supersedes ctime-only directory history:
+                        # restored permissions/absence are not attested. Persistent
+                        # wrong mode and actual path/mount changes still refuse.
+                        if source in ("metadata-restored", "missing-restored"):
+                            self.assertIsNotNone(storage.inspect(policy, selected))
+                        else:
+                            with self.assertRaises(storage.StorageRefusal):
+                                storage.inspect(policy, selected)
                     executed.add((phase, source))
         self.assertEqual(required, executed)
 
@@ -342,15 +392,17 @@ class StoragePreflightTests(unittest.TestCase):
         with self.assertRaises(StorageRefusal):
             revalidate(snapshot, changed, self.selections)
         self.path.chmod(0o700)
-        self.path.chmod(0o750)
         with self.assertRaises(StorageRefusal):
             revalidate(snapshot, self.policy, self.selections)
+        self.path.chmod(0o750)
+        # Directory ctime history alone is superseded; no transient-restoration
+        # attestation is promised when current identity/access match again.
+        self.assertIsNone(revalidate(snapshot, self.policy, self.selections))
         self.path.rmdir()
         snapshot = inspect(self.policy, self.selections)
         self.path.mkdir(mode=0o750)
         self.path.rmdir()
-        with self.assertRaises(StorageRefusal):
-            revalidate(snapshot, self.policy, self.selections)
+        self.assertIsNone(revalidate(snapshot, self.policy, self.selections))
 
     def test_hostile_policy_and_selection_containers_never_execute(self):
         from dataclasses import replace
@@ -449,10 +501,10 @@ class StoragePreflightTests(unittest.TestCase):
             if final[0]:
                 calls[0] += 1
                 if calls[0] == 2:
-                    # Mutate/restore an earlier path's parent after its last reopen.
-                    sibling = self.root / "transient"
-                    sibling.mkdir()
-                    sibling.rmdir()
+                    # Replace an earlier selected path after its last reopen.
+                    # Retained pathname checks must not rely on directory ctime.
+                    self.path.rename(self.root / "old-state")
+                    self.path.mkdir(mode=0o750)
             return original(fd, budget)
         with patch.object(storage, "_phase", side_effect=phase), patch.object(
                 storage, "_descriptor_mount_id", side_effect=identity):

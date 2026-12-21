@@ -33,8 +33,14 @@ are exposed. Full policy syntax uses the same parser as `ProjectMetadata`, and
 complete, unique, canonical ASCII, disjoint path selections use the production
 renderer validator. Returned authority and paths are copied, not caller aliases.
 
-Every component is opened without following links, fingerprinted by device,
-inode, type/mode, UID/GID and nanosecond ctime, and pinned during observation.
+Every directory component is opened without following links, fingerprinted by
+stable device, inode, type/mode and UID/GID, and pinned during observation.
+Ordinary entry creation/deletion in mutable application storage or shared
+ancestors changes directory ctime, not path identity; directory mtime/ctime is
+therefore not compared. Ephemeral private evidence uses those five identity
+fields directly, preserving the existing public operation-plan chain and approval
+digest shape, including GID. This does not change immutable catalog,
+configuration, Git or receipt file content/ctime custody checks.
 An absent application-owned leaf requires its exact existing parent; required
 external paths never become planned-absent evidence. Existing directories must
 match declared owner/group/mode and the application's UID/GID DAC access, not
@@ -56,10 +62,12 @@ filesystem identity remains exact; harmless free-byte variation is not drift.
 
 One bounded call comprises forward capture, semantic authority/mount checks,
 reverse observation, then final authority/mount/namespace/component-metadata
-checks. It ends at the last retained-metadata/deadline check, not at deployment.
+checks, including no-follow named-edge reopening under retained parent
+descriptors. It ends at the last retained-path/metadata/deadline check, not at deployment.
 This is point-in-time evidence, **not atomic multi-object isolation, a writer
-fence, or post-return immutability**. Unobserved changes that restore all
-kernel-visible evidence are not detectable. Later approved deployment must
+fence, or post-return immutability**. There is no hostile-root or transient
+permission-change attestation: changes restored before observation are not
+promised detectable. Later approved deployment must
 revalidate immediately before its first mutation. No plan, approval, publication,
 adapter, Docker, network, Homarr, or CLI behavior is added by this slice.
 
@@ -94,12 +102,21 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest catalog.tests.test_storage_pref
 ```
 
 The suite crosses every captured mutable source with later observation phases,
-including final validation, exercises mutation/restoration and late earlier-parent
-changes, charges exact cumulative budget boundaries, injects every observed read
-I/O call failure, rejects hostile DTO/container/evidence shapes without callbacks,
-and checks descriptor cleanup on success, refusal and interruption. Every case
-runs under process, network and publication-mutation tripwires. The reviewed
-Audiobookshelf policy and future source/filesystem-policy fixture are included.
+including final validation, accepts ordinary directory namespace activity and
+ctime-only restoration, and refuses current owner/mode/path/mount/space changes
+and late earlier-path replacement. It charges exact cumulative budget boundaries,
+injects every observed read I/O call failure, rejects hostile
+DTO/container/evidence shapes without callbacks, and checks descriptor cleanup
+on success, refusal and interruption. Every storage-only case runs under process,
+network and publication-mutation tripwires. The reviewed Audiobookshelf policy
+and future source/filesystem-policy fixture are included. The public regression
+below additionally uses inspected owned Git/Compose-config and synthetic runtime
+fixtures to verify fresh API/CLI status and duplicate execution during ordinary
+storage namespace activity, without extra Compose startup or receipt rewrites:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest catalog.tests.test_storage_status_churn -v
+```
 
 ## Read-only installation Git evidence (issue #391 slice 4a)
 
