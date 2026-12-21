@@ -84,6 +84,9 @@ class PresenterTests(unittest.TestCase):
         self.assertIn('UI preview — no installation', text)
         self.assertIn('SIMULATED', text)
         self.assertIn('no approval', text)
+        self.assertIn('http://192.168.50.10/', text)
+        self.assertIn('No need to configure DNS now', ' '.join(text.split()))
+        self.assertNotIn('https://wildstone.home.arpa', text)
         self.assertIn('Next, on your clients', text)
         for args in (['--preview', '--setup'], ['--preview', '--plan'],
                      ['--preview', '--policy', 'PRIVATE'], ['--preview', '--details']):

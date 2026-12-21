@@ -136,7 +136,8 @@ class Terminal:
             self.interval = previous
         self.section('SIMULATED completion sample — no services were installed or verified')
         self.success(['SIMULATED sample: five services/private HTTPS verified',
-                      'SIMULATED sample: boot gate installed/enabled offline, not cold-boot qualified'])
+                      'SIMULATED sample: boot gate installed/enabled offline, not cold-boot qualified'],
+                     ingress='192.168.50.10')
         self.text('End of UI preview — no installation; all example status above is SIMULATED.')
 
     def deployment_summary(self, ingress, subnet, uid, gid, missing, *, existing=False):
@@ -154,7 +155,7 @@ class Terminal:
             'Data and custody: /srv/wildstone configuration/application data; /var/lib/wildstone age custody; /run/wildstone private secret projection.',
             'Application directories: ' + str(uid) + ':' + str(gid) + ' (release-owned, not your login). Root authority creates/verifies local Git, encrypted technical credentials, a private installation receipt and the transient pinned Authelia digest helper.',
             'Downloads: ' + str(missing) + ' missing digest-pinned linux/amd64 images; registry cache growth has unknown size. Startup order: LLDAP -> Caddy -> Authelia -> Arcane -> Homarr.',
-            'Private access: Caddy alone publishes LAN TCP 80/443; LLDAP administration stays private. Arcane has host-root-equivalent Docker socket access and a separate local administrator.',
+            'Private access: Caddy alone publishes LAN TCP 80/443; HTTP serves a read-only landing page only at the detected IP. Existing hostname HTTPS routes remain for later application setup. LLDAP administration stays private. Arcane has host-root-equivalent Docker socket access and a separate local administrator.',
             'Boot: copy the verified release and enable the required secret gate before future Docker startup. A failed gate blocks Docker; SSH recovery stays independent. No reboot or Docker restart now.'])
 
         self.section('Safety and remaining setup')
@@ -169,23 +170,22 @@ class Terminal:
             self.text('Verified this run: ' + ('; '.join(verified) if verified else 'none') + '.')
             self.text('Preserve existing state. No automatic rollback, reset or retry. Inspect the last stage and bootstrap/OPERATOR.md before a fresh approved plan.')
 
-    def success(self, verified):
+    def success(self, verified, *, ingress=None):
         with self.reporting():
             self.section('BASIC-DEPLOYMENT-READY')
             self.text('Basic deployment complete; account setup PENDING.')
             self.summary(verified)
-            self.handoff()
+            self.handoff(ingress)
 
-    def handoff(self):
+    def handoff(self, ingress):
         self.section('Open your private homelab')
-        self.summary(['Homarr: https://wildstone.home.arpa — native setup pending',
-                      'Household sign-in: https://auth.wildstone.home.arpa',
-                      'Arcane: https://arcane.wildstone.home.arpa — independent local administrator'])
+        if ingress is not None:
+            self.command('http://' + ingress + '/')
+        self.text('Read-only LAN landing page. No DNS records or client CA trust are needed for this page; application access is separate.')
         self.section('Next, on your clients')
-        self.summary(['Point all three LAN DNS names to the reviewed ingress.',
-                      'Trust ONLY /srv/wildstone/config/platform/caddy/wildstone-local-root.crt; never export its private key.',
-                      'Use the private LLDAP tunnel to create your personal account/group, then complete Homarr native OIDC onboarding. No dashboard/ACL setup was performed.',
-                      'Arcane: sign in as wildstone-operator and change its native generated password. Existing accounts keep their credentials; no reset.'])
+        self.summary(['Bookmark the IP address. No need to configure DNS now.',
+                      'Account and application setup remain separate. No dashboard/ACL setup was performed; the landing page is not an administration console.',
+                      'When ready for secure application access, follow bootstrap/OPERATOR.md for account setup and the deferred hostname/HTTPS steps. Native applications are not served through the HTTP landing page.'])
         self.section('Keep recovery independent')
         self.text('Cold boot remains unqualified. Recovery: incomplete until independent age escrow, off-host backup and a tested restore. SSH/direct Compose remain recovery paths. Read bootstrap/OPERATOR.md and bootstrap/BOOT.md; stop Arcane and verify it stopped before custody/reset/restore.')
 

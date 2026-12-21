@@ -41,6 +41,9 @@ class MinimalTests(unittest.TestCase):
         self.assertNotIn('Done: ' + terminal_ui.ARCANE_STAGE, ' '.join(started[3].split()))
         self.assertFalse(any(t.name == 'wildstone-heartbeat' for t in threading.enumerate()))
         self.assertIn('Next, on your clients', output)
+        self.assertIn('http://192.168.50.10/', output)
+        self.assertNotIn('Point all three LAN DNS', output)
+        self.assertIn('Account and application setup remain separate', ' '.join(output.split()))
 
     def test_failed_readback_has_no_done_or_ready_and_no_private_error(self):
         from bootstrap import terminal_ui

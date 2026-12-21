@@ -172,9 +172,39 @@ the summary, not just the exit code. Exit 1 is refusal/failure/uncertainty, 2 is
 invalid invocation or missing root/terminal, and 3 leaves approved partial work
 in place. No automatic rollback, reset or retry follows.
 
-## 2. Set client DNS and trust
+## 2. Open your IP landing page — DNS can wait
 
-Point all three names at the reviewed private ingress:
+After basic deployment, open the exact `http://<detected-private-IP>/` URL printed
+by the installer from another device on that LAN. This serves a real read-only
+Wildstone start page through the existing Caddy HTTP port 80. No DNS records,
+client CA installation, hostname redirect, JavaScript or external page resources
+are needed. Bookmark it; no application credentials belong on plain HTTP.
+
+The page explains the installed foundation's roles and where to continue later.
+It is not Homarr, Arcane, a service-health dashboard or an account-creation API.
+Homarr's actual `AUTH_URL` and OIDC issuer use the existing HTTPS hostnames;
+Arcane's `ARCANE_APP_URL` also remains HTTPS. They are deliberately **not** proxied
+under the IP page: their native login/onboarding is a separate secure-access
+step, not a DNS-free capability established by the landing page's HTTP 200.
+
+Only the approved RFC1918 ingress authority and root path accept GET/HEAD on the
+HTTP landing route. Other hosts/paths/methods stay 404, and the existing HTTPS
+application routes, private bindings and loopback health endpoint are preserved.
+The page makes no claim that your browser has verified application access.
+
+### Existing prepared installations: no automatic migration
+
+This change alters canonical Caddy configuration bytes. A preparation made with
+an older renderer fails the existing exact-configuration verifier; the installer
+must refuse without replacing its configuration, custody or receipt. Do not rerun
+this candidate over the working VM to obtain the new page. Keep that VM intact;
+use a **separate fresh VM** for the new candidate trial. No updater, adoption,
+reset or automatic migration is included.
+
+### Deferred: secure application access
+
+You can stop at the IP page and return to these steps later. When you choose to
+use native application setup, point all three names at the reviewed private ingress:
 
 - `https://wildstone.home.arpa` — Homarr native setup/household hub.
 - `https://auth.wildstone.home.arpa` — Authelia household authentication.

@@ -652,7 +652,7 @@ def _configuration(settings):
             f'{key}={value}\n' for key, value in sorted((common | values).items())).encode()
     config[layout.repo / 'platform/identity/configuration.yml'] = (
         SOURCE / 'platform/identity/config/configuration.yml').read_bytes()
-    config[layout.repo / 'platform/caddy/Caddyfile'] = routes.render_caddyfile(manifest).encode()
+    config[layout.repo / 'platform/caddy/Caddyfile'] = routes.render_caddyfile(manifest, ingress=str(address)).encode()
     config[layout.repo / 'platform/caddy/dnsmasq.conf'] = routes.render_dnsmasq_fragment(manifest, address).encode()
     config[layout.repo / 'platform/caddy/routes.json'] = json.dumps({
         'schema_version': 1, 'certificate_mode': 'internal',
@@ -682,6 +682,8 @@ def plan(settings):
                 'identity/lldap', 'identity/authelia', 'caddy/data', 'caddy/config', 'homarr/appdata', 'arcane/data')],
             'files': [str(path) for path in sorted(config)],
             'routing_subnet': settings.routing_subnet,
+            'landing_url': 'http://' + settings.ingress + '/',
+            'landing_scope': 'read-only orientation; no DNS/client trust or native app login',
             'startup': ['lldap', 'caddy', 'authelia'],
             'configured_only': ['arcane', 'homarr'], 'reboot_qualified': False,
             'gates': ['private DNS and client trust', 'independent age escrow/backup',

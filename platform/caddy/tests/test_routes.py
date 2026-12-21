@@ -286,6 +286,20 @@ class NetworkAliasCollisionTests(ManifestTestCase):
 
 
 class RenderTests(ManifestTestCase):
+    def test_opt_in_landing_is_validated_and_deterministic(self) -> None:
+        manifest = self.load(valid_manifest())
+        rendered = render_caddyfile(manifest, ingress='192.168.50.10')
+        self.assertEqual(rendered, render_caddyfile(manifest, ingress='192.168.50.10'))
+        self.assertIn('host 192.168.50.10', rendered)
+        self.assertIn('path /\n', rendered)
+        self.assertIn('method GET HEAD', rendered)
+        self.assertIn('respond 404', rendered)
+        self.assertEqual(2, rendered.count('tls internal'))
+        self.assertNotIn('file_server', rendered)
+        for value in ('8.8.8.8', '127.0.0.1', '192.168.1.1"<script>'):
+            with self.subTest(value=value), self.assertRaises(ManifestError):
+                render_caddyfile(manifest, ingress=value)
+
     def test_render_is_deterministic_and_default_deny(self) -> None:
         document = valid_manifest()
         first = render_caddyfile(self.load(document))

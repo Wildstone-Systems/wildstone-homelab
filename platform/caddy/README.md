@@ -45,6 +45,42 @@ After CA replacement, validate the public certificate and recreate Homarr so
 Node loads the new anchor at process startup. A missing or stale root must fail
 closed rather than disabling certificate verification.
 
+## IP-first foundation landing
+
+The foundation calls this same renderer with its validated RFC1918 ingress.
+`http://<ingress>/` then serves a self-contained, read-only Wildstone orientation
+page with GET/HEAD, no hostname redirect and no DNS/client trust requirement.
+Only that numeric host and root path match. Other hosts/paths/methods retain
+404; HTTPS application and loopback health routes are unchanged. No extra port,
+container, file server, credentials, application login or setup API is added.
+The HTML is embedded in `routes.py`; its sole variable is the strictly validated
+canonical IPv4 address, never request headers or filesystem contents.
+
+The generic renderer remains default-deny without an explicit `--ingress`.
+For a standalone reviewed configuration, `render --ingress 192.168.50.10 ...`
+enables the same page; use the exact private address configured for Compose.
+Do not run standalone render over a foundation-managed installation: foundation
+owns its exact configuration/custody verification, and older prepared bytes must
+refuse rather than be rewritten. Trial the changed foundation on a separate
+fresh VM, leaving the existing working VM intact (see `bootstrap/OPERATOR.md`).
+
+An isolated non-Docker acceptance driver is available:
+
+```sh
+python3 -B bootstrap/tests/real_ip_landing.py \
+  --caddy /path/to/reviewed-user-owned-caddy \
+  --evidence /path/to/new-scratch-directory --browser
+```
+
+It adapts the real canonical Caddyfile, preserves the routes and changes only
+listeners, automatic redirects, HTTP protocols (no test UDP listener), admin and storage to an owned loopback profile.
+It demonstrates old IP 404 versus new GET/HEAD 200, hostile/unknown authority and
+path/method refusal, unchanged TLS/health config and desktop/mobile rendering.
+The optional browser uses Playwright/Chromium's explicit test-only HTTP transport
+to that Caddy listener; it does not edit DNS/routes/hosts files or proxy native
+applications. It does not qualify the real LAN socket, browser-to-VM access,
+native app onboarding, full installation or reboot. All owned processes stop.
+
 ## Route manifest
 
 The exact schema is:

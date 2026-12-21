@@ -222,7 +222,67 @@ def check_network_alias_collisions(manifest: Manifest, network: str) -> None:
         )
 
 
-def render_caddyfile(manifest: Manifest) -> str:
+def render_landing_page(ingress: str) -> str:
+    """Read-only public-safe orientation; no app sessions or dynamic health claims.
+
+    Only a canonical RFC1918 address enters this constant HTML. Keep it inline so
+    the route renderer, boot inventory and extracted runtime share one authority.
+    """
+    address = str(validate_ingress_address(ingress))
+    return '''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wildstone · Your private homelab</title>
+<style>
+:root { color-scheme: dark; font-family: system-ui, sans-serif; color: #e9edf5; background: #101724; }
+* { box-sizing: border-box; }
+body { margin: 0; line-height: 1.65; }
+main { max-width: 960px; margin: auto; padding: 48px 24px; }
+.brand { letter-spacing: .2em; font-weight: 750; color: #9dd9c8; }
+.tag { display: inline-block; padding: 4px 12px; border: 1px solid #425568; border-radius: 30px; font-size: .85rem; }
+h1 { font-size: clamp(2rem, 6vw, 3.5rem); line-height: 1.12; margin: 28px 0 16px; }
+h2 { font-size: 1.2rem; }
+p { color: #c3cddd; }
+.address { display: block; color: #a9e6d2; font-size: clamp(1rem, 4vw, 1.4rem); overflow-wrap: anywhere; }
+.hero { padding: 24px 0 32px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 20px; }
+article { background: #1a2535; border: 1px solid #35475d; border-radius: 16px; padding: 24px; }
+.step { color: #a9e6d2; font-weight: 700; }
+footer { margin-top: 32px; border-top: 1px solid #35475d; padding-top: 20px; font-size: .9rem; }
+</style>
+</head>
+<body><main>
+<header><span class="brand">WILDSTONE</span></header>
+<section class="hero" aria-labelledby="welcome">
+<span class="tag">PRIVATE-LAN START PAGE</span>
+<h1 id="welcome">Your homelab starts here.</h1>
+<p>You reached the Wildstone landing page through your server's private IP.
+No DNS records or client CA trust are needed to open this page.</p>
+<code class="address">http://''' + address + '''/</code>
+</section>
+<div class="grid">
+<article><span class="step">01 / YOU ARE HERE</span><h2>A simple place to start</h2>
+<p>Bookmark this address on your LAN. This read-only page explains what comes next;
+it does not report service health or configure your server.</p></article>
+<article><span class="step">02 / WHEN YOU ARE READY</span><h2>Accounts and applications</h2>
+<p>Account and application setup remain separate. Homarr is the household hub;
+Arcane is the container administrator. Their native sign-in and setup are not
+available through this HTTP page.</p></article>
+<article><span class="step">03 / KEEP IT PRIVATE</span><h2>Continue securely, later</h2>
+<p>No need to configure DNS now. Keep the installer result for the next session.
+When you choose to set up applications, use the secure-access and account steps
+in <code>bootstrap/OPERATOR.md</code> from your installer bundle.</p></article>
+</div>
+<footer><p>This is a plain HTTP information page, not an administration console.
+Do not enter credentials here. Application HTTPS routes and sign-in protections
+remain separate. Backups, account setup and cold-boot qualification are not
+confirmed by this page.</p></footer>
+</main></body></html>'''
+
+
+def render_caddyfile(manifest: Manifest, *, ingress: str | None = None) -> str:
     """Render deterministic Caddy configuration with no fallback upstream."""
     sections = [
         "{\n"
@@ -239,6 +299,32 @@ def render_caddyfile(manifest: Manifest) -> str:
         "}",
         "http:// {\n\trespond 404\n}",
     ]
+    if ingress is not None:
+        address = str(validate_ingress_address(ingress))
+        # Keep the existing default deny site; match only this authority, root
+        # path and read methods. No file serving, app proxy or hostname redirect.
+        sections[2] = (
+            'http:// {\n'
+            '\t@landing {\n'
+            f'\t\thost {address}\n'
+            '\t\tpath /\n'
+            '\t\tmethod GET HEAD\n'
+            '\t}\n'
+            '\thandle @landing {\n'
+            '\t\theader {\n'
+            '\t\t\tContent-Type "text/html; charset=utf-8"\n'
+            '\t\t\tCache-Control "no-store"\n'
+            '\t\t\tContent-Security-Policy "default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'; frame-ancestors \'none\'"\n'
+            '\t\t\tX-Content-Type-Options "nosniff"\n'
+            '\t\t\tReferrer-Policy "no-referrer"\n'
+            '\t\t}\n'
+            '\t\trespond 200 {\n'
+            '\t\t\tbody <<LANDING\n'
+            + render_landing_page(address) + '\nLANDING\n'
+            '\t\t}\n'
+            '\t}\n'
+            '\thandle {\n\t\trespond 404\n\t}\n}'
+        )
     for route in sorted(manifest.routes, key=lambda item: (item.host, item.name)):
         sections.append(
             f"{route.host} {{\n"
@@ -317,6 +403,7 @@ def _parser() -> argparse.ArgumentParser:
     render = subcommands.add_parser("render", help="render a validated Caddyfile")
     render.add_argument("--routes", required=True, type=Path)
     render.add_argument("--output", required=True, type=Path)
+    render.add_argument("--ingress", help="RFC1918 address for the read-only HTTP landing page")
     return parser
 
 
@@ -344,7 +431,7 @@ def main(arguments: list[str] | None = None) -> int:
                 "cannot write rendered dnsmasq configuration",
             )
         if options.command == "render":
-            _atomic_write(options.output, render_caddyfile(manifest))
+            _atomic_write(options.output, render_caddyfile(manifest, ingress=options.ingress))
     except ManifestError as error:
         if str(error).startswith("cannot write rendered "):
             _fail(str(error))

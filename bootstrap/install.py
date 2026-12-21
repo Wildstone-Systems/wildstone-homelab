@@ -578,7 +578,7 @@ def _setup(policy_path=None, *, _commission=False, details=False):
         print = report_output
         if not _commission:
             if basic_ready:
-                ui.success(verified)
+                ui.success(verified, ingress=settings.ingress)
             else:
                 ui.failure(ui.failed_stage or (attempted if attempted != 'none' else 'inspection or approval'), verified)
                 ui.report('Boot gate: installed/enabled offline; cold-boot qualification remains outstanding.'
@@ -677,7 +677,8 @@ Prerequisites (NOT verified):
   Default 10 GiB free-space guard is provisional headroom, not a qualified minimum;
   /srv/wildstone is the default state root. Never create substitute media directories.
 - Confirmed private ingress address, available TCP 80/443 and loopback 127.0.0.1:17170,
-  DNS for household/auth/Arcane names, synchronized time, and client CA trust.
+  and synchronized time. Initial read-only HTTP landing needs no DNS records/client CA trust.
+  Application hostname DNS and client CA trust can be configured later.
 - Reviewed configuration, complete secret projection and external wildstone-routing network.
 
 Read-only host inspection is a separate existing command:
@@ -701,13 +702,14 @@ verification permits atomic exclusive creation; existing bytes are preserved.
 
 Intended foundation dependency order (not shell commands):
 1. LLDAP — platform/identity/compose.yaml; directory, verified private SSH-tunnel administration.
-2. Caddy — platform/caddy/compose.yaml; private HTTPS routing and public CA root.
+2. Caddy — platform/caddy/compose.yaml; read-only landing at http://<detected-private-IP>/,
+   no DNS required; existing private HTTPS application routes and public CA root retained.
 3. Authelia — platform/identity/compose.yaml; healthy LLDAP required, OIDC for Homarr.
    LLDAP and Authelia share one Compose project; this is not a second Compose model.
 4. Arcane — platform/arcane/compose.yaml; separate local administrator;
    Docker socket access is host-root-equivalent, not household Owner authority.
 5. Homarr — platform/homarr/compose.yaml; identity, routing and public CA trust required.
-   Intended landing page: https://wildstone.home.arpa (not a readiness claim).
+   Deferred native application URL: https://wildstone.home.arpa (not the IP landing page).
    Native setup page; account setup PENDING. No automatic claims, groups, boards or ACL writes.
 
 --setup supports bounded approved prerequisite acquisition, foundation deployment,
