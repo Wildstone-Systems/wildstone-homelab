@@ -1303,15 +1303,24 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
     _git(budget, repository, "commit", "-q", "-m", "generic configuration authority")
     checkpoint("managed-publication")
 
+    boundary("managed-inventory")
     managed_source = root / ("source-managed-" + os.urandom(8).hex())
     managed_allowlist = _write_inventory(managed_source, rendered.inventory)
+    boundary("managed-request")
     reference = CatalogReference(entry.catalog_project_id, entry.catalog_project_version, entry.catalog_project_digest)
     managed_request = _request(
         managed_source, managed_allowlist, "render-project", _SERVICE_MANAGED,
         repository, transactions, catalog_path, catalog_root, reference, assignments,
     )
+    boundary("managed-publish")
     managed = _publish_request(budget, managed_request)
-    if managed.state != "managed" or _states(repository, catalog_path, known_hosts, budget)["render-project"] != "managed":
+    boundary("managed-result-state")
+    if managed.state != "managed":
+        raise _refused()
+    boundary("managed-classifier")
+    managed_states = _states(repository, catalog_path, known_hosts, budget)
+    boundary("managed-classifier-result")
+    if managed_states["render-project"] != "managed":
         raise _refused()
     checkpoint("modified-source")
 
@@ -1521,6 +1530,8 @@ _WORKER_STAGES = {
 
 _QUALIFICATION_BOUNDARIES = frozenset({
     "unknown", "setup", "catalog-render", "git-bootstrap", "managed-publication",
+    "managed-inventory", "managed-request", "managed-publish", "managed-result-state",
+    "managed-classifier", "managed-classifier-result",
     "modified-source", "dirty-observation", "pending-cleanup", "conflict-setup",
     "custom-render", "conflict-refusal", "conflict-cleanup", "custom-publication",
     "modified-publication", "backup-evidence", "bundle-restore", "restore-validation",

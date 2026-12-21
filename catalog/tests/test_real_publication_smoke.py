@@ -542,6 +542,60 @@ class RealPublicationSmokeTests(unittest.TestCase):
                     )
             self.assertEqual(stages, ["setup", "catalog-render"])
 
+    def test_managed_phase_refusals_identify_only_fixed_state_only_boundaries(self) -> None:
+        from types import SimpleNamespace
+        from catalog.tests import real_publication_smoke as smoke
+
+        cases = (
+            ("inventory", "managed-inventory"), ("request", "managed-request"),
+            ("publish", "managed-publish"), ("result-state", "managed-result-state"),
+            ("classifier-call", "managed-classifier"),
+            ("classifier-result", "managed-classifier-result"),
+            ("success", "modified-source"),
+        )
+        class ManagedComplete(BaseException):
+            pass
+
+        for failure, expected in cases:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                entry = SimpleNamespace(catalog_project_id="render-project",
+                    catalog_project_version="1", catalog_project_digest="1" * 64)
+                stages = []
+                def stage(name, revalidate=False):
+                    stages.append((name, revalidate))
+                    if name == "modified-source":
+                        raise ManagedComplete
+                def action(name, result):
+                    if failure == name:
+                        raise LookupError("/private/attacker-material")
+                    return result
+                with mock.patch.object(smoke, "_catalog_fixture", return_value=(
+                            root / "catalog", root / "catalog.json", entry, mock.Mock())), \
+                        mock.patch.object(smoke, "_git", return_value=""), \
+                        mock.patch.object(smoke, "_write_inventory",
+                            side_effect=lambda *_: action("inventory", root / "allowlist")), \
+                        mock.patch.object(smoke, "_request",
+                            side_effect=lambda *_: action("request", object())), \
+                        mock.patch.object(smoke, "_publish_request", side_effect=lambda *_:
+                            action("publish", SimpleNamespace(state=
+                                "custom" if failure == "result-state" else "managed"))), \
+                        mock.patch.object(smoke, "_states", side_effect=lambda *_:
+                            action("classifier-call", {"render-project":
+                                "modified" if failure == "classifier-result" else "managed"})) as classify, \
+                        mock.patch.object(smoke.subprocess, "Popen", side_effect=AssertionError("no spawn")):
+                    with self.assertRaises((LookupError, smoke.SmokeError, ManagedComplete)):
+                        smoke._qualification(root, mock.Mock(), stage)
+                self.assertEqual(stages[-1][0], expected)
+                self.assertEqual(classify.call_count,
+                                 int(failure in {"classifier-call", "classifier-result", "success"}))
+                self.assertEqual(sum(revalidate for _, revalidate in stages),
+                                 4 if failure == "success" else 3)
+                if failure != "success":
+                    self.assertFalse(stages[-1][1])
+                    payload = smoke._worker_failure_payload(5, expected, smoke.SmokeError())
+                    self.assertEqual(payload, f"!5|{expected}|SmokeError|none".encode("ascii"))
+
     def test_boundary_markers_preserve_twelve_checkpoint_revalidations(self) -> None:
         import ast
         import copy
@@ -580,7 +634,9 @@ class RealPublicationSmokeTests(unittest.TestCase):
         self.assertEqual(owned.revalidate.call_count, 12)
         self.assertEqual(sum(bool(args[1]) for args in observed), 12)
         self.assertEqual([args[0] for args in observed if not args[1]], [
-            "catalog-render", "custom-render", "conflict-refusal", "backup-evidence", "bundle-restore",
+            "catalog-render", "managed-inventory", "managed-request", "managed-publish",
+            "managed-result-state", "managed-classifier", "managed-classifier-result",
+            "custom-render", "conflict-refusal", "backup-evidence", "bundle-restore",
         ])
 
     def test_supervisor_enforces_first_over_wall_process_fs_and_output(self) -> None:
