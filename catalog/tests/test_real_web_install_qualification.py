@@ -378,6 +378,21 @@ class SSHObservationTests(unittest.TestCase):
              patch.object(h.http.client, 'HTTPConnection', return_value=client), self.assertRaises(h.QualificationError):
             fixture.check_unreachable(access)
 
+    def test_pinned_native_bootstrap_base_path_is_readonly_not_blanket_blocked(self):
+        from catalog.tests import real_web_install_qualification as h
+        base = 'http://127.0.0.1:18765'
+        # Upstream 1430c9f client/nuxt.config.js + pages/login.vue:
+        # default router/axios base /audiobookshelf, anonymous GET /status.
+        for path in ('/audiobookshelf/', '/audiobookshelf/login', '/audiobookshelf/status',
+                     '/audiobookshelf/_nuxt/bootstrap.js', '/audiobookshelf/icon.svg'):
+            with self.subTest(path=path):
+                self.assertTrue(h.native_request_allowed('GET', base + path, base))
+        for method, path in [('POST', '/audiobookshelf/init'), ('POST', '/audiobookshelf/login'),
+                             ('POST', '/audiobookshelf/api/authorize'), ('GET', '/audiobookshelf/api/users'),
+                             ('GET', '/audiobookshelf/logout')]:
+            with self.subTest(method=method, path=path):
+                self.assertFalse(h.native_request_allowed(method, base + path, base))
+
     def test_native_browser_boundary_refuses_writes_api_and_other_origins(self):
         from catalog.tests import real_web_install_qualification as h
         base = 'http://127.0.0.1:18765'
@@ -619,6 +634,72 @@ class BrowserDriverTests(unittest.TestCase):
                                   'failure_type': 'ModuleNotFoundError' if fault == 'import' else 'TypeError'}, observed)
                 self.assertNotIn(secret, json.dumps(observed))
 
+    def test_native_status_precedes_dom_and_failures_keep_redacted_transport_evidence(self):
+        from catalog.tests import real_web_install_qualification as h
+        import contextlib
+        import json
+        import os
+        import tempfile
+        import types
+        from pathlib import Path
+        for fault, boundary in [('connect', 'native-http-status'), ('http', 'native-http-status'),
+                                ('status', 'native-http-status'), ('navigation', 'native-navigation'),
+                                ('form', 'native-form-wait'), ('post-init', 'native-status-after-form'), (None, None)]:
+            events, handlers = [], {}
+            def fail(): raise TimeoutError('REPLACED-private-url-body-key')
+            def wait_for(*, state):
+                events.append('form')
+                if fault == 'form': fail()
+            element = types.SimpleNamespace(wait_for=wait_for, count=lambda: 2); element.first = element
+            def goto(url, *, wait_until):
+                events.append('goto')
+                if fault == 'navigation': fail()
+                if fault == 'form':
+                    for _ in range(300):
+                        handlers['requestfailed'](types.SimpleNamespace(resource_type='script'))
+                        handlers['response'](types.SimpleNamespace(status=503))
+            page = types.SimpleNamespace(set_default_timeout=lambda value: None,
+                on=lambda event, handler: handlers.update({event: handler}), goto=goto,
+                locator=lambda selector: element, title=lambda: 'Audiobookshelf')
+            def get(url, *, timeout, max_redirects):
+                events.append('get')
+                self.assertEqual('http://127.0.0.1:18765/status', url)
+                self.assertLessEqual(timeout, 30000); self.assertEqual(0, max_redirects)
+                if fault == 'connect': fail()
+                return types.SimpleNamespace(status=503 if fault == 'http' else 200, json=lambda: {
+                    'app': 'audiobookshelf', 'serverVersion': 'REPLACED-private-body' if fault == 'status' else '2.38.0',
+                    'isInit': fault == 'post-init' and events.count('get') > 1})
+            context = types.SimpleNamespace(new_page=lambda *, background=None: page,
+                route=lambda pattern, handler: None, route_web_socket=lambda pattern, handler: None,
+                request=types.SimpleNamespace(get=get))
+            def new_context(*, storage_state=None, service_workers=None, viewport=None): return context
+            browser = types.SimpleNamespace(version='161.0.8219.4', new_context=new_context, close=lambda: None)
+            @contextlib.contextmanager
+            def playwright(): yield types.SimpleNamespace(chromium=types.SimpleNamespace(launch=lambda *, headless, chromium_sandbox: browser))
+            fake = types.ModuleType('playwright.sync_api'); fake.sync_playwright = playwright
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                spec = Path(temp) / 'spec.json'; spec.write_text('{"native_url":"http://127.0.0.1:18765"}')
+                with patch.dict('sys.modules', {'playwright.sync_api': fake}), patch.object(h.os, 'geteuid', return_value=1000), \
+                     patch.dict(os.environ, {'CATALOG_OWNED_BROWSER': '1'}):
+                    observed = h.browser_step('native', spec)
+                self.assertEqual('get', events[0], 'transport must be probed before any DOM wait')
+                self.assertNotIn('REPLACED', json.dumps(observed))
+                if boundary:
+                    self.assertEqual(boundary, observed['boundary'])
+                    if fault in ('connect', 'http', 'status'): self.assertNotIn('goto', events)
+                    if fault == 'connect': self.assertNotIn('native_http', observed)
+                    if fault in ('http', 'status'):
+                        self.assertEqual({'status': 503 if fault == 'http' else 200}, observed['native_http'])
+                    if fault == 'post-init': self.assertNotIn('first_run', observed)
+                    if fault in ('navigation', 'form'):
+                        self.assertEqual({'status': 200, 'first_run': {'server_version': '2.38.0', 'is_init': False}}, observed['native_http'])
+                    if fault == 'form':
+                        self.assertEqual(255, observed['native_requests']['failed_script'])
+                        self.assertEqual(255, observed['native_requests']['http_error'])
+                else:
+                    self.assertEqual(['get', 'goto', 'form', 'get'], events)
+                    self.assertFalse(observed['first_run']['is_init'])
+
     def test_native_browser_installs_readonly_routes_before_visiting_documented_url(self):
         from catalog.tests import real_web_install_qualification as h
         import contextlib
@@ -638,7 +719,7 @@ class BrowserDriverTests(unittest.TestCase):
         context = types.SimpleNamespace(new_page=lambda *, background=None: page,
             route=lambda pattern, handler: events.append(('route', handler)),
             route_web_socket=lambda pattern, handler: events.append(('websocket', handler)),
-            request=types.SimpleNamespace(get=lambda url: events.append(('get', url)) or response))
+            request=types.SimpleNamespace(get=lambda url, *, timeout, max_redirects: events.append(('get', url)) or response))
         def new_context(*, storage_state=None, service_workers=None, viewport=None):
             context_options.append(viewport)
             return context
@@ -652,8 +733,8 @@ class BrowserDriverTests(unittest.TestCase):
                  patch.dict(os.environ, {'CATALOG_OWNED_BROWSER': '1'}):
                 observed = h.browser_step('native', spec)
         self.assertEqual([{'width': 1360, 'height': 980}], context_options)
-        self.assertEqual(['route', 'websocket', 'goto', 'get'], [event[0] for event in events])
-        self.assertEqual('http://127.0.0.1:18765', events[2][1])
+        self.assertEqual(['route', 'websocket', 'get', 'goto', 'get'], [event[0] for event in events])
+        self.assertEqual('http://127.0.0.1:18765', events[3][1])
         self.assertFalse(observed['first_run']['is_init'])
         handler = events[0][1]
         for method, path, expected in [('GET', '/', 'continue'), ('POST', '/init', 'abort'), ('GET', '/api/users', 'abort')]:

@@ -472,14 +472,21 @@ def private_write(path, value):
 
 def native_request_allowed(method, url, native_url):
     parsed, expected = urlsplit(url), urlsplit(native_url)
+    # Pinned 1430c9f client/nuxt.config.js defaults router AND axios base to
+    # /audiobookshelf. Server.js serves the same static/status routes at root.
+    path = parsed.path
+    if path == '/audiobookshelf': path = '/'
+    elif path.startswith('/audiobookshelf/'): path = path[len('/audiobookshelf'):]
     return (method == 'GET' and (parsed.scheme, parsed.netloc) == (expected.scheme, expected.netloc)
-            and (parsed.path in ('/', '/login', '/init', '/status', '/favicon.ico', '/manifest.json')
-                 or parsed.path.startswith(('/_nuxt/', '/static/', '/icons/'))))
+            and (path in ('/', '/login', '/init', '/status', '/favicon.ico', '/manifest.json',
+                          '/icon.svg', '/ios_icon.png', '/icon192.png')
+                 or path.startswith(('/_nuxt/', '/static/', '/icons/'))))
 
 
 def browser_step(step, spec_path):
     """Unprivileged child; only the production HTTP/browser seam is used."""
     substage = 'guard'
+    native_http = native_requests = None
     try:
         require(os.geteuid() != 0, 'browser must be unprivileged')
         require(os.environ.get('CATALOG_OWNED_BROWSER') == '1', 'internal browser opt-in required')
@@ -509,17 +516,42 @@ def browser_step(step, spec_path):
                     require(spec['native_url'] == 'http://127.0.0.1:18765', 'documented native URL differs')
                     # A real SSH forward transports bytes, not a filtering HTTP relay.
                     # Keep the qualification browser itself strictly read-only.
-                    context.route('**/*', lambda route: route.continue_() if native_request_allowed(
-                        route.request.method, route.request.url, spec['native_url']) else route.abort())
+                    # These counts retain no URL, error message, body or key;
+                    # a blocked/failed request is evidence, not an assumed cause.
+                    native_requests = dict(blocked=0, failed_document=0, failed_script=0, failed_other=0, http_error=0)
+                    def count(key): native_requests[key] = min(255, native_requests[key] + 1)
+                    def route_native(route):
+                        if native_request_allowed(route.request.method, route.request.url, spec['native_url']):
+                            route.continue_()
+                        else:
+                            count('blocked'); route.abort()
+                    def request_failed(request):
+                        kind = request.resource_type if request.resource_type in ('document', 'script') else 'other'
+                        count('failed_' + kind)
+                    context.route('**/*', route_native)
                     context.route_web_socket('**/*', lambda websocket: websocket.close())
+                    page.on('requestfailed', request_failed)
+                    page.on('response', lambda response: count('http_error') if response.status >= 400 else None)
+                    # Pinned Server.js anonymous GET /status reads init/settings.
+                    # Probe the actual SSH forward before waiting for frontend JS.
+                    substage = 'native-http-status'
+                    response = context.request.get(spec['native_url'] + '/status', timeout=15000, max_redirects=0)
+                    native_http = {'status': response.status}
+                    require(response.status == 200, 'native browser status HTTP differs')
+                    native_http['first_run'] = verify_first_run(response.json())
+                    substage = 'native-navigation'
                     page.goto(spec['native_url'], wait_until='domcontentloaded')
+                    substage = 'native-form-wait'
                     page.locator('input[type=password]').first.wait_for(state='visible')
                     require('audiobookshelf' in page.title().lower(), 'native browser title differs')
-                    substage = 'api'
-                    response = context.request.get(spec['native_url'] + '/status')
+                    # No form submission. Confirm the native state is still uninitialized.
+                    substage = 'native-status-after-form'
+                    response = context.request.get(spec['native_url'] + '/status', timeout=15000, max_redirects=0)
                     require(response.status == 200, 'native browser status HTTP differs')
                     observed = verify_first_run(response.json())
-                    return {'browser_version': browser_version, 'first_run': observed, 'password_fields': page.locator('input[type=password]').count()}
+                    return {'browser_version': browser_version, 'first_run': observed,
+                            'password_fields': page.locator('input[type=password]').count(),
+                            'native_http': native_http, 'native_requests': dict(native_requests)}
                 substage = 'navigation'
                 page.goto(URL)
                 page.locator('.app-row').first.wait_for(state='visible')
@@ -578,8 +610,11 @@ def browser_step(step, spec_path):
                         raise
     except BaseException as error:
         # Fixed operation label and bounded class only, never exception text.
-        return {'result': 'browser_failed', 'boundary': substage,
-                'failure_type': type(error).__name__[:64]}
+        failure = {'result': 'browser_failed', 'boundary': substage,
+                   'failure_type': type(error).__name__[:64]}
+        if native_http is not None: failure['native_http'] = native_http
+        if native_requests is not None: failure['native_requests'] = dict(native_requests)
+        return failure
 
 
 def load_transport():
@@ -711,6 +746,10 @@ def execute(args):
             report.setdefault('browser_failures', []).append({'step': step, 'backend_result': backend_result,
                 'boundary': value.get('boundary', 'driver'), 'failure_type': value.get('failure_type', 'none'),
                 'category': 'bounded browser operation failed'})
+            if step == 'native':
+                # Only the child's fixed-shape, redacted transport/counter fields.
+                for key in ('native_http', 'native_requests'):
+                    if key in value: report['browser_failures'][-1][key] = value[key]
             raise QualificationError('browser failed; no retry')
         return value
 
