@@ -10,14 +10,14 @@ Requirements prepared by CI, not this program: Compose 2.40.3 at the explicit
 Chromium 161.0.8219.4 (Playwright revision 1260),
 root/CAP_SYS_ADMIN, /usr/bin/docker + mount/findmnt/umount/setpriv, existing
 /usr/bin/ssh, /usr/bin/ssh-keygen, /usr/sbin/sshd, root-owned non-writable
-/run/sshd, and an unlocked unprivileged runner account accepting public keys.
-No host SSH service is started, stopped or reconfigured. --python must be its
-accessible qualification venv. Before scratch, local-shadow lock/account-expiry
-and shell eligibility are checked read-only, with fixed redacted failures. Before
-any application/runtime/mount/network effects, an independent owned generated-key
-SSH fixture verifies actual authentication; static checks alone do not prove it.
-No account/password or host SSH configuration is changed, and no shadow data is
-printed. The auth probe creates only owned fixture files/listeners/processes.
+/run/sshd, and an unprivileged runner account allowed by native Ubuntu SSH/PAM
+policy. No host SSH service is started, stopped or reconfigured. --python must be
+its accessible qualification venv. Before any application/runtime/mount/network
+effects, an independent owned generated-key SSH fixture verifies actual public-key
+authentication with UsePAM yes. Native account denials fail closed; the harness
+neither reads shadow/password data nor implements lock/expiry/shell policy. No
+account, password, PAM file or host SSH configuration is changed. The auth probe
+creates only owned fixture files/listeners/processes.
 Use PLAYWRIGHT_BROWSERS_PATH through --browser-cache for an explicit shared
 browser cache. Automated test clicks authorize ONLY the disposable fixture.
 
@@ -165,34 +165,6 @@ def ssh_preflight():
             'SSH prerequisite gap: existing root-owned non-writable /run/sshd required; not created by harness')
 
 
-def require_ssh_account(account):
-    """Local-shadow account predicates only; not a claim of working SSH auth.
-
-    Ubuntu 1:9.6p1-3ubuntu13 source (archive.ubuntu.com/ubuntu/pool/main/o/openssh/):
-    configure.ac Linux LOCKED_PASSWD_PREFIX is "!"; platform.c calls
-    auth_shadow_acctexpired (auth-shadow.c: expiry < UTC epoch day, -1 disabled).
-    auth.c allowed_user requires a regular shell with any execute bit, default
-    /bin/sh. Password aging is in auth-passwd.c, not this publickey-only -N path;
-    session.c do_nologin is not invoked (MaxSessions 0). Never infer that all '*'
-    markers lock Linux public-key accounts. Missing local shadow authority fails
-    closed instead of guessing NSS policy. An owned SSH auth probe below checks
-    actual fixture eligibility before application/runtime effects.
-    """
-    gap = 'SSH prerequisite gap: selected account eligibility unverified'
-    try:
-        require(account.pw_uid != 0, gap)
-        with Path('/etc/shadow').open(encoding='utf-8') as stream:
-            fields = next((line.rstrip('\n').split(':') for line in stream
-                           if line.split(':', 1)[0] == account.pw_name), None)
-        require(fields is not None and len(fields) == 9 and not fields[1].startswith('!'), gap)
-        expiry = int(fields[7]) if fields[7] else -1
-        require(expiry == -1 or expiry >= int(time.time() // 86400), gap)
-        shell = Path(account.pw_shell or '/bin/sh').stat()
-        require(stat.S_ISREG(shell.st_mode) and shell.st_mode & 0o111, gap)
-    except (OSError, ValueError, StopIteration, QualificationError):
-        raise QualificationError(gap) from None
-
-
 def tcp_listeners(port):
     rows = []
     for family in ('tcp', 'tcp6'):
@@ -285,8 +257,13 @@ class SSHFixture:
         """No session/target request: observe post-auth local forwarding only.
 
         ssh.c calls ssh_session2/ssh_init_forwarding after ssh_login. This
-        catches NSS/host access policy and actual generated-key authentication
+        catches native account policy and actual generated-key authentication
         failures before application effects, without inventing their policies.
+        Ubuntu 1:9.6p1-3ubuntu13 debian-config.patch uses UsePAM yes;
+        auth.c allowed_user skips platform_locked_account when PAM is enabled,
+        but monitor.c still requires PAM account acceptance after public-key
+        authentication (auth-pam.c do_pam_account -> pam_acct_mgmt). Password
+        and keyboard-interactive authentication remain disabled in our fixture.
         The held, non-listening loopback target is not a product handoff.
         """
         try:
@@ -401,7 +378,7 @@ class SSHFixture:
             'HostKey ' + q(self.root / 'host'), 'PidFile ' + q(self.root / 'sshd.pid'),
             'AuthorizedKeysFile ' + q(self.root / 'authorized_keys'),
             'AllowUsers ' + self.account.pw_name, 'AuthenticationMethods publickey',
-            'PasswordAuthentication no', 'KbdInteractiveAuthentication no', 'UsePAM no',
+            'PasswordAuthentication no', 'KbdInteractiveAuthentication no', 'UsePAM yes',
             'PermitRootLogin no', 'StrictModes yes', 'AllowTcpForwarding local',
             'PermitOpen ' + self.address + ':80 127.0.0.1:' + str(self.fault_port),
             'AllowStreamLocalForwarding no', 'GatewayPorts no', 'X11Forwarding no',
@@ -594,7 +571,6 @@ def execute(args):
     ssh_preflight()
     account = pwd.getpwnam(args.browser_user)
     require(account.pw_uid != 0, 'unprivileged browser account required')
-    require_ssh_account(account)
     for executable in (args.python, args.compose, '/usr/bin/docker', '/usr/bin/mount',
                        '/usr/bin/umount', '/usr/bin/findmnt', '/usr/bin/setpriv'):
         require(Path(executable).is_absolute() and os.access(executable, os.X_OK), 'required executable missing')
@@ -740,7 +716,7 @@ def execute(args):
         ssh_auth_fixture = SSHFixture(auth_root, account, run, transport, '127.0.0.1')
         ssh_auth_fixture.start()
         ssh_auth_fixture.check_authentication()
-        report['ssh_account_preflight'] = 'local-shadow-predicates-and-owned-fixture-authentication-verified'
+        report['ssh_account_preflight'] = 'owned-fixture-publickey-authentication-observed; native-PAM-account-checks'
         # Keep the independent daemon owned until final cleanup, but its probe
         # client is already stopped. No app endpoint or product-path credit here.
         report['stage'] = 'setup'

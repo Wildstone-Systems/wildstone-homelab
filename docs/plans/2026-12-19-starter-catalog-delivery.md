@@ -103,3 +103,11 @@ runner so the real browser/SSH/application path can be exercised without first
 requiring the whole legacy-compatible suite to pass. Its result is experiment
 evidence, never release clearance; required PR checks remain unconditional and
 must pass before delivery. Retain scan-gated closed diagnostics on failure.
+
+SSH-fixture scope correction: require successful native SSH authentication before
+application, Docker, mount, network or publication effects, not before every
+owned fixture scratch write. Do not implement a second account/password policy
+or read shadow hashes. The temporary key-only listener uses existing Ubuntu PAM
+account policy without editing PAM files, unlocking users, or configuring the
+host SSH service. Native account denial remains a failed experiment before
+application effects; client/host-key trust and loopback restrictions remain.

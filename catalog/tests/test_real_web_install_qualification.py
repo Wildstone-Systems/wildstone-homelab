@@ -94,44 +94,14 @@ class EvidenceTests(unittest.TestCase):
                            {'target': '/owned', 'source': 'tmpfs', 'fstype': 'tmpfs', 'id': 4})
 
 
-class SSHAccountEligibilityTests(unittest.TestCase):
+class SSHNativePolicyTests(unittest.TestCase):
     def account(self, **changes):
         import types
-        return types.SimpleNamespace(**dict(dict(pw_name='fixture', pw_uid=1000, pw_gid=1000, pw_shell='/bin/sh'), **changes))
+        return types.SimpleNamespace(**dict(dict(pw_name='fixture', pw_uid=1000, pw_gid=1000), **changes))
 
-    def test_linux_lock_prefix_expiry_boundary_and_shell_match_source(self):
-        from catalog.tests import real_web_install_qualification as h
-        import io
-        import stat
-        import types
-        from pathlib import Path
-        # No password hashes: these non-password placeholders also prove that
-        # Linux does NOT treat every '*' marker as a locked public-key account.
-        for marker, expiry, mode, accepted in [
-                ('!', '', stat.S_IFREG | 0o755, False),
-                ('!!', '', stat.S_IFREG | 0o755, False),
-                ('!REPLACED', '', stat.S_IFREG | 0o755, False),
-                ('*', '', stat.S_IFREG | 0o755, True),
-                ('*LOCKED*', '', stat.S_IFREG | 0o755, True),
-                ('REPLACED', '99', stat.S_IFREG | 0o755, False),
-                ('REPLACED', '100', stat.S_IFREG | 0o755, True),
-                ('REPLACED', '-1', stat.S_IFREG | 0o755, True),
-                ('REPLACED', 'invalid', stat.S_IFREG | 0o755, False),
-                ('REPLACED', '', stat.S_IFREG | 0o644, False),
-                ('REPLACED', '', stat.S_IFDIR | 0o755, False)]:
-            with self.subTest(marker=marker, expiry=expiry, mode=mode), \
-                 patch.object(Path, 'open', return_value=io.StringIO('fixture:' + marker + ':0:0:0:0::' + expiry + ':\n')), \
-                 patch.object(Path, 'stat', return_value=types.SimpleNamespace(st_mode=mode)), \
-                 patch.object(h.time, 'time', return_value=100 * 86400):
-                if accepted: h.require_ssh_account(self.account())
-                else:
-                    with self.assertRaisesRegex(h.QualificationError, '^SSH prerequisite gap: selected account eligibility unverified$'):
-                        h.require_ssh_account(self.account())
-
-    def test_eligibility_refusal_precedes_scratch_transport_and_runtime(self):
+    def test_root_selected_account_refuses_before_fixture_or_password_reads(self):
         from catalog.tests import real_web_install_qualification as h
         import argparse
-        import io
         import types
         from pathlib import Path
         original = Path.read_text
@@ -140,17 +110,14 @@ class SSHAccountEligibilityTests(unittest.TestCase):
             return original(path, *args, **kwargs)
         with patch.object(h, 'require_hosted_runner'), patch.object(h, 'ssh_preflight'), \
              patch.object(Path, 'read_text', read), \
-             patch.object(Path, 'open', return_value=io.StringIO('fixture:!:0:0:0:0:::\n')), \
-             patch.object(h.pwd, 'getpwnam', return_value=self.account()), \
+             patch.object(Path, 'open', side_effect=AssertionError('password reads forbidden')) as opened, \
+             patch.object(h.pwd, 'getpwnam', return_value=self.account(pw_uid=0)), \
              patch.object(h.os, 'uname', return_value=types.SimpleNamespace(machine='x86_64')), \
-             patch.object(h.os, 'access', return_value=True), \
              patch.object(h.tempfile, 'mkdtemp', side_effect=AssertionError('scratch forbidden')) as scratch, \
              patch.object(h, 'load_transport', side_effect=AssertionError('runtime transport forbidden')) as transport:
-            with self.assertRaisesRegex(h.QualificationError, '^SSH prerequisite gap: selected account eligibility unverified$'):
-                h.execute(argparse.Namespace(allow_hosted_runtime=True, browser_user='fixture',
-                    python='/fixture/python', compose='/fixture/compose', browser_cache='/fixture/cache'))
-        scratch.assert_not_called(); transport.assert_not_called()
-
+            with self.assertRaisesRegex(h.QualificationError, '^unprivileged browser account required$'):
+                h.execute(argparse.Namespace(allow_hosted_runtime=True, browser_user='fixture'))
+        scratch.assert_not_called(); transport.assert_not_called(); opened.assert_not_called()
 
     def test_owned_authentication_probe_uses_only_fixture_forward_then_closes_client(self):
         from catalog.tests import real_web_install_qualification as h
@@ -173,7 +140,7 @@ class SSHAccountEligibilityTests(unittest.TestCase):
                  '^SSH prerequisite gap: owned fixture authentication unverified$'):
             fixture.client = None; fixture.check_authentication()
 
-    def test_fixture_authentication_refusal_precedes_all_application_effects(self):
+    def test_native_authentication_denial_precedes_app_without_custom_password_reads(self):
         from catalog.tests import real_web_install_qualification as h
         from pathlib import Path
         import argparse
@@ -194,8 +161,14 @@ class SSHAccountEligibilityTests(unittest.TestCase):
         def refuse(): raise h.QualificationError('SSH prerequisite gap: owned fixture authentication unverified')
         fixture = types.SimpleNamespace(start=lambda: events.append('start'), check_authentication=refuse,
                                         close=lambda: events.append('close'))
+        original_open = Path.open
+        def open_(path, *args, **kwargs):
+            if str(path) in ('/etc/shadow', '/etc/gshadow'):
+                raise AssertionError('custom password reads forbidden')
+            return original_open(path, *args, **kwargs)
         with tempfile.TemporaryDirectory() as temp, \
-             patch.object(h, 'require_hosted_runner'), patch.object(h, 'ssh_preflight'), patch.object(h, 'require_ssh_account'), \
+             patch.object(h, 'require_hosted_runner'), patch.object(h, 'ssh_preflight'), \
+             patch.object(Path, 'open', open_), \
              patch.object(Path, 'read_text', read), patch.object(h.pwd, 'getpwnam', return_value=self.account()), \
              patch.object(h.os, 'uname', return_value=types.SimpleNamespace(machine='x86_64')), \
              patch.object(h.os, 'chown'), patch.object(h.os, 'access', return_value=True), \
@@ -303,7 +276,12 @@ class SSHHandoffTests(unittest.TestCase):
             self.assertIn('fixture-key ssh-ed25519 REPLACED-generated-public-key', fixture.known_hosts.read_text())
             listener_config = fixture.daemon_config.read_text()
             self.assertIn('ListenAddress 127.0.0.1', listener_config)
+            self.assertIn('UsePAM yes', listener_config)
+            self.assertNotIn('UsePAM no', listener_config)
+            self.assertIn('AuthenticationMethods publickey', listener_config)
             self.assertIn('PasswordAuthentication no', listener_config)
+            self.assertIn('KbdInteractiveAuthentication no', listener_config)
+            self.assertIn('PermitRootLogin no', listener_config)
             self.assertIn('AllowTcpForwarding local', listener_config)
             self.assertIn('PermitOpen 172.30.0.5:80 127.0.0.1:', listener_config)
             self.assertEqual(2, sum(category == 'ssh-keygen' for _, category in commands))
@@ -580,7 +558,7 @@ class ExecutionFaultTests(unittest.TestCase):
             args = argparse.Namespace(allow_hosted_runtime=True, browser_user='fixture',
                 python='/reviewed/python', compose='/reviewed/compose', browser_cache='/reviewed/cache')
             with patch.object(h, 'require_hosted_runner'), patch.object(h, 'ssh_preflight'), \
-                 patch.object(h, 'require_ssh_account'), patch.object(h, 'SSHFixture', return_value=types.SimpleNamespace(
+                 patch.object(h, 'SSHFixture', return_value=types.SimpleNamespace(
                      start=lambda: None, check_authentication=lambda: None, close=lambda: None)), patch.object(Path, 'stat', stat_), \
                  patch.object(Path, 'read_text', read_), patch.object(h.os, 'uname', return_value=types.SimpleNamespace(machine='x86_64')), \
                  patch.object(h.pwd, 'getpwnam', return_value=types.SimpleNamespace(pw_uid=1000, pw_gid=1000)), \
