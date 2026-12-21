@@ -182,6 +182,35 @@ class PresenterTests(unittest.TestCase):
         self.assertIn('Done:', output.getvalue())
         self.assertNotIn('%', output.getvalue())
 
+    def test_reporting_loss_preserves_stage_exception_and_joins_heartbeat(self):
+        for stream_error in (BrokenPipeError, ValueError):
+            for original in (RuntimeError('REPLACED-private'), KeyboardInterrupt('REPLACED-private'),
+                             EOFError('REPLACED-private')):
+                class Lost(io.StringIO):
+                    def write(self, value):
+                        if 'Stopped:' in value:
+                            raise stream_error('REPLACED-output')
+                        return super().write(value)
+                ui = terminal_ui.Terminal(Lost(), interval=0.01)
+                try:
+                    with ui.stage('Actual bounded operation') as stage:
+                        raise original
+                except BaseException as caught:
+                    self.assertIs(caught, original)
+                else:
+                    self.fail('execution error swallowed')
+                self.assertFalse(stage.thread.is_alive())
+
+    def test_preview_output_loss_is_nonzero_without_escaping_traceback(self):
+        from bootstrap import install
+        for error in (BrokenPipeError, ValueError):
+            class Lost(io.StringIO):
+                def write(self, value):
+                    raise error('REPLACED-private-output-error')
+            with mock.patch('sys.stdout', Lost()), mock.patch('sys.stderr', io.StringIO()) as errors:
+                self.assertEqual(install.main(['--preview']), 1)
+                self.assertEqual(errors.getvalue(), '')
+
     def test_failure_interrupt_eof_join_and_preserve_exception_without_private_details(self):
         for error in (RuntimeError('PRIVATE'), KeyboardInterrupt('PRIVATE'), EOFError('PRIVATE')):
             output = io.StringIO(); ui = terminal_ui.Terminal(output, interval=0.01)

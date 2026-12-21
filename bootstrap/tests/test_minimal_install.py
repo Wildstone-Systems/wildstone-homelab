@@ -56,6 +56,68 @@ class MinimalTests(unittest.TestCase):
         self.assertIn('Preserve existing state', flat)
         self.boot.assert_not_called()
 
+    def test_setup_output_loss_preserves_failure_cancel_and_final_result(self):
+        import threading
+        for stream_error in (BrokenPipeError, ValueError):
+            for where in ('write', 'flush'):
+                for outcome, trigger, expected in (
+                        ('failure', 'Stopped:', 1),
+                        ('failure', 'Setup refused or incomplete', 1),
+                        ('failure', 'Verified this run:', 1),
+                        ('interrupt', 'Stopped:', 3),
+                        ('interrupt', 'Input cancelled', 3),
+                        ('eof', 'Input cancelled', 3),
+                        ('interrupt', 'Setup stopped', 3),
+                        ('success', 'BASIC-DEPLOYMENT-READY', 0)):
+                    with self.subTest(error=stream_error, where=where, outcome=outcome, trigger=trigger):
+                        class Lost(io.StringIO):
+                            broken = False
+                            def write(self, value):
+                                if trigger in value:
+                                    self.broken = True
+                                if self.broken and where == 'write':
+                                    raise stream_error('REPLACED-private-output-error')
+                                return super().write(value)
+                            def flush(self):
+                                if self.broken:
+                                    raise stream_error('REPLACED-private-output-error')
+                                return super().flush()
+                        output = Lost()
+                        errors = {'failure': foundation.FoundationError('REPLACED-private-operation-error'),
+                                  'interrupt': KeyboardInterrupt('REPLACED-private-operation-error'),
+                                  'eof': EOFError('REPLACED-private-operation-error'), 'success': None}
+                        status, text, events = self.run_setup(['yes'], arcane_error=errors[outcome],
+                                                               output_stream=output)
+                        self.assertEqual(status, expected)
+                        self.assertTrue(output.broken, 'fixture did not reach selected loss boundary')
+                        self.assertFalse(any(t.name == 'wildstone-heartbeat' for t in threading.enumerate()))
+                        self.assertEqual(sum(e[0] == 'start_arcane' for e in events), 1)
+                        if outcome != 'success':
+                            self.assertNotIn('BASIC-DEPLOYMENT-READY', text)
+                            self.boot.assert_not_called()
+                        self.assertNotIn('REPLACED-private', text)
+                        self.assertNotIn('Traceback', text)
+
+    def test_lost_approval_display_refuses_before_consent_or_mutation(self):
+        class Lost(io.StringIO):
+            def write(self, value):
+                if 'Your server' in value:
+                    raise BrokenPipeError('REPLACED-output')
+                return super().write(value)
+        status, output, events = self.run_setup(['yes'], output_stream=Lost())
+        self.assertEqual(status, 1)
+        self.assertFalse(any(e[0] in ('prompt', 'prepare', 'start', 'start_arcane') for e in events))
+        self.boot.assert_not_called()
+
+    def test_lost_welcome_refuses_without_escaping_output_error(self):
+        class Lost(io.StringIO):
+            def write(self, value):
+                raise ValueError('REPLACED-private-output-error')
+        status, output, events = self.run_setup(['yes'], output_stream=Lost())
+        self.assertEqual(status, 1)
+        self.assertEqual(events, [])
+        self.boot.assert_not_called()
+
     def test_unverified_boot_has_no_completed_stage(self):
         from bootstrap import terminal_ui
         status, output, events = self.run_setup(['yes'], boot_result=False)

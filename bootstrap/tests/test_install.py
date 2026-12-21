@@ -303,12 +303,12 @@ class GuidedSetupTests(unittest.TestCase):
                   preflight_status=0, dependencies_error=None, verify_error=None,
                   terminal_available=True, effective_uid=0, arcane_error=None,
                   arcane_result=None, arcane_callbacks=None, homarr_callbacks=None, start_result=None, commission=True,
-                  receipt_error=None, images_callback=None, prerequisites_callback=None):
+                  receipt_error=None, images_callback=None, prerequisites_callback=None, output_stream=None):
         from bootstrap import install, foundation, preflight, prerequisites
         from types import SimpleNamespace
         policy_text = (ROOT / 'bootstrap/ubuntu-24.04-amd64-policy.json').read_text()
         events = []
-        output = io.StringIO()
+        output = io.StringIO() if output_stream is None else output_stream
         terminal = io.StringIO()
         terminal.isatty = lambda: terminal_available
         output.isatty = lambda: terminal_available

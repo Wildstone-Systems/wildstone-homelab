@@ -42,6 +42,20 @@ class Terminal:
                 self.stream.write('\n'.join(lines) + '\n')
             self.stream.flush()
 
+    @contextmanager
+    def reporting(self):
+        """Best-effort output only; never wrap approvals or executing operations."""
+        try:
+            yield
+        except (OSError, ValueError):
+            # A closed/broken display must not replace a private operation error
+            # or override the already-determined result/cancellation status.
+            pass
+
+    def report(self, value=''):
+        with self.reporting():
+            self.text(value)
+
     def command(self, value):
         """Keep a reviewed nonsecret command copyable; let the terminal soft-wrap."""
         with self.lock:
@@ -98,7 +112,7 @@ class Terminal:
         except BaseException:
             self.failed_stage = name
             stage.stop()
-            self.text('Stopped: ' + name + '; completion not verified.')
+            self.report('Stopped: ' + name + '; completion not verified.')
             raise
         else:
             stage.stop()
@@ -150,15 +164,17 @@ class Terminal:
         self.text()
 
     def failure(self, stage, verified):
-        self.section('Setup stopped — ' + stage)
-        self.text('Verified this run: ' + ('; '.join(verified) if verified else 'none') + '.')
-        self.text('Preserve existing state. No automatic rollback, reset or retry. Inspect the last stage and bootstrap/OPERATOR.md before a fresh approved plan.')
+        with self.reporting():
+            self.section('Setup stopped — ' + stage)
+            self.text('Verified this run: ' + ('; '.join(verified) if verified else 'none') + '.')
+            self.text('Preserve existing state. No automatic rollback, reset or retry. Inspect the last stage and bootstrap/OPERATOR.md before a fresh approved plan.')
 
     def success(self, verified):
-        self.section('BASIC-DEPLOYMENT-READY')
-        self.text('Basic deployment complete; account setup PENDING.')
-        self.summary(verified)
-        self.handoff()
+        with self.reporting():
+            self.section('BASIC-DEPLOYMENT-READY')
+            self.text('Basic deployment complete; account setup PENDING.')
+            self.summary(verified)
+            self.handoff()
 
     def handoff(self):
         self.section('Open your private homelab')

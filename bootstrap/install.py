@@ -238,9 +238,12 @@ def _setup(policy_path=None, *, _commission=False, details=False):
     from contextlib import nullcontext
     ui = terminal_ui.Terminal()
     import builtins
-    print = builtins.print if _commission or details else ui.text
+    display = builtins.print if _commission or details else ui.text
+    print = display
+    def report_output(value):
+        with ui.reporting():
+            display(value)
     stage = (lambda name: nullcontext()) if _commission else ui.stage
-    ui.welcome()
 
     verified = []
     arcane_verified = False
@@ -253,6 +256,7 @@ def _setup(policy_path=None, *, _commission=False, details=False):
     images_acquired = False
     deployment = None
     try:
+        ui.welcome()
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             print('Setup refused: use an interactive local terminal; passwords use private /dev/tty.')
             return 2
@@ -504,9 +508,11 @@ def _setup(policy_path=None, *, _commission=False, details=False):
             return 0
         return 3
     except (EOFError, KeyboardInterrupt):
+        print = report_output
         print('Input cancelled; no further operations attempted.')
         return 3 if attempted != 'none' or prerequisites_acquired or images_acquired else 0
     except Exception as error:
+        print = report_output
         from bootstrap import network_discovery
         if isinstance(error, network_discovery.Error):
             print(str(error))  # Closed discovery diagnostics; never utility stderr or raw inputs.
@@ -567,14 +573,17 @@ def _setup(policy_path=None, *, _commission=False, details=False):
               'Review the prerequisite operation and preserved state; no automatic retry/fallback.')
         return 1
     finally:
+        # Only result reporting is best-effort; approval/execution output remains
+        # fail-closed so a lost display cannot hide effects before consent.
+        print = report_output
         if not _commission:
             if basic_ready:
                 ui.success(verified)
             else:
                 ui.failure(ui.failed_stage or (attempted if attempted != 'none' else 'inspection or approval'), verified)
-                ui.text('Boot gate: installed/enabled offline; cold-boot qualification remains outstanding.'
+                ui.report('Boot gate: installed/enabled offline; cold-boot qualification remains outstanding.'
                         if boot_verified else 'Boot gate: NOT installed/verified this run.')
-                ui.text('No further operations attempted. Review bootstrap/OPERATOR.md and bootstrap/BOOT.md; preserve all earlier approved effects.')
+                ui.report('No further operations attempted. Review bootstrap/OPERATOR.md and bootstrap/BOOT.md; preserve all earlier approved effects.')
         else:
             print('Verified this run: ' + ('; '.join(verified) if verified else 'none') + '.')
             if attempted != 'none':
@@ -648,7 +657,11 @@ def main(argv=None):
         parser.error('policy only allowed with setup')
     if arguments.preview:
         from bootstrap.terminal_ui import Terminal
-        Terminal().preview()
+        try:
+            Terminal().preview()
+        except (OSError, ValueError):
+            # No execution takes place in preview; a lost display is not success.
+            return 1
         return 0
     print("""Foundation scope preview (plan-only; not an executable deployment plan)
 Preflight: NOT RUN. Services are not installed or verified by this command.
