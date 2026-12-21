@@ -478,13 +478,32 @@ def snapshot_owned_recreation(docker, git, mount_observation, rules, bindings, m
                 # Docker assigns a new default hostname from the new container ID.
                 'name': app['Name'],
                 'config': {k: v for k, v in app['Config'].items() if k != 'Hostname'},
-                'host_config': app['HostConfig'], 'image': app['Image'], 'binds': app['Mounts'],
+                'host_config': app['HostConfig'], 'image': app['Image'],
+                # Moby container_unix.go GetMountPoints ranges over a map; inspect
+                # order is not authority. verify_runtime above rejects wrong or
+                # duplicate/missing binds first. Keep every mount field/value.
+                'binds': sorted(app['Mounts'], key=lambda mount: mount['Destination']),
                 'network': networks['wildstone-routing']['NetworkID']}}
 
 
 def qualify_owned_recreation(opt_in, snapshot, run_recreation, compose_base, fixture, cli,
                              approval, browser, spec, report, new_fixture):
     require(opt_in is True, 'separate owned-fixture recreation opt-in required')
+
+    def require_frozen(actual, expected, boundary, category):
+        if actual == expected:
+            return
+        # Fixed categories only: never recurse into paths, labels, mount sources,
+        # environment or unknown keys, and never emit either observed value.
+        fields = [key for key in ('identity', 'address', 'ups') if actual.get(key) != expected.get(key)]
+        fields += ['preserved.' + key for key in (
+            'roots', 'files', 'project_inventory', 'archives', 'git', 'name',
+            'config', 'host_config', 'image', 'binds', 'network')
+            if actual.get('preserved', {}).get(key) != expected.get('preserved', {}).get(key)]
+        report['owned_recreation_failure'] = {
+            'boundary': boundary, 'category': category, 'changed_fields': fields or ['other']}
+        raise QualificationError(category)
+
     before = snapshot()
     require(before['ups'] == [compose_base[1:] + ['up', '-d', '--wait', '--wait-timeout', '180']],
             'owned recreation initial Compose authority differs')
@@ -504,14 +523,15 @@ def qualify_owned_recreation(opt_in, snapshot, run_recreation, compose_base, fix
         **before['preserved']['config'], 'Labels': {
             **labels, replace_label: name.removeprefix('/audiobookshelf-')}}}
     fixture.stop_client()  # Retire the old listener before any container action.
-    require(snapshot() == before, 'owned recreation frozen authority changed')
+    require_frozen(snapshot(), before, 'pre-recreation', 'owned recreation frozen authority changed')
     argv = compose_base + ['up', '-d', '--force-recreate', '--no-deps', '--no-build', '--pull', 'never',
                            '--wait', '--wait-timeout', '180', 'audiobookshelf']
     run_recreation(argv)  # Existing direct Compose, bounded by its 180s health wait + 210s supervisor.
     after = snapshot()  # Snapshot validates canonical image, binds, health and unique ownership.
     require(after['identity'][0] != before['identity'][0], 'owned recreation container ID unchanged')
-    require(after['preserved'] == expected_preserved and
-            after['ups'] == before['ups'] + [argv[1:]], 'owned recreation preservation differs')
+    require_frozen({'preserved': after['preserved'], 'ups': after['ups']},
+                   {'preserved': expected_preserved, 'ups': before['ups'] + [argv[1:]]},
+                   'post-recreation', 'owned recreation preservation differs')
     fresh = cli('install-status')  # A new shared CLI process, never the old access result.
     require(fresh.get('result') == 'complete' and fresh.get('schema_version') == 2 and
             fresh.get('installation_mode') == 'basic' and fresh.get('install_phase') == 'basic_ready' and
@@ -531,7 +551,8 @@ def qualify_owned_recreation(opt_in, snapshot, run_recreation, compose_base, fix
     require(native.get('first_run') == {'server_version': '2.38.0', 'is_init': False} and
             native['first_run']['is_init'] is False, 'recreated SSH native first-run observation differs')
     duplicate = cli('install-execute', approval)
-    require(duplicate == fresh and snapshot() == after, 'recreated duplicate changed runtime or durable evidence')
+    require(duplicate == fresh, 'recreated duplicate changed runtime or durable evidence')
+    require_frozen(snapshot(), after, 'post-duplicate', 'recreated duplicate changed runtime or durable evidence')
     # No ephemeral IDs, addresses, filesystem paths or native response bodies.
     report['owned_recreation'] = {'container_id_changed': True, 'image_binds_health': 'verified',
         'preserved_authority': 'Git/project/env/receipts/sentinel/root-identities/archive-mounts',

@@ -484,6 +484,10 @@ class SSHQualificationFlowTests(unittest.TestCase):
 
 
 class OwnedRecreationTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch('subprocess.Popen', side_effect=AssertionError('real process forbidden')))
+        self.enterContext(patch('socket.socket', side_effect=AssertionError('real socket forbidden')))
+
     def scenario(self, *, reused_ip=False, drift=None, boundary=3, same_id=False,
                  bad_status=False, duplicate_up=False, native_init=False, wrong_phase=False,
                  snapshot_observer=None):
@@ -565,15 +569,18 @@ class OwnedRecreationTests(unittest.TestCase):
         from catalog.tests import real_web_install_qualification as h
         import copy
         import json
+        from pathlib import Path
         project = root / 'repo/projects/audiobookshelf'; project.mkdir(parents=True)
         compose = project / 'compose.yaml'; compose.write_bytes(b'reviewed compose')
         (root / 'install-state').mkdir()
         (root / 'install-state/receipt.json').write_bytes(b'durable receipt')
-        for name in ('config', 'metadata'): (root / name).mkdir()
+        rules = json.loads((h.ROOT / 'catalog/bundled/projects/audiobookshelf/project.metadata.json').read_bytes())['installation']['bindings']
+        bindings = [{'id': rule['id'], 'path': str(root / rule['id'])} for rule in rules]
+        for binding in bindings: Path(binding['path']).mkdir()
         (root / 'config/.wildstone-audiobookshelf.env').write_bytes(b'env')
         sentinel = root / 'metadata/sentinel'; sentinel.write_bytes(b'continuity')
-        bindings = [{'id': name, 'path': str(root / name)} for name in ('config', 'metadata')]
-        rules = [{'id': name, 'target': '/' + name, 'read_only': False} for name in ('config', 'metadata')]
+        archives = [{'target': b['path'], 'source': 'owned-fixture', 'fstype': 'tmpfs', 'id': index}
+                    for index, (b, r) in enumerate(zip(bindings, rules)) if r['kind'] == 'external']
         initial = {'Id': 'a'*64, 'Name': '/audiobookshelf-audiobookshelf-1', 'Image': 'sha256:' + 'f'*64,
             'Config': {'Image': 'pin', 'Hostname': 'a'*12, 'Env': ['TZ=UTC'], 'User': '1000:1000',
                 'Labels': {'com.docker.compose.project.config_files': str(compose),
@@ -584,8 +591,9 @@ class OwnedRecreationTests(unittest.TestCase):
             'HostConfig': {'PortBindings': {}, 'NetworkMode': 'wildstone-routing'},
             'NetworkSettings': {'Ports': {}, 'Networks': {'wildstone-routing': {
                 'NetworkID': 'network', 'IPAddress': '172.30.0.5'}}},
-            'Mounts': [{'Type': 'bind', 'Source': b['path'], 'Destination': r['target'], 'RW': True}
-                       for b, r in zip(bindings, rules)]}
+            'Mounts': [{'Type': 'bind', 'Source': b['path'], 'Destination': r['target'],
+                        'Mode': 'ro' if r['read_only'] else 'rw', 'RW': not r['read_only'],
+                        'Propagation': 'rprivate'} for b, r in zip(bindings, rules)]}
         observations = []
         def observe(state, ledger):
             app = copy.deepcopy(initial)
@@ -604,9 +612,62 @@ class OwnedRecreationTests(unittest.TestCase):
                 self.assertEqual(('inspect', app['Id']), args)
                 return json.dumps([app])
             return h.snapshot_owned_recreation(docker, lambda *args: 'clean-git-fact',
-                lambda p: self.fail('unexpected archive observation'), rules, bindings, [], 'pin',
-                str(compose), root, sentinel, lambda: copy.deepcopy(ledger))
+                lambda p: copy.deepcopy(next(m for m in archives if m['target'] == str(p))),
+                rules, bindings, archives, 'pin', str(compose), root, sentinel, lambda: copy.deepcopy(ledger))
         return (*self.scenario(snapshot_observer=observe, reused_ip=reused_ip), observations)
+
+    def test_actual_snapshot_mount_permutations_preserve_pre_action_and_post_action_authority(self):
+        from pathlib import Path
+        import tempfile
+        for boundary in ('pre-action', 'post-action', 'duplicate', 'every-read'):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as temporary:
+                reads = 0
+                def mutate(app, recreated):
+                    nonlocal reads
+                    reads += 1
+                    if reads == {'pre-action': 2, 'post-action': 3, 'duplicate': 4}.get(boundary) or boundary == 'every-read':
+                        shift = reads % len(app['Mounts'])
+                        app['Mounts'] = app['Mounts'][shift:] + app['Mounts'][:shift]
+                execute, events, report, ledger, observations = self.observed_docker_scenario(
+                    Path(temporary), mutate=mutate)
+                execute()
+                self.assertEqual(4, len(observations))
+                self.assertTrue(all(len(app['Mounts']) == 6 for app in observations))
+                self.assertEqual(2, len(ledger))
+                self.assertEqual('verified-in-owned-fixture', report['endpoint_rediscovery_after_recreation'])
+
+    def test_actual_snapshot_rejects_mount_inventory_and_every_mount_value_change(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        import copy
+        import tempfile
+        changes = {
+            'duplicate-extra': lambda mounts: mounts.append(copy.deepcopy(mounts[0])),
+            'duplicate-replaces-missing': lambda mounts: mounts.__setitem__(1, copy.deepcopy(mounts[0])),
+            'missing': lambda mounts: mounts.pop(),
+            **{field: (lambda mounts, field=field, value=value: mounts[0].__setitem__(field, value))
+               for field, value in {'Type': 'volume', 'Source': '/REPLACED-foreign',
+                   'Destination': '/REPLACED-foreign', 'RW': True, 'Mode': 'REPLACED-mode',
+                   'Propagation': 'rshared', 'Name': 'REPLACED-name', 'Driver': 'REPLACED-driver',
+                   'Unexpected': {'REPLACED-private-key': 'REPLACED-private-value'}}.items()},
+            'removed-field': lambda mounts: mounts[0].pop('Propagation'),
+            'noncanonical-destination': lambda mounts: mounts[0].__setitem__('Destination', '/config/.'),
+            'nonboolean-rw': lambda mounts: mounts[0].__setitem__('RW', 1),
+        }
+        for boundary in (2, 3, 4):
+            for name, change in changes.items():
+                with self.subTest(boundary=boundary, change=name), tempfile.TemporaryDirectory() as temporary:
+                    reads = 0
+                    def mutate(app, recreated):
+                        nonlocal reads
+                        reads += 1
+                        app['Mounts'].reverse()  # Never let ordering hide a real change.
+                        if reads == boundary: change(app['Mounts'])
+                    execute, events, report, ledger, _ = self.observed_docker_scenario(Path(temporary), mutate=mutate)
+                    with self.assertRaises(h.QualificationError): execute()
+                    self.assertEqual(boundary != 2, 'recreate' in events)
+                    if boundary != 4: self.assertNotIn('install-status', events)
+                    self.assertNotIn('owned_recreation', report)
 
     def test_pinned_compose_label_addition_passes_actual_snapshot_through_fresh_ssh_and_duplicate(self):
         from pathlib import Path
@@ -686,6 +747,36 @@ class OwnedRecreationTests(unittest.TestCase):
                 self.assertEqual(['snapshot'], events)
                 self.assertEqual(1, len(ledger))
                 self.assertNotIn('owned_recreation', report)
+
+    def test_snapshot_difference_diagnostics_use_only_fixed_field_names_at_each_boundary(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        import json
+        import tempfile
+        boundaries = {2: ('pre-recreation', 'owned recreation frozen authority changed'),
+                      3: ('post-recreation', 'owned recreation preservation differs'),
+                      4: ('post-duplicate', 'recreated duplicate changed runtime or durable evidence')}
+        changes = {
+            'preserved.binds': lambda app: app['Mounts'][0].__setitem__('Mode', 'REPLACED-private-mode'),
+            'preserved.config': lambda app: app['Config'].__setitem__('REPLACED-private-key', 'REPLACED-private-value'),
+            'preserved.host_config': lambda app: app['HostConfig'].__setitem__('REPLACED-private-key', 'REPLACED-private-value'),
+            'preserved.image': lambda app: app.__setitem__('Image', 'REPLACED-private-digest'),
+            'preserved.network': lambda app: app['NetworkSettings']['Networks']['wildstone-routing'].__setitem__('NetworkID', 'REPLACED-private-id'),
+        }
+        for boundary, (label, category) in boundaries.items():
+            for field, change in changes.items():
+                with self.subTest(boundary=boundary, field=field), tempfile.TemporaryDirectory() as temporary:
+                    reads = 0
+                    def mutate(app, recreated):
+                        nonlocal reads
+                        reads += 1
+                        if reads == boundary: change(app)
+                    execute, events, report, ledger, _ = self.observed_docker_scenario(Path(temporary), mutate=mutate)
+                    with self.assertRaisesRegex(h.QualificationError, '^' + category + '$'): execute()
+                    self.assertEqual({'boundary': label, 'category': category, 'changed_fields': [field]},
+                                     report['owned_recreation_failure'])
+                    self.assertNotIn('REPLACED', json.dumps(report))
+                    self.assertNotIn(temporary, json.dumps(report))
 
     def test_pre_action_drift_refuses_without_recreation(self):
         from catalog.tests import real_web_install_qualification as h
