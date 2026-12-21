@@ -84,3 +84,11 @@ b144b5f0ef51512484bd7d0c47f14937fd7b58c6:keystone/butler/hardening_test.go:gener
 # one commit, file, rule and line; no rule or path-wide suppression is added.
 bf019da20644d0db63d31a4d91f69b2af779c73e:bootstrap/docker-noble-amd64-qualification.json:generic-api-key:3
 bf019da20644d0db63d31a4d91f69b2af779c73e:bootstrap/tests/PREREQUISITE-VM.md:generic-api-key:16
+
+# Proven documentation false positive in the starter-catalog delivery plan:
+# ordinary interface prose followed by slash-separated operations matched the
+# official Gitleaks 8.28.0 generic-api-key rule; no credential was present.
+# A scratch reproduction failed before rephrasing and passed afterward. The
+# current prose is rephrased; only this exact historical commit/file/rule/line
+# remains excepted. StartLine 27 was verified in the redacted scan report.
+946bc79f6f917198484b1132d495527241a5f15a:docs/plans/2026-12-19-starter-catalog-delivery.md:generic-api-key:27

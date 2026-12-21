@@ -24,7 +24,7 @@ Read CONTRIBUTING.md, docs/architecture/README.md, ADR-W052, current product con
 
 ## Sequential delivery slices
 
-1. **Homarr-free basic backend:** Reproducer first; explicit basic input/API semantics, plan/execute/fresh status and duplicate behavior through existing ABS adapter; zero Homarr credentials/GET/POST. Preserve legacy behavior and receipts. Own backend/parser/adapter tests, minimal docs. Do not build a new transaction engine.
+1. **Homarr-free basic backend:** Reproducer first; explicit basic inputs and public interface semantics, planning, execution, fresh status and duplicate behavior through the existing ABS adapter; no Homarr credentials or read or write requests. Preserve legacy behavior and receipts. Own backend/parser/adapter tests, minimal docs. Do not build a new transaction engine.
 2. **Comparison-row catalog surface:** Independent `catalog/web/` assets; authoritative candidate metadata; actual read-only catalog/installed/qualification data transport. Pending entries disabled with concrete reason, not simulated success. Search/categories, prerequisite rows and accessible detail/config/review drawer. No calls to old console APIs, browser secrets or Docker socket. Implement in disjoint files while slice 1 runs; execution wiring follows slice 1.
 3. **Real UI-to-backend vertical slice:** Bind trusted backend configuration outside browser, enforce administrator-only local access and CSRF/origin protections proportionate to local privileged UI, closed endpoints invoking same plan/execute/status, separate human approvals, status/read-back. CLI/UI contract tests plus real browser tests. UI unknown/unavailable must not imply healthy or absent. Do not offer installation without a usable configured backend.
 4. **Additional minimal entries:** Add and qualify one independently reusable entry (Navidrome preferred), then Jellyfin, Seerr, HA Container, Immich as bounded slices. Review upstream release pins and essential dependencies; no invented image digests. HA has no Supervisor/add-ons; hardware acceleration excluded from initial Jellyfin/Immich profiles. Six visible candidates can precede six qualified installers but must say so.
@@ -37,3 +37,39 @@ Use RED/GREEN tests for new behavior, safe fixture execution, actual browser exe
 ## Review and completion
 
 Every accepted slice receives independent spec review then code-quality review. Fix actual in-scope findings and rerun dependent tests/reviews. No publishing unreviewed code as merge-ready. Parent owns GitHub write and verification. User requested a PR/link and intended testing tomorrow; no guarantee of readiness until execution evidence supports it.
+
+## Current session goal: one usable Audiobookshelf path and catalog UI
+
+The latest explicit goal narrows this session to **one genuinely usable catalog
+installation path for Audiobookshelf and a catalog UI**. It supersedes adding
+more entries as part of this delivery. Existing work is retained; the additional
+five candidates stay visibly unavailable until separately qualified.
+
+Completion requires:
+
+1. A real browser can browse the comparison-row catalog, configure the declared
+   Audiobookshelf bindings, inspect the exact backend plans and separately approve
+   publication and deployment through the shared plan/execute/status operation.
+2. The approved operation installs the pinned real Audiobookshelf project in an
+   isolated permitted environment, verifies health and persistence, and hands off
+   a demonstrated private native first-run endpoint. No personal accounts, OIDC,
+   configured libraries or Homarr board/tile are required for basic installation.
+3. Fresh status after success and safe duplicate submission remain consistent
+   with observed state; interrupted or uncertain operations retain explicit
+   recovery-required behavior without replay. Explain earlier intermittent
+   failures rather than treating a later passing retry as a fix.
+4. Wrong bindings, stale approvals, declined work and conflicts refuse before
+   unintended runtime effects. Preserve old receipt meanings and existing data.
+5. Resolve the current secret-scan and catalog-qualification findings, qualify
+   the actual UI/backend path, obtain current-head spec then quality review and
+   passing applicable CI, and deliver pinned, exercised launch/access instructions.
+   Report explicitly whether distribution is standalone or foundation-integrated;
+   do not claim the foundation installer ships this UI when it does not.
+
+This session owns `agent/starter-catalog` and PR #397. The parallel session owns
+`agent/minimal-installer`, PR #398 and its primary-VM continuation work. Do not
+edit that worktree or change the primary VM, household services, shared storage,
+or the agent host's Docker runtime. Use inspected fixture-only local tests and
+an appropriately isolated hosted qualification lane for real runtime evidence;
+no new VM is requested from the operator. No reset, prune, data deletion,
+unrelated Git cleanup, deadline widening or new privileged deployment framework.

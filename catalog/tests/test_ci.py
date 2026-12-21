@@ -65,7 +65,7 @@ class CatalogCIContracts(unittest.TestCase):
         block = self.jobs["catalog"]
         self.assertIn("runs-on: ubuntu-24.04", block)
         self.assertNotIn("self-hosted", block)
-        self.assertNotRegex(block, r"(?m)^\s+if:")
+        self.assertNotRegex(block, r"(?m)^    if:")
         self.assertNotIn("paths:", self.text)
         self.assertNotIn("secrets:", block)
         self.assertRegex(block, r"permissions:\s*\n\s+contents: read")
@@ -106,6 +106,91 @@ class CatalogCIContracts(unittest.TestCase):
             )
             self.assertIn("user-only-compose-plugin", ordinary.stdout)
             self.assertNotIn("user-only-compose-plugin", safe.stdout + safe.stderr)
+
+    def test_catalog_checks_the_direct_compose_selected_by_install_fixtures(self) -> None:
+        block = self.jobs["catalog"]
+        fallback = '/usr/libexec/docker/cli-plugins/docker-compose'
+        install = f'sudo install -m 0755 "$download" {fallback}'
+        selection = 'direct_compose="$(command -v docker-compose || true)"'
+        self.assertIn(install, block)
+        self.assertIn(selection, block)
+        self.assertIn(f'direct_compose={fallback}', block)
+        self.assertIn('cmp "$download" "$direct_compose"', block)
+        self.assertIn('test "$("$direct_compose" version --short)" = "${v#v}"', block)
+        self.assertIn('test "$(HOME=/nonexistent docker compose version --short)" = "${v#v}"', block)
+        self.assertLess(block.index(COMPOSE_SHA256), block.index(install))
+        self.assertLess(block.index(install), block.index(selection))
+
+    def test_catalog_installs_the_hash_locked_jsonschema_closure(self) -> None:
+        block = self.jobs["catalog"]
+        self.assertIn('-r catalog/ci-requirements.txt', block)
+        requirements = (ROOT / 'catalog/ci-requirements.txt').read_text(encoding='utf-8')
+        self.assertIn('-r ../platform/homarr/ci-requirements.txt', requirements)
+        stanzas = re.split(r'(?m)^(?=[a-z])', requirements)
+        locked = {part.split('==', 1)[0]: part for part in stanzas if '==' in part}
+        expected = {'jsonschema', 'attrs', 'jsonschema-specifications',
+                    'referencing', 'rpds-py', 'typing-extensions'}
+        self.assertEqual(expected, set(locked))
+        for dependency, stanza in locked.items():
+            with self.subTest(dependency=dependency):
+                lines = stanza.strip().splitlines()
+                self.assertTrue(lines[0].endswith(' ' + chr(92)))
+                self.assertRegex(lines[0][:-2], rf'^{dependency}==[0-9.]+$')
+                self.assertEqual(4 if dependency == 'rpds-py' else 1, len(lines) - 1)
+                for line in lines[1:]:
+                    self.assertRegex(line.removesuffix(' ' + chr(92)),
+                                     r'^    --hash=sha256:[0-9a-f]{64}$')
+        self.assertIn('import jsonschema', block)
+        self.assertIn('pip check', block)
+
+    def test_real_browser_gate_uses_emitted_lock_and_follows_full_unit_suite(self) -> None:
+        block = self.jobs['catalog']
+        steps = re.split(r'(?m)^      - ', block)[1:]
+        unit = next(i for i, step in enumerate(steps) if CATALOG_UNIT_COMMAND in step)
+        real = steps[unit + 1]
+        self.assertTrue(real.startswith('name: Real browser to Audiobookshelf installation qualification\n'))
+        self.assertIn('timeout-minutes: 20', real)
+        self.assertIn('sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS,ImageOS,RUNNER_TEMP', real)
+        for arg in (
+            '--allow-hosted-runtime', '--compose /usr/libexec/docker/cli-plugins/docker-compose',
+            '--python "$RUNNER_TEMP/catalog-venv/bin/python"', '--browser-user "$(id -un)"',
+            '--browser-cache "$RUNNER_TEMP/catalog-browser-cache"',
+            'catalog/tests/real_web_install_qualification.py',
+            'tee "$RUNNER_TEMP/catalog-web-evidence/report.json"',
+            'set -euo pipefail',
+        ):
+            self.assertIn(arg, real)
+        self.assertNotIn('env -i', real)
+        self.assertNotIn('GITHUB_ACTIONS=true', real)
+        self.assertNotIn('continue-on-error', real)
+        prepare = next(step for step in steps if '--print-browser-requirements' in step)
+        self.assertIn('--require-hashes --only-binary=:all: --no-deps', prepare)
+        self.assertIn('-r "$RUNNER_TEMP/catalog-browser-requirements.txt"', prepare)
+        self.assertIn('PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/catalog-browser-cache"', prepare)
+        self.assertIn('-m playwright install --with-deps chromium', prepare)
+        self.assertIn('chmod -R a+rX "$RUNNER_TEMP/catalog-browser-cache"', prepare)
+        self.assertIn('-I -m pip check', prepare)
+        self.assertLess(steps.index(prepare), unit)
+        self.assertIn(PRIVILEGED_INSTALLER_COMMAND, steps[unit + 2])
+        self.assertIn('timeout-minutes: 90', block)
+
+    def test_browser_failure_evidence_is_scanned_before_exact_report_upload(self) -> None:
+        block = self.jobs['catalog']
+        scan = block.split('- name: Scan generated catalog evidence\n', 1)[1].split('      - ', 1)[0]
+        self.assertIn('id: catalog_evidence_scan', scan)
+        self.assertIn('if: ${{ always() }}', scan)
+        self.assertIn('"$RUNNER_TEMP/catalog-web-evidence"', scan)
+        upload = block.split('- name: Retain sanitized browser qualification report\n', 1)[1]
+        self.assertIn("if: ${{ always() && steps.catalog_evidence_scan.outcome == 'success' }}", upload)
+        self.assertIn('actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9', upload)
+        self.assertIn('path: ${{ runner.temp }}/catalog-web-evidence/report.json', upload)
+        self.assertIn('retention-days: 7', upload)
+        self.assertIn('if-no-files-found: warn', upload)
+        self.assertNotIn('**', upload)
+        self.assertNotIn('backend.json', upload)
+        # Qualification steps remain unconditional; only diagnostics may use always.
+        before_scan = block.split('- name: Scan generated catalog evidence\n', 1)[0]
+        self.assertNotRegex(before_scan, r'(?m)^\s+if:')
 
     def test_catalog_reuses_pinned_compose_and_runs_complete_gates(self) -> None:
         block = self.jobs["catalog"]
