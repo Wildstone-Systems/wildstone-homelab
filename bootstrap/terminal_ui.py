@@ -49,26 +49,44 @@ class Terminal:
             self.stream.flush()
 
     def section(self, title):
-        self.text()
-        title = _safe(title)
-        self.text(title)
+        lines = textwrap.wrap(_safe(title), self.width) or ['']
+        with self.lock:
+            self.stream.write('\n')
+            for line in lines:
+                self.stream.write(('\x1b[1;36m' + line + '\x1b[0m' if self.color else line) + '\n')
+            self.stream.write('-' * self.width + '\n')
+            self.stream.flush()
 
     def welcome(self, *, preview=False):
         self.text()
-        # ANSI is generated only here, never accepted from displayed values.
-        if self.color:
-            with self.lock:
-                self.stream.write('\x1b[1;36mWILDSTONE\x1b[0m\n')
-                self.stream.flush()
-        else:
-            self.text('WILDSTONE')
+        box_width = min(self.width, 36)
+        rule = '+' + '-' * (box_width - 2) + '+'
+        self.text(rule)
+        # Style only a release-owned word; displayed values cannot inject ANSI.
+        with self.lock:
+            for title in ('WILDSTONE', 'FOUNDATION'):
+                line = '|' + title.center(box_width - 2) + '|'
+                if self.color:
+                    line = line.replace(title, '\x1b[1;36m' + title + '\x1b[0m')
+                self.stream.write(line + '\n')
+            self.stream.flush()
+        self.text(rule)
         self.text('Your private homelab, one foundation at a time.')
         self.text('UI preview — no installation' if preview else 'Guided foundation setup')
         self.text()
 
     def summary(self, items):
-        for item in items:
-            self.text('- ' + _safe(item))
+        previous_wrapped = False
+        with self.lock:
+            for index, item in enumerate(items):
+                lines = textwrap.wrap('- ' + _safe(item), self.width,
+                                      subsequent_indent='  ', break_on_hyphens=False)
+                wrapped = len(lines) > 1
+                if index and (wrapped or previous_wrapped):
+                    self.stream.write('\n')
+                self.stream.write('\n'.join(lines) + '\n')
+                previous_wrapped = wrapped
+            self.stream.flush()
 
     @contextmanager
     def stage(self, name):
@@ -109,15 +127,26 @@ class Terminal:
 
     def deployment_summary(self, ingress, subnet, uid, gid, missing, *, existing=False):
         self.section('Review your foundation')
-        self.text('Verify and continue existing preparation without regenerating keys, projecting secrets or replacing its receipt.' if existing else 'Install Caddy, LLDAP, Authelia, Arcane and Homarr on your private LAN.')
+        self.text('Verify and continue existing preparation without regenerating keys, projecting secrets or replacing its receipt.' if existing else 'Install your private-LAN foundation. Review the changes below, then choose yes or no.')
+
+        self.section('Your server')
+        self.text('LAN: ' + ingress)
+        self.text('Routing: ' + subnet)
+        self.text('Storage: /srv/wildstone')
+        self.text('Services: Caddy, LLDAP, Authelia, Arcane, Homarr')
+
+        self.section('Approved changes')
         self.summary([
-            'Detected LAN: ' + ingress + '; private routing: ' + subnet + '.',
-            'Storage: /srv/wildstone configuration/application data; /var/lib/wildstone age custody; /run/wildstone private secret projection. Application directories: ' + str(uid) + ':' + str(gid) + ' (release-owned, not your login).',
-            'Root authority creates/verifies local Git, encrypted technical credentials, private installation receipt and transient pinned Authelia digest helper. Existing conflicts are never repaired or adopted.',
-            'Downloads: ' + str(missing) + ' missing digest-pinned linux/amd64 images; registry cache growth has unknown size. Start LLDAP -> Caddy -> Authelia -> Arcane -> Homarr.',
-            'Caddy alone publishes LAN TCP 80/443; LLDAP administration stays private. Arcane has host-root-equivalent Docker socket access and a separate local administrator.',
-            'Boot: copy the verified release and enable the required secret gate before future Docker startup. A failed gate blocks Docker; SSH recovery stays independent. No reboot or Docker restart now.',
-            'No personal accounts, dashboard claim, public exposure, upgrades, removal, reset or automatic retry. Client DNS/trust, account setup, off-host backups and cold-boot qualification remain separate.'])
+            'Data and custody: /srv/wildstone configuration/application data; /var/lib/wildstone age custody; /run/wildstone private secret projection.',
+            'Application directories: ' + str(uid) + ':' + str(gid) + ' (release-owned, not your login). Root authority creates/verifies local Git, encrypted technical credentials, a private installation receipt and the transient pinned Authelia digest helper.',
+            'Downloads: ' + str(missing) + ' missing digest-pinned linux/amd64 images; registry cache growth has unknown size. Startup order: LLDAP -> Caddy -> Authelia -> Arcane -> Homarr.',
+            'Private access: Caddy alone publishes LAN TCP 80/443; LLDAP administration stays private. Arcane has host-root-equivalent Docker socket access and a separate local administrator.',
+            'Boot: copy the verified release and enable the required secret gate before future Docker startup. A failed gate blocks Docker; SSH recovery stays independent. No reboot or Docker restart now.'])
+
+        self.section('Safety and remaining setup')
+        self.summary([
+            'Existing conflicts are never repaired or adopted. No personal accounts, dashboard claim, public exposure, upgrades, removal, reset or automatic retry.',
+            'Still separate: Client DNS/trust, account setup, off-host backups and cold-boot qualification.'])
         self.text()
 
     def failure(self, stage, verified):

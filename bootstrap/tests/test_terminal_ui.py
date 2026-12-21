@@ -22,6 +22,49 @@ class PresenterTests(unittest.TestCase):
             self.assertNotIn('\r', text)
             self.assertTrue(all(len(line) <= width for line in text.splitlines()), text)
 
+    def test_grouped_deployment_review_has_rules_spacing_and_hanging_bullets(self):
+        for width in (80, 40):
+            output = io.StringIO()
+            ui = terminal_ui.Terminal(output, width=width)
+            ui.welcome()
+            ui.deployment_summary('192.168.50.10', '10.71.0.0/24', 10001, 10001, 5)
+            text = output.getvalue()
+            lines = text.splitlines()
+            self.assertTrue(lines[1].startswith('+') and lines[1].endswith('+'), text)
+            self.assertIn('|', next(line for line in lines if 'WILDSTONE' in line))
+            titles = ('Your server', 'Approved changes', 'Safety and remaining setup')
+            positions = [lines.index(title) for title in titles]
+            self.assertEqual(positions, sorted(positions))
+            for position in positions:
+                self.assertEqual(lines[position - 1], '')
+                self.assertEqual(lines[position + 1], '-' * width)
+            for fact in ('LAN: 192.168.50.10', 'Routing: 10.71.0.0/24', 'Storage: /srv/wildstone'):
+                self.assertIn(fact, text)
+            # Every wrapped bullet continuation hangs by exactly two spaces;
+            # multiline items are separated from the next item by a blank line.
+            start = positions[1] + 2
+            end = positions[2]
+            bullets = '\n'.join(lines[start:end]).strip().split('\n\n')
+            self.assertGreaterEqual(len(bullets), 4)
+            wrapped = 0
+            for bullet in bullets:
+                parts = bullet.splitlines()
+                self.assertTrue(parts[0].startswith('- '), bullet)
+                if len(parts) > 1:
+                    wrapped += 1
+                    self.assertTrue(all(line.startswith('  ') and not line.startswith('   ')
+                                        for line in parts[1:]), bullet)
+            self.assertGreater(wrapped, 0)
+            self.assertTrue(all(len(line) <= width for line in lines), text)
+            flat = ' '.join(text.split())
+            for disclosure in ('/var/lib/wildstone', '/run/wildstone', '10001:10001',
+                               'encrypted technical credentials', 'private installation receipt',
+                               'Authelia digest helper', 'digest-pinned linux/amd64',
+                               'host-root-equivalent Docker', 'failed gate blocks Docker',
+                               'No reboot or Docker restart', 'never repaired or adopted',
+                               'No personal accounts', 'Client DNS/trust', 'cold-boot'):
+                self.assertIn(disclosure, flat)
+
     def test_preview_is_offline_no_inspection_no_writes_and_exclusive(self):
         from bootstrap import install, preflight, foundation, prerequisites
         output = io.StringIO()
