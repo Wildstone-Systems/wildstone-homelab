@@ -24,7 +24,7 @@ import time
 
 MAX_ARCHIVE = 16 * 1024 * 1024
 # Reviewed closure: 30 payload files plus MANIFEST.json and SHA256SUMS.
-MAX_MEMBERS = 32
+MAX_MEMBERS = 33
 # Retain the existing file-body budget, allowing one 512-byte header and up
 # to 511 padding bytes per member, plus a final padded tar record.
 MAX_EXPANDED_TAR = MAX_ARCHIVE + MAX_MEMBERS * 1024 + tarfile.RECORDSIZE

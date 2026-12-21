@@ -315,6 +315,8 @@ class GuidedSetupTests(unittest.TestCase):
         answers = iter(answers)
 
         def prompt(label):
+            import threading
+            self.assertFalse(any(thread.name == 'wildstone-heartbeat' for thread in threading.enumerate()))
             events.append(('prompt', label))
             try:
                 return next(answers)
@@ -377,12 +379,18 @@ class GuidedSetupTests(unittest.TestCase):
                 raise arcane_error
             return {'status': 'operator-first-sign-in-pending', 'route': 'https://arcane.wildstone.home.arpa'} if arcane_result is None else arcane_result
 
+        def private_handoff(settings):
+            import threading
+            self.assertFalse(any(thread.name == 'wildstone-heartbeat'
+                                 for thread in threading.enumerate()), 'progress during private input')
+            return 'secret_display_skipped'
+
         with contextlib.ExitStack() as stack:
             if commission:
                 original_setup = install._setup
                 stack.enter_context(mock.patch.object(install, '_setup', side_effect=lambda policy: original_setup(policy, _commission=True)))
-            stack.enter_context(mock.patch.object(foundation, 'reveal_arcane_initial_password', return_value='secret_display_skipped'))
-            stack.enter_context(mock.patch.object(foundation, 'reveal_lldap_admin_password', return_value='secret_display_skipped'))
+            stack.enter_context(mock.patch.object(foundation, 'reveal_arcane_initial_password', side_effect=private_handoff))
+            stack.enter_context(mock.patch.object(foundation, 'reveal_lldap_admin_password', side_effect=private_handoff))
             stack.enter_context(mock.patch.object(foundation.Runtime, 'verify_basic'))
             stack.enter_context(mock.patch.object(foundation.Runtime, 'lldap_handoff', return_value={'tunnel_command': 'REPLACED-verified-tunnel'}))
             stack.enter_context(mock.patch('sys.stdin', terminal))

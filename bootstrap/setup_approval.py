@@ -26,24 +26,13 @@ class Approval:
             # Exact canonical config/settings/source bytes, SOPS/age repository,
             # ownership and complete current generation verified, without writes.
             self.arcane = copy.deepcopy(foundation.arcane_plan(settings))
-            print('Existing matching prepared installation verified. Continue without regenerating '
-                  'keys, projecting secrets, rewriting configuration or replacing its receipt.')
+            from bootstrap.terminal_ui import Terminal
+            Terminal().text('Existing matching prepared installation verified. Continue without regenerating keys, projecting secrets, rewriting configuration or replacing its receipt.')
         self.approved = False
-        print('Install Caddy, LLDAP, Authelia, Arcane and Homarr on this private LAN: ' + settings.ingress)
-        print('Private routing: ' + settings.routing_subnet + '; application directory ownership: ' +
-              str(settings.uid) + ':' + str(settings.gid) + ' (release-owned, not your login identity).')
-        print('Storage: /srv/wildstone configuration and application data; /var/lib/wildstone age custody; '
-              '/run/wildstone private secret projection. Root authority creates/verifies these files, '
-              'local Git and encrypted secrets, a private installation receipt and the transient pinned Authelia digest helper; '
-              'existing conflicts are never repaired or adopted.')
-        print('Downloads: ' + str(len(self.images['missing'])) + ' missing digest-pinned linux/amd64 images; registry network/cache growth (unknown size). '
-              'Prepare technical credentials, then start LLDAP → Caddy → Authelia → Arcane → Homarr. '
-              'Caddy alone publishes LAN TCP 80/443; LLDAP administration stays private. '
-              'Arcane has host-root-equivalent Docker access and a separate local administrator.')
-        print('Boot: install the verified release and enable the required secret gate before future Docker startup. '
-              'A failed gate blocks Docker; SSH recovery stays independent. No reboot or Docker restart now. '
-              'No personal accounts, dashboard claim, public exposure, upgrades, removal, reset or automatic retry. '
-              'Client DNS/trust, account setup, off-host backups and cold-boot qualification remain separate.')
+        from bootstrap.terminal_ui import Terminal
+        Terminal().deployment_summary(settings.ingress, settings.routing_subnet,
+                                      settings.uid, settings.gid, len(self.images['missing']),
+                                      existing=existing)
         if details:
             print(json.dumps({'preparation': self.preparation, 'images': self.images, 'boot': self.boot,
                               'network': snapshot}, indent=2, sort_keys=True))

@@ -10,6 +10,59 @@ from bootstrap.tests.test_network_discovery import facts
 
 
 class MinimalTests(unittest.TestCase):
+    def test_branded_stages_surround_verified_calls_and_stop_before_prompts(self):
+        import threading
+        from bootstrap import terminal_ui
+        real_stage = terminal_ui.Terminal.stage
+        active = []
+        @contextlib.contextmanager
+        def stage(ui, name):
+            active.append(name)
+            try:
+                with real_stage(ui, name):
+                    yield
+            finally:
+                active.pop()
+        def check_prompt(label):
+            self.assertFalse(active, (label, active))
+            self.assertFalse(any(t.name == 'wildstone-heartbeat' for t in threading.enumerate()))
+            return 'yes'
+        with mock.patch.object(terminal_ui.Terminal, 'stage', stage), \
+             mock.patch('bootstrap.setup_approval.Approval.confirm', autospec=True,
+                        side_effect=lambda approval: setattr(approval, 'approved', check_prompt('consent') == 'yes') or True):
+            status, output, events = self.run_setup(['yes'])
+        self.assertEqual(status, 0, output)
+        self.assertIn('WILDSTONE', output)
+        for name in (terminal_ui.IDENTITY_STAGE, terminal_ui.ARCANE_STAGE,
+                     terminal_ui.HOMARR_STAGE, terminal_ui.PREPARE_STAGE):
+            self.assertIn('Working: ' + name, ' '.join(output.split()))
+        started = next(e for e in events if e[0] == 'start_arcane')
+        self.assertIn('Working: ' + terminal_ui.ARCANE_STAGE, ' '.join(started[3].split()))
+        self.assertNotIn('Done: ' + terminal_ui.ARCANE_STAGE, ' '.join(started[3].split()))
+        self.assertFalse(any(t.name == 'wildstone-heartbeat' for t in threading.enumerate()))
+        self.assertIn('Next, on your clients', output)
+
+    def test_failed_readback_has_no_done_or_ready_and_no_private_error(self):
+        from bootstrap import terminal_ui
+        marker = 'REPLACED-private-value'
+        status, output, events = self.run_setup(['yes'], arcane_error=foundation.FoundationError(marker))
+        self.assertEqual(status, 1)
+        flat = ' '.join(output.split())
+        self.assertIn('Stopped: ' + terminal_ui.ARCANE_STAGE, flat)
+        self.assertNotIn('Done: ' + terminal_ui.ARCANE_STAGE, flat)
+        self.assertNotIn('BASIC-DEPLOYMENT-READY', output)
+        self.assertNotIn(marker, output)
+        self.assertIn('preparation/configuration/current secret generation', flat)
+        self.assertIn('Preserve existing state', flat)
+        self.boot.assert_not_called()
+
+    def test_unverified_boot_has_no_completed_stage(self):
+        from bootstrap import terminal_ui
+        status, output, events = self.run_setup(['yes'], boot_result=False)
+        self.assertEqual(status, 3)
+        self.assertNotIn('Done: ' + terminal_ui.BOOT_STAGE, ' '.join(output.split()))
+        self.assertNotIn('BASIC-DEPLOYMENT-READY', output)
+
     def test_existing_preparation_is_verified_before_consent_and_not_recaptured(self):
         from bootstrap import setup_approval
         settings = network_discovery.select(facts())
@@ -66,7 +119,7 @@ class MinimalTests(unittest.TestCase):
         self.assertIn('BASIC-DEPLOYMENT-READY', output)
         self.assertTrue(any(event[0] == 'start' for event in events))
 
-    def run_setup(self, answers, *, network_values=None, real_network_checks=False, missing=False, pull_error=None, **kwargs):
+    def run_setup(self, answers, *, network_values=None, real_network_checks=False, missing=False, pull_error=None, boot_result=True, **kwargs):
         available = {'status': 'homarr-available-unonboarded', 'route': 'https://wildstone.home.arpa',
                      **{field: False for field in ('dashboard_ready', 'user_authenticated',
                         'onboarding_verified', 'client_dns_verified', 'client_trust_verified', 'reboot_qualified')}}
@@ -79,7 +132,7 @@ class MinimalTests(unittest.TestCase):
                 'approval': 'REPLACED-images', 'missing': ['REPLACED-image'] if missing else [], 'images': ['REPLACED-image']}))
             self.pull = stack.enter_context(mock.patch.object(foundation_images, 'acquire', side_effect=pull_error, return_value={'status': 'verified'}))
             stack.enter_context(mock.patch.object(install, '_service_ownership'))
-            self.boot = stack.enter_context(mock.patch.object(install, '_install_boot', return_value=True))
+            self.boot = stack.enter_context(mock.patch.object(install, '_install_boot', return_value=boot_result))
             stack.enter_context(mock.patch.object(foundation.routes, 'load_manifest', return_value=mock.Mock(
                 routes=[mock.Mock(host=host) for host in ('wildstone.home.arpa',
                     'auth.wildstone.home.arpa', 'arcane.wildstone.home.arpa')])))
@@ -128,7 +181,8 @@ class MinimalTests(unittest.TestCase):
         self.assertNotIn(proposed.operation_id, prompt.call_args.args[0])
         self.assertIn('yes/no', prompt.call_args.args[0])
         self.assertNotIn('REPLACED-profile', output.getvalue())
-        self.assertIn('REPLACED-version', output.getvalue())
+        self.assertNotIn('REPLACED-version', output.getvalue())
+        self.assertIn('--details', output.getvalue())
 
     def test_boot_continuation_uses_approved_plan_without_another_prompt(self):
         plan = {'approval': 'REPLACED-boot'}

@@ -16,6 +16,39 @@ the immutable `foundation-v0.1.0-alpha.1` assets. Do not reuse the old alpha com
 expecting these changes; obtain the maintainer's newly pinned, checksum-verified
 candidate and its explicit qualification status. Never overwrite old release assets.
 
+## Safe terminal design preview (no installation)
+
+From the verified extracted candidate, without sudo:
+
+```sh
+python3 -B -m bootstrap.install --preview
+```
+
+This exercises the actual standard-library presenter: Wildstone welcome, spaced
+review summary, one explicitly **SIMULATED** elapsed heartbeat and a sample
+handoff. All example addresses and completion statuses are simulated, not an
+observation of your host. It does not inspect host prerequisites, ask for input,
+record approval, download, probe the network or write files. `-B` prevents Python
+bytecode caches. `--preview` is mutually exclusive with `--plan` and `--setup`;
+`--policy` and `--details` are setup-only. No root or installed runtime is needed.
+
+In actual `--setup`, named stages appear before synchronous operations. Every
+10 seconds a running operation emits elapsed time, **not** a percentage, an ETA
+or unverified per-service readiness. The operation keeps its existing timeout;
+only the display heartbeat runs in a thread. It stops/joins before consent,
+ambiguous LAN selection or private credential input and on failure/interruption.
+A completion line means that stage's existing call/readback returned, not that
+accounts, client DNS/trust, cold boot or restore have been qualified. Failures
+retain the last verified effects and require inspection, not reset or auto-retry.
+Plain/non-TTY, `TERM=dumb`, `NO_COLOR` (even empty), and narrow terminals are
+supported without ANSI cursor animation. Technical package inventory remains in
+`--setup --details`; never record a private credential reveal for UI review.
+
+Preview and fixture/extracted tests are **not** live installation qualification.
+Do not rerun installation, restart Docker or reset an existing working host just
+to inspect this design. Live installation and cold-boot trials require separate
+explicit authorization and an appropriate isolated target.
+
 ## 0. Obtain a verified, pinned alpha (only after release acceptance)
 
 The intended first tag is `foundation-v0.1.0-alpha.1`. These commands describe

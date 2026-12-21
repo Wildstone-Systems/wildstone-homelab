@@ -140,6 +140,7 @@ class BootInstallTests(unittest.TestCase):
         self.assertIn('bootstrap/foundation_images.py', boot.PAYLOAD)
         self.assertIn('bootstrap/network_discovery.py', boot.PAYLOAD)
         self.assertIn('bootstrap/setup_approval.py', boot.PAYLOAD)
+        self.assertIn('bootstrap/terminal_ui.py', boot.PAYLOAD)
         self.assertIn('bootstrap/ubuntu-24.04-amd64-policy.json', boot.PAYLOAD)
 
     def test_unit_disables_bytecode_before_any_import(self):
