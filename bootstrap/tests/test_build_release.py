@@ -440,6 +440,7 @@ class BuildReleaseTests(unittest.TestCase):
                         runtime.start_service.side_effect = None
                         assert install.main(['--setup']) == 0, output.getvalue()
                         assert snapshot() == before_continuation, 'prepared continuation changed durable bytes/metadata'
+                        assert 'Working: Verifying existing configuration, custody and current secret projection' in ' '.join(output.getvalue().split())
                         assert prepare_call.call_count == 1, 'continuation replayed preparation'
                     assert consent.call_count == 2 and 'yes/no' in consent.call_args.args[0]
                     assert 'BASIC-DEPLOYMENT-READY' in output.getvalue()

@@ -350,7 +350,9 @@ def _setup(policy_path=None, *, _commission=False, details=False):
             print('Foundation preparation declined; earlier approved prerequisite/image effects are preserved.')
             return 3 if prerequisites_acquired or images_acquired else 0
         attempted = 'preparation'
-        with stage(terminal_ui.PREPARE_STAGE):
+        preparation_stage = ('Verifying existing configuration, custody and current secret projection'
+                             if deployment and deployment.existing else terminal_ui.PREPARE_STAGE)
+        with stage(preparation_stage):
             if not deployment or not deployment.existing:
                 foundation.prepare(settings, approval=plan['approval'])
             foundation.verify(settings)
