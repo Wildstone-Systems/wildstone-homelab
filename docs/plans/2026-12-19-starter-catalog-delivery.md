@@ -73,3 +73,33 @@ or the agent host's Docker runtime. Use inspected fixture-only local tests and
 an appropriately isolated hosted qualification lane for real runtime evidence;
 no new VM is requested from the operator. No reset, prune, data deletion,
 unrelated Git cleanup, deadline widening or new privileged deployment framework.
+
+## Private first-run access gap
+
+The first hosted browser qualification uses a test-only loopback relay. Even a
+passing run cannot establish a usable operator handoff through that relay.
+Prefer the existing foundation's operator-started SSH local-forward pattern for
+basic Audiobookshelf first-run access, rather than requiring shared Caddy, DNS
+or client-CA changes. This is a delivery decision, not implemented capability.
+
+The required vertical slice is fresh read-only discovery of the exact healthy
+application's network endpoint, a separately labeled private-access handoff in
+the existing backend/UI, and exercised operator instructions. Keep the planned
+HTTPS hostname explicitly unverified. Do not persist ephemeral container IPs in
+receipts, treat host IDs as SSH login destinations, publish host ports, replay
+installation when access discovery fails, or configure a host SSH service.
+
+Qualification must exercise the documented real SSH forward in the disposable
+hosted lane, not relabel the test relay. Verify loopback-only client binding,
+native first-run access without account initialization, port-conflict handling,
+endpoint rediscovery after recreation and exact owned cleanup. Preserve the
+current committed CI experiment while it finishes; do not supersede its head
+merely to combine this still-unimplemented follow-up.
+
+The first hosted attempt finished with catalog unit failures before the live
+browser step. Keep that full required qualification unchanged. Add a separate,
+explicitly opted-in manual development experiment on a disposable GitHub-hosted
+runner so the real browser/SSH/application path can be exercised without first
+requiring the whole legacy-compatible suite to pass. Its result is experiment
+evidence, never release clearance; required PR checks remain unconditional and
+must pass before delivery. Retain scan-gated closed diagnostics on failure.

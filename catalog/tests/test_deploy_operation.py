@@ -67,10 +67,10 @@ elif args[:2]==['network','ls']:
     if s['network']: print(json.dumps({{'ID':s['network'],'Name':'wildstone-routing'}}))
 elif args[:2]==['network','inspect']:
     if not s['network']: sys.exit(1)
-    print(json.dumps([{{'Id':s['network'],'Name':'wildstone-routing'}}]))
+    print(json.dumps([{{'Id':s['network'],'Name':'wildstone-routing', **s.get('network_access', {{}})}}]))
 elif args[0]=='inspect' or args[:2]==['container','inspect']:
     m=s['model']['services']['audiobookshelf']
-    print(json.dumps([{{'Id':'c'*64,'Config':{{'Image':m['image'],'Labels':{{'com.docker.compose.project':'audiobookshelf','com.docker.compose.service':'audiobookshelf'}}}},'State':{{'Status':s.get('status','running'),'Health':{{'Status':s.get('health','healthy')}}}},'Mounts':[{{'Type':v['type'],'Source':v['source'],'Destination':v['target'],'RW':not v.get('read_only',False)}} for v in m['volumes']]}}]))
+    print(json.dumps([{{'Id':'c'*64,'Config':{{'Image':m['image'],'Labels':{{'com.docker.compose.project':'audiobookshelf','com.docker.compose.service':'audiobookshelf'}}}},'State':{{'Status':s.get('status','running'),'Health':{{'Status':s.get('health','healthy')}}}},'Mounts':[{{'Type':v['type'],'Source':v['source'],'Destination':v['target'],'RW':not v.get('read_only',False)}} for v in m['volumes']], **s.get('access', {{}})}}]))
 else: sys.exit(9)
 ''')
 
@@ -99,6 +99,86 @@ else: sys.exit(9)
         self.assertEqual([], self.homarr.posts)
         self.assertEqual(2, len(list(self.paths.iterdir())))
         return result
+
+    def private_access_fixture(self, address='172.30.0.5'):
+        state = json.loads(self.runtime_state.read_bytes())
+        state['access'] = {
+            'HostConfig': {'PortBindings': {}},
+            'NetworkSettings': {'Ports': {'80/tcp': None}, 'Networks': {
+                'wildstone-routing': {'NetworkID': state['network'], 'IPAddress': address}}}}
+        state['network_access'] = {'Driver': 'bridge', 'IPAM': {'Config': [{'Subnet': '172.30.0.0/24'}]},
+            'Containers': {'c' * 64: {'IPv4Address': address + '/24'}}}
+        self.runtime_state.write_bytes(canonical(state))
+
+    def test_v2_private_access_is_fresh_nonsecret_and_separate_from_runtime_readiness(self):
+        from unittest.mock import patch
+        self.fixture()
+        self.request['schema_version'] = 2
+        self.request['options'] = {k: self.request['options'][k] for k in ('application_origin', 'timezone')}
+        self.config_values.pop('homarr_key_file')
+        self.private_access_fixture()
+        module, config = self.module(), self.config()
+        publish = module.plan(self.raw(), config)
+        self.assertEqual('published', module.execute(self.raw(), self.approval(publish), config)['result'])
+        deploy = module.plan(self.raw(), config, stage='deploy')
+        self.assertNotIn('172.30.0.5', canonical(deploy).decode())
+        approval = self.approval(deploy, stage='deploy')
+        with patch('catalog.application_adapters._probe_abs_status', create=True, return_value=None) as probe:
+            complete = module.execute(self.raw(), approval, config)
+            self.assertEqual('complete', complete['result'], complete)
+            access = complete['handoff']['private_access']
+            self.assertEqual('available', access['status'])
+            self.assertEqual({'address': '172.30.0.5', 'port': 80, 'network': 'wildstone-routing'}, access['host_endpoint'])
+            self.assertEqual('http://127.0.0.1:18765', access['local_url'])
+            self.assertEqual('ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18765:172.30.0.5:80 SSH_USER@SSH_HOST', access['tunnel_command'])
+            self.assertFalse(access['operator_handoff_usable'])
+            self.assertEqual('unverified', access['ssh_forward_status'])
+            self.assertEqual('unverified', complete['handoff']['url_status'])
+            probe.assert_called_once_with('172.30.0.5')
+            receipt = next((self.root / 'install-state').glob('*.json'))
+            before = receipt.read_bytes()
+            receipt_info = receipt.stat()
+            self.private_access_fixture('172.30.0.6')
+            fresh = module.status(self.raw(), config)
+            self.assertEqual('172.30.0.6', fresh['handoff']['private_access']['host_endpoint']['address'])
+            self.assertEqual(fresh, module.execute(self.raw(), approval, config))
+            probe.side_effect = TimeoutError('REPLACED-private-native-detail')
+            unavailable = module.status(self.raw(), config)
+            self.assertEqual('complete', unavailable['result'], unavailable)
+            self.assertEqual('basic_ready', unavailable['install_phase'])
+            self.assertEqual('unavailable', unavailable['handoff']['private_access']['status'])
+            self.assertNotIn('host_endpoint', unavailable['handoff']['private_access'])
+            self.assertNotIn('REPLACED-private-native-detail', canonical(unavailable).decode())
+            self.assertEqual(unavailable, module.execute(self.raw(), approval, config))
+            self.assertEqual(before, receipt.read_bytes())
+            after = receipt.stat()
+            self.assertEqual((receipt_info.st_ino, receipt_info.st_mtime_ns, receipt_info.st_ctime_ns),
+                             (after.st_ino, after.st_mtime_ns, after.st_ctime_ns))
+            self.assertNotIn(b'172.30.0.', before)
+            self.assertEqual(1, sum('up' in json.loads(line) for line in self.compose_log.read_text().splitlines()))
+            self.assertEqual([], self.homarr.posts)
+
+    def test_v2_native_probe_failure_on_completion_keeps_verified_basic_ready(self):
+        from unittest.mock import patch
+        self.fixture()
+        self.request['schema_version'] = 2
+        self.request['options'] = {k: self.request['options'][k] for k in ('application_origin', 'timezone')}
+        self.config_values.pop('homarr_key_file')
+        self.private_access_fixture()
+        module, config = self.module(), self.config()
+        publish = module.plan(self.raw(), config)
+        self.assertEqual('published', module.execute(self.raw(), self.approval(publish), config)['result'])
+        deploy = module.plan(self.raw(), config, stage='deploy')
+        with patch('catalog.application_adapters._probe_abs_status', side_effect=TimeoutError('REPLACED-private')):
+            result = module.execute(self.raw(), self.approval(deploy, stage='deploy'), config)
+        self.assertEqual('complete', result['result'], result)
+        self.assertEqual('basic_ready', result['install_phase'])
+        self.assertEqual('unavailable', result['handoff']['private_access']['status'])
+        self.assertNotIn('REPLACED-private', canonical(result).decode())
+        receipt = json.loads(next((self.root / 'install-state').glob('*.json')).read_bytes())
+        self.assertEqual('basic_ready', receipt['phase'])
+        self.assertEqual(1, sum('up' in json.loads(line) for line in self.compose_log.read_text().splitlines()))
+        self.assertEqual([], self.homarr.posts)
 
     def test_v2_basic_publication_deployment_fresh_status_and_duplicate_without_hub(self):
         from dataclasses import replace
@@ -139,6 +219,11 @@ else: sys.exit(9)
             self.assertEqual('basic', result['installation_mode'])
             self.assertEqual('pending', result['handoff']['manual_setup'])
             self.assertEqual('unverified', result['handoff']['url_status'])
+            # Historical synthetic inspect fixtures omit network IP authority;
+            # basic health must never invent a successful access handoff.
+            self.assertEqual('unavailable', result['handoff']['private_access']['status'])
+            self.assertNotIn('host_endpoint', result['handoff']['private_access'])
+            self.assertFalse(result['handoff']['private_access']['operator_handoff_usable'])
             self.assertEqual(self.request['options']['application_origin'], result['handoff']['url'])
             self.assertEqual(4, len(result['handoff']['backup_roots']))
             self.assertEqual(2, len(result['handoff']['external_media']))

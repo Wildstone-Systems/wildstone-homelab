@@ -356,7 +356,7 @@ _INSTALL_PHASES = {'approved', 'directories', 'configuration', 'compose', 'homar
 _BASIC_INSTALL_PHASES = (_INSTALL_PHASES - {'homarr', 'complete'}) | {'basic_ready'}
 
 
-def _result(request, value, metadata=None):
+def _result(request, value, metadata=None, private_access=None):
     if request.schema_version == 2:
         value = dict(value, schema_version=2, installation_mode='basic')
         if value['result'] == 'complete':
@@ -364,7 +364,8 @@ def _result(request, value, metadata=None):
             value['handoff'] = {
                 'url': request.options.application_origin, 'url_status': 'unverified',
                 'manual_setup': 'pending',
-                'instructions': 'Configure private ingress/DNS/CA, then use native first-run setup; accounts and integrations are manual.',
+                'instructions': 'Use the current private-access instructions when available; planned HTTPS remains unverified. Accounts and integrations are manual.',
+                'private_access': private_access,
                 'backup_roots': [b.path for b in request.bindings if kinds[b.id] == 'application-owned'],
                 'external_media': [b.path for b in request.bindings if kinds[b.id] == 'external'],
                 'recovery': 'incomplete; off-host backup and tested restore are operator work'}
@@ -444,8 +445,10 @@ def _verify_complete(config, request, rendered, metadata, bindings, transport):
     from catalog.application_adapters import Adapter
     model = load_bounded_json(rendered.file_bytes('compose.rendered.json'))
     _storage_evidence(_parse_installation_policy(metadata['installation']), bindings)
-    _runtime_evidence(transport, request.project_name, model, allow_target=True)
-    Adapter(request.catalog.id, config, request, model, transport).verify()
+    runtime = _runtime_evidence(transport, request.project_name, model, allow_target=True)
+    adapter = Adapter(request.catalog.id, config, request, model, transport)
+    adapter.verify()
+    return adapter.private_access(runtime) if request.schema_version == 2 else None
 
 
 def _deployment_document(config, transport, selection, publication):
@@ -518,8 +521,8 @@ def _deployment_status_locked(raw, config, transport, approval=None):
             return dict(published, result='refused', published=True)
         if receipt['phase'] != ('complete' if request.schema_version == 1 else 'basic_ready'):
             return dict(published, result='recovery_required', published=True, install_phase=receipt['phase'])
-        _verify_complete(config, request, rendered, metadata, bindings, transport)
-        return _result(request, dict(published, result='complete', published=True, install_phase=receipt['phase']), metadata)
+        access = _verify_complete(config, request, rendered, metadata, bindings, transport)
+        return _result(request, dict(published, result='complete', published=True, install_phase=receipt['phase']), metadata, access)
     except (ValidationError, pub.PublicationError, pub.ownership.OwnershipError, OSError, ValueError):
         return dict(published, result='recovery_required', published=True, install_phase='unknown')
 
@@ -562,6 +565,8 @@ def _deploy_execute(raw, approval, config):
             with _runtime(config) as readback:
                 final_runtime = _runtime_evidence(readback, request.project_name,
                     load_bounded_json(rendered.file_bytes('compose.rendered.json')), allow_target=True)
+                # Reuse this final reader/observation, not the pre-deploy session.
+                access = adapter.private_access(final_runtime, readback) if request.schema_version == 2 else None
             if final_runtime['networks'] != document['runtime']['networks']:
                 raise ValidationError('installation: routing network changed during deployment')
             _published(config, request, rendered)
@@ -569,7 +574,7 @@ def _deploy_execute(raw, approval, config):
             # Exact durable marker read-back; all external app writes were read
             # back by the adapter before marking complete.
             if _read_install_receipt(config, request) != receipt: raise ValueError('receipt read-back differs')
-            return _result(request, dict(published, result='complete', published=True, install_phase=receipt['phase']), selection[4])
+            return _result(request, dict(published, result='complete', published=True, install_phase=receipt['phase']), selection[4], access)
     except BaseException as error:
         if not isinstance(error, Exception): raise
         if published is not None:

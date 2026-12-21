@@ -77,9 +77,28 @@ reviewed catalog changes; stale request revisions still refuse in the backend.
 7. Read the separate operation response and fresh status. `complete` means
    basic runtime readiness, **not URL readiness or account setup**. The handoff
    keeps the planned URL **unverified**, manual setup **pending**, app-owned
-   backup roots and external media inventory visible. Configure and verify
-   private ingress/DNS/TLS manually before visiting the URL and completing
-   native first-run setup. Off-host backup and tested restore are separate work.
+   backup roots and external media inventory visible. When the separate
+   `private_access.status` is `available`, the handoff displays the current
+   host-side IPv4:80 and an operator-started SSH command. On your trusted client,
+   replace `SSH_USER@SSH_HOST` with your authorized SSH login to **this Docker
+   host**, never its catalog `host_…` ID. Verify the host-key fingerprint through
+   a trusted channel; do not disable checking. Run the supplied command in the
+   foreground and open `http://127.0.0.1:18765` on that same client. Keep the
+   terminal open; Ctrl-C closes the tunnel. For a local port conflict, stop the
+   failed attempt and change only the loopback client port 18765 in both the
+   command and URL to an unused port. Do not bind LAN/`0.0.0.0` or kill unfamiliar
+   processes. Fetch fresh status and restart the tunnel after recreation or a
+   stale/failed connection. Missing endpoint authority or failed native status
+   probing reports **private access unavailable** without replaying deployment
+   or changing receipts. Native account setup, off-host backup and tested restore
+   remain separate work. See the [full tunnel contract](../INSTALLATION.md#operator-started-private-first-run-tunnel-v2).
+
+The host-side anonymous native status probe is bounded/read-only, but the real
+operator SSH-forward user path is **not yet qualified**. `ssh_forward_status`
+remains `unverified` and `operator_handoff_usable` is `false`; an available endpoint
+is not a claimed usable handoff. A test-only HTTP relay cannot qualify that path.
+No SSH service management, host port, Caddy route, DNS or CA change is performed.
+The planned HTTPS hostname is not the localhost tunnel URL and stays unverified.
 
 The backend revalidates approvals under its existing lock. Changes require a
 new plan/approval. A refused plan can be corrected without writes. An unknown
@@ -141,6 +160,8 @@ Fast transport/read-only coverage:
 
 ```sh
 python3 -B -m unittest catalog.tests.test_catalog_web catalog.tests.test_web_install_http.HTTPTests -v
+# Fake-only native endpoint/probe + actual install.js in Node with fake DOM/HTTP:
+python3 -B -m unittest catalog.tests.test_private_access catalog.tests.test_private_access_ui -v
 node --check catalog/web/app.js
 node --check catalog/web/install.js
 python3 tools/architecture/check_boundaries.py

@@ -8,13 +8,23 @@ this gate; pulled digest images are intentionally left in that runner's cache.
 Requirements prepared by CI, not this program: Compose 2.40.3 at the explicit
 --compose path, catalog/ci-requirements.txt, Playwright 1.66.1 / greenlet 3.3.0,
 Chromium 161.0.8219.4 (Playwright revision 1260),
-root/CAP_SYS_ADMIN, /usr/bin/docker + mount/findmnt/umount/setpriv, and an
-unprivileged runner account. --python must be its accessible qualification venv.
+root/CAP_SYS_ADMIN, /usr/bin/docker + mount/findmnt/umount/setpriv, existing
+/usr/bin/ssh, /usr/bin/ssh-keygen, /usr/sbin/sshd, root-owned non-writable
+/run/sshd, and an unlocked unprivileged runner account accepting public keys.
+No host SSH service is started, stopped or reconfigured. --python must be its
+accessible qualification venv. Before scratch, local-shadow lock/account-expiry
+and shell eligibility are checked read-only, with fixed redacted failures. Before
+any application/runtime/mount/network effects, an independent owned generated-key
+SSH fixture verifies actual authentication; static checks alone do not prove it.
+No account/password or host SSH configuration is changed, and no shadow data is
+printed. The auth probe creates only owned fixture files/listeners/processes.
 Use PLAYWRIGHT_BROWSERS_PATH through --browser-cache for an explicit shared
 browser cache. Automated test clicks authorize ONLY the disposable fixture.
 
-A pass proves this test's browser/backend/runtime/first-run/continuity path,
-NOT the planned HTTPS URL, product ingress or a usable operator handoff. The
+A pass proves the documented private SSH-forward command in this owned fixture
+plus browser/backend/runtime/first-run/continuity, NOT a future operator's SSH
+connection or planned HTTPS URL. Recreation/endpoint-rediscovery remains a
+separate approval gap; no exact-install replay or receipt erasure is permitted. The
 historical unexplained fresh-status intermittence remains a separate uncertainty;
 a first failure stops this run and is never retried to manufacture green.
 """
@@ -23,19 +33,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.client
-import http.server
 import ipaddress
 import json
 import os
 import pwd
 import secrets
+import select
+import signal
 import shutil
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import types
 from urllib.parse import urlsplit
@@ -80,6 +90,8 @@ def verify_runtime(app, image, rules, bindings, compose_file):
             labels.get('com.docker.compose.service') == 'audiobookshelf', 'runtime ownership differs')
     require(app['Config']['Image'] == image and app['State']['Status'] == 'running' and
             app['State']['Health']['Status'] == 'healthy', 'runtime image or health differs')
+    require(not app['HostConfig']['PortBindings'] and app['HostConfig']['NetworkMode'] != 'host' and
+            not any(app['NetworkSettings']['Ports'].values()), 'application publishes host ports')
     paths = {b['id']: b['path'] for b in bindings}
     expected = {(paths[r['id']], r['target'], not r['read_only']) for r in rules}
     mounts = app['Mounts']
@@ -128,37 +140,316 @@ def cleanup_containers(docker, compose_file):
     return len(owned)
 
 
-def make_relay(address, port=80):
-    """Test-only loopback HTTP view, NOT product ingress, never a write proxy."""
+def handoff_ssh_argv(access, address, config):
+    """Use the production argv verbatim except the fixture SSH login/config."""
     ip = ipaddress.IPv4Address(address)
-    require(ip.is_private and not ip.is_unspecified and not ip.is_link_local, 'relay endpoint refused')
-    class Relay(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            path = urlsplit(self.path)
-            if path.scheme or path.netloc or path.path in ('/init', '/login') and path.query or path.path.startswith('/api/') or path.path == '/init':
-                self.send_error(403); return
-            client = http.client.HTTPConnection(address, port, timeout=15)
+    require(ip.is_private and not (ip.is_loopback or ip.is_unspecified or ip.is_link_local),
+            'private handoff endpoint refused')
+    expected = 'ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18765:' + str(ip) + ':80 SSH_USER@SSH_HOST'
+    require(access.get('status') == 'available' and access.get('native_status') == 'verified' and
+            access.get('ssh_forward_status') == 'unverified' and access.get('operator_handoff_usable') is False and
+            access.get('host_endpoint') == {'address': str(ip), 'port': 80, 'network': 'wildstone-routing'} and
+            access.get('local_url') == 'http://127.0.0.1:18765' and access.get('tunnel_command') == expected,
+            'fresh private handoff differs')
+    words = access['tunnel_command'].split()
+    return ['/usr/bin/ssh', '-F', str(config), *words[1:-1], 'fixture-host']
+
+
+def ssh_preflight():
+    # Never install openssh-server: package scripts can activate a host service.
+    for executable in ('/usr/bin/ssh', '/usr/bin/ssh-keygen', '/usr/sbin/sshd'):
+        require(os.access(executable, os.X_OK), 'SSH prerequisite gap: ' + executable)
+    directory = Path('/run/sshd')
+    require(directory.is_dir() and not directory.is_symlink() and directory.stat().st_uid == 0 and
+            directory.stat().st_mode & 0o022 == 0,
+            'SSH prerequisite gap: existing root-owned non-writable /run/sshd required; not created by harness')
+
+
+def require_ssh_account(account):
+    """Local-shadow account predicates only; not a claim of working SSH auth.
+
+    Ubuntu 1:9.6p1-3ubuntu13 source (archive.ubuntu.com/ubuntu/pool/main/o/openssh/):
+    configure.ac Linux LOCKED_PASSWD_PREFIX is "!"; platform.c calls
+    auth_shadow_acctexpired (auth-shadow.c: expiry < UTC epoch day, -1 disabled).
+    auth.c allowed_user requires a regular shell with any execute bit, default
+    /bin/sh. Password aging is in auth-passwd.c, not this publickey-only -N path;
+    session.c do_nologin is not invoked (MaxSessions 0). Never infer that all '*'
+    markers lock Linux public-key accounts. Missing local shadow authority fails
+    closed instead of guessing NSS policy. An owned SSH auth probe below checks
+    actual fixture eligibility before application/runtime effects.
+    """
+    gap = 'SSH prerequisite gap: selected account eligibility unverified'
+    try:
+        require(account.pw_uid != 0, gap)
+        with Path('/etc/shadow').open(encoding='utf-8') as stream:
+            fields = next((line.rstrip('\n').split(':') for line in stream
+                           if line.split(':', 1)[0] == account.pw_name), None)
+        require(fields is not None and len(fields) == 9 and not fields[1].startswith('!'), gap)
+        expiry = int(fields[7]) if fields[7] else -1
+        require(expiry == -1 or expiry >= int(time.time() // 86400), gap)
+        shell = Path(account.pw_shell or '/bin/sh').stat()
+        require(stat.S_ISREG(shell.st_mode) and shell.st_mode & 0o111, gap)
+    except (OSError, ValueError, StopIteration, QualificationError):
+        raise QualificationError(gap) from None
+
+
+def tcp_listeners(port):
+    rows = []
+    for family in ('tcp', 'tcp6'):
+        for line in Path('/proc/net/' + family).read_text().splitlines()[1:]:
+            fields = line.split()
+            if fields[3] == '0A' and int(fields[1].split(':')[1], 16) == port:
+                rows.append((family, fields[1].split(':')[0], fields[9]))
+    return rows
+
+
+def verify_owned_listener(pid, port):
+    rows = tcp_listeners(port)
+    sockets = {str(fd.readlink()) for fd in Path('/proc/' + str(pid) + '/fd').iterdir()}
+    require(len(rows) == 1 and rows[0][:2] == ('tcp', '0100007F') and
+            'socket:[' + rows[0][2] + ']' in sockets, 'SSH listener not exact owned IPv4 loopback')
+
+
+def wait_ssh_listener(process, port):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        require(os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None,
+                'SSH fixture exited before listening; existing account/key/config prerequisites unmet')
+        if tcp_listeners(port):
+            verify_owned_listener(process.pid, port)
+            return
+        time.sleep(0.05)
+    raise QualificationError('SSH fixture listener timeout')
+
+
+def retire_ssh_descendants(parent, grace=2):
+    # sshd's post-authentication children can create their own sessions. A PGID
+    # alone is insufficient. First let closed clients disconnect normally, then
+    # pin only proven descendants with pidfds (no name/port based signaling).
+    def children(pid):
+        try:
+            return [int(v) for v in Path('/proc/' + str(pid) + '/task/' + str(pid) + '/children').read_text().split()]
+        except FileNotFoundError:
+            return []
+    deadline = time.monotonic() + grace
+    while children(parent) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    owned = []
+    try:
+        def collect(pid):
+            for child in children(pid):
+                require(len(owned) < 32, 'SSH descendant cleanup bound exceeded')
+                try:
+                    fd = os.pidfd_open(child)
+                except ProcessLookupError:
+                    continue
+                owned.append(fd)
+                try:
+                    status = Path('/proc/' + str(child) + '/status').read_text()
+                except FileNotFoundError:
+                    continue
+                require(next(line.split()[1] for line in status.splitlines() if line.startswith('PPid:')) == str(pid),
+                        'SSH descendant ownership differs')
+                collect(child)
+        collect(parent)
+        for fd in reversed(owned):
             try:
-                client.request('GET', self.path, headers={'Accept': self.headers.get('Accept', '*/*')})
-                response = client.getresponse()
-                body = response.read(16 * 1024 * 1024 + 1)
-                if len(body) > 16 * 1024 * 1024:
-                    self.send_error(502); return
-                self.send_response(response.status)
-                self.send_header('Content-Type', response.getheader('Content-Type', 'application/octet-stream'))
-                self.send_header('Content-Length', str(len(body)))
-                self.send_header('Cache-Control', 'no-store')
-                self.end_headers(); self.wfile.write(body)
-            except (OSError, http.client.HTTPException):
-                self.send_error(502)
-            finally:
-                client.close()
-        def do_POST(self): self.send_error(405)
-        do_PUT = do_DELETE = do_PATCH = do_POST
-        def log_message(self, *args): pass
-    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Relay)
-    server.daemon_threads = True
-    return server
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for fd in owned:
+            poller = select.poll(); poller.register(fd, select.POLLIN)
+            require(poller.poll(5000), 'SSH descendant cleanup timeout')
+    finally:
+        for fd in owned: os.close(fd)
+
+
+class SSHFixture:
+    """An independent sshd, never a host service. All material is disposable."""
+    def __init__(self, root, account, run, transport, address):
+        self.root, self.account, self.run, self.transport = root / 'ssh', account, run, transport
+        self.address = address
+        self.listener = self.client = None
+        self.fault_target = None
+        self.config = self.root / 'client.conf'
+        self.daemon_config = self.root / 'sshd.conf'
+        self.known_hosts = self.root / 'known_hosts'
+
+    def client_argv(self, access):
+        return ['/usr/bin/setpriv', '--reuid=' + str(self.account.pw_uid),
+                '--regid=' + str(self.account.pw_gid), '--clear-groups', '/usr/bin/env', '-i',
+                'HOME=' + str(self.root), 'PATH=/usr/bin:/bin', 'LC_ALL=C',
+                *handoff_ssh_argv(access, self.address, self.config)]
+
+    def check_authentication(self):
+        """No session/target request: observe post-auth local forwarding only.
+
+        ssh.c calls ssh_session2/ssh_init_forwarding after ssh_login. This
+        catches NSS/host access policy and actual generated-key authentication
+        failures before application effects, without inventing their policies.
+        The held, non-listening loopback target is not a product handoff.
+        """
+        try:
+            require(self.client is None, 'SSH authentication client already owned')
+            argv = ['/usr/bin/setpriv', '--reuid=' + str(self.account.pw_uid),
+                    '--regid=' + str(self.account.pw_gid), '--clear-groups', '/usr/bin/env', '-i',
+                    'HOME=' + str(self.root), 'PATH=/usr/bin:/bin', 'LC_ALL=C',
+                    '/usr/bin/ssh', '-F', str(self.config), '-N', '-o', 'ExitOnForwardFailure=yes',
+                    '-L', '127.0.0.1:18765:127.0.0.1:' + str(self.fault_port), 'fixture-host']
+            self.client = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True,
+                env={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
+            wait_ssh_listener(self.client, 18765)
+        except (OSError, QualificationError):
+            raise QualificationError('SSH prerequisite gap: owned fixture authentication unverified') from None
+        finally:
+            self.stop_client()
+
+    def check_occupied(self, access):
+        occupied = socket.socket()
+        try:
+            occupied.bind(('127.0.0.1', 18765))
+            result = self.run(self.client_argv(access), 'ssh-occupied-port', timeout=15, allowed=(255,))
+            require(result.returncode == 255 and 'Address already in use' in result.stderr,
+                    'SSH occupied-port refusal not observed')
+        finally:
+            occupied.close()
+
+    def forward(self, access, *, fault_forward=None):
+        require(self.client is None, 'SSH client already owned')
+        argv = self.client_argv(access)
+        if fault_forward is not None:
+            require(fault_forward == '127.0.0.1:18765:127.0.0.1:' + str(self.fault_port),
+                    'unreachable fixture target differs')
+            argv[argv.index('-L') + 1] = fault_forward
+        self.client = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True,
+            env={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
+        wait_ssh_listener(self.client, 18765)
+        verify_owned_listener(self.client.pid, 18765)
+
+    def stop_client(self):
+        if self.client is not None:
+            self.transport._retire_process_group(self.client, self.client.pid, time.monotonic() + 5)
+            require(self.client.poll() is not None and not tcp_listeners(18765), 'SSH client cleanup differs')
+            self.client = None
+
+    def check_unreachable(self, access):
+        # ExitOnForwardFailure covers local binding, NOT target reachability.
+        # This deliberately altered fault argv never qualifies the product path.
+        self.stop_client()
+        self.forward(access, fault_forward='127.0.0.1:18765:127.0.0.1:' + str(self.fault_port))
+        client = http.client.HTTPConnection('127.0.0.1', 18765, timeout=3)
+        try:
+            client.request('GET', '/status')
+            client.getresponse()
+        except (OSError, http.client.HTTPException):
+            return 'connection-failed-as-expected'
+        else:
+            raise QualificationError('unreachable SSH channel unexpectedly returned HTTP')
+        finally:
+            client.close()
+            self.stop_client()
+
+    def close(self):
+        # Try every owned boundary even when one cleanup fails. Retain private
+        # files on uncertainty; never signal a host service or search by name.
+        errors = []
+        for action in ('client', 'listener', 'target'):
+            try:
+                if action == 'client': self.stop_client()
+                elif action == 'listener' and self.listener is not None:
+                    try:
+                        retire_ssh_descendants(self.listener.pid)
+                    finally:
+                        self.transport._retire_process_group(self.listener, self.listener.pid, time.monotonic() + 5)
+                    require(self.listener.poll() is not None and not tcp_listeners(self.port),
+                            'SSH listener cleanup differs')
+                    self.listener = None
+                elif action == 'target' and self.fault_target is not None:
+                    self.fault_target.close(); self.fault_target = None
+            except BaseException:
+                errors.append(action)
+        require(not errors, 'SSH owned cleanup incomplete')
+
+    def write(self, path, text, client=False):
+        path.write_text(text); path.chmod(0o600)
+        if client: os.chown(path, self.account.pw_uid, self.account.pw_gid)
+
+    def start(self):
+        self.root.mkdir(mode=0o700)
+        os.chown(self.root, self.account.pw_uid, self.account.pw_gid)
+        for name in ('host', 'client'):
+            key = self.root / name
+            self.run(['/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], 'ssh-keygen', timeout=10)
+            key.chmod(0o600)
+            if name == 'client': os.chown(key, self.account.pw_uid, self.account.pw_gid)
+        self.write(self.known_hosts, 'fixture-key ' + (self.root / 'host.pub').read_text(), client=True)
+        self.write(self.root / 'authorized_keys', 'restrict,port-forwarding ' + (self.root / 'client.pub').read_text(), client=True)
+        # Held but not listening: an owned deterministic connection-refused target.
+        self.fault_target = socket.socket()
+        self.fault_target.bind(('127.0.0.1', 0))
+        self.fault_port = self.fault_target.getsockname()[1]
+        with_socket = socket.socket()
+        try:
+            with_socket.bind(('127.0.0.1', 0)); self.port = with_socket.getsockname()[1]
+        finally:
+            with_socket.close()
+        q = lambda p: json.dumps(str(p))
+        self.write(self.daemon_config, '\n'.join([
+            'ListenAddress 127.0.0.1', 'Port ' + str(self.port),
+            'HostKey ' + q(self.root / 'host'), 'PidFile ' + q(self.root / 'sshd.pid'),
+            'AuthorizedKeysFile ' + q(self.root / 'authorized_keys'),
+            'AllowUsers ' + self.account.pw_name, 'AuthenticationMethods publickey',
+            'PasswordAuthentication no', 'KbdInteractiveAuthentication no', 'UsePAM no',
+            'PermitRootLogin no', 'StrictModes yes', 'AllowTcpForwarding local',
+            'PermitOpen ' + self.address + ':80 127.0.0.1:' + str(self.fault_port),
+            'AllowStreamLocalForwarding no', 'GatewayPorts no', 'X11Forwarding no',
+            'PermitTunnel no', 'PermitTTY no', 'AllowAgentForwarding no',
+            'PermitUserEnvironment no', 'MaxSessions 0', 'LoginGraceTime 10', 'LogLevel ERROR', '']))
+        self.write(self.config, '\n'.join([
+            'Host fixture-host', '  HostName 127.0.0.1', '  Port ' + str(self.port),
+            '  User ' + self.account.pw_name, '  HostKeyAlias fixture-key',
+            '  IdentityFile ' + q(self.root / 'client'), '  IdentitiesOnly yes',
+            '  IdentityAgent none', '  UserKnownHostsFile ' + q(self.known_hosts),
+            '  GlobalKnownHostsFile /dev/null', '  StrictHostKeyChecking yes',
+            '  UpdateHostKeys no', '  VerifyHostKeyDNS no', '  BatchMode yes',
+            '  PasswordAuthentication no', '  KbdInteractiveAuthentication no',
+            '  PreferredAuthentications publickey', '  ProxyCommand none', '  ProxyJump none',
+            '  ControlMaster no', '  ControlPath none', '  ConnectionAttempts 1',
+            '  ConnectTimeout 5', '  ServerAliveInterval 2', '  ServerAliveCountMax 2',
+            '  RequestTTY no', '  LogLevel ERROR', '']), client=True)
+        self.run(['/usr/sbin/sshd', '-t', '-f', str(self.daemon_config)], 'ssh-config-check', timeout=10)
+        self.listener = subprocess.Popen(['/usr/sbin/sshd', '-D', '-e', '-f', str(self.daemon_config)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            close_fds=True, start_new_session=True, env={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
+        wait_ssh_listener(self.listener, self.port)
+        verify_owned_listener(self.listener.pid, self.port)
+
+
+def fresh_private_access(cli, complete, app):
+    fresh = cli('install-status')
+    require(fresh == complete and fresh.get('result') == 'complete', 'fresh private access status differs; no retry')
+    return fresh['handoff']['private_access'], app['NetworkSettings']['Networks']['wildstone-routing']['IPAddress']
+
+
+def qualify_private_access(access, address, fixture, browser, spec, report):
+    handoff_ssh_argv(access, address, fixture.config)
+    fixture.start()
+    fixture.check_occupied(access)
+    unreachable = fixture.check_unreachable(access)
+    fixture.forward(access)
+    spec['native_url'] = access['local_url']
+    observed = browser('native', spec)
+    require(observed.get('first_run') == {'server_version': '2.38.0', 'is_init': False},
+            'SSH native browser first-run observation differs')
+    report['native'] = observed
+    report['private_access'] = {
+        'ssh_forward_status': 'verified-in-owned-fixture',
+        'fixture_handoff_usable': True, 'future_operator_connection': 'unverified',
+        'documented_local_url': 'exercised', 'loopback_listener': 'verified-owned',
+        'occupied_port': 'refused', 'unreachable_target': unreachable,
+        'endpoint_rediscovery_after_recreation': 'not-exercised; separate recreation approval required'}
 
 
 def require_hosted_runner(opt_in, environment, *, uid=None, capabilities=None):
@@ -202,6 +493,13 @@ def private_write(path, value):
     path.chmod(0o600)
 
 
+def native_request_allowed(method, url, native_url):
+    parsed, expected = urlsplit(url), urlsplit(native_url)
+    return (method == 'GET' and (parsed.scheme, parsed.netloc) == (expected.scheme, expected.netloc)
+            and (parsed.path in ('/', '/login', '/init', '/status', '/favicon.ico', '/manifest.json')
+                 or parsed.path.startswith(('/_nuxt/', '/static/', '/icons/'))))
+
+
 def browser_step(step, spec_path):
     """Unprivileged child; only the production HTTP/browser seam is used."""
     require(os.geteuid() != 0, 'browser must be unprivileged')
@@ -215,12 +513,19 @@ def browser_step(step, spec_path):
         browser = playwright.chromium.launch(headless=True, chromium_sandbox=False)
         try:
             browser_version = verify_browser_version(browser.version)
-            context = browser.new_context(storage_state=str(state) if state.exists() else None)
+            context = browser.new_context(storage_state=str(state) if state.exists() and step != 'native' else None,
+                                          service_workers='block')
             page = context.new_page(viewport={'width': 1360, 'height': 980})
             page.set_default_timeout(90000)
             errors = []
             page.on('pageerror', lambda error: errors.append(type(error).__name__))
             if step == 'native':
+                require(spec['native_url'] == 'http://127.0.0.1:18765', 'documented native URL differs')
+                # A real SSH forward transports bytes, not a filtering HTTP relay.
+                # Keep the qualification browser itself strictly read-only.
+                context.route('**/*', lambda route: route.continue_() if native_request_allowed(
+                    route.request.method, route.request.url, spec['native_url']) else route.abort())
+                context.route_web_socket('**/*', lambda websocket: websocket.close())
                 page.goto(spec['native_url'], wait_until='domcontentloaded')
                 page.locator('input[type=password]').first.wait_for(state='visible')
                 require('audiobookshelf' in page.title().lower(), 'native browser title differs')
@@ -286,8 +591,10 @@ def execute(args):
     require('ID=ubuntu' in Path('/etc/os-release').read_text() and
             'VERSION_ID="24.04"' in Path('/etc/os-release').read_text() and
             os.uname().machine == 'x86_64', 'actual Ubuntu 24.04 amd64 required')
+    ssh_preflight()
     account = pwd.getpwnam(args.browser_user)
     require(account.pw_uid != 0, 'unprivileged browser account required')
+    require_ssh_account(account)
     for executable in (args.python, args.compose, '/usr/bin/docker', '/usr/bin/mount',
                        '/usr/bin/umount', '/usr/bin/findmnt', '/usr/bin/setpriv'):
         require(Path(executable).is_absolute() and os.access(executable, os.X_OK), 'required executable missing')
@@ -296,11 +603,12 @@ def execute(args):
     token = 'catalog-web-' + secrets.token_hex(8)
     report = {'schema_version': 1, 'result': 'failed', 'stage': 'setup', 'commands': [],
               'qualification': 'hosted-real-browser-and-ABS',
-              'planned_https_url': 'unverified', 'relay': 'test-only; not product ingress',
+              'planned_https_url': 'unverified',
+              'endpoint_rediscovery_after_recreation': 'not-exercised; separate approval required',
               'operator_handoff_usable': False,
               'historical_fresh_status_intermittence': 'unresolved; first failure retained; no retry'}
     root = browser_root = None
-    server = relay = relay_thread = None
+    server = ssh_fixture = ssh_auth_fixture = None
     network_id = None
     network_attempted = False
     mounts = []
@@ -426,6 +734,16 @@ def execute(args):
         browser_identity = (browser_root.stat().st_dev, browser_root.stat().st_ino)
         child_env = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
                      'HOME': '/nonexistent', 'LANG': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1'}
+        report['stage'] = 'ssh-account-prerequisite'
+        auth_root = browser_root / 'account-preflight'
+        auth_root.mkdir(mode=0o700); os.chown(auth_root, account.pw_uid, account.pw_gid)
+        ssh_auth_fixture = SSHFixture(auth_root, account, run, transport, '127.0.0.1')
+        ssh_auth_fixture.start()
+        ssh_auth_fixture.check_authentication()
+        report['ssh_account_preflight'] = 'local-shadow-predicates-and-owned-fixture-authentication-verified'
+        # Keep the independent daemon owned until final cleanup, but its probe
+        # client is already stopped. No app endpoint or product-path credit here.
+        report['stage'] = 'setup'
         for name in ('docker-config', 'transactions', 'install-state', 'validation'):
             (root / name).mkdir(mode=0o700)
         private_write(root / 'docker-config/config.json', {})
@@ -512,11 +830,9 @@ def execute(args):
         for mount in mounts: verify_mount(mount, mount_observation(Path(mount['target'])))
         report['runtime'] = {'health': app['State']['Health']['Status'], 'mount_count': len(app['Mounts']), 'image': app['Config']['Image']}
         report['stage'] = 'native-first-run'
-        address = app['NetworkSettings']['Networks']['wildstone-routing']['IPAddress']
-        relay = make_relay(address)
-        relay_thread = threading.Thread(target=relay.serve_forever, daemon=True); relay_thread.start()
-        spec['native_url'] = 'http://127.0.0.1:' + str(relay.server_port)
-        report['native'] = browser('native', spec)
+        access, address = fresh_private_access(cli, deployment['result'], app)
+        ssh_fixture = SSHFixture(browser_root, account, run, transport, address)
+        qualify_private_access(access, address, ssh_fixture, browser, spec, report)
         # A deterministic filesystem continuity sentinel, not initialized app data
         # or a backup/restore proof. Never inspect or modify the application's DB.
         owned = {b['id']: Path(b['path']) for b in bindings}
@@ -564,12 +880,13 @@ def execute(args):
             cleanup_errors.append('mount-ownership-unknown')
         if network_attempted and network_id is None:
             cleanup_errors.append('network-ownership-unknown')
-        for action in ('server', 'relay', 'containers', 'network', 'mounts', 'readback'):
+        for action in ('server', 'ssh-fixture', 'ssh-auth-fixture', 'containers', 'network', 'mounts', 'readback'):
             try:
                 if action == 'server': stop_server()
-                elif action == 'relay' and relay:
-                    relay.shutdown(); relay.server_close(); relay_thread.join(timeout=20)
-                    require(not relay_thread.is_alive(), 'relay cleanup failed')
+                elif action == 'ssh-fixture' and ssh_fixture is not None:
+                    ssh_fixture.close()
+                elif action == 'ssh-auth-fixture' and ssh_auth_fixture is not None:
+                    ssh_auth_fixture.close()
                 elif action == 'containers' and runtime_started:
                     report['removed_containers'] = cleanup_containers(docker, str(root / 'repo/projects/audiobookshelf/compose.yaml'))
                 elif action == 'network' and network_id:
@@ -642,7 +959,9 @@ def main(argv=None):
     try:
         return execute(args)
     except BaseException as error:
-        print(canonical({'result': 'refused', 'stage': 'preflight', 'failure_type': type(error).__name__}).decode())
+        refusal = {'result': 'refused', 'stage': 'preflight', 'failure_type': type(error).__name__}
+        if isinstance(error, QualificationError): refusal['reason'] = str(error)
+        print(canonical(refusal).decode())
         return 2
 
 

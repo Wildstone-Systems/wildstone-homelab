@@ -303,5 +303,83 @@ class CatalogCIContracts(unittest.TestCase):
         self.assertNotIn("catalog/", self.jobs["homarr"])
 
 
+class DevelopmentExperimentCIContracts(unittest.TestCase):
+    """Static-only contracts; these tests never invoke a runtime or import its tests."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = WORKFLOW.read_text(encoding="utf-8")
+        cls.jobs = job_blocks(cls.text)
+
+    def test_focused_safety_is_followed_immediately_by_existing_real_harness(self) -> None:
+        block = self.jobs['catalog-development-experiment']
+        steps = re.split(r'(?m)^      - ', block)[1:]
+        catalog_steps = re.split(r'(?m)^      - ', self.jobs['catalog'])[1:]
+        for name in ('Install pinned Docker Compose', 'Install hash-locked catalog test dependencies',
+                     'Install emitted hash-locked browser dependencies and Chromium',
+                     'Install Audiobookshelf fixture generator'):
+            expected = next(step for step in catalog_steps if step.startswith('name: ' + name + '\n'))
+            self.assertIn(expected.split('\n      #', 1)[0].rstrip(),
+                          [step.split('\n      #', 1)[0].rstrip() for step in steps])
+        focused = next((i for i, step in enumerate(steps) if
+                        '-m unittest catalog.tests.test_real_web_install_qualification -v' in step), None)
+        self.assertIsNotNone(focused, 'inspected fake-only harness safety suite missing')
+        safety = steps[focused]
+        self.assertIn("compile(path.read_bytes(), str(path), 'exec')", safety)
+        self.assertIn("('bootstrap', 'platform', 'catalog', 'recovery')", safety)
+        self.assertIn('set -euo pipefail', safety)
+        self.assertIn('tee "$RUNNER_TEMP/catalog-web-evidence/safety-tests.log"', safety)
+        real = steps[focused + 1]
+        expected_real = next(step for step in catalog_steps if '--allow-hosted-runtime' in step)
+        self.assertEqual(expected_real.split('        run: |\n')[1].rstrip(),
+                         real.split('        run: |\n')[1].rstrip())
+        self.assertIn('timeout-minutes: 20', real)
+        self.assertNotIn('discover -s catalog/tests', block)
+        before_scan = block.split('      - name: Scan development experiment evidence\n', 1)[0]
+        self.assertNotRegex(before_scan, r'(?m)^        if:')
+        for forbidden in ('openssh-server', 'systemctl', 'usermod', 'passwd', 'mkdir /run/sshd',
+                          'GITHUB_ACTIONS=true', 'env -i', 'WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS'):
+            self.assertNotIn(forbidden, block)
+
+    def test_failed_experiment_retains_only_scan_gated_closed_evidence(self) -> None:
+        block = self.jobs['catalog-development-experiment']
+        steps = re.split(r'(?m)^      - ', block)[1:]
+        scan = next((step for step in steps if step.startswith('name: Scan development experiment evidence\n')), '')
+        self.assertIn('id: development_evidence_scan', scan)
+        self.assertIn('if: ${{ always() }}', scan)
+        self.assertIn('set -euo pipefail', scan)
+        self.assertIn('v=8.28.0', scan)
+        self.assertIn('a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb', scan)
+        self.assertIn('gitleaks" dir --redact --no-banner "$RUNNER_TEMP/catalog-web-evidence"', scan)
+        upload = steps[-1]
+        self.assertIn("if: ${{ always() && steps.development_evidence_scan.outcome == 'success' }}", upload)
+        self.assertIn('actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9', upload)
+        self.assertIn('name: catalog-development-experiment-${{ github.run_id }}-${{ github.run_attempt }}', upload)
+        self.assertIn('path: |\n            ${{ runner.temp }}/catalog-web-evidence/report.json\n'
+                      '            ${{ runner.temp }}/catalog-web-evidence/safety-tests.log', upload)
+        self.assertIn('retention-days: 7', upload)
+        self.assertIn('if-no-files-found: warn', upload)
+        self.assertNotIn('**', upload)
+        self.assertNotIn('backend.json', upload)
+        self.assertLess(steps.index(scan), len(steps) - 1)
+
+    def test_manual_experiment_is_opt_in_and_independent_of_required_jobs(self) -> None:
+        self.assertRegex(self.text, r"workflow_dispatch:\n    inputs:\n      development_experiment:\n"
+                         r"        description: [^\n]+\n        type: boolean\n        default: false")
+        self.assertIn('pull_request:\n', self.text)
+        block = self.jobs.get('catalog-development-experiment', '')
+        self.assertIn('name: Development experiment - browser SSH Audiobookshelf', block)
+        self.assertIn("if: ${{ github.event_name == 'workflow_dispatch' && inputs.development_experiment }}", block)
+        self.assertIn('runs-on: ubuntu-24.04', block)
+        self.assertNotRegex(block, r'(?m)^    needs:')
+        self.assertNotIn('continue-on-error', block)
+        self.assertNotIn('secrets.', block)
+        self.assertNotIn('self-hosted', block)
+        for job in REQUIRED_JOBS:
+            with self.subTest(job=job):
+                self.assertNotRegex(self.jobs[job], r'(?m)^    (if|needs):')
+        self.assertIn('timeout-minutes: 90', self.jobs['catalog'])
+
+
 if __name__ == "__main__":
     unittest.main()

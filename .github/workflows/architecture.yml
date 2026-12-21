@@ -10,6 +10,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      development_experiment:
+        description: Run isolated development browser/SSH experiment (not release qualification)
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -367,6 +372,121 @@ jobs:
         with:
           name: catalog-browser-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/catalog-web-evidence/report.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  catalog-development-experiment:
+    # Opt-in development feedback only; required jobs remain unchanged.
+    name: Development experiment - browser SSH Audiobookshelf
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.development_experiment }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned Docker Compose
+        run: |
+          set -euo pipefail
+          v=v2.40.3
+          download="$RUNNER_TEMP/docker-compose"
+          curl -fsSL -o "$download" \
+            "https://github.com/docker/compose/releases/download/$v/docker-compose-linux-x86_64"
+          echo "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372  $download" | sha256sum -c -
+          sudo install -d -m 0755 /usr/local/lib/docker/cli-plugins /usr/libexec/docker/cli-plugins
+          sudo install -m 0755 "$download" /usr/local/lib/docker/cli-plugins/docker-compose
+          # Installation fixtures select PATH first, then this direct fallback.
+          sudo install -m 0755 "$download" /usr/libexec/docker/cli-plugins/docker-compose
+          direct_compose="$(command -v docker-compose || true)"
+          if [ -z "$direct_compose" ]; then
+            direct_compose=/usr/libexec/docker/cli-plugins/docker-compose
+          fi
+          cmp "$download" "$direct_compose"
+          "$direct_compose" version
+          test "$("$direct_compose" version --short)" = "${v#v}"
+          HOME=/nonexistent docker compose version
+          test "$(HOME=/nonexistent docker compose version --short)" = "${v#v}"
+      - name: Install hash-locked catalog test dependencies
+        run: |
+          set -euo pipefail
+          python3 -c "import sys; assert sys.implementation.name == 'cpython' and (3, 11) <= sys.version_info[:2] <= (3, 14)"
+          python3 -m venv "$RUNNER_TEMP/catalog-venv"
+          "$RUNNER_TEMP/catalog-venv/bin/python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: --no-deps \
+            -r catalog/ci-requirements.txt
+          env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" -I -c "import yaml; import jsonschema; assert yaml.__version__ == '6.0.3'"
+          env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" -I -m pip check
+      - name: Install emitted hash-locked browser dependencies and Chromium
+        run: |
+          set -euo pipefail
+          env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" -B catalog/tests/real_web_install_qualification.py \
+            --print-browser-requirements > "$RUNNER_TEMP/catalog-browser-requirements.txt"
+          "$RUNNER_TEMP/catalog-venv/bin/python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: --no-deps \
+            -r "$RUNNER_TEMP/catalog-browser-requirements.txt"
+          env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" -I -m pip check
+          # The pinned Playwright wheel selects Chromium revision 1260; do not
+          # substitute the runner's system browser or an unversioned apt browser.
+          env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" -I -c 'import json, pathlib, playwright; d=json.loads((pathlib.Path(playwright.__file__).parent / "driver/package/browsers.json").read_text()); b=next(b for b in d["browsers"] if b["name"] == "chromium"); assert (b["revision"], b["browserVersion"]) == ("1260", "161.0.8219.4")'
+          env -u PYTHONPATH PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/catalog-browser-cache" \
+            "$RUNNER_TEMP/catalog-venv/bin/python" -I -m playwright install --with-deps chromium
+          chmod -R a+rX "$RUNNER_TEMP/catalog-browser-cache"
+      - name: Install Audiobookshelf fixture generator
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
+      - name: Source compile and focused harness safety tests
+        run: |
+          set -euo pipefail
+          install -d -m 0755 "$RUNNER_TEMP/catalog-web-evidence"
+          env -u PYTHONPATH "$RUNNER_TEMP/catalog-venv/bin/python" -B - <<'PY'
+          from pathlib import Path
+          ROOT = Path.cwd()
+          for root in ('bootstrap', 'platform', 'catalog', 'recovery'):
+              for path in sorted((ROOT / root).rglob('*.py')):
+                  compile(path.read_bytes(), str(path), 'exec')
+          PY
+          env -u PYTHONPATH PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/catalog-venv/bin/python" -B \
+            -m unittest catalog.tests.test_real_web_install_qualification -v \
+            2>&1 | tee "$RUNNER_TEMP/catalog-web-evidence/safety-tests.log"
+      - name: Development browser SSH Audiobookshelf experiment
+        # Operational CI allocation, not a proven worst-case harness bound:
+        # five browser children each allow 480s, plus setup/readback/cleanup.
+        # Hosted timing qualification must confirm this fits; never retry green.
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          install -d -m 0755 "$RUNNER_TEMP/catalog-web-evidence"
+          # Preserve observed hosted-runner identity, never synthesize guard values.
+          # The harness drops only its browser child to the unprivileged runner.
+          sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS,ImageOS,RUNNER_TEMP \
+            env -u PYTHONPATH PYTHONDONTWRITEBYTECODE=1 \
+            "$RUNNER_TEMP/catalog-venv/bin/python" -B catalog/tests/real_web_install_qualification.py \
+            --allow-hosted-runtime --compose /usr/libexec/docker/cli-plugins/docker-compose \
+            --python "$RUNNER_TEMP/catalog-venv/bin/python" --browser-user "$(id -un)" \
+            --browser-cache "$RUNNER_TEMP/catalog-browser-cache" \
+            | tee "$RUNNER_TEMP/catalog-web-evidence/report.json"
+      - name: Scan development experiment evidence
+        id: development_evidence_scan
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          v=8.28.0
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v$v/gitleaks_${v}_linux_x64.tar.gz"
+          echo "a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          if [ -d "$RUNNER_TEMP/catalog-web-evidence" ]; then
+            "$RUNNER_TEMP/gitleaks" dir --redact --no-banner "$RUNNER_TEMP/catalog-web-evidence"
+          fi
+      - name: Retain sanitized development experiment evidence
+        if: ${{ always() && steps.development_evidence_scan.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: catalog-development-experiment-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/catalog-web-evidence/report.json
+            ${{ runner.temp }}/catalog-web-evidence/safety-tests.log
           if-no-files-found: warn
           retention-days: 7
 

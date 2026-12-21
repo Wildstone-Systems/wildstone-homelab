@@ -60,12 +60,65 @@ starting Compose again or performing any Homarr GET/POST.
 
 The completion `handoff` contains the planned URL with `url_status: "unverified"`,
 `manual_setup: "pending"`, four app-owned backup roots, external media inventory,
-and recovery limitations. This backend does **not** install Caddy routes or verify
-client DNS/TLS/reachability; configure and verify private ingress before visiting
-the URL and performing native setup. No host port or public exposure is added.
-Off-host backup and tested restore remain separate operator work. Synthetic tests
-prove this contract, not real image/browser/VM qualification; the recorded real
-publisher/QEMU deadline blocker below remains unresolved.
+and recovery limitations. `handoff.private_access` is a **fresh, optional host-side
+observation**, separate from basic runtime readiness. Discovery uses the existing
+runtime read transport and the already selected application's exact container,
+project/service labels, reviewed image and bind mounts, healthy state, no published
+ports, and current `wildstone-routing` network identity/IPv4 membership. It then
+performs only anonymous `GET /status` on that observed IPv4 and canonical port 80.
+The pinned ABS route reads initialization/settings state; no account is created,
+claimed or enumerated. Either initialized or uninitialized native state is valid.
+No request-provided URL is fetched. The existing bounded process supervisor caps
+the probe at five seconds, with bounded response/output and no redirects/proxy
+environment; publisher and runtime transport deadlines remain unchanged.
+
+On success, `private_access.status` is `available`, with nonsecret `host_endpoint`
+(address, port, network), `native_status: "verified"`, `local_url`, an operator-filled
+`tunnel_command` and instructions. This **does not qualify the SSH-forward user
+path**: `ssh_forward_status` remains `unverified` and `operator_handoff_usable` is
+`false`. Real SSH-forward qualification is still required before claiming a usable
+operator handoff. Synthetic tests and a test-only HTTP relay do not satisfy it.
+
+On missing IP/network authority or any discovery/native-probe failure, access is
+`unavailable`, with no endpoint or tunnel command. Already verified `basic_ready`
+remains honest; the result can still be `complete` for runtime readiness only.
+No deployment is replayed, no receipt is rewritten, and no repair is attempted.
+Fresh status and exact duplicate execution rediscover rather than caching container
+addresses. Ephemeral addresses are absent from plans, approvals and receipts.
+Runtime/config/storage failures still retain their existing recovery semantics.
+
+### Operator-started private first-run tunnel (v2)
+
+After **Fetch fresh status** (or shared `install-status`) reports private access
+`available`, run its command on your trusted client. Its shape is:
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18765:VERIFIED_CONTAINER_IPV4:80 SSH_USER@SSH_HOST
+```
+
+Use the actual fresh observed IPv4 from the returned command, not the literal
+placeholder. Replace `SSH_USER@SSH_HOST` yourself with your **authorized trusted
+SSH login to this Docker host**; the catalog `host_…` ID is not a login/destination.
+An existing reachable SSH server/login and permission to forward to the container
+are operator prerequisites. This tool does not install/manage SSH, collect login
+credentials, or select a remote machine. Verify the SSH host-key fingerprint over
+a trusted channel; do not bypass host-key checking.
+
+Keep the command running in the **foreground** and open `http://127.0.0.1:18765`
+on that same client. Ctrl-C closes the tunnel; closing the terminal ends access.
+The browser may offer native first-run setup, which is separate manual work, not
+an installer account/initialization action. If local port 18765 is occupied,
+`ExitOnForwardFailure=yes` refuses: stop that attempt and use an unused loopback
+client port in **both** `-L 127.0.0.1:PORT:…:80` and the localhost URL. Do not kill
+an unfamiliar process or bind to `0.0.0.0`/LAN. Re-fetch status after container
+recreation or a stale/failed connection, then restart the tunnel with the newly
+observed address. Never persist it as a static address or receipt field. If access
+remains unavailable, investigate the host/network read-only; do not reinstall.
+
+No Caddy route, client DNS/TLS verification, host port or public exposure is added.
+The planned HTTPS hostname stays unverified; it is **not** the tunnel URL. The
+standalone catalog/UI is not bundled into the foundation installer. Off-host
+backup and tested restore remain separate operator work.
 
 The remaining sections describe the original v1 path unless a paragraph explicitly
 states otherwise. Separate approval, lock, custody, storage and conservative

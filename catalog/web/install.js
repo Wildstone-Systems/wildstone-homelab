@@ -120,8 +120,18 @@
 
   function handoffHTML() {
     if (!client.observed?.handoff) return '<p>URL remains unverified. Publication does not configure Caddy or deploy the application. No URL readiness is inferred.</p>';
+    const access = client.observed.handoff.private_access;
+    const privateHTML = access?.status === 'available' ? `<h4>Operator-started private first-run access</h4>
+      <p>The host-side native status probe passed. The real SSH-forward user path is not yet qualified; no usable operator handoff is claimed.</p>
+      <ol><li>On your trusted client, replace SSH_USER@SSH_HOST with your authorized SSH login to this Docker host (never the catalog host ID). Verify the host-key fingerprint through a trusted channel; do not disable host-key checking.</li>
+      <li>Run in a foreground terminal: <code>${escape(access.tunnel_command)}</code></li>
+      <li>Keep that terminal open and visit <code>${escape(access.local_url)}</code> on the same client. Ctrl-C closes the tunnel. Native account setup is your separate action.</li>
+      <li>On a local port conflict, stop this attempt and choose an unused loopback client port, changing only 18765 in the command and local URL. Never bind 0.0.0.0 or kill an unfamiliar process.</li>
+      <li>After container recreation or a failed connection, use Fetch fresh status to rediscover the endpoint, then restart the tunnel with the new command. Do not retain container addresses as configuration.</li></ol>` :
+      '<p><strong>Private access unavailable.</strong> Basic runtime readiness does not establish browser access. Fetch fresh status for read-only rediscovery; ask your host operator if it remains unavailable. Do not reinstall or replay deployment to repair access.</p>';
     return `<h3>Native first-run & backup handoff</h3>
-      <p>URL is unverified; no Caddy route, DNS, TLS or client reachability is configured or verified here. Configure and verify private access manually before visiting the planned URL. No public ingress or host port is added.</p>
+      <p>Planned HTTPS URL is unverified; no Caddy route, DNS, TLS or client reachability is configured or verified here. No public ingress or host port is added.</p>
+      ${privateHTML}
       <p>Native first-run/manual account setup is pending. Back up app-owned state and media separately; off-host backup and tested restore remain operator work.</p>
       <pre>${pretty(client.observed.handoff)}</pre>`;
   }

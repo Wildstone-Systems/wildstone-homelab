@@ -43,10 +43,12 @@ class EvidenceTests(unittest.TestCase):
             'com.docker.compose.service': 'audiobookshelf',
             'com.docker.compose.project.config_files': '/owned/compose.yaml'}},
             'State': {'Status': 'running', 'Health': {'Status': 'healthy'}, 'StartedAt': 'start'},
+            'HostConfig': {'PortBindings': {}, 'NetworkMode': 'wildstone-routing'},
+            'NetworkSettings': {'Ports': {'80/tcp': None}},
             'Mounts': [{'Type': 'bind', 'Source': b['path'], 'Destination': r['target'], 'RW': not r['read_only']}
                        for b, r in zip(bindings, rules)]}
         self.assertEqual(('a' * 64, 'start'), h.verify_runtime(app, 'pinned', rules, bindings, '/owned/compose.yaml'))
-        for change in ('image', 'health', 'source', 'rw', 'extra', 'owner'):
+        for change in ('image', 'health', 'source', 'rw', 'extra', 'owner', 'ports', 'bindings', 'host-network'):
             bad = copy.deepcopy(app)
             if change == 'image': bad['Config']['Image'] = 'other'
             if change == 'health': bad['State']['Health']['Status'] = 'unhealthy'
@@ -54,6 +56,9 @@ class EvidenceTests(unittest.TestCase):
             if change == 'rw': bad['Mounts'][1]['RW'] = True
             if change == 'extra': bad['Mounts'].append(copy.deepcopy(bad['Mounts'][0]))
             if change == 'owner': bad['Config']['Labels']['com.docker.compose.project.config_files'] = '/foreign'
+            if change == 'ports': bad['NetworkSettings']['Ports']['80/tcp'] = [{'HostIp': '0.0.0.0', 'HostPort': '80'}]
+            if change == 'bindings': bad['HostConfig']['PortBindings'] = {'80/tcp': [{'HostPort': '80'}]}
+            if change == 'host-network': bad['HostConfig']['NetworkMode'] = 'host'
             with self.subTest(change=change), self.assertRaises(h.QualificationError):
                 h.verify_runtime(bad, 'pinned', rules, bindings, '/owned/compose.yaml')
 
@@ -89,36 +94,400 @@ class EvidenceTests(unittest.TestCase):
                            {'target': '/owned', 'source': 'tmpfs', 'fstype': 'tmpfs', 'id': 4})
 
 
-class RelayTests(unittest.TestCase):
-    def test_private_readonly_relay_blocks_init_users_and_writes(self):
+class SSHAccountEligibilityTests(unittest.TestCase):
+    def account(self, **changes):
+        import types
+        return types.SimpleNamespace(**dict(dict(pw_name='fixture', pw_uid=1000, pw_gid=1000, pw_shell='/bin/sh'), **changes))
+
+    def test_linux_lock_prefix_expiry_boundary_and_shell_match_source(self):
         from catalog.tests import real_web_install_qualification as h
-        import http.client
-        import http.server
-        import threading
-        seen = []
-        class Native(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                seen.append(self.path)
-                body = b'{"app":"audiobookshelf","serverVersion":"2.38.0","isInit":false}'
-                self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
-            def log_message(self, *args): pass
-        backend = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Native)
-        relay = None
-        thread = threading.Thread(target=backend.serve_forever, daemon=True); thread.start()
-        try:
-            relay = h.make_relay('127.0.0.1', backend.server_port)
-            other = threading.Thread(target=relay.serve_forever, daemon=True); other.start()
-            for method, path, expected in [('GET', '/status', 200), ('POST', '/init', 405),
-                                            ('GET', '/api/users', 403), ('GET', '/init', 403)]:
-                client = http.client.HTTPConnection('127.0.0.1', relay.server_port, timeout=2)
-                client.request(method, path); response = client.getresponse()
-                self.assertEqual(expected, response.status); response.read(); client.close()
-            self.assertEqual(['/status'], seen)
-            with self.assertRaises(h.QualificationError): h.make_relay('8.8.8.8', 80)
-        finally:
-            if relay:
-                relay.shutdown(); relay.server_close(); other.join()
-            backend.shutdown(); backend.server_close(); thread.join()
+        import io
+        import stat
+        import types
+        from pathlib import Path
+        # No password hashes: these non-password placeholders also prove that
+        # Linux does NOT treat every '*' marker as a locked public-key account.
+        for marker, expiry, mode, accepted in [
+                ('!', '', stat.S_IFREG | 0o755, False),
+                ('!!', '', stat.S_IFREG | 0o755, False),
+                ('!REPLACED', '', stat.S_IFREG | 0o755, False),
+                ('*', '', stat.S_IFREG | 0o755, True),
+                ('*LOCKED*', '', stat.S_IFREG | 0o755, True),
+                ('REPLACED', '99', stat.S_IFREG | 0o755, False),
+                ('REPLACED', '100', stat.S_IFREG | 0o755, True),
+                ('REPLACED', '-1', stat.S_IFREG | 0o755, True),
+                ('REPLACED', 'invalid', stat.S_IFREG | 0o755, False),
+                ('REPLACED', '', stat.S_IFREG | 0o644, False),
+                ('REPLACED', '', stat.S_IFDIR | 0o755, False)]:
+            with self.subTest(marker=marker, expiry=expiry, mode=mode), \
+                 patch.object(Path, 'open', return_value=io.StringIO('fixture:' + marker + ':0:0:0:0::' + expiry + ':\n')), \
+                 patch.object(Path, 'stat', return_value=types.SimpleNamespace(st_mode=mode)), \
+                 patch.object(h.time, 'time', return_value=100 * 86400):
+                if accepted: h.require_ssh_account(self.account())
+                else:
+                    with self.assertRaisesRegex(h.QualificationError, '^SSH prerequisite gap: selected account eligibility unverified$'):
+                        h.require_ssh_account(self.account())
+
+    def test_eligibility_refusal_precedes_scratch_transport_and_runtime(self):
+        from catalog.tests import real_web_install_qualification as h
+        import argparse
+        import io
+        import types
+        from pathlib import Path
+        original = Path.read_text
+        def read(path, *args, **kwargs):
+            if str(path) == '/etc/os-release': return 'ID=ubuntu\nVERSION_ID="24.04"\n'
+            return original(path, *args, **kwargs)
+        with patch.object(h, 'require_hosted_runner'), patch.object(h, 'ssh_preflight'), \
+             patch.object(Path, 'read_text', read), \
+             patch.object(Path, 'open', return_value=io.StringIO('fixture:!:0:0:0:0:::\n')), \
+             patch.object(h.pwd, 'getpwnam', return_value=self.account()), \
+             patch.object(h.os, 'uname', return_value=types.SimpleNamespace(machine='x86_64')), \
+             patch.object(h.os, 'access', return_value=True), \
+             patch.object(h.tempfile, 'mkdtemp', side_effect=AssertionError('scratch forbidden')) as scratch, \
+             patch.object(h, 'load_transport', side_effect=AssertionError('runtime transport forbidden')) as transport:
+            with self.assertRaisesRegex(h.QualificationError, '^SSH prerequisite gap: selected account eligibility unverified$'):
+                h.execute(argparse.Namespace(allow_hosted_runtime=True, browser_user='fixture',
+                    python='/fixture/python', compose='/fixture/compose', browser_cache='/fixture/cache'))
+        scratch.assert_not_called(); transport.assert_not_called()
+
+
+    def test_owned_authentication_probe_uses_only_fixture_forward_then_closes_client(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        import types
+        fixture = h.SSHFixture(Path('/owned'), self.account(), None, None, '127.0.0.1')
+        fixture.fault_port = 23456
+        process = types.SimpleNamespace(pid=123)
+        with patch.object(h.subprocess, 'Popen', return_value=process) as launch, \
+             patch.object(h, 'wait_ssh_listener') as wait, patch.object(fixture, 'stop_client') as stop:
+            fixture.check_authentication()
+        argv = launch.call_args.args[0]
+        self.assertEqual('/usr/bin/setpriv', argv[0]); self.assertIn('--reuid=1000', argv)
+        self.assertIn('127.0.0.1:18765:127.0.0.1:23456', argv)
+        self.assertIn(str(fixture.config), argv)
+        wait.assert_called_once_with(process, 18765); stop.assert_called_once()
+        with patch.object(h.subprocess, 'Popen', return_value=process), \
+             patch.object(h, 'wait_ssh_listener', side_effect=h.QualificationError('private diagnostic')), \
+             patch.object(fixture, 'stop_client'), self.assertRaisesRegex(h.QualificationError,
+                 '^SSH prerequisite gap: owned fixture authentication unverified$'):
+            fixture.client = None; fixture.check_authentication()
+
+    def test_fixture_authentication_refusal_precedes_all_application_effects(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        import argparse
+        import contextlib
+        import io
+        import json
+        import os
+        import tempfile
+        import types
+        commands, events = [], []
+        original = Path.read_text
+        def read(path, *args, **kwargs):
+            if str(path) == '/etc/os-release': return 'ID=ubuntu\nVERSION_ID="24.04"\n'
+            return original(path, *args, **kwargs)
+        def run(argv, **kwargs):
+            commands.append(argv)
+            return types.SimpleNamespace(stdout='2.40.3' if argv[0] == '/fixture/compose' else '6.0.3 1.66.1', stderr='', returncode=0)
+        def refuse(): raise h.QualificationError('SSH prerequisite gap: owned fixture authentication unverified')
+        fixture = types.SimpleNamespace(start=lambda: events.append('start'), check_authentication=refuse,
+                                        close=lambda: events.append('close'))
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.object(h, 'require_hosted_runner'), patch.object(h, 'ssh_preflight'), patch.object(h, 'require_ssh_account'), \
+             patch.object(Path, 'read_text', read), patch.object(h.pwd, 'getpwnam', return_value=self.account()), \
+             patch.object(h.os, 'uname', return_value=types.SimpleNamespace(machine='x86_64')), \
+             patch.object(h.os, 'chown'), patch.object(h.os, 'access', return_value=True), \
+             patch.object(h, 'SSHFixture', return_value=fixture), patch.dict(os.environ, {'RUNNER_TEMP': temp}), \
+             patch.object(h, 'load_transport', return_value=types.SimpleNamespace(run_capture=run)), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(1, h.execute(argparse.Namespace(allow_hosted_runtime=True, browser_user='fixture',
+                python='/fixture/python', compose='/fixture/compose', browser_cache='/fixture/cache')))
+            self.assertFalse(list(Path(temp).iterdir()))
+        report = json.loads(output.getvalue())
+        self.assertEqual('failed', report['result'])
+        self.assertEqual('SSH prerequisite gap: owned fixture authentication unverified', report['failure_category'])
+        self.assertEqual('passed', report['cleanup']['result'])
+        self.assertEqual(['start', 'close'], events)
+        self.assertEqual(2, len(commands))
+        self.assertTrue(all(argv[0] in ('/fixture/compose', '/fixture/python') for argv in commands))
+
+
+class SSHHandoffTests(unittest.TestCase):
+    def access(self):
+        return dict(status='available', host_endpoint=dict(address='172.30.0.5', port=80, network='wildstone-routing'),
+                    native_status='verified', ssh_forward_status='unverified', operator_handoff_usable=False,
+                    local_url='http://127.0.0.1:18765',
+                    tunnel_command='ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18765:172.30.0.5:80 SSH_USER@SSH_HOST')
+
+    def test_consumes_exact_fresh_command_only_substituting_fixture_login(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        access = self.access()
+        argv = h.handoff_ssh_argv(access, '172.30.0.5', Path('/owned/private/config'))
+        self.assertEqual(['/usr/bin/ssh', '-F', '/owned/private/config', '-N', '-o',
+                          'ExitOnForwardFailure=yes', '-L', '127.0.0.1:18765:172.30.0.5:80',
+                          'fixture-host'], argv)
+        import copy
+        for field, value in [('tunnel_command', access['tunnel_command'] + ' -o StrictHostKeyChecking=no'),
+                             ('local_url', 'http://0.0.0.0:18765'), ('status', 'unavailable'),
+                             ('operator_handoff_usable', True), ('host_endpoint', dict(address='172.30.0.6', port=80, network='wildstone-routing'))]:
+            bad = copy.deepcopy(access); bad[field] = value
+            with self.subTest(field=field), self.assertRaises(h.QualificationError):
+                h.handoff_ssh_argv(bad, '172.30.0.5', Path('/owned/private/config'))
+
+
+    def test_fixture_preflight_names_missing_executable_without_installing(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        with patch.object(h.os, 'access', side_effect=lambda p, mode: p != '/usr/sbin/sshd'), \
+             patch('subprocess.Popen', side_effect=AssertionError('no subprocess')):
+            with self.assertRaisesRegex(h.QualificationError, 'prerequisite gap: /usr/sbin/sshd'):
+                h.ssh_preflight()
+
+    def test_listener_readiness_waits_without_reaping_and_rejects_early_exit(self):
+        from catalog.tests import real_web_install_qualification as h
+        import types
+        process = types.SimpleNamespace(pid=123)
+        with patch.object(h.os, 'waitid', return_value=None) as wait, \
+             patch.object(h, 'tcp_listeners', return_value=[('tcp', '0100007F', '77')]), \
+             patch.object(h, 'verify_owned_listener') as verify:
+            h.wait_ssh_listener(process, 18765)
+        verify.assert_called_once_with(123, 18765)
+        self.assertTrue(wait.call_args.args[2] & h.os.WNOWAIT)
+        with patch.object(h.os, 'waitid', return_value=object()), \
+             patch.object(h, 'tcp_listeners') as listeners, self.assertRaises(h.QualificationError):
+            h.wait_ssh_listener(process, 18765)
+        listeners.assert_not_called()
+
+    def test_fixture_preflight_refuses_missing_privsep_directory(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        with patch.object(h.os, 'access', return_value=True), patch.object(Path, 'is_dir', return_value=False), \
+             patch('subprocess.Popen', side_effect=AssertionError('no host action')):
+            with self.assertRaisesRegex(h.QualificationError, '/run/sshd required; not created'):
+                h.ssh_preflight()
+
+    def test_fixture_generates_trusted_keys_closed_config_and_owned_processes(self):
+        from catalog.tests import real_web_install_qualification as h
+        import tempfile
+        import types
+        from pathlib import Path
+        commands, processes = [], []
+        class Process:
+            pid = 43210
+            def poll(self): return 0
+        def run(argv, category, **kwargs):
+            commands.append((argv, category))
+            if category == 'ssh-keygen':
+                key = Path(argv[argv.index('-f') + 1]); key.write_text('generated fixture only')
+                key.with_suffix('.pub').write_text('ssh-ed25519 REPLACED-generated-public-key fixture\n')
+            return types.SimpleNamespace(returncode=0, stdout='', stderr='')
+        def popen(argv, **kwargs):
+            processes.append((argv, kwargs)); return Process()
+        account = types.SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_name='fixture')
+        fake_socket = types.SimpleNamespace(bind=lambda address: None, getsockname=lambda: ('127.0.0.1', 23456),
+                                            close=lambda: None)
+        with tempfile.TemporaryDirectory() as temp, patch.object(h.os, 'chown'), \
+             patch.object(h.socket, 'socket', return_value=fake_socket), \
+             patch.object(h.subprocess, 'Popen', side_effect=popen), \
+             patch.object(h, 'verify_owned_listener'), patch.object(h, 'wait_ssh_listener'):
+            fixture = h.SSHFixture(Path(temp), account, run, types.SimpleNamespace(), '172.30.0.5')
+            fixture.start()
+            config = fixture.config.read_text()
+            self.assertIn('StrictHostKeyChecking yes', config)
+            self.assertIn('GlobalKnownHostsFile /dev/null', config)
+            self.assertIn('IdentityAgent none', config)
+            self.assertIn('ProxyCommand none', config)
+            self.assertIn('fixture-key ssh-ed25519 REPLACED-generated-public-key', fixture.known_hosts.read_text())
+            listener_config = fixture.daemon_config.read_text()
+            self.assertIn('ListenAddress 127.0.0.1', listener_config)
+            self.assertIn('PasswordAuthentication no', listener_config)
+            self.assertIn('AllowTcpForwarding local', listener_config)
+            self.assertIn('PermitOpen 172.30.0.5:80 127.0.0.1:', listener_config)
+            self.assertEqual(2, sum(category == 'ssh-keygen' for _, category in commands))
+            self.assertEqual(['/usr/sbin/sshd', '-D', '-e', '-f', str(fixture.daemon_config)], processes[0][0])
+            self.assertTrue(processes[0][1]['start_new_session'])
+            self.assertEqual(0o600, fixture.config.stat().st_mode & 0o777)
+            self.assertNotIn('StrictHostKeyChecking=no', str(commands))
+            fixture.fault_target.close()
+
+
+class SSHObservationTests(unittest.TestCase):
+    def test_listener_must_be_only_loopback_and_owned_socket(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        import types
+        with patch.object(h, 'tcp_listeners', return_value=[('tcp', '0100007F', '77')]), \
+             patch.object(Path, 'iterdir', return_value=[types.SimpleNamespace(readlink=lambda: Path('socket:[77]'))]):
+            h.verify_owned_listener(123, 18765)
+        for rows in ([('tcp', '00000000', '77')], [('tcp6', '0'*32, '77')],
+                     [('tcp', '0100007F', '78')], []):
+            with patch.object(h, 'tcp_listeners', return_value=rows), \
+                 patch.object(Path, 'iterdir', return_value=[types.SimpleNamespace(readlink=lambda: Path('socket:[77]'))]), \
+                 self.assertRaises(h.QualificationError):
+                h.verify_owned_listener(123, 18765)
+
+    def test_proc_tcp_parser_filters_port_and_listening_state(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        text = ('header\n0: 0100007F:494D 00000000:0000 0A 0 0 0 1000 0 77\n'
+                '1: 00000000:494D 00000000:0000 01 0 0 0 1000 0 78\n'
+                '2: 00000000:0016 00000000:0000 0A 0 0 0 1000 0 79\n')
+        with patch.object(Path, 'read_text', side_effect=lambda *a, **kw: text):
+            self.assertEqual([('tcp', '0100007F', '77'), ('tcp6', '0100007F', '77')], h.tcp_listeners(18765))
+
+    def test_client_faults_use_unprivileged_command_and_require_bind_diagnostic(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        import types
+        commands = []
+        def run(argv, category, **kwargs):
+            commands.append(argv)
+            return types.SimpleNamespace(returncode=255, stderr='bind: Address already in use')
+        account = types.SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_name='fixture')
+        fixture = h.SSHFixture(Path('/owned'), account, run, types.SimpleNamespace(), '172.30.0.5')
+        fake_socket = types.SimpleNamespace(bind=lambda address: None, close=lambda: None)
+        with patch.object(h.socket, 'socket', return_value=fake_socket):
+            fixture.check_occupied(SSHHandoffTests().access())
+        self.assertEqual('/usr/bin/setpriv', commands[0][0])
+        self.assertIn('--reuid=1000', commands[0])
+        self.assertIn('127.0.0.1:18765:172.30.0.5:80', commands[0])
+        fixture.run = lambda *a, **kw: types.SimpleNamespace(returncode=255, stderr='Permission denied')
+        with patch.object(h.socket, 'socket', return_value=fake_socket), self.assertRaises(h.QualificationError):
+            fixture.check_occupied(SSHHandoffTests().access())
+
+
+    def test_forward_cleanup_retires_exact_client_and_listener_and_closes_target(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        import types
+        events = []
+        process = types.SimpleNamespace(pid=123, poll=lambda: 0)
+        transport = types.SimpleNamespace(_retire_process_group=lambda proc, pid, deadline: events.append(('retire', pid)))
+        fixture = h.SSHFixture(Path('/owned'), types.SimpleNamespace(pw_uid=1000, pw_gid=1000), None, transport, '172.30.0.5')
+        fixture.listener = process; fixture.client = types.SimpleNamespace(pid=124, poll=lambda: 0)
+        fixture.port = 23456
+        fixture.fault_target = types.SimpleNamespace(close=lambda: events.append(('target',)))
+        with patch.object(h, 'tcp_listeners', return_value=[]), \
+             patch.object(h, 'retire_ssh_descendants', side_effect=lambda pid: events.append(('descendants', pid))):
+            fixture.close()
+        self.assertEqual([('retire', 124), ('descendants', 123), ('retire', 123), ('target',)], events)
+        self.assertIsNone(fixture.client); self.assertIsNone(fixture.listener)
+
+    def test_forward_uses_documented_command_and_unreachable_channel_is_not_success(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        import types
+        process = types.SimpleNamespace(pid=123)
+        account = types.SimpleNamespace(pw_uid=1000, pw_gid=1000)
+        fixture = h.SSHFixture(Path('/owned'), account, None, None, '172.30.0.5')
+        access = SSHHandoffTests().access()
+        with patch.object(h.subprocess, 'Popen', return_value=process) as popen, \
+             patch.object(h, 'wait_ssh_listener') as wait, patch.object(h, 'verify_owned_listener'):
+            fixture.forward(access)
+        self.assertIn('127.0.0.1:18765:172.30.0.5:80', popen.call_args.args[0])
+        wait.assert_called_once_with(process, 18765)
+        fixture.fault_port = 23456
+        client = types.SimpleNamespace(request=lambda *a: None, getresponse=lambda: (_ for _ in ()).throw(ConnectionResetError()), close=lambda: None)
+        with patch.object(fixture, 'stop_client'), patch.object(fixture, 'forward') as forward, \
+             patch.object(h.http.client, 'HTTPConnection', return_value=client):
+            self.assertEqual('connection-failed-as-expected', fixture.check_unreachable(access))
+        self.assertEqual('127.0.0.1:18765:127.0.0.1:23456', forward.call_args.kwargs['fault_forward'])
+        client.getresponse = lambda: types.SimpleNamespace(status=200)
+        with patch.object(fixture, 'stop_client'), patch.object(fixture, 'forward'), \
+             patch.object(h.http.client, 'HTTPConnection', return_value=client), self.assertRaises(h.QualificationError):
+            fixture.check_unreachable(access)
+
+    def test_native_browser_boundary_refuses_writes_api_and_other_origins(self):
+        from catalog.tests import real_web_install_qualification as h
+        base = 'http://127.0.0.1:18765'
+        for method, url in [('POST', base + '/init'), ('GET', base + '/api/users'),
+                            ('GET', 'http://other.invalid/'), ('GET', base + '/logout')]:
+            self.assertFalse(h.native_request_allowed(method, url, base))
+        for path in ('/', '/login', '/init', '/status', '/_nuxt/app.js'):
+            self.assertTrue(h.native_request_allowed('GET', base + path, base))
+
+
+    def test_descendant_failure_still_retires_listener_and_preserves_failed_cleanup(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        import types
+        events = []
+        fixture = h.SSHFixture(Path('/owned'), types.SimpleNamespace(), None,
+            types.SimpleNamespace(_retire_process_group=lambda process, pid, deadline: events.append('listener-retired')), '172.30.0.5')
+        fixture.listener = types.SimpleNamespace(pid=123, poll=lambda: 0)
+        fixture.port = 23456
+        fixture.fault_target = types.SimpleNamespace(close=lambda: events.append('target-closed'))
+        with patch.object(h, 'retire_ssh_descendants', side_effect=h.QualificationError('ownership differs')), \
+             patch.object(h, 'tcp_listeners', return_value=[]), self.assertRaises(h.QualificationError):
+            fixture.close()
+        self.assertEqual(['listener-retired', 'target-closed'], events)
+
+    def test_descendant_cleanup_uses_pidfds_and_never_signals_a_foreign_pid(self):
+        from catalog.tests import real_web_install_qualification as h
+        from pathlib import Path
+        events = []
+        def read(path, **kwargs):
+            name = str(path)
+            if name.endswith('/children'): return '124' if '/123/' in name else ''
+            if name.endswith('/status'): return 'PPid:\t123\n'
+            self.fail('unexpected proc read')
+        with patch.object(Path, 'read_text', read), patch.object(h.time, 'sleep'), \
+             patch.object(h.os, 'pidfd_open', side_effect=lambda pid: events.append(('open', pid)) or 7), \
+             patch.object(h.os, 'close', side_effect=lambda fd: events.append(('close', fd))), \
+             patch('signal.pidfd_send_signal', side_effect=lambda fd, sig: events.append(('signal', fd))), \
+             patch('select.poll', return_value=__import__('types').SimpleNamespace(register=lambda *a: None, poll=lambda timeout: [(7, 1)])):
+            h.retire_ssh_descendants(123, grace=0)
+        self.assertEqual([('open', 124), ('signal', 7), ('close', 7)], events)
+        with patch.object(Path, 'read_text', lambda path, **kw: '124' if str(path).endswith('/children') else 'PPid:\t999\n'), \
+             patch.object(h.os, 'pidfd_open', return_value=7), patch.object(h.os, 'close'), \
+             patch('signal.pidfd_send_signal') as signal_, self.assertRaises(h.QualificationError):
+            h.retire_ssh_descendants(123, grace=0)
+        signal_.assert_not_called()
+
+
+class SSHQualificationFlowTests(unittest.TestCase):
+    def test_only_observed_native_browser_marks_fixture_path_usable(self):
+        from catalog.tests import real_web_install_qualification as h
+        import types
+        events = []
+        fixture = types.SimpleNamespace(config=__import__('pathlib').Path('/owned/config'),
+            start=lambda: events.append('start'), check_occupied=lambda access: events.append('occupied'),
+            check_unreachable=lambda access: events.append('unreachable') or 'connection-failed-as-expected',
+            forward=lambda access: events.append('forward'))
+        access = SSHHandoffTests().access()
+        observed = {'first_run': {'server_version': '2.38.0', 'is_init': False}}
+        def browser(step, spec):
+            events.append('browser'); self.assertEqual('native', step)
+            self.assertEqual(access['local_url'], spec['native_url'])
+            return observed
+        report = {'operator_handoff_usable': False, 'planned_https_url': 'unverified'}
+        h.qualify_private_access(access, '172.30.0.5', fixture, browser, {}, report)
+        self.assertEqual(['start', 'occupied', 'unreachable', 'forward', 'browser'], events)
+        self.assertTrue(report['private_access']['fixture_handoff_usable'])
+        self.assertFalse(report['operator_handoff_usable'])
+        self.assertEqual('unverified', report['private_access']['future_operator_connection'])
+        self.assertNotIn('172.30.0.5', str(report))
+        report = {}
+        def failed(*args): raise h.QualificationError('browser failed')
+        with self.assertRaises(h.QualificationError):
+            h.qualify_private_access(access, '172.30.0.5', fixture, failed, {}, report)
+        self.assertNotIn('private_access', report)
+
+
+    def test_fresh_shared_status_supplies_handoff_and_never_replays_install(self):
+        from catalog.tests import real_web_install_qualification as h
+        access = SSHHandoffTests().access()
+        complete = {'result': 'complete', 'handoff': {'private_access': access}}
+        calls = []
+        def cli(action): calls.append(action); return complete
+        app = {'NetworkSettings': {'Networks': {'wildstone-routing': {'IPAddress': '172.30.0.5'}}}}
+        self.assertEqual((access, '172.30.0.5'), h.fresh_private_access(cli, complete, app))
+        self.assertEqual(['install-status'], calls)
+        with self.assertRaises(h.QualificationError):
+            h.fresh_private_access(lambda action: dict(complete, result='recovery_required'), complete, app)
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -210,7 +579,9 @@ class ExecutionFaultTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             args = argparse.Namespace(allow_hosted_runtime=True, browser_user='fixture',
                 python='/reviewed/python', compose='/reviewed/compose', browser_cache='/reviewed/cache')
-            with patch.object(h, 'require_hosted_runner'), patch.object(Path, 'stat', stat_), \
+            with patch.object(h, 'require_hosted_runner'), patch.object(h, 'ssh_preflight'), \
+                 patch.object(h, 'require_ssh_account'), patch.object(h, 'SSHFixture', return_value=types.SimpleNamespace(
+                     start=lambda: None, check_authentication=lambda: None, close=lambda: None)), patch.object(Path, 'stat', stat_), \
                  patch.object(Path, 'read_text', read_), patch.object(h.os, 'uname', return_value=types.SimpleNamespace(machine='x86_64')), \
                  patch.object(h.pwd, 'getpwnam', return_value=types.SimpleNamespace(pw_uid=1000, pw_gid=1000)), \
                  patch.object(h.os, 'chown'), patch.object(h.os, 'access', return_value=True), \
@@ -227,6 +598,45 @@ class ExecutionFaultTests(unittest.TestCase):
 
 
 class BrowserDriverTests(unittest.TestCase):
+    def test_native_browser_installs_readonly_routes_before_visiting_documented_url(self):
+        from catalog.tests import real_web_install_qualification as h
+        import contextlib
+        import json
+        import os
+        import tempfile
+        import types
+        from pathlib import Path
+        events = []
+        element = types.SimpleNamespace(wait_for=lambda **kw: None, count=lambda: 1)
+        element.first = element
+        page = types.SimpleNamespace(set_default_timeout=lambda value: None, on=lambda *args: None,
+            goto=lambda url, **kw: events.append(('goto', url)), locator=lambda selector: element,
+            title=lambda: 'Audiobookshelf')
+        response = types.SimpleNamespace(status=200, json=lambda: {'app': 'audiobookshelf', 'serverVersion': '2.38.0', 'isInit': False})
+        context = types.SimpleNamespace(new_page=lambda **kw: page,
+            route=lambda pattern, handler: events.append(('route', handler)),
+            route_web_socket=lambda pattern, handler: events.append(('websocket', handler)),
+            request=types.SimpleNamespace(get=lambda url: events.append(('get', url)) or response))
+        browser = types.SimpleNamespace(version='161.0.8219.4', new_context=lambda **kw: context, close=lambda: None)
+        @contextlib.contextmanager
+        def playwright(): yield types.SimpleNamespace(chromium=types.SimpleNamespace(launch=lambda **kw: browser))
+        fake = types.ModuleType('playwright.sync_api'); fake.sync_playwright = playwright
+        with tempfile.TemporaryDirectory() as temp:
+            spec = Path(temp) / 'spec.json'; spec.write_text(json.dumps({'native_url': 'http://127.0.0.1:18765'}))
+            with patch.dict('sys.modules', {'playwright.sync_api': fake}), patch.object(h.os, 'geteuid', return_value=1000), \
+                 patch.dict(os.environ, {'CATALOG_OWNED_BROWSER': '1'}):
+                observed = h.browser_step('native', spec)
+        self.assertEqual(['route', 'websocket', 'goto', 'get'], [event[0] for event in events])
+        self.assertEqual('http://127.0.0.1:18765', events[2][1])
+        self.assertFalse(observed['first_run']['is_init'])
+        handler = events[0][1]
+        for method, path, expected in [('GET', '/', 'continue'), ('POST', '/init', 'abort'), ('GET', '/api/users', 'abort')]:
+            actions = []
+            route = types.SimpleNamespace(request=types.SimpleNamespace(method=method, url='http://127.0.0.1:18765' + path),
+                continue_=lambda: actions.append('continue'), abort=lambda: actions.append('abort'))
+            handler(route)
+            self.assertEqual([expected], actions)
+
     def test_async_catalog_then_two_independent_exact_review_clicks(self):
         from catalog.tests import real_web_install_qualification as h
         import contextlib
