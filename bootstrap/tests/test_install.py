@@ -23,15 +23,15 @@ class PrerequisiteCliTests(unittest.TestCase):
                       (('docker-ce', 'REPLACED-version'),), ('docker-ce=REPLACED-version',),
                       ('sops',), (('git', 'git version 2.43.0'),), 'REPLACED-profile', ())
         policy = p.default_policy()
-        for answer in ('no', 'acquire', plan.operation_id):
+        for answer in ('no', 'acquire', 'yes'):
             events, output = [], io.StringIO()
             with contextlib.redirect_stdout(output), \
                  mock.patch.object(p, 'prepare', side_effect=lambda value: events.append('inspect') or plan), \
                  mock.patch.object(p, 'execute', side_effect=lambda *a, **k: events.append(('execute', k)) or
                                    SimpleNamespace(status='ready')) as execute, \
                  mock.patch('builtins.input', return_value=answer):
-                ready = install._acquire_prerequisites(policy)
-            self.assertEqual(bool(ready), answer == plan.operation_id)
+                ready = install._acquire_prerequisites(policy, details=True)
+            self.assertEqual(bool(ready), answer == 'yes')
             if ready:
                 self.assertEqual(events, ['inspect', ('execute', {'approval': plan.operation_id})])
                 execute.assert_called_once_with(plan, policy, approval=plan.operation_id)
@@ -55,6 +55,7 @@ class PrerequisiteCliTests(unittest.TestCase):
              mock.patch.object(preflight, 'run_preflight', side_effect=lambda value: events.append('strict') or SimpleNamespace(result='pass')), \
              mock.patch.object(foundation.Runtime, 'check_dependencies', side_effect=lambda: events.append('tools')), \
              mock.patch.object(install, '_identity_creation_allowed', return_value=True), \
+             mock.patch('bootstrap.network_discovery.inspect', side_effect=EOFError), \
              mock.patch('builtins.input', side_effect=EOFError):
             self.assertEqual(install.main(['--setup']), 0)
         default.assert_called_once()
@@ -72,6 +73,7 @@ class PrerequisiteCliTests(unittest.TestCase):
              mock.patch.object(preflight, 'run_preflight', return_value=SimpleNamespace(result='pass')), \
              mock.patch.object(foundation.Runtime, 'check_dependencies'), \
              mock.patch.object(install, '_identity_creation_allowed', return_value=True), \
+             mock.patch('bootstrap.network_discovery.inspect', side_effect=EOFError), \
              mock.patch('builtins.input', side_effect=EOFError):
             self.assertEqual(install.main(['--setup']), 3)
         self.assertIn('prerequisite acquisition/post-readback', output.getvalue())
@@ -147,7 +149,7 @@ class PrerequisiteCliTests(unittest.TestCase):
                      mock.patch('subprocess.Popen', side_effect=AssertionError('real command forbidden')), \
                      mock.patch('socket.socket', side_effect=AssertionError('network forbidden')), \
                      mock.patch('builtins.input', side_effect=lambda label: 'no' if outcome == 'decline' else
-                                prepare(fixture.policy).operation_id) as prompt:
+                                'yes') as prompt:
                     if outcome in ('failed', 'blocked', 'bad-source'):
                         with self.assertRaises(p.Error):
                             install._acquire_prerequisites(fixture.policy)
@@ -301,18 +303,20 @@ class GuidedSetupTests(unittest.TestCase):
                   preflight_status=0, dependencies_error=None, verify_error=None,
                   terminal_available=True, effective_uid=0, arcane_error=None,
                   arcane_result=None, arcane_callbacks=None, homarr_callbacks=None, start_result=None, commission=True,
-                  receipt_error=None, images_callback=None):
+                  receipt_error=None, images_callback=None, prerequisites_callback=None, output_stream=None):
         from bootstrap import install, foundation, preflight, prerequisites
         from types import SimpleNamespace
         policy_text = (ROOT / 'bootstrap/ubuntu-24.04-amd64-policy.json').read_text()
         events = []
-        output = io.StringIO()
+        output = io.StringIO() if output_stream is None else output_stream
         terminal = io.StringIO()
         terminal.isatty = lambda: terminal_available
         output.isatty = lambda: terminal_available
         answers = iter(answers)
 
         def prompt(label):
+            import threading
+            self.assertFalse(any(thread.name == 'wildstone-heartbeat' for thread in threading.enumerate()))
             events.append(('prompt', label))
             try:
                 return next(answers)
@@ -375,12 +379,18 @@ class GuidedSetupTests(unittest.TestCase):
                 raise arcane_error
             return {'status': 'operator-first-sign-in-pending', 'route': 'https://arcane.wildstone.home.arpa'} if arcane_result is None else arcane_result
 
+        def private_handoff(settings):
+            import threading
+            self.assertFalse(any(thread.name == 'wildstone-heartbeat'
+                                 for thread in threading.enumerate()), 'progress during private input')
+            return 'secret_display_skipped'
+
         with contextlib.ExitStack() as stack:
             if commission:
                 original_setup = install._setup
                 stack.enter_context(mock.patch.object(install, '_setup', side_effect=lambda policy: original_setup(policy, _commission=True)))
-            stack.enter_context(mock.patch.object(foundation, 'reveal_arcane_initial_password', return_value='secret_display_skipped'))
-            stack.enter_context(mock.patch.object(foundation, 'reveal_lldap_admin_password', return_value='secret_display_skipped'))
+            stack.enter_context(mock.patch.object(foundation, 'reveal_arcane_initial_password', side_effect=private_handoff))
+            stack.enter_context(mock.patch.object(foundation, 'reveal_lldap_admin_password', side_effect=private_handoff))
             stack.enter_context(mock.patch.object(foundation.Runtime, 'verify_basic'))
             stack.enter_context(mock.patch.object(foundation.Runtime, 'lldap_handoff', return_value={'tunnel_command': 'REPLACED-verified-tunnel'}))
             stack.enter_context(mock.patch('sys.stdin', terminal))
@@ -392,7 +402,7 @@ class GuidedSetupTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(preflight, '_load_policy_text', return_value=policy_text))
             stack.enter_context(mock.patch.object(install, '_acquire_images',
                 side_effect=images_callback, return_value='present', create=True))
-            stack.enter_context(mock.patch.object(install, '_acquire_prerequisites', return_value=True))
+            stack.enter_context(mock.patch.object(install, '_acquire_prerequisites', side_effect=prerequisites_callback, return_value='existing'))
             stack.enter_context(mock.patch.object(install, '_identity_creation_allowed', return_value=True, create=True))
             stack.enter_context(mock.patch.object(install, '_installation_identity',
                 side_effect=receipt))
@@ -649,9 +659,8 @@ class GuidedSetupTests(unittest.TestCase):
             'wildstone.home.arpa', 'auth.wildstone.home.arpa', 'arcane.wildstone.home.arpa')])
         with mock.patch.object(foundation.routes, 'load_manifest', return_value=manifest), \
                 mock.patch.object(install, '_install_boot', return_value=True):
-            status, output, events = self.run_setup(self.settings_answers +
-                ['prepare', 'start', 'start-arcane', 'start-homarr'], commission=False,
-                homarr_callbacks={'homarr_plan': plan, 'start_homarr': start})
+            from bootstrap.tests.test_minimal_install import MinimalTests
+            status, output, events = MinimalTests().run_setup(['yes'])
         self.assertEqual(status, 0, 'basic deployment must not require human account inputs')
         self.assertFalse(any(event[0] == 'owner' for event in events))
         self.assertNotIn('First Owner username', output)

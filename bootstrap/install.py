@@ -64,6 +64,7 @@ def _installation_identity(policy, *, root=Path('/'), create=False):
             value = preflight._strict_json_loads(raw.decode('utf-8'))
             if len(raw) > 1048576 or value != {'identity': policy.expected_installation_identity}:
                 raise ValueError
+            return raw
     except (OSError, ValueError, UnicodeError):
         raise foundation.FoundationError('installation receipt missing or conflicting; preserve state') from None
 
@@ -99,9 +100,10 @@ def _onboard_homarr(settings, owner, installed_routes):
             approved=True, installed_routes=installed_routes, authenticate=private.authenticate)
 
 
-def _install_boot(source, root):
-    """Optional, independently approved next-boot gate; never restart Docker."""
-    from bootstrap import boot_install
+def _install_boot(source, root, *, approved=None):
+    """Exact disclosed deployment or separate technical boot approval; never restart Docker."""
+    from bootstrap import boot_install, terminal_ui
+    ui = terminal_ui.Terminal()
     try:
         proposed = boot_install.plan(source, root=root)
     except (boot_install.BootInstallError, OSError):
@@ -110,45 +112,66 @@ def _install_boot(source, root):
               'checksum-verified bundle with boot_install.py; inspect bootstrap/BOOT.md. '
               'No boot installation changes made; do not claim reboot readiness.')
         return False
-    print('Separate optional next-boot installation plan:')
-    print(json.dumps(proposed, indent=2, sort_keys=True))
-    print('Copy ONLY manifest-verified public release files into the fixed root-owned '
-          'version/hash directory, render the fixed root oneshot, verify the unit graph '
-          'offline, then enable ONLY wildstone-foundation-secrets.service as a required '
-          'Docker dependency. Existing conflicts are preserved, never overwritten. '
-          'No download, secret reprojection, manager reload, Docker restart or reboot now. '
-          'A future missing/failed custody projection will prevent Docker startup; SSH '
-          'remains the independent recovery path. This is not cold-boot qualification.')
-    if input('Type install-boot to approve ONLY this boot gate installation: ') != 'install-boot':
+    if approved is not None and approved != proposed:
+        raise boot_install.BootInstallError('Boot plan changed; fresh human approval required.')
+    if approved is None:
+        print('Separate optional next-boot installation plan:')
+        print(json.dumps(proposed, indent=2, sort_keys=True))
+        print('Copy ONLY manifest-verified public release files into the fixed root-owned '
+              'version/hash directory, render the fixed root oneshot, verify the unit graph '
+              'offline, then enable ONLY wildstone-foundation-secrets.service as a required '
+              'Docker dependency. Existing conflicts are preserved, never overwritten. '
+              'No download, secret reprojection, manager reload, Docker restart or reboot now. '
+              'A future missing/failed custody projection will prevent Docker startup; SSH '
+              'remains the independent recovery path. This is not cold-boot qualification.')
+    if approved is None and input('Type install-boot to approve ONLY this boot gate installation: ') != 'install-boot':
         print('Boot installation declined; boot gate NOT installed/verified this run.')
         return False
-    result = boot_install.install(source, approval=proposed['approval'], root=root)
-    if result.get('status') != 'boot-gate-installed-enabled-not-cold-boot-qualified':
-        raise boot_install.BootInstallError('Boot installation readback missing.')
-    print('Boot gate files and required Docker dependency verified offline; cold boot remains unqualified.')
+    with ui.stage(terminal_ui.BOOT_STAGE):
+        result = boot_install.install(source, approval=proposed['approval'], root=root)
+        if result.get('status') != 'boot-gate-installed-enabled-not-cold-boot-qualified':
+            raise boot_install.BootInstallError('Boot installation readback missing.')
+    ui.text('Boot gate files and required Docker dependency verified offline.')
+    ui.text('Offline verification only; cold boot remains unqualified.')
     return True
 
 
-def _acquire_prerequisites(policy) -> str | None:
-    """Online scratch-only inspection; installed effects need the exact human token."""
+def _acquire_prerequisites(policy, *, details=False) -> str | None:
+    """Online scratch-only inspection; human consent binds the exact internal plan."""
     from dataclasses import asdict
     from bootstrap import prerequisites as acquisition
-    print('Prerequisite inspection: verify Ubuntu 24.04 amd64 and current runtime/tools. '
-          'Missing packages require signed metadata downloads and simulation in private '
-          'temporary scratch only; no shared apt cache, package install or service change yet.')
-    proposed = acquisition.prepare(policy)
-    print('Exact prerequisite operation (local inventory; keep this output private):')
-    print(json.dumps(asdict(proposed), indent=2, sort_keys=True))
+    from bootstrap.terminal_ui import Terminal
+    ui = Terminal()
+    import builtins
+    print = builtins.print if details else ui.text
+    ui.section('Prerequisites — check first, then approve changes')
+    ui.text('Inspect Ubuntu 24.04 amd64 and current tools. Missing packages require signed metadata downloads and simulation in private scratch; no install or service change yet.')
+    with ui.stage('Inspecting prerequisites and signed package plans'):
+        proposed = acquisition.prepare(policy)
+    print('Prerequisite plan: ' + str(len(proposed.packages)) + ' new packages; ' +
+          str(len(proposed.missing_tools)) + ' pinned tools. Existing supported software is preserved.')
+    if details:
+        for name, version in proposed.packages:
+            print('  Install ' + name + ' ' + version)
+    else:
+        ui.text('Exact package versions, sources and tool hashes are available with --details.')
+    if details:
+        print('Exact prerequisite operation (private inventory):')
+        print(json.dumps(asdict(proposed), indent=2, sort_keys=True))
     print('Existing supported tools/runtime are preserved, not repinned. '
           'No removals or upgrades: no-upgrade policy cannot be overridden by approval.')
     if proposed.runtime == 'absent':
         from bootstrap import host_packages
         print('New Docker source/key destinations: ' + host_packages.SOURCE_PATH + ', ' + host_packages.KEY_PATH)
-        print(host_packages.SOURCE)
-        print('Bundled Docker signing key SHA-256: ' + acquisition._DOCKER['key_sha256'])
+        if details:
+            print(host_packages.SOURCE)
+            print('Bundled Docker signing key SHA-256: ' + acquisition._DOCKER['key_sha256'])
     for name in proposed.missing_tools:
-        print(json.dumps({'tool': name, 'destination': '/usr/local/bin/' + name,
-                          'mode': '0755', **acquisition.TOOLS[name]}, sort_keys=True))
+        if details:
+            print(json.dumps({'tool': name, 'destination': '/usr/local/bin/' + name,
+                              'mode': '0755', **acquisition.TOOLS[name]}, sort_keys=True))
+        else:
+            ui.text('Install hash-verified tool: /usr/local/bin/' + name + ' (0755).')
     if proposed.blocked_changes:
         print('Refused: simulated upgrades/removals require a separately reviewed policy revision.')
         raise acquisition.Error('OS package changes/removals require policy revision')
@@ -159,13 +182,18 @@ def _acquire_prerequisites(policy) -> str | None:
           'if missing, and hash-verified missing tools. Package maintainer scripts may '
           'start Docker. No curl-to-shell, full upgrade, removal or replacement. '
           'Failure/uncertainty requires inspection and a fresh approved plan; no automatic retry.')
-    if input('Type the exact prerequisite operation ID ' + proposed.operation_id + ' to approve: ') != proposed.operation_id:
+    try:
+        consent = input('Install these prerequisites with root authority (yes/no)? ').strip().lower() == 'yes'
+    except (EOFError, KeyboardInterrupt):
+        consent = False
+    if not consent:
         print('Prerequisite acquisition declined; no installed changes made.')
         return None
-    result = acquisition.execute(proposed, policy, approval=proposed.operation_id)
-    if result.status != 'ready':
-        print('Prerequisite acquisition incomplete/uncertain; preserve state and inspect before retrying.')
-        raise acquisition.Error('prerequisite post-readback missing')
+    with ui.stage('Installing approved prerequisites and verifying readback'):
+        result = acquisition.execute(proposed, policy, approval=proposed.operation_id)
+        if result.status != 'ready':
+            ui.text('Prerequisite acquisition incomplete/uncertain; preserve state and inspect before retrying.')
+            raise acquisition.Error('prerequisite post-readback missing')
     print('Prerequisites verified by actual post-acquisition readback; foundation not installed yet.')
     return 'acquired'
 
@@ -189,9 +217,33 @@ def _acquire_images():
     return 'acquired'
 
 
-def _setup(policy_path=None, *, _commission=False):
+def _service_ownership(settings):
+    """Unallocated numeric application IDs must not grant a host login/group access."""
+    import pwd
+    import grp
+    from bootstrap import foundation
+    for lookup, value in ((pwd.getpwuid, settings.uid), (grp.getgrgid, settings.gid)):
+        try:
+            lookup(value)
+        except KeyError:
+            continue
+        print('Service identity collision: reviewed application UID/GID already belongs to an OS account/group. '
+              'Existing accounts and data are preserved; release policy review required, not an arbitrary numeric choice.')
+        raise foundation.FoundationError('service identity collision')
+
+
+def _setup(policy_path=None, *, _commission=False, details=False):
     # Imports are deliberately lazy: --plan remains free of inspection/tool calls.
-    from bootstrap import foundation, foundation_images, preflight
+    from bootstrap import foundation, foundation_images, preflight, terminal_ui
+    from contextlib import nullcontext
+    ui = terminal_ui.Terminal()
+    import builtins
+    display = builtins.print if _commission or details else ui.text
+    print = display
+    def report_output(value):
+        with ui.reporting():
+            display(value)
+    stage = (lambda name: nullcontext()) if _commission else ui.stage
 
     verified = []
     arcane_verified = False
@@ -202,7 +254,9 @@ def _setup(policy_path=None, *, _commission=False):
     attempted = 'none'
     prerequisites_acquired = False
     images_acquired = False
+    deployment = None
     try:
+        ui.welcome()
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             print('Setup refused: use an interactive local terminal; passwords use private /dev/tty.')
             return 2
@@ -224,72 +278,113 @@ def _setup(policy_path=None, *, _commission=False):
               'Release profile: Ubuntu 24.04 amd64. Default 10 GiB free-space guard is '
               'provisional headroom, NOT a qualified hardware minimum. CPU/RAM sizing is unqualified.')
         attempted = 'prerequisite acquisition'
-        acquisition = _acquire_prerequisites(policy)
+        acquisition = (_acquire_prerequisites(policy, details=True) if details else
+                       _acquire_prerequisites(policy))
         if not acquisition:
+            attempted = 'none'
             return 0
         prerequisites_acquired = acquisition == 'acquired'
         if prerequisites_acquired:
             verified.append('prerequisite acquisition/post-readback')
         attempted = 'none'
-        report = preflight.run_preflight(policy)
+        with stage('Checking strict post-acquisition preflight'):
+            report = preflight.run_preflight(policy)
         if report.result not in ('pass', 'warn'):
             print('Setup refused: strict post-acquisition preflight did not pass. '
                   'Preserve state; inspect the read-only preflight report and resolve refusals. '
                   'No foundation preparation or startup attempted.')
             return 1
-        foundation.Runtime().check_dependencies()
-        create_identity = _identity_creation_allowed(policy)
-        ingress = input('Private RFC1918 ingress IPv4 address: ')
-        subnet = input('Nonoverlapping RFC1918 routing subnet (CIDR): ')
-        uid = int(input('Reviewed Caddy/Arcane numeric UID: '))
-        gid = int(input('Reviewed Caddy/Arcane numeric GID: '))
-        settings = foundation.Settings(Path('/'), ingress, subnet, uid, gid)
+        with stage('Verifying installed tools and installation identity'):
+            foundation.Runtime().check_dependencies()
+            create_identity = _identity_creation_allowed(policy)
+        if _commission:  # Parked technical commissioning seam, not the public setup.
+            ingress = input('Private RFC1918 ingress IPv4 address: ')
+            subnet = input('Nonoverlapping RFC1918 routing subnet (CIDR): ')
+            uid = int(input('Reviewed Caddy/Arcane numeric UID: '))
+            gid = int(input('Reviewed Caddy/Arcane numeric GID: '))
+            settings = foundation.Settings(Path('/'), ingress, subnet, uid, gid)
+        else:
+            from bootstrap import network_discovery, setup_approval
+            with stage('Inspecting private LAN and routing allocations'):
+                snapshot = network_discovery.inspect()
+            settings = network_discovery.select(snapshot)
+            _service_ownership(settings)
+            with stage('Verifying the deployment and existing-state plan'):
+                deployment = setup_approval.Approval(Path(__file__).resolve().parents[1],
+                                                    settings, snapshot, details=details,
+                                                    existing=not create_identity,
+                                                    receipt=lambda: _installation_identity(policy))
+            if not deployment.confirm():
+                print('Foundation installation declined; earlier approved prerequisites are preserved.')
+                return 3 if prerequisites_acquired else 0
         attempted = 'foundation image acquisition'
-        image_result = _acquire_images()
+        if deployment:
+            with stage('Acquiring and verifying approved pinned images'):
+                image_result = deployment.acquire_images()
+        else:
+            image_result = _acquire_images()
         if not image_result:
             return 3 if prerequisites_acquired else 0
         images_acquired = image_result == 'acquired'
         if images_acquired:
             verified.append('foundation image acquisition/digest/platform readback')
         attempted = 'none'
-        plan = foundation.plan(settings)
-        print('Exact foundation preparation plan (paths, images, custody, ownership and gates):')
-        print(json.dumps(plan, indent=2, sort_keys=True))
-        print('Validated private ingress: ' + settings.ingress)
-        print('Fixed routes: https://auth.wildstone.home.arpa, https://wildstone.home.arpa, '
-              'https://arcane.wildstone.home.arpa. Caddy binds ingress TCP 80/443; '
-              'LLDAP administration stays private; a verified SSH tunnel is provided after deployment.\n'
-              'Preparation creates/verifies configuration, Git/SOPS/age custody, durable state '
-              'and one complete secret projection. It may run/remove the already-local pinned Authelia '
-              'private-PTY digest helper. It does NOT start the foundation services.\n'
-              'Existing exact state is verified, never silently overwritten or regenerated.')
-        print('Installer receipt after successful preparation verification only: ' +
-              policy.installation_identity_path + ' identity=' + policy.expected_installation_identity +
-              '; root-owned 0600 atomic exclusive publication on a fresh root. '
-              'Existing receipts must match and remain byte-identical; foreign/missing existing '
-              'installation receipts are never repaired. This is installer metadata, not user data.')
-        if input('Type prepare to approve ONLY this preparation: ') != 'prepare':
+        plan = deployment.preparation if deployment else foundation.plan(settings)
+        if deployment:
+            with stage('Revalidating approved network and preparation'):
+                deployment.before_prepare()
+                _service_ownership(settings)
+        if not deployment:
+            print('Exact foundation preparation plan (paths, images, custody, ownership and gates):')
+            print(json.dumps(plan, indent=2, sort_keys=True))
+            print('Validated private ingress: ' + settings.ingress)
+            print('Fixed routes: https://auth.wildstone.home.arpa, https://wildstone.home.arpa, '
+                  'https://arcane.wildstone.home.arpa. Caddy binds ingress TCP 80/443; '
+                  'LLDAP administration stays private; a verified SSH tunnel is provided after deployment.\n'
+                  'Preparation creates/verifies configuration, Git/SOPS/age custody, durable state '
+                  'and one complete secret projection. It may run/remove the already-local pinned Authelia '
+                  'private-PTY digest helper. It does NOT start the foundation services.\n'
+                  'Existing exact state is verified, never silently overwritten or regenerated.')
+            print('Installer receipt after successful preparation verification only: ' +
+                  policy.installation_identity_path + ' identity=' + policy.expected_installation_identity +
+                  '; root-owned 0600 atomic exclusive publication on a fresh root. '
+                  'Existing receipts must match and remain byte-identical; foreign/missing existing '
+                  'installation receipts are never repaired. This is installer metadata, not user data.')
+        if not deployment and input('Type prepare to approve ONLY this preparation: ') != 'prepare':
             print('Foundation preparation declined; earlier approved prerequisite/image effects are preserved.')
             return 3 if prerequisites_acquired or images_acquired else 0
         attempted = 'preparation'
-        foundation.prepare(settings, approval=plan['approval'])
-        foundation.verify(settings)
-        attempted = 'installation receipt'
-        _installation_identity(policy, create=create_identity)
-        attempted = 'preparation'
+        preparation_stage = ('Verifying existing configuration, custody and current secret projection'
+                             if deployment and deployment.existing else terminal_ui.PREPARE_STAGE)
+        with stage(preparation_stage):
+            if not deployment or not deployment.existing:
+                foundation.prepare(settings, approval=plan['approval'])
+            foundation.verify(settings)
+            attempted = 'installation receipt'
+            _installation_identity(policy, create=create_identity)
+            attempted = 'preparation'
         verified.append('preparation/configuration/current secret generation')
-        print('Preparation verified. Separate startup approval: create/verify wildstone-routing; '
-              'Compose up --no-recreate LLDAP -> Caddy -> Authelia, verify health, '
-              'export public Caddy root, verify trusted issuer discovery/JWKS. '
-              'Arcane/Homarr will NOT be started or onboarded.')
-        if input('Type start to approve identity/routing startup: ') != 'start':
+        if not deployment:
+            print('Preparation verified. Separate startup approval: create/verify wildstone-routing; '
+                  'Compose up --no-recreate LLDAP -> Caddy -> Authelia, verify health, '
+                  'export public Caddy root, verify trusted issuer discovery/JWKS. '
+                  'Arcane/Homarr will NOT be started or onboarded.')
+        if deployment:
+            with stage('Verifying prepared custody and network before startup'):
+                deployment.prepared()
+                deployment.before_start()
+        if not deployment and input('Type start to approve identity/routing startup: ') != 'start':
             return 3
         attempted = 'identity/routing startup'
-        identity_result = foundation.start(settings, approval=plan['approval'])
-        if (not isinstance(identity_result, dict)
-                or identity_result.get('status') != 'identity-routing-started'):
-            raise foundation.FoundationError('Identity/routing readback missing')
+        with stage(terminal_ui.IDENTITY_STAGE):
+            identity_result = foundation.start(settings, approval=plan['approval'])
+            if (not isinstance(identity_result, dict)
+                    or identity_result.get('status') != 'identity-routing-started'):
+                raise foundation.FoundationError('Identity/routing readback missing')
         verified.append('LLDAP/Caddy/Authelia health and trusted issuer discovery/JWKS')
+        if deployment:
+            with stage('Verifying post-start network and exported public trust'):
+                deployment.identity_started()
         if _commission:  # Optional legacy commissioning seam; not part of --setup.
             username = input('First Owner username (nonsecret): ')
             email = input('First Owner email (nonsecret): ')
@@ -306,50 +401,58 @@ def _setup(policy_path=None, *, _commission=False):
                 print('First Owner incomplete; preserve state and rerun with the same identity.')
                 return 1
             verified.append('first Owner account/authentication or exact already-present account')
-        arcane = foundation.arcane_plan(settings)
-        print('Exact Arcane startup plan (bound to verified preparation/current secrets):')
-        print(json.dumps(arcane, indent=2, sort_keys=True))
-        print('Arcane has host-root-equivalent Docker socket access, not containment. '
-              'Its independent administrator is separate from the household Owner; OIDC is disabled. '
-              'Requires the exact pinned image already local; no pull or package acquisition. '
-              'Approval permits startup and native first-admin creation on empty state; no installer login or password reset.')
-        if input('Type start-arcane to approve ONLY this Arcane operation: ') != 'start-arcane':
+        with stage('Verifying the approved Arcane startup plan'):
+            arcane = deployment.service('arcane') if deployment else foundation.arcane_plan(settings)
+        if details or not deployment:
+            print('Exact Arcane startup plan (bound to verified preparation/current secrets):')
+            print(json.dumps(arcane, indent=2, sort_keys=True))
+            print('Arcane has host-root-equivalent Docker socket access, not containment. '
+                  'Its independent administrator is separate from the household Owner; OIDC is disabled. '
+                  'Requires the exact pinned image already local; no pull or package acquisition. '
+                  'Approval permits startup and native first-admin creation on empty state; no installer login or password reset.')
+        if not deployment and input('Type start-arcane to approve ONLY this Arcane operation: ') != 'start-arcane':
             return 3
         attempted = 'Arcane startup'
-        result = foundation.start_arcane(settings, approval=arcane['approval'])
-        if (not isinstance(result, dict) or result.get('status') != 'operator-first-sign-in-pending'
-                or result.get('route') != 'https://arcane.wildstone.home.arpa'):
-            raise foundation.FoundationError('Arcane readiness readback missing')
-        print('Arcane operator-first-sign-in-pending: sign in as wildstone-operator and change the native generated password in the Web UI. '
-              'In a private operator SSH/TTY only, retrieve /srv/wildstone/platform/arcane/data/initial-admin-password; '
-              'never paste it into logs/chat. Existing accounts retain their current credentials; no reset.')
+        with stage(terminal_ui.ARCANE_STAGE):
+            result = foundation.start_arcane(settings, approval=arcane['approval'])
+            if (not isinstance(result, dict) or result.get('status') != 'operator-first-sign-in-pending'
+                    or result.get('route') != 'https://arcane.wildstone.home.arpa'):
+                raise foundation.FoundationError('Arcane readiness readback missing')
+        if _commission:
+            print('Arcane operator-first-sign-in-pending: sign in as wildstone-operator and change the native generated password in the Web UI. '
+                  'In a private operator SSH/TTY only, retrieve /srv/wildstone/platform/arcane/data/initial-admin-password; '
+                  'never paste it into logs/chat. Existing accounts retain their current credentials; no reset.')
         arcane_verified = True
         verified.append('Arcane health and trusted HTTPS local-auth handoff')
-        homarr = foundation.homarr_plan(settings)
-        print('Exact Homarr startup plan (availability only, no login or onboarding):')
-        print(json.dumps(homarr, indent=2, sort_keys=True))
-        if input('Type start-homarr to approve ONLY this Homarr startup: ') != 'start-homarr':
+        with stage('Verifying the approved Homarr startup plan'):
+            homarr = deployment.service('homarr') if deployment else foundation.homarr_plan(settings)
+        if details or not deployment:
+            print('Exact Homarr startup plan (availability only, no login or onboarding):')
+            print(json.dumps(homarr, indent=2, sort_keys=True))
+        if not deployment and input('Type start-homarr to approve ONLY this Homarr startup: ') != 'start-homarr':
             return 3
         attempted = 'Homarr startup'
-        homarr_result = foundation.start_homarr(settings, approval=homarr['approval'])
-        if (not isinstance(homarr_result, dict)
-                or homarr_result.get('status') != 'homarr-available-unonboarded'
-                or homarr_result.get('route') != 'https://wildstone.home.arpa'
-                or any(homarr_result.get(field) is not False for field in (
-                    'dashboard_ready', 'user_authenticated', 'onboarding_verified',
-                    'client_dns_verified', 'client_trust_verified', 'reboot_qualified'))):
-            raise foundation.FoundationError('Homarr availability readback missing')
+        with stage(terminal_ui.HOMARR_STAGE):
+            homarr_result = foundation.start_homarr(settings, approval=homarr['approval'])
+            if (not isinstance(homarr_result, dict)
+                    or homarr_result.get('status') != 'homarr-available-unonboarded'
+                    or homarr_result.get('route') != 'https://wildstone.home.arpa'
+                    or any(homarr_result.get(field) is not False for field in (
+                        'dashboard_ready', 'user_authenticated', 'onboarding_verified',
+                        'client_dns_verified', 'client_trust_verified', 'reboot_qualified'))):
+                raise foundation.FoundationError('Homarr availability readback missing')
         homarr_available = True
         verified.append('Homarr availability (not onboarding)')
-        # Verify canonical route bytes again, then bind their origins to this run's
-        # successful service operations. ROUTES constants alone are not evidence.
-        foundation.verify(settings)
-        manifest = foundation.routes.load_manifest(
-            settings.root / 'srv/wildstone/config/platform/caddy/routes.json')
-        installed_routes = frozenset('https://' + route.host for route in manifest.routes)
-        if installed_routes != frozenset(('https://auth.wildstone.home.arpa',
-                homarr_result['route'], result['route'])):
-            raise foundation.FoundationError('Installed route readback missing')
+        with stage('Verifying canonical private routes and current configuration'):
+            # Verify canonical route bytes again, then bind their origins to this run's
+            # successful service operations. ROUTES constants alone are not evidence.
+            foundation.verify(settings)
+            manifest = foundation.routes.load_manifest(
+                settings.root / 'srv/wildstone/config/platform/caddy/routes.json')
+            installed_routes = frozenset('https://' + route.host for route in manifest.routes)
+            if installed_routes != frozenset(('https://auth.wildstone.home.arpa',
+                    homarr_result['route'], result['route'])):
+                raise foundation.FoundationError('Installed route readback missing')
         if _commission:  # Optional legacy commissioning seam; not part of --setup.
             print('Exact fresh Homarr onboarding plan:\n'
                   'Private household board: everyone view; no apps or administrator links.\n'
@@ -375,35 +478,47 @@ def _setup(policy_path=None, *, _commission=False):
             print('Verified dashboard URL: ' + homarr_result['route'] +
                   ' (server-side Owner/board/ACL readback; client DNS/trust still unverified).')
         attempted = 'boot gate installation'
-        boot_verified = _install_boot(Path(__file__).resolve().parents[1], settings.root)
+        if deployment:
+            with stage('Revalidating the approved boot integration plan'):
+                deployment.check()
+            boot_verified = _install_boot(Path(__file__).resolve().parents[1], settings.root, approved=deployment.boot)
+        else:
+            boot_verified = _install_boot(Path(__file__).resolve().parents[1], settings.root)
         if boot_verified:
             verified.append('boot gate trusted release/unit/required dependency offline readback')
+        ui.section('Private credential handoff — optional, never record this terminal')
         handoff = foundation.reveal_arcane_initial_password(settings)
         print('Arcane credential handoff: ' + handoff + '; administrator authentication remains untested.')
-        print("Private SSH/TTY fallback (never record): sudo sh -c 'cat /srv/wildstone/platform/arcane/data/initial-admin-password > /dev/tty'")
+        ui.text('Private SSH/TTY fallback: use the exact credential command in bootstrap/OPERATOR.md; never record or paste passwords into logs/chat.')
         if not _commission:
             if not boot_verified:
                 print('Basic deployment incomplete: boot gate not installed; account setup PENDING.')
                 return 3
             attempted = 'basic deployment readback'
             runtime = foundation.Runtime()
-            runtime.verify_basic(settings)
-            endpoint = runtime.lldap_handoff(settings)
-            print('LLDAP private administration: ' + endpoint['tunnel_command'])
+            with stage('Verifying five-service deployment and private LLDAP tunnel'):
+                runtime.verify_basic(settings)
+                endpoint = runtime.lldap_handoff(settings)
+            ui.section('LLDAP private administration — run this SSH tunnel on your client')
+            ui.command(endpoint['tunnel_command'])
             print('Then open http://127.0.0.1:17170; username admin. Never expose this listener publicly.')
             print('LLDAP credential handoff: ' + foundation.reveal_lldap_admin_password(settings))
-            print("Private SSH/TTY fallback (never record): sudo sh -c 'cat /run/wildstone/secrets/current/identity/lldap-bind-password > /dev/tty'")
+            ui.text('Private SSH/TTY fallback: use bootstrap/OPERATOR.md; never record passwords.')
             basic_ready = True
-            print('BASIC-DEPLOYMENT-READY: five healthy services/private routes; account setup PENDING. '
-                  'Homarr native setup: https://wildstone.home.arpa. First create your personal LLDAP account/group, '
-                  'then complete Homarr native OIDC onboarding. No Owner/SSO/dashboard/ACL setup performed. '
-                  'Recovery remains incomplete; client DNS/trust and release cold-boot qualification are separate.')
             return 0
         return 3
     except (EOFError, KeyboardInterrupt):
+        print = report_output
         print('Input cancelled; no further operations attempted.')
         return 3 if attempted != 'none' or prerequisites_acquired or images_acquired else 0
     except Exception as error:
+        print = report_output
+        from bootstrap import network_discovery
+        if isinstance(error, network_discovery.Error):
+            print(str(error))  # Closed discovery diagnostics; never utility stderr or raw inputs.
+        if attempted == 'prerequisite acquisition':
+            print('Prerequisite acquisition incomplete/uncertain; installed packages/tools may remain. '
+                  'Preserve them and inspect a fresh plan; no automatic rollback or retry.')
         if attempted == 'foundation image acquisition' and isinstance(error, foundation_images.Error):
             if error.acquired:
                 verified.append('acquired image digest/platform readback: ' + '; '.join(error.acquired))
@@ -458,37 +573,49 @@ def _setup(policy_path=None, *, _commission=False):
               'Review the prerequisite operation and preserved state; no automatic retry/fallback.')
         return 1
     finally:
-        print('Verified this run: ' + ('; '.join(verified) if verified else 'none') + '.')
-        if attempted != 'none':
-            print('Attempted through: ' + attempted + '; failed/unknown work is not verified. '
-                  'State is preserved; no automatic rollback or retry.')
-        print('Arcane verified: health and trusted HTTPS local-auth handoff; operator first sign-in pending.' if arcane_verified
-              else 'Arcane is unverified; no readiness claim.')
-        if dashboard_verified:
-            print('Homarr: Owner login, boards/links/private ACL readback verified this run.')
-        elif homarr_available:
-            print('Homarr: availability verified; account setup PENDING; onboarding/dashboard NOT completed. '
-                  'Inspect bootstrap/OPERATOR.md and any private commissioning receipt; do not replay unknown writes.')
-        elif attempted == 'Homarr startup':
-            print('Homarr: startup attempted; availability unverified; inspect before retry. '
-                  'Dashboard NOT completed by this run.')
+        # Only result reporting is best-effort; approval/execution output remains
+        # fail-closed so a lost display cannot hide effects before consent.
+        print = report_output
+        if not _commission:
+            if basic_ready:
+                ui.success(verified, ingress=settings.ingress)
+            else:
+                ui.failure(ui.failed_stage or (attempted if attempted != 'none' else 'inspection or approval'), verified)
+                ui.report('Boot gate: installed/enabled offline; cold-boot qualification remains outstanding.'
+                        if boot_verified else 'Boot gate: NOT installed/verified this run.')
+                ui.report('No further operations attempted. Review bootstrap/OPERATOR.md and bootstrap/BOOT.md; preserve all earlier approved effects.')
         else:
-            print('Homarr: NOT started or onboarded by this run; dashboard NOT completed.')
-        print('Boot gate: installed/enabled offline; cold-boot qualification remains outstanding.'
-              if boot_verified else 'Boot gate: NOT installed/verified this run; '
-              'cold-boot qualification remains outstanding.')
-        print(('Basic deployment complete; full commissioning/account setup pending. ' if basic_ready else
-               'Arcane/Homarr scope: full installation incomplete. ') +
-              'Set LAN DNS for wildstone.home.arpa, auth.wildstone.home.arpa and '
-              'arcane.wildstone.home.arpa to the reviewed ingress. Install ONLY the public CA '
-              '/srv/wildstone/config/platform/caddy/wildstone-local-root.crt on clients; '
-              'never export its private key. Arcane route: https://arcane.wildstone.home.arpa '
-              '(independent local login; credential custody/recovery: bootstrap/OPERATOR.md). '
-              'Boot-time secret reprojection/reboot qualification, release archive and full '
-              'five-service qualification remain outstanding. '
-              'Recovery: incomplete until independent age escrow, off-host backup and tested restore. '
-              'Follow bootstrap/OPERATOR.md and bootstrap/BOOT.md; SSH/direct Compose remain independent recovery paths. '
-              'Stop Arcane and verify it stopped before custody/reset/restore; never reset automatically.')
+            print('Verified this run: ' + ('; '.join(verified) if verified else 'none') + '.')
+            if attempted != 'none':
+                print('Attempted through: ' + attempted + '; failed/unknown work is not verified. '
+                      'State is preserved; no automatic rollback or retry.')
+            print('Arcane verified: health and trusted HTTPS local-auth handoff; operator first sign-in pending.' if arcane_verified
+                  else 'Arcane is unverified; no readiness claim.')
+            if dashboard_verified:
+                print('Homarr: Owner login, boards/links/private ACL readback verified this run.')
+            elif homarr_available:
+                print('Homarr: availability verified; account setup PENDING; onboarding/dashboard NOT completed. '
+                      'Inspect bootstrap/OPERATOR.md and any private commissioning receipt; do not replay unknown writes.')
+            elif attempted == 'Homarr startup':
+                print('Homarr: startup attempted; availability unverified; inspect before retry. '
+                      'Dashboard NOT completed by this run.')
+            else:
+                print('Homarr: NOT started or onboarded by this run; dashboard NOT completed.')
+            print('Boot gate: installed/enabled offline; cold-boot qualification remains outstanding.'
+                  if boot_verified else 'Boot gate: NOT installed/verified this run; '
+                  'cold-boot qualification remains outstanding.')
+            print(('Basic deployment complete; full commissioning/account setup pending. ' if basic_ready else
+                   'Arcane/Homarr scope: full installation incomplete. ') +
+                  'Set LAN DNS for wildstone.home.arpa, auth.wildstone.home.arpa and '
+                  'arcane.wildstone.home.arpa to the reviewed ingress. Install ONLY the public CA '
+                  '/srv/wildstone/config/platform/caddy/wildstone-local-root.crt on clients; '
+                  'never export its private key. Arcane route: https://arcane.wildstone.home.arpa '
+                  '(independent local login; credential custody/recovery: bootstrap/OPERATOR.md). '
+                  'Boot-time secret reprojection/reboot qualification, release archive and full '
+                  'five-service qualification remain outstanding. '
+                  'Recovery: incomplete until independent age escrow, off-host backup and tested restore. '
+                  'Follow bootstrap/OPERATOR.md and bootstrap/BOOT.md; SSH/direct Compose remain independent recovery paths. '
+                  'Stop Arcane and verify it stopped before custody/reset/restore; never reset automatically.')
 
 
 class _PlanParser(argparse.ArgumentParser):
@@ -502,7 +629,7 @@ def main(argv=None):
         prog='python3 -m bootstrap.install',
         description=(
             'Read-only plan-only preview: no host inspection or mutation, or '
-            'guided basic five-service deployment with separate approvals; application account setup remains manual. '
+            'automatic private-LAN discovery and friendly bounded approvals; application account setup remains manual. '
             'Automatic full commissioning is not implemented by --setup.'
         ),
         allow_abbrev=False,
@@ -510,21 +637,33 @@ def main(argv=None):
         epilog=(
             'Foundation order: LLDAP -> Caddy -> Authelia -> Arcane -> Homarr\n'
             'Deployment requires Ubuntu Server 24.04 LTS x86-64, Docker Engine,\n'
-            'Docker Compose, Git, SOPS and age; qualified storage/network/DNS/time\n'
-            'and client CA trust. None are verified here. Use --plan for details.'
+            'Docker Compose, Git, SOPS and age; qualified storage/network/time.\n'
+            'Initial IP landing needs no DNS records or client CA trust.\n'
+            'Application HTTPS access can be set up later. None are verified here. Use --plan for details.'
         ),
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--plan', action='store_true',
                       help='inspect foundation scope only; not an executable deployment plan')
+    mode.add_argument('--preview', action='store_true',
+                      help='safe simulated terminal UI; no host inspection, input or installation')
     mode.add_argument('--setup', action='store_true',
                       help='guided basic five-service deployment; account setup remains manual')
     parser.add_argument('--policy', help='optional reviewed operator preflight policy; --setup defaults to the release-owned Ubuntu profile')
+    parser.add_argument('--details', action='store_true', help='show private technical inventory and exact plans; --setup only')
     arguments = parser.parse_args(argv)
     if arguments.setup:
-        return _setup(arguments.policy)
-    if arguments.policy is not None:
+        return _setup(arguments.policy, details=True) if arguments.details else _setup(arguments.policy)
+    if arguments.policy is not None or arguments.details:
         parser.error('policy only allowed with setup')
+    if arguments.preview:
+        from bootstrap.terminal_ui import Terminal
+        try:
+            Terminal().preview()
+        except (OSError, ValueError):
+            # No execution takes place in preview; a lost display is not success.
+            return 1
+        return 0
     print("""Foundation scope preview (plan-only; not an executable deployment plan)
 Preflight: NOT RUN. Services are not installed or verified by this command.
 No packages, files, secrets, networks, accounts or containers are changed.
@@ -539,7 +678,8 @@ Prerequisites (NOT verified):
   Default 10 GiB free-space guard is provisional headroom, not a qualified minimum;
   /srv/wildstone is the default state root. Never create substitute media directories.
 - Confirmed private ingress address, available TCP 80/443 and loopback 127.0.0.1:17170,
-  DNS for household/auth/Arcane names, synchronized time, and client CA trust.
+  and synchronized time. Initial read-only HTTP landing needs no DNS records/client CA trust.
+  Application hostname DNS and client CA trust can be configured later.
 - Reviewed configuration, complete secret projection and external wildstone-routing network.
 
 Read-only host inspection is a separate existing command:
@@ -549,23 +689,28 @@ not qualification authority. --setup defaults to the release-owned Ubuntu 24.04 
 profile; optional --policy supplies reviewed operator configuration. This preview
 never runs host probes or bypasses refusal. --setup first inspects runtime/tools,
 uses private scratch signed apt metadata/simulation when packages are missing,
-shows exact versions/sources/destinations, and requires the exact operation ID
-before acquiring new packages/hash-pinned tools. Existing supported state is a
+shows the new package/tool effects with a friendly yes/no approval; internal
+operation IDs still bind acquisition of new packages/hash-pinned tools. Existing supported state is a
 read-only no-op. Upgrades/removals and untrusted source changes are refused.
-After strict post-acquisition preflight, a separate foundation preparation plan
-discloses a root:root 0600 installation receipt at /srv/wildstone/.installation.json
+After strict post-acquisition preflight, automatic LAN/subnet discovery and reviewed
+service ownership avoid technical settings prompts. A friendly deployment approval
+covers pinned images, preparation, five-service startup and required offline boot
+integration; unchanged internal stage digests are checked without hash transcription.
+Use --setup --details for private technical inventory/operation plans. Preparation
+includes a root:root 0600 installation receipt at /srv/wildstone/.installation.json
 (identity wildstone-foundation-v1). Only successful approved fresh preparation
 verification permits atomic exclusive creation; existing bytes are preserved.
 
 Intended foundation dependency order (not shell commands):
 1. LLDAP — platform/identity/compose.yaml; directory, verified private SSH-tunnel administration.
-2. Caddy — platform/caddy/compose.yaml; private HTTPS routing and public CA root.
+2. Caddy — platform/caddy/compose.yaml; read-only landing at http://<detected-private-IP>/,
+   no DNS required; existing private HTTPS application routes and public CA root retained.
 3. Authelia — platform/identity/compose.yaml; healthy LLDAP required, OIDC for Homarr.
    LLDAP and Authelia share one Compose project; this is not a second Compose model.
 4. Arcane — platform/arcane/compose.yaml; separate local administrator;
    Docker socket access is host-root-equivalent, not household Owner authority.
 5. Homarr — platform/homarr/compose.yaml; identity, routing and public CA trust required.
-   Intended landing page: https://wildstone.home.arpa (not a readiness claim).
+   Deferred native application URL: https://wildstone.home.arpa (not the IP landing page).
    Native setup page; account setup PENDING. No automatic claims, groups, boards or ACL writes.
 
 --setup supports bounded approved prerequisite acquisition, foundation deployment,

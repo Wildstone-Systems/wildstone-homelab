@@ -18,6 +18,8 @@ PAYLOAD = {
     'LICENSE', 'bootstrap/PACKAGING.md', 'bootstrap/OPERATOR.md', 'bootstrap/__init__.py',
     'bootstrap/install.py', 'bootstrap/preflight.py', 'bootstrap/host_packages.py',
     'bootstrap/foundation.py', 'bootstrap/secret_custody.py',
+    'bootstrap/network_discovery.py', 'bootstrap/setup_approval.py',
+    'bootstrap/terminal_ui.py',
     'bootstrap/docker-signing-key.asc', 'bootstrap/docker-noble-amd64-qualification.json',
     'platform/caddy/routes.py', 'platform/caddy/compose.yaml',
     'platform/identity/first_owner.py', 'platform/identity/compose.yaml',
@@ -97,6 +99,7 @@ class BuildReleaseTests(unittest.TestCase):
                      mock.patch.object(preflight, 'run_preflight', return_value=SimpleNamespace(result='pass')), \\
                      mock.patch.object(foundation.Runtime, 'check_dependencies'), \\
                      mock.patch.object(install, '_identity_creation_allowed', return_value=True), \\
+                     mock.patch('bootstrap.network_discovery.inspect', side_effect=EOFError), \\
                      mock.patch('builtins.input', side_effect=EOFError):
                     assert install.main(['--setup']) == 0
                 # Include every final-summary branch, not just cancellation.
@@ -115,7 +118,7 @@ class BuildReleaseTests(unittest.TestCase):
                 assert 'bootstrap/OPERATOR.md' in references, references
                 operator = Path('bootstrap/OPERATOR.md').read_text()
                 for text in ('--help', '--plan', '--setup', 'account setup PENDING',
-                             'prepare', 'start-arcane', 'start-homarr', 'install-boot',
+                             '--details', '**yes**', 'numbered LAN', '10001:10001',
                              'SSH_USER', 'container', '127.0.0.1:17170', 'wildstone_owners',
                              'native', 'consent', '/dev/tty', 'wildstone-local-root.crt',
                              'off-host', 'rerun', 'refus'):
@@ -232,7 +235,7 @@ class BuildReleaseTests(unittest.TestCase):
             self.assertFalse(extracted.is_relative_to(ROOT))
             environment = {'PATH': '', 'HOME': str(base / 'unused-home'),
                            'PYTHONPATH': str(ROOT), 'LANG': 'C'}
-            for flag in ('--help', '--plan'):
+            for flag in ('--help', '--plan', '--preview'):
                 code = ("import runpy,sys; sys.path.insert(0,'.'); "
                         "sys.argv=['bootstrap.install'," + repr(flag) + "]; "
                         "runpy.run_module('bootstrap.install',run_name='__main__')")
@@ -294,7 +297,7 @@ class BuildReleaseTests(unittest.TestCase):
                         assert identity_path.read_text().strip() == self.identity
                         return base64.b64decode(json.loads(ciphertext)['ciphertext'])
                 root = here.parent / 'fake-host'
-                settings = f.Settings(root, '192.168.50.10', '172.28.0.0/24', os.getuid(), os.getgid())
+                settings = f.Settings(root, '192.168.50.10', '10.71.0.0/24', os.getuid(), os.getgid())
                 plan = f.plan(settings)
                 assert len(plan['images']) == 5
                 assert all(re.fullmatch(r'[^\\s]+@sha256:[0-9a-f]{64}', image) for image in plan['images'])
@@ -356,6 +359,94 @@ class BuildReleaseTests(unittest.TestCase):
                         mock.call(settings, 'identity', 'lldap'), mock.call(settings, 'caddy', 'caddy'),
                         mock.call(settings, 'identity', 'authelia'), mock.call(settings, 'arcane', 'arcane'),
                         mock.call(settings, 'homarr', 'homarr')]
+                    # Normal public UX from the extracted closure; actual source-bound
+                    # preparation/start adapters, injected runtime/crypto/custody only.
+                    import contextlib, io
+                    from types import SimpleNamespace
+                    from bootstrap import network_discovery, setup_approval
+                    assert all(Path(m.__file__).is_relative_to(here) for m in (network_discovery, setup_approval))
+                    observed = {'addresses': [{'ifname': 'ens3', 'flags': ['UP', 'LOWER_UP'], 'addr_info': [
+                        {'family': 'inet', 'local': settings.ingress, 'prefixlen': 24, 'scope': 'global'}]}],
+                        'routes': [{'dst': 'default', 'dev': 'ens3'}], 'networks': []}
+                    def add_endpoint(s, project, service):
+                        if not observed['networks']:
+                            for identity, name, subnet, gateway, internal, labels in (
+                                ('a', 'wildstone-routing', settings.routing_subnet, '10.71.0.1', False,
+                                 {'wildstone.foundation': '1'}),
+                                ('b', 'wildstone-identity_identity', '172.20.0.0/16', '172.20.0.1', True,
+                                 {'com.docker.compose.project': 'wildstone-identity', 'com.docker.compose.network': 'identity'})):
+                                device = 'br-' + identity * 12
+                                observed['networks'].append({'Name': name, 'Id': identity * 64, 'Driver': 'bridge',
+                                    'Internal': internal, 'Options': {}, 'Labels': labels,
+                                    'IPAM': {'Config': [{'Subnet': subnet, 'Gateway': gateway}]}})
+                                observed['addresses'].append({'ifname': device, 'flags': ['UP', 'LOWER_UP'],
+                                    'link_type': 'ether', 'linkinfo': {'info_kind': 'bridge'}, 'addr_info': [
+                                    {'family': 'inet', 'local': gateway, 'prefixlen': int(subnet.split('/')[1]), 'scope': 'global'}]})
+                                observed['routes'].append({'dst': subnet, 'dev': device, 'protocol': 'kernel',
+                                    'scope': 'link', 'prefsrc': gateway})
+                        bridges = ('b', 'a') if service == 'authelia' else ('b',) if service == 'lldap' else ('a',)
+                        for bridge in bridges:
+                            observed['addresses'].append({'ifname': 'ep-' + service + bridge,
+                                'master': 'br-' + bridge * 12, 'link_type': 'ether',
+                                'linkinfo': {'info_kind': 'veth'}, 'flags': ['UP', 'LOWER_UP'], 'addr_info': []})
+                    original_prepare, original_verify = f.prepare, f.verify
+                    original_arcane, original_homarr = f.arcane_plan, f.homarr_plan
+                    original_receipt = install._installation_identity
+                    settings = f.Settings(here.parent / 'cli-host', settings.ingress,
+                                          settings.routing_subnet, os.getuid(), os.getgid())
+                    def export_root(s):
+                        target = s.root / 'srv/wildstone/config/platform/caddy/wildstone-local-root.crt'
+                        if not target.exists():
+                            target.write_bytes(trust.read_bytes())
+                            target.chmod(0o644)
+                    runtime.export_root.side_effect = export_root
+                    def snapshot():
+                        return {p.relative_to(settings.root).as_posix(): (
+                            p.read_bytes() if p.is_file() else os.readlink(p) if p.is_symlink() else None,
+                            p.lstat().st_mode, p.lstat().st_ino, p.lstat().st_mtime_ns)
+                            for p in settings.root.rglob('*')}
+                    output = io.StringIO(); output.isatty = lambda: True
+                    terminal = io.StringIO(); terminal.isatty = lambda: True
+                    runtime.lldap_handoff.return_value = {'tunnel_command': 'REPLACED-private-tunnel'}
+                    runtime.reset_mock()
+                    runtime.start_service.side_effect = add_endpoint
+                    with contextlib.ExitStack() as approved_run:
+                        approved_run.enter_context(contextlib.redirect_stdout(output))
+                        approved_run.enter_context(mock.patch('sys.stdin', terminal))
+                        approved_run.enter_context(mock.patch.object(install, 'os', SimpleNamespace(**{**vars(os), 'geteuid': lambda: 0})))
+                        approved_run.enter_context(mock.patch.object(install, '_ROOT_OWNER', (os.getuid(), os.getgid())))
+                        approved_run.enter_context(mock.patch.object(install, '_acquire_prerequisites', return_value='existing'))
+                        approved_run.enter_context(mock.patch.object(preflight, 'run_preflight', return_value=SimpleNamespace(result='pass')))
+                        approved_run.enter_context(mock.patch.object(install, '_identity_creation_allowed', side_effect=[True, False]))
+                        approved_run.enter_context(mock.patch.object(install, '_installation_identity',
+                            side_effect=lambda policy, **kw: original_receipt(policy, root=settings.root, **kw)))
+                        approved_run.enter_context(mock.patch.object(install, '_service_ownership'))
+                        approved_run.enter_context(mock.patch.object(network_discovery, 'inspect', side_effect=lambda: json.loads(json.dumps(observed))))
+                        approved_run.enter_context(mock.patch.object(network_discovery, 'select', return_value=settings))
+                        approved_run.enter_context(mock.patch.object(foundation_images, 'Runtime', return_value=Images()))
+                        approved_run.enter_context(mock.patch.object(f, 'Runtime', return_value=runtime))
+                        prepare_call = approved_run.enter_context(mock.patch.object(f, 'prepare', side_effect=lambda s, **kw: original_prepare(s, approval=kw['approval'], crypto=Crypto(), custody=custody)))
+                        approved_run.enter_context(mock.patch.object(f, 'verify', side_effect=lambda s, **kw: original_verify(s, custody=custody)))
+                        approved_run.enter_context(mock.patch.object(f, 'arcane_plan', side_effect=lambda s, **kw: original_arcane(s, custody=custody)))
+                        approved_run.enter_context(mock.patch.object(f, 'homarr_plan', side_effect=lambda s, **kw: original_homarr(s, custody=custody)))
+                        boot_installation = approved_run.enter_context(mock.patch.object(install, '_install_boot', return_value=True))
+                        approved_run.enter_context(mock.patch.object(f, 'reveal_arcane_initial_password', return_value='secret_display_skipped'))
+                        approved_run.enter_context(mock.patch.object(f, 'reveal_lldap_admin_password', return_value='secret_display_skipped'))
+                        consent = approved_run.enter_context(mock.patch('builtins.input', return_value='yes'))
+                        assert install.main(['--setup']) == 0, output.getvalue()
+                        assert prepare_call.call_count == 1
+                        before_continuation = snapshot()
+                        # Idempotent runtime fixture: repeat startup adds no new endpoint.
+                        runtime.start_service.side_effect = None
+                        assert install.main(['--setup']) == 0, output.getvalue()
+                        assert snapshot() == before_continuation, 'prepared continuation changed durable bytes/metadata'
+                        assert 'Working: Verifying existing configuration, custody and current secret projection' in ' '.join(output.getvalue().split())
+                        assert prepare_call.call_count == 1, 'continuation replayed preparation'
+                    assert consent.call_count == 2 and 'yes/no' in consent.call_args.args[0]
+                    assert 'BASIC-DEPLOYMENT-READY' in output.getvalue()
+                    assert boot_installation.call_args.kwargs['approved']['approval'] == boot_install.plan(
+                        here, root=settings.root)['approval']
+                    assert runtime.start_service.call_count == 10
                     # Exercise actual fetch serialization with private TLS creation
                     # replaced; no TLS handshake, password prompt or login occurs.
                     with mock.patch.object(session, '_trusted_context', return_value=object()), \\
@@ -391,7 +482,7 @@ class BuildReleaseTests(unittest.TestCase):
                         ('GET', '/api/trpc/onboard.currentStep'),
                         ('POST', '/api/trpc/group.createInitialExternalGroup'), ('callback', 'authenticate')]
                     assert json.loads(adapter.receipt.read_text()) == {'state': 'pending'}
-                assert calls == ['fake-git-init'] and custody.generated == 1
+                assert calls == ['fake-git-init', 'fake-git-init'] and custody.generated == 2
                 repo = root / 'srv/wildstone/config'
                 for project in ('identity', 'caddy', 'homarr', 'arcane'):
                     assert (repo / 'projects' / project / 'compose.yaml').read_bytes() == (

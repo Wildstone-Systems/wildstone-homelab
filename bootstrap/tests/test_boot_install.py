@@ -138,6 +138,9 @@ class BootInstallTests(unittest.TestCase):
         self.assertIn('bootstrap/boot_install.py', boot.PAYLOAD)
         self.assertIn('bootstrap/prerequisites.py', boot.PAYLOAD)
         self.assertIn('bootstrap/foundation_images.py', boot.PAYLOAD)
+        self.assertIn('bootstrap/network_discovery.py', boot.PAYLOAD)
+        self.assertIn('bootstrap/setup_approval.py', boot.PAYLOAD)
+        self.assertIn('bootstrap/terminal_ui.py', boot.PAYLOAD)
         self.assertIn('bootstrap/ubuntu-24.04-amd64-policy.json', boot.PAYLOAD)
 
     def test_unit_disables_bytecode_before_any_import(self):
@@ -179,10 +182,10 @@ class BootInstallTests(unittest.TestCase):
         # Import closure only: never run custody, subprocesses, sockets or Docker.
         script = ('import sys,runpy; sys.dont_write_bytecode=True; '
                   'ns=runpy.run_path(sys.argv[1],run_name="fixture"); '
-                  'from bootstrap import foundation,secret_custody; '
+                  'from bootstrap import foundation,secret_custody,network_discovery,setup_approval; '
                   'from pathlib import Path; root=Path(sys.argv[2]); '
                   'assert all(Path(p).is_relative_to(root) for p in '
-                  '[foundation.__file__,secret_custody.__file__,foundation.routes.__file__]); '
+                  '[foundation.__file__,secret_custody.__file__,foundation.routes.__file__,network_discovery.__file__,setup_approval.__file__]); '
                   'print("isolated-runtime-closure-ok")')
         result = subprocess.run(['/usr/bin/python3', '-I', '-c', script,
                                  str(release / 'bootstrap/foundation_boot.py'), str(release)],
