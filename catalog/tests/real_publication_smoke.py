@@ -360,7 +360,9 @@ _GIT_SAFE_CONFIG = frozenset({
     "gc.autoDetach=false", "core.attributesFile=/dev/null",
     "core.hooksPath=/dev/null", "commit.gpgSign=false", "tag.gpgSign=false",
     "credential.helper=", "credential.interactive=false", "core.askPass=/bin/false",
-    "protocol.allow=never", "protocol.file.allow=always",
+    "protocol.allow=never", "protocol.file.allow=always", "log.showSignature=false",
+    "gpg.program=/bin/false", "gpg.openpgp.program=/bin/false",
+    "gpg.ssh.program=/bin/false", "gpg.x509.program=/bin/false",
 })
 _GIT_FLAG_GLOBALS = frozenset({
     "--no-replace-objects", "--no-optional-locks", "--literal-pathspecs",

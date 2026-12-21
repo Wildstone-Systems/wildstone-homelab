@@ -130,6 +130,48 @@ class RealPublicationSmokeTests(unittest.TestCase):
             with self.assertRaisesRegex(smoke.SmokeError, "^publication qualification refused$"):
                 smoke.subprocess.Popen(rejected[2])
 
+    def test_production_git_signature_isolation_literals_are_accepted(self) -> None:
+        from catalog import publication
+        from catalog.tests import real_publication_smoke as smoke
+
+        with mock.patch.object(publication, "_run_git_process", return_value=b"") as run:
+            publication._git_command(123, ("rev-parse", "HEAD"), mock.Mock())
+        command = run.call_args.args[0]
+        required = {
+            "log.showSignature=false", "gpg.program=/bin/false",
+            "gpg.openpgp.program=/bin/false", "gpg.ssh.program=/bin/false",
+            "gpg.x509.program=/bin/false",
+        }
+        emitted = {command[index + 1] for index, value in enumerate(command[:-1]) if value == "-c"}
+        self.assertTrue(required.issubset(emitted))
+        self.assertEqual(smoke._validate_local_command(command, mock.Mock()), tuple(command))
+
+    def test_signature_isolation_rejects_altered_values_keys_and_programs(self) -> None:
+        from catalog import publication
+        from catalog.tests import real_publication_smoke as smoke
+
+        with mock.patch.object(publication, "_run_git_process", return_value=b"") as run:
+            publication._git_command(123, ("rev-parse", "HEAD"), mock.Mock())
+        command = run.call_args.args[0]
+        replacements = [("log.showSignature=false", "log.showSignature=true"),
+                        ("log.showSignature=false", "log.showSignaturex=false"),
+                        ("log.showSignature=false", "unknown.option=false")]
+        for key in ("gpg.program", "gpg.openpgp.program", "gpg.ssh.program", "gpg.x509.program"):
+            for replacement in (
+                key + "=/bin/true", key + "=/usr/bin/gpg", key + "=/bin/false --extra",
+                key + "x=/bin/false", key.upper() + "=/bin/false",
+            ):
+                replacements.append((key + "=/bin/false", replacement))
+        with smoke.guarded_subprocesses(authority=mock.Mock()), mock.patch.object(
+            smoke, "_ORIGINAL_POPEN",
+        ) as spawn:
+            for original, replacement in replacements:
+                with self.subTest(replacement=replacement):
+                    altered = [replacement if value == original else value for value in command]
+                    with self.assertRaisesRegex(smoke.SmokeError, "^publication qualification refused$"):
+                        smoke.subprocess.Popen(altered)
+            spawn.assert_not_called()
+
     def test_git_alias_and_docker_foreign_inputs_refuse_before_spawn(self) -> None:
         from catalog.tests import real_publication_smoke as smoke
 
