@@ -10,6 +10,62 @@ from bootstrap.tests.test_network_discovery import facts
 
 
 class MinimalTests(unittest.TestCase):
+    def test_existing_preparation_is_verified_before_consent_and_not_recaptured(self):
+        from bootstrap import setup_approval
+        settings = network_discovery.select(facts())
+        generation = {'approval': 'REPLACED-existing-generation'}
+        with mock.patch.object(foundation, 'plan', return_value={'approval': 'REPLACED-plan'}), \
+             mock.patch.object(foundation_images, 'plan', return_value={'missing': []}), \
+             mock.patch.object(boot_install, 'plan', return_value={'approval': 'REPLACED-boot'}), \
+             mock.patch.object(foundation, 'arcane_plan', return_value=generation) as verify, \
+             mock.patch.object(network_discovery, 'inspect', return_value=facts()), \
+             mock.patch('builtins.input', return_value='yes') as prompt, \
+             contextlib.redirect_stdout(io.StringIO()):
+            receipt = mock.Mock(return_value=b'REPLACED-receipt')
+            approval = setup_approval.Approval(foundation.SOURCE, settings, facts(),
+                                              existing=True, receipt=receipt)
+            verify.assert_called_once()
+            approval.confirm()
+            self.assertIn('continue', prompt.call_args.args[0])
+            approval.before_prepare()
+            approval.prepared()
+            approval.before_start()
+            generation['approval'] = 'REPLACED-changed'
+            with self.assertRaises(foundation.FoundationError):
+                approval.prepared()
+
+    def test_existing_receipt_drift_refuses_before_next_stage(self):
+        from bootstrap import setup_approval
+        settings = network_discovery.select(facts())
+        with mock.patch.object(foundation, 'plan', return_value={'approval': 'REPLACED-plan'}), \
+             mock.patch.object(foundation_images, 'plan', return_value={'missing': []}), \
+             mock.patch.object(boot_install, 'plan', return_value={'approval': 'REPLACED-boot'}), \
+             mock.patch.object(foundation, 'arcane_plan', return_value={'approval': 'REPLACED-generation'}), \
+             mock.patch('builtins.input', return_value='yes'), contextlib.redirect_stdout(io.StringIO()):
+            receipt = mock.Mock(return_value=b'REPLACED-receipt')
+            approval = setup_approval.Approval(foundation.SOURCE, settings, facts(), existing=True, receipt=receipt)
+            approval.confirm()
+            receipt.return_value += b'\n'
+            with self.assertRaises(foundation.FoundationError):
+                approval.acquire_images()
+
+    def test_helper_preparation_to_before_start_with_real_network_guards(self):
+        from bootstrap.tests.test_network_discovery import helper_facts, started_facts, link_local
+        before = helper_facts()
+        prepared = copy.deepcopy(before)
+        prepared['addresses'][1]['addr_info'].append(link_local())
+        started = started_facts()
+        started['networks'].extend(prepared['networks'])
+        started['addresses'].extend(prepared['addresses'][1:])
+        started['routes'].extend(prepared['routes'][2:])
+        for item in started['addresses'][1:3]:
+            item['addr_info'].append(link_local())
+        status, output, events = self.run_setup(['yes'], real_network_checks=True,
+            network_values=[before] * 3 + [prepared, started, started, started])
+        self.assertEqual(status, 0, output)
+        self.assertIn('BASIC-DEPLOYMENT-READY', output)
+        self.assertTrue(any(event[0] == 'start' for event in events))
+
     def run_setup(self, answers, *, network_values=None, real_network_checks=False, missing=False, pull_error=None, **kwargs):
         available = {'status': 'homarr-available-unonboarded', 'route': 'https://wildstone.home.arpa',
                      **{field: False for field in ('dashboard_ready', 'user_authenticated',

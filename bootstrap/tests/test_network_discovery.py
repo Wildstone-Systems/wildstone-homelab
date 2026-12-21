@@ -48,7 +48,76 @@ def endpoint(name, bridge):
             'flags': ['BROADCAST', 'MULTICAST', 'UP', 'LOWER_UP'], 'addr_info': []}
 
 
+def helper_facts():
+    value = facts()
+    value['networks'].append({'Name': 'bridge', 'Id': 'd' * 64, 'Driver': 'bridge',
+        'Internal': False, 'Labels': {},
+        'Options': {'com.docker.network.bridge.default_bridge': 'true',
+                    'com.docker.network.bridge.name': 'docker0'},
+        'IPAM': {'Config': [{'Subnet': '172.17.0.0/16', 'Gateway': '172.17.0.1'}]}})
+    value['addresses'].append({'ifname': 'docker0',
+        'flags': ['NO-CARRIER', 'BROADCAST', 'MULTICAST', 'UP'], 'link_type': 'ether',
+        'linkinfo': {'info_kind': 'bridge'}, 'addr_info': [
+            {'family': 'inet', 'local': '172.17.0.1', 'prefixlen': 16, 'scope': 'global'}]})
+    value['routes'].append({'dst': '172.17.0.0/16', 'dev': 'docker0',
+        'protocol': 'kernel', 'scope': 'link', 'prefsrc': '172.17.0.1', 'flags': ['linkdown']})
+    return value
+
+
+def link_local():
+    return {'family': 'inet6', 'local': 'fe80::1234', 'prefixlen': 64, 'scope': 'link'}
+
+
 class DiscoveryTests(unittest.TestCase):
+    def test_helper_delayed_linklocal_and_bridge_carrier_are_not_routing_drift(self):
+        before = helper_facts()
+        after = copy.deepcopy(before)
+        after['addresses'][1]['addr_info'].append(link_local())
+        after['addresses'][1]['flags'] = ['BROADCAST', 'MULTICAST', 'UP', 'LOWER_UP']
+        after['routes'][-1].pop('flags')
+        with mock.patch.object(network, 'inspect', return_value=after):
+            network.revalidate(before)
+
+    def test_realistic_created_bridges_and_endpoints_accept_only_ipv6_linklocal(self):
+        before = helper_facts()
+        after = started_facts()
+        after['networks'].extend(before['networks'])
+        after['addresses'].extend(before['addresses'][1:])
+        after['routes'].extend(before['routes'][2:])
+        for item in after['addresses'][1:]:
+            item['addr_info'].append(link_local())
+        with mock.patch.object(network, 'inspect', return_value=after):
+            network.after_start(before, network.select(before))
+        later = copy.deepcopy(after)
+        later['addresses'][1]['flags'] = ['BROADCAST', 'MULTICAST', 'UP', 'NO-CARRIER']
+        later['addresses'][-1]['addr_info'] = later['addresses'][-1]['addr_info'][:1]
+        with mock.patch.object(network, 'inspect', return_value=later):
+            network.revalidate(after)
+
+    def test_docker_noise_exemption_does_not_hide_authority_changes(self):
+        for change in ('ipv4', 'global6', 'false-link6', 'master', 'admin-down', 'route', 'network-id'):
+            before = helper_facts()
+            after = copy.deepcopy(before)
+            interface = after['addresses'][1]
+            if change == 'ipv4':
+                interface['addr_info'][0]['local'] = '172.17.0.2'
+            elif change in ('global6', 'false-link6'):
+                address = link_local()
+                address['local'] = '2001:db8::1'
+                address['scope'] = 'global' if change == 'global6' else 'link'
+                interface['addr_info'].append(address)
+            elif change == 'master':
+                interface['master'] = 'foreign'
+            elif change == 'admin-down':
+                interface['flags'].remove('UP')
+            elif change == 'route':
+                after['routes'].append({'dst': '192.0.2.0/24', 'dev': 'docker0'})
+            else:
+                after['networks'][0]['Id'] = 'e' * 64
+            with self.subTest(change=change), mock.patch.object(network, 'inspect', return_value=after):
+                with self.assertRaises(network.Error):
+                    network.revalidate(before)
+
     def test_identity_start_accepts_only_addressless_proven_bridge_endpoints(self):
         observed, created = facts(), started_facts()
         with mock.patch.object(network, 'inspect', return_value=created):
@@ -96,7 +165,7 @@ class DiscoveryTests(unittest.TestCase):
             'ipv4-endpoint': lambda s: s['addresses'][-1]['addr_info'].append(
                 {'family': 'inet', 'local': '10.71.0.99', 'prefixlen': 24, 'scope': 'global'}),
             'ipv6-endpoint': lambda s: s['addresses'][-1]['addr_info'].append(
-                {'family': 'inet6', 'local': 'fe80::99', 'prefixlen': 64, 'scope': 'link'}),
+                {'family': 'inet6', 'local': '2001:db8::99', 'prefixlen': 64, 'scope': 'global'}),
             'endpoint-route': lambda s: s['routes'].append({'dst': '192.0.2.0/24', 'dev': 'rt-endpoint'}),
             'lan': lambda s: s['addresses'][0]['addr_info'][0].update(local='192.168.50.11'),
             'foreign-interface': lambda s: s['addresses'].append(endpoint('veth-impostor', 'c')),

@@ -1,7 +1,7 @@
 """Bounded human deployment intent with exact adapter approvals, not a yes shim.
 
-Only newly generated custody/CA evidence from this run's verified preceding stage
-may extend the initial intent. It never authorizes commissioning or changed source.
+Fresh custody/CA may extend intent only after a verified preceding stage. Existing
+preparation is verified and frozen BEFORE consent, never regenerated or adopted.
 """
 import copy
 import json
@@ -9,13 +9,25 @@ from bootstrap import boot_install, foundation, foundation_images, network_disco
 
 
 class Approval:
-    def __init__(self, source, settings, snapshot, *, details=False):
+    def __init__(self, source, settings, snapshot, *, details=False, existing=False, receipt=None):
         self.source, self.settings = source, settings
         self.snapshot = copy.deepcopy(snapshot)
         self.preparation = copy.deepcopy(foundation.plan(settings))
         self.images = copy.deepcopy(foundation_images.plan(source))
         self.boot = copy.deepcopy(boot_install.plan(source, root=settings.root))
+        self.existing = existing
+        self.receipt = receipt
+        self.receipt_bytes = None
         self.arcane = self.homarr = None
+        if existing:
+            if receipt is None:
+                raise foundation.FoundationError('Existing preparation requires a matching installation receipt')
+            self.receipt_bytes = receipt()
+            # Exact canonical config/settings/source bytes, SOPS/age repository,
+            # ownership and complete current generation verified, without writes.
+            self.arcane = copy.deepcopy(foundation.arcane_plan(settings))
+            print('Existing matching prepared installation verified. Continue without regenerating '
+                  'keys, projecting secrets, rewriting configuration or replacing its receipt.')
         self.approved = False
         print('Install Caddy, LLDAP, Authelia, Arcane and Homarr on this private LAN: ' + settings.ingress)
         print('Private routing: ' + settings.routing_subnet + '; application directory ownership: ' +
@@ -37,13 +49,19 @@ class Approval:
                               'network': snapshot}, indent=2, sort_keys=True))
 
     def confirm(self):
-        self.approved = input('Install this foundation (yes/no)? ').strip().lower() == 'yes'
+        prompt = ('Verify and continue this existing prepared installation (yes/no)? ' if self.existing
+                  else 'Install this foundation (yes/no)? ')
+        self.approved = input(prompt).strip().lower() == 'yes'
         return self.approved
 
     def check(self):
         if (not self.approved or foundation.plan(self.settings) != self.preparation or
                 boot_install.plan(self.source, root=self.settings.root) != self.boot):
             raise foundation.FoundationError('Deployment plan changed; fresh human approval required')
+        if self.existing:
+            if self.receipt() != self.receipt_bytes:
+                raise foundation.FoundationError('Installation receipt changed; preserve existing state')
+            self._custody()
 
     def acquire_images(self):
         self.check()
@@ -62,7 +80,8 @@ class Approval:
     def prepared(self):
         self.check()
         # Capture only after prepare + verification + installation receipt succeeded.
-        self.arcane = copy.deepcopy(foundation.arcane_plan(self.settings))
+        if not self.existing:
+            self.arcane = copy.deepcopy(foundation.arcane_plan(self.settings))
 
     def before_start(self):
         self.check()

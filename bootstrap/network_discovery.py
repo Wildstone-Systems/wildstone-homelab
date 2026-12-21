@@ -55,9 +55,9 @@ def inspect():
 
 
 def _endpoint_devices(snapshot):
-    """Only canonical foundation bridges may have addressless endpoint churn."""
+    """Canonical foundation bridges and Docker's built-in helper bridge only."""
     devices = set()
-    for name in ('wildstone-routing', 'wildstone-identity_identity'):
+    for name in ('bridge', 'wildstone-routing', 'wildstone-identity_identity'):
         matches = [net for net in snapshot['networks'] if net.get('Name') == name]
         if len(matches) != 1:
             continue
@@ -66,7 +66,13 @@ def _endpoint_devices(snapshot):
                 not re.fullmatch(r'[0-9a-f]{64}', net.get('Id', ''))):
             continue
         labels = net.get('Labels') or {}
-        if name == 'wildstone-routing':
+        if name == 'bridge':
+            options = net.get('Options') or {}
+            if (net.get('Internal') is not False or
+                    options.get('com.docker.network.bridge.default_bridge') != 'true' or
+                    options.get('com.docker.network.bridge.name') != 'docker0'):
+                continue
+        elif name == 'wildstone-routing':
             if net.get('Internal') is not False or labels.get('wildstone.foundation') != '1':
                 continue
         elif (net.get('Internal') is not True or
@@ -77,26 +83,50 @@ def _endpoint_devices(snapshot):
     return devices
 
 
+def _link_local(address):
+    # IPv4 ingress/routing approval has no IPv6 link-local authority. Limit this
+    # exclusion to actual link-scoped fe80::/10 on proven Docker links; global
+    # IPv6, arbitrary interfaces, all IPv4 and every route remain bound.
+    return (address.get('family') == 'inet6' and address.get('scope') == 'link' and
+            ipaddress.IPv6Address(address['local']).is_link_local)
+
+
+def _authority_addresses(item, devices):
+    docker_link = (item.get('link_type') == 'ether' and (
+        item['ifname'] in devices and item.get('master') is None and
+        item.get('linkinfo', {}).get('info_kind') == 'bridge' or
+        item.get('master') in devices and item.get('linkinfo', {}).get('info_kind') == 'veth'))
+    return [address for address in item['addr_info'] if not (docker_link and _link_local(address))]
+
+
 def _is_endpoint(item, devices):
     # Linux reports Ethernet in link_type; the veth kind requires ip -d.
     # Names, peer indices and flags alone do not establish endpoint identity.
     return (item.get('master') in devices and item.get('link_type') == 'ether' and
-            item.get('linkinfo', {}).get('info_kind') == 'veth' and item.get('addr_info') == [])
+            item.get('linkinfo', {}).get('info_kind') == 'veth' and
+            not _authority_addresses(item, devices))
 
 
 def _relevant(snapshot, *, endpoint_devices=None):
     # Lease/cache countdowns and proven addressless endpoints are not routing authority.
     _facts(snapshot)
     devices = _endpoint_devices(snapshot) if endpoint_devices is None else endpoint_devices
-    addresses = [{'ifname': item['ifname'], 'flags': sorted(item['flags']),
+    bridges = {item['ifname'] for item in snapshot['addresses'] if item['ifname'] in devices and
+               item.get('master') is None and item.get('link_type') == 'ether' and
+               item.get('linkinfo', {}).get('info_kind') == 'bridge'}
+    addresses = [{'ifname': item['ifname'], 'flags': sorted(set(item['flags']) -
+                    ({'LOWER_UP', 'NO-CARRIER'} if item['ifname'] in bridges else set())),
                   **{key: item[key] for key in ('master', 'link_type') if key in item},
                   'link_kind': item.get('linkinfo', {}).get('info_kind'),
                   'addr_info': [{key: value for key, value in address.items()
                     if key in ('family', 'local', 'prefixlen', 'scope', 'flags')}
-                    for address in item['addr_info']]} for item in snapshot['addresses']
+                    for address in _authority_addresses(item, devices)]} for item in snapshot['addresses']
                  if not _is_endpoint(item, devices)]
     routes = [{key: value for key, value in route.items() if key not in ('expires', 'cache', 'metrics')}
               for route in snapshot['routes']]
+    for route in routes:
+        if route.get('dev') in bridges:
+            route['flags'] = sorted(set(route.get('flags', [])) - {'linkdown'})
     networks = [{key: value for key, value in network.items() if key in
                  ('Id', 'Name', 'Driver', 'Internal', 'IPAM', 'Options', 'Labels')}
                 for network in snapshot['networks']]
@@ -122,11 +152,12 @@ def _bridge_creation(snapshot, network, device):
     if len(interfaces) != 1:
         raise ValueError
     interface = interfaces[0]
-    if (interface.get('master') is not None or len(interface['addr_info']) != 1 or
+    addresses = _authority_addresses(interface, {device})
+    if (interface.get('master') is not None or len(addresses) != 1 or
             interface.get('link_type', 'ether') != 'ether' or
             interface.get('linkinfo', {}).get('info_kind', 'bridge') != 'bridge'):
         raise ValueError
-    address = interface['addr_info'][0]
+    address = addresses[0]
     if (address['family'] != 'inet' or address['local'] != str(gateway) or
             address['prefixlen'] != prefix.prefixlen or address.get('scope') != 'global'):
         raise ValueError

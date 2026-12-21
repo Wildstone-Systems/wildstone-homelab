@@ -93,6 +93,19 @@ custody/public CA stop continuation instead of inheriting stale consent. Newly
 generated custody/CA evidence is captured only after this run's approved preceding
 stage verifies successfully. No universal yes-for-all shim is used.
 
+An existing matching preparation instead offers **Verify and continue this existing
+prepared installation (yes/no)?** Before that prompt, setup verifies the exact
+installation receipt, current source-generated configuration/settings, ownership,
+SOPS/age custody and complete same-boot secret generation. Those existing bindings
+are frozen before consent and checked again before subsequent effects. Continuation
+does not call preparation, regenerate keys, reproject secrets or rewrite the receipt.
+Decline/cancellation preserves preparation without starting services. Missing runtime
+generation after a reboot, changed/foreign configuration or custody, and missing or
+conflicting receipts refuse: this is not repair, adoption or an upgrade/migration.
+The identity-only installation receipt is not historical source-commit evidence;
+compatibility means exact canonical installed configuration against this verified
+bundle, not permission to reinterpret an incompatible source/version record.
+
 Release-owned application directory policy is **10001:10001** for Caddy and
 Caddy/Arcane durable directories, not the operator login identity. The installation
 root stays root:root; no OS accounts/groups or login homes are modified. Existing
@@ -103,6 +116,14 @@ its direct Docker socket is already host-root equivalent. Automatic subnet
 candidates are `10.71.0.0/24` through `10.71.15.0/24`, checked against all observed
 IPv4 route tables, local address prefixes and Docker IPAM allocations. Existing
 exact release-owned routing networks may be reused, never silently adopted.
+
+Network approval covers IPv4 ingress, all observed IPv4 routes/address prefixes and
+Docker network identity, ownership and IPAM. On proven Docker built-in/foundation
+bridge links only, actual link-scoped IPv6 link-local addresses and kernel carrier
+transitions are not routing authority. This permits the transient digest helper's
+delayed `docker0` link-local address and ordinary service endpoint lifecycle. Global
+IPv6 addresses, unexpected masters/interfaces, IPv4 changes and new routes remain
+guarded; no IPv6 routing or exposure is authorized by this IPv4-only installer.
 
 Internal stages remain `prepare`, `start`, `start-arcane`, `start-homarr` and
 `install-boot`; these are not words you need to transcribe. Boot installation is

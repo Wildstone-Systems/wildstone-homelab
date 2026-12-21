@@ -64,6 +64,7 @@ def _installation_identity(policy, *, root=Path('/'), create=False):
             value = preflight._strict_json_loads(raw.decode('utf-8'))
             if len(raw) > 1048576 or value != {'identity': policy.expected_installation_identity}:
                 raise ValueError
+            return raw
     except (OSError, ValueError, UnicodeError):
         raise foundation.FoundationError('installation receipt missing or conflicting; preserve state') from None
 
@@ -281,7 +282,9 @@ def _setup(policy_path=None, *, _commission=False, details=False):
             settings = network_discovery.select(snapshot)
             _service_ownership(settings)
             deployment = setup_approval.Approval(Path(__file__).resolve().parents[1],
-                                                settings, snapshot, details=details)
+                                                settings, snapshot, details=details,
+                                                existing=not create_identity,
+                                                receipt=lambda: _installation_identity(policy))
             if not deployment.confirm():
                 print('Foundation installation declined; earlier approved prerequisites are preserved.')
                 return 3 if prerequisites_acquired else 0
@@ -317,7 +320,8 @@ def _setup(policy_path=None, *, _commission=False, details=False):
             print('Foundation preparation declined; earlier approved prerequisite/image effects are preserved.')
             return 3 if prerequisites_acquired or images_acquired else 0
         attempted = 'preparation'
-        foundation.prepare(settings, approval=plan['approval'])
+        if not deployment or not deployment.existing:
+            foundation.prepare(settings, approval=plan['approval'])
         foundation.verify(settings)
         attempted = 'installation receipt'
         _installation_identity(policy, create=create_identity)
