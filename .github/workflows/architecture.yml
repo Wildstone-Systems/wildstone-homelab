@@ -322,6 +322,7 @@ jobs:
               test "$actual_uid" = 1000
               test "$actual_gid" = 1000
               test "$(id -G)" = 1000
+              env -u PYTHONPATH HOME="$UNIT_WORKSPACE/home" TMPDIR="$UNIT_WORKSPACE/tmp" PATH="$UNIT_WORKSPACE/venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 "$UNIT_WORKSPACE/venv/bin/python" -B -m unittest catalog.tests.test_real_publication_smoke.RealPublicationSmokeTests.test_supervised_worker_exec_isolates_parent_monkeypatch_state -v
               exec env -u PYTHONPATH HOME="$UNIT_WORKSPACE/home" TMPDIR="$UNIT_WORKSPACE/tmp" PATH="$UNIT_WORKSPACE/venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 "$UNIT_WORKSPACE/venv/bin/python" -B -m unittest discover -s catalog/tests -p "test_*.py" -v
             '
       - name: Real browser to Audiobookshelf installation qualification

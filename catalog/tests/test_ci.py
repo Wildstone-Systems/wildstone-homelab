@@ -235,6 +235,26 @@ class CatalogCIContracts(unittest.TestCase):
                 self.assertIn(command, block)
         self.assertRegex(block, r"WILDSTONE_CATALOG_EVIDENCE:\s*\$\{\{ runner\.temp \}\}/catalog-evidence")
 
+    def test_worker_prelude_fails_fast_in_the_same_private_unit_closure(self) -> None:
+        step = self.jobs['catalog'].split(
+            '- name: Isolated unprivileged full catalog unit suite\n', 1)[1].split(
+                '      - name:', 1)[0]
+        _, unprivileged = step.split("            ' sh '", 1)
+        prelude = CATALOG_UNIT_COMMAND.replace(
+            'discover -s catalog/tests -p "test_*.py" -v',
+            'catalog.tests.test_real_publication_smoke.RealPublicationSmokeTests.'
+            'test_supervised_worker_exec_isolates_parent_monkeypatch_state -v',
+        )
+        self.assertEqual(unprivileged.count(prelude), 1)
+        self.assertEqual(unprivileged.count(CATALOG_UNIT_COMMAND), 1)
+        self.assertLess(unprivileged.index('test "$(id -G)" = 1000'), unprivileged.index(prelude))
+        self.assertIn('\n              ' + prelude + '\n              exec ' + CATALOG_UNIT_COMMAND,
+                      unprivileged)
+        self.assertNotIn('||', unprivileged)
+        self.assertNotIn('continue-on-error', step)
+        self.assertEqual(step.count('setpriv --reuid='), 1)
+        self.assertIn('--clear-groups sh -ceu "$1"', step)
+
     def test_catalog_unit_root_is_unique_private_and_outside_runner_ancestors(self) -> None:
         step = self.jobs['catalog'].split(
             '- name: Isolated unprivileged full catalog unit suite\n', 1)[1].split(
