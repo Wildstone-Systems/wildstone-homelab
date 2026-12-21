@@ -233,9 +233,9 @@ jobs:
   catalog:
     name: Catalog publication qualification
     runs-on: ubuntu-24.04
-    # Sequential ceiling: recovery 40m + browser/runtime 20m + remaining
-    # setup/full units/older smokes/checks/evidence 30m = 90m. No retry reserve;
-    # hosted timings still need qualification, not an unmeasured budget increase.
+    # Same 90-minute job clock: three unit partitions target ~28m, not a
+    # qualified bound. Recovery's 40m and browser's 20m allocations still leave
+    # an unmeasured sequential tail; require hosted timing, never a budget reset.
     timeout-minutes: 90
     permissions:
       contents: read
@@ -320,9 +320,23 @@ jobs:
             unshare --mount --propagation private --fork sh -ceu '
               mount --bind "$UNIT_DOCKER_ROOT" /var/lib/docker
               mount -t tmpfs -o size=1g,mode=0700 tmpfs "$UNIT_WORKSPACE"
+              # Measure the actual post-browser-install closure before copying.
+              # Admission reserves scratch inside the unchanged total 1GiB tmpfs;
+              # it is not a qualified peak-memory or elapsed-time guarantee.
+              env -u PYTHONPATH PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/catalog-venv/bin/python" -B -m tools.architecture.run_catalog_units --preflight . "$RUNNER_TEMP/catalog-venv" "$UNIT_WORKSPACE"
               cp -a . "$UNIT_WORKSPACE/repo"
               cp -a "$RUNNER_TEMP/catalog-venv" "$UNIT_WORKSPACE/venv"
               mkdir -m 0700 "$UNIT_WORKSPACE/home" "$UNIT_WORKSPACE/tmp"
+              mkdir -m 0700 "$UNIT_WORKSPACE/scratch"
+              # Root itself is group 0: prepare only TWO additional closures.
+              # Finish every copy before dropping privilege or starting units.
+              for partition in 1 2; do
+                worker="$UNIT_WORKSPACE/partition-$partition"
+                mkdir -m 0700 "$worker"
+                cp -a "$UNIT_WORKSPACE/repo" "$worker/repo"
+                cp -a "$UNIT_WORKSPACE/venv" "$worker/venv"
+                mkdir -m 0700 "$worker/home" "$worker/tmp" "$worker/scratch"
+              done
               # Copied venv symlinks may target system Python; never chown their targets.
               chown -hR "$UNIT_UID:$UNIT_GID" "$UNIT_WORKSPACE"
               cd "$UNIT_WORKSPACE/repo"
@@ -335,7 +349,7 @@ jobs:
               test "$actual_gid" = 1000
               test "$(id -G)" = 1000
               env -u PYTHONPATH HOME="$UNIT_WORKSPACE/home" TMPDIR="$UNIT_WORKSPACE/tmp" PATH="$UNIT_WORKSPACE/venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 "$UNIT_WORKSPACE/venv/bin/python" -B -m unittest catalog.tests.test_real_publication_smoke.RealPublicationSmokeTests.test_supervised_worker_exec_isolates_parent_monkeypatch_state -v
-              exec env -u PYTHONPATH HOME="$UNIT_WORKSPACE/home" TMPDIR="$UNIT_WORKSPACE/tmp" PATH="$UNIT_WORKSPACE/venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 "$UNIT_WORKSPACE/venv/bin/python" -B -m unittest discover -s catalog/tests -p "test_*.py" -v
+              exec env -u PYTHONPATH HOME="$UNIT_WORKSPACE/home" TMPDIR="$UNIT_WORKSPACE/tmp" PATH="$UNIT_WORKSPACE/venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 "$UNIT_WORKSPACE/venv/bin/python" -B -m tools.architecture.run_catalog_units
             '
       - name: Real browser to Audiobookshelf installation qualification
         # Operational CI allocation, not a proven worst-case harness bound:

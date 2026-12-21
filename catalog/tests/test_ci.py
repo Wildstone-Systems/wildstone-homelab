@@ -21,8 +21,7 @@ COMPOSE_SHA256 = "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd3
 CATALOG_UNIT_COMMAND = (
     'env -u PYTHONPATH HOME="$UNIT_WORKSPACE/home" TMPDIR="$UNIT_WORKSPACE/tmp" '
     'PATH="$UNIT_WORKSPACE/venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 '
-    '"$UNIT_WORKSPACE/venv/bin/python" -B -m unittest '
-    'discover -s catalog/tests -p "test_*.py" -v'
+    '"$UNIT_WORKSPACE/venv/bin/python" -B -m tools.architecture.run_catalog_units'
 )
 CATALOG_UNIT_NAMESPACE = (
     'mount --bind "$UNIT_DOCKER_ROOT" /var/lib/docker',
@@ -258,8 +257,8 @@ class CatalogCIContracts(unittest.TestCase):
                 '      - name:', 1)[0]
         _, unprivileged = step.split("            ' sh '", 1)
         prelude = CATALOG_UNIT_COMMAND.replace(
-            'discover -s catalog/tests -p "test_*.py" -v',
-            'catalog.tests.test_real_publication_smoke.RealPublicationSmokeTests.'
+            '-m tools.architecture.run_catalog_units',
+            '-m unittest catalog.tests.test_real_publication_smoke.RealPublicationSmokeTests.'
             'test_supervised_worker_exec_isolates_parent_monkeypatch_state -v',
         )
         self.assertEqual(unprivileged.count(prelude), 1)
@@ -302,7 +301,7 @@ class CatalogCIContracts(unittest.TestCase):
         self.assertLess(setup.index(copy), setup.index(owner))
         self.assertLess(setup.index(owner), setup.index('exec setpriv '))
         self.assertIn('PATH="$UNIT_WORKSPACE/venv/bin:$PATH"', unprivileged)
-        self.assertIn('"$UNIT_WORKSPACE/venv/bin/python" -B -m unittest', unprivileged)
+        self.assertIn('"$UNIT_WORKSPACE/venv/bin/python" -B -m tools.architecture.run_catalog_units', unprivileged)
         self.assertNotIn('chown -R ', setup)
         self.assertNotIn('chmod', step)
 
@@ -350,8 +349,8 @@ class CatalogCIContracts(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertGreater(block.index(command), unit)
-        suite = unittest.defaultTestLoader.discover(
-            str(ROOT / "catalog/tests"), pattern="test_*.py", top_level_dir=str(ROOT),
+        suite = unittest.TestLoader().discover(
+            str(ROOT / "catalog/tests"), pattern="test_*.py",
         )
 
         def cases(candidate):
@@ -363,6 +362,62 @@ class CatalogCIContracts(unittest.TestCase):
 
         discovered = sorted({case.__class__.__module__.rsplit(".", 1)[-1] + ".py" for case in cases(suite)})
         self.assertEqual(modules, discovered)
+
+    def test_three_private_closures_are_admitted_and_prepared_before_drop(self) -> None:
+        block = self.jobs['catalog']
+        step = block.split('- name: Isolated unprivileged full catalog unit suite\n', 1)[1].split('      - name:', 1)[0]
+        def check(candidate):
+            preflight = ('--preflight . "$RUNNER_TEMP/catalog-venv" "$UNIT_WORKSPACE"')
+            first = 'cp -a . "$UNIT_WORKSPACE/repo"'
+            loop = 'for partition in 1 2; do'
+            owner = 'chown -hR "$UNIT_UID:$UNIT_GID" "$UNIT_WORKSPACE"'
+            drop = 'exec setpriv '
+            positions = [candidate.index(token) for token in (preflight, first, loop, owner, drop)]
+            self.assertEqual(positions, sorted(positions))
+            for token in (
+                'mount -t tmpfs -o size=1g,mode=0700 tmpfs "$UNIT_WORKSPACE"',
+                'worker="$UNIT_WORKSPACE/partition-$partition"',
+                'cp -a "$UNIT_WORKSPACE/repo" "$worker/repo"',
+                'cp -a "$UNIT_WORKSPACE/venv" "$worker/venv"',
+                'mkdir -m 0700 "$worker/home" "$worker/tmp" "$worker/scratch"',
+                'mkdir -m 0700 "$UNIT_WORKSPACE/scratch"',
+                '--clear-groups',
+            ):
+                self.assertIn(token, candidate)
+            self.assertEqual(candidate.count('cp -a .'), 1)
+            self.assertEqual(candidate.count('cp -a "$RUNNER_TEMP/catalog-venv"'), 1)
+            self.assertNotIn('cp -al', candidate)
+            self.assertNotIn('continue-on-error', candidate)
+            self.assertNotIn('||', candidate)
+            self.assertNotIn('&', candidate)
+        check(step)
+        for old, new in (
+            ('--preflight', '--not-preflight'),
+            ('for partition in 1 2; do', 'for partition in 1; do'),
+            ('size=1g', 'size=3g'),
+            ('--clear-groups', '--init-groups'),
+            ('cp -a "$UNIT_WORKSPACE/venv"', 'cp -al "$UNIT_WORKSPACE/venv"'),
+        ):
+            with self.subTest(old=old), self.assertRaises((AssertionError, ValueError)):
+                check(step.replace(old, new))
+
+    def test_partitioning_does_not_change_required_jobs_or_downstream_order(self) -> None:
+        self.assertEqual(set(self.jobs), REQUIRED_JOBS | {'catalog-development-experiment'})
+        block = self.jobs['catalog']
+        self.assertRegex(block, r'(?m)^    timeout-minutes: 90$')
+        names = [
+            'Isolated unprivileged full catalog unit suite',
+            'Real browser to Audiobookshelf installation qualification',
+            'Isolated real Audiobookshelf installer qualification',
+            'Isolated real Audiobookshelf runtime qualification',
+            'Exhaustive publication recovery matrix',
+            'Isolated real publication lifecycle', 'Full Arcane suite',
+            'Architecture checks', 'Scan generated catalog evidence',
+        ]
+        positions = [block.index('- name: ' + name + '\n') for name in names]
+        self.assertEqual(positions, sorted(positions))
+        self.assertNotIn('strategy:', block)
+        self.assertNotIn('continue-on-error:', block)
 
     def test_dedicated_reboot_job_runs_vm_boundary_suite_after_installing_qemu(self) -> None:
         block = self.jobs["audiobookshelf-reboot"]
