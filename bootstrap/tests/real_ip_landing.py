@@ -176,10 +176,26 @@ def main():
             result = request(ports[':80'], host)
             assert result[0] == 404, (host, result[0])
             checks.append({'host': host, 'status': result[0]})
-        assert request(ports[':80'], method='HEAD')[0::2] == (200, b'')
-        for method, path in [('POST', '/'), ('PUT', '/'), ('GET', '/admin'),
-                             ('GET', '/healthz'), ('GET', '/../../etc/passwd')]:
-            assert request(ports[':80'], method=method, path=path)[0] == 404
+        # Caddy matches the normalized root, not a literal raw request target.
+        # Accept its normal aliases without granting file or application access.
+        aliases = ('//', '/./', '/a/../', '/%2e/', '/%2f')
+        for path in ('/', *aliases):
+            result = request(ports[':80'], path=path)
+            assert result[0] == 200 and result[2] == body, (path, result[0])
+            assert 'Location' not in result[1]
+            assert request(ports[':80'], method='HEAD', path=path)[0::2] == (200, b'')
+            checks.append({'host': IP, 'path': path, 'method': 'GET',
+                           'status': result[0], 'same_static_body': True})
+            for method in ('POST', 'PUT'):
+                assert request(ports[':80'], method=method, path=path)[0] == 404
+            for host in ('unknown.invalid', '192.168.50.11', '8.8.8.8',
+                         IP + '.evil.invalid'):
+                assert request(ports[':80'], host=host, path=path)[0] == 404
+        for path in ('/admin', '/foo', '/foo/bar', '/../admin', '/healthz',
+                     '/../../etc/passwd'):
+            result = request(ports[':80'], path=path)
+            assert result[0] == 404, (path, result[0])
+            checks.append({'host': IP, 'path': path, 'method': 'GET', 'status': result[0]})
         assert request(ports[':8080'], '127.0.0.1', path='/healthz')[0] == 200
         assert request(ports[':8080'], '127.0.0.1')[0] == 404
         browsers = browser_check(ports[':80'], evidence) if args.browser else []

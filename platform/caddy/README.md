@@ -50,8 +50,12 @@ closed rather than disabling certificate verification.
 The foundation calls this same renderer with its validated RFC1918 ingress.
 `http://<ingress>/` then serves a self-contained, read-only Wildstone orientation
 page with GET/HEAD, no hostname redirect and no DNS/client trust requirement.
-Only that numeric host and root path match. Other hosts/paths/methods retain
-404; HTTPS application and loopback health routes are unchanged. No extra port,
+Only that numeric host and Caddy's **normalized root path** match GET/HEAD.
+Normal root aliases such as `//`, `/./`, `/a/../`, `/%2e/` and `/%2f` return
+the same static page; this is not a literal raw-URI restriction. Arbitrary
+non-root paths (for example `/admin`, `/foo` and `/foo/bar`), other hosts and
+other methods retain 404. Normalization grants no filesystem or application
+access. HTTPS application and loopback health routes are unchanged. No extra port,
 container, file server, credentials, application login or setup API is added.
 The HTML is embedded in `routes.py`; its sole variable is the strictly validated
 canonical IPv4 address, never request headers or filesystem contents.

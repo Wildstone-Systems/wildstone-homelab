@@ -187,9 +187,13 @@ Arcane's `ARCANE_APP_URL` also remains HTTPS. They are deliberately **not** prox
 under the IP page: their native login/onboarding is a separate secure-access
 step, not a DNS-free capability established by the landing page's HTTP 200.
 
-Only the approved RFC1918 ingress authority and root path accept GET/HEAD on the
-HTTP landing route. Other hosts/paths/methods stay 404, and the existing HTTPS
-application routes, private bindings and loopback health endpoint are preserved.
+Only the approved RFC1918 ingress authority and Caddy's normalized root path
+accept GET/HEAD on the HTTP landing route. Normal root aliases (`//`, `/./`,
+`/a/../`, `/%2e/`, `/%2f`) return the same harmless static page; this is not a
+literal raw-URI restriction. Arbitrary non-root paths such as `/admin`, `/foo`,
+`/foo/bar` and `/../admin`, other hosts and other methods stay 404. Normalization
+does not grant filesystem or application access. Existing HTTPS application
+routes, private bindings and the loopback health endpoint are preserved.
 The page makes no claim that your browser has verified application access.
 
 ### Existing prepared installations: no automatic migration
