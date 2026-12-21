@@ -235,6 +235,23 @@ class CatalogCIContracts(unittest.TestCase):
                 self.assertIn(command, block)
         self.assertRegex(block, r"WILDSTONE_CATALOG_EVIDENCE:\s*\$\{\{ runner\.temp \}\}/catalog-evidence")
 
+    def test_required_ssh_fixture_matches_reviewed_manual_step_before_long_units(self) -> None:
+        name = 'name: Prepare disposable SSH privilege-separation directory\n'
+        prepared = {}
+        for job in ('catalog', 'catalog-development-experiment'):
+            block = self.jobs[job]
+            self.assertIn('runs-on: ubuntu-24.04\n', block)
+            steps = re.split(r'(?m)^      - ', block)[1:]
+            matches = [step for step in steps if step.startswith(name)]
+            self.assertEqual(len(matches), 1, f'{job}: missing or duplicate SSH fixture preparation')
+            prepared[job] = matches[0].split('\n      #', 1)[0].rstrip()
+            self.assertNotRegex(prepared[job], r'(?m)^        (if|continue-on-error):')
+            if job == 'catalog':
+                unit = next(i for i, step in enumerate(steps) if CATALOG_UNIT_COMMAND in step)
+                self.assertLess(steps.index(matches[0]), unit)
+                self.assertRegex(block, r'(?m)^    timeout-minutes: 90$')
+        self.assertEqual(prepared['catalog'], prepared['catalog-development-experiment'])
+
     def test_worker_prelude_fails_fast_in_the_same_private_unit_closure(self) -> None:
         step = self.jobs['catalog'].split(
             '- name: Isolated unprivileged full catalog unit suite\n', 1)[1].split(
@@ -462,7 +479,10 @@ class DevelopmentExperimentCIContracts(unittest.TestCase):
             '          mode="$(stat -c %a -- /run/sshd)"\n'
             '          (( (8#$mode & 0022) == 0 ))'
         )
-        self.assertIn(expected, prepare)
+        self.assertEqual(
+            prepare.split('        run: |\n', 1)[1].rstrip(),
+            '          set -euo pipefail\n          ' + expected,
+        )
         self.assertEqual(1, prepare.count('sudo -n mkdir'))
         for forbidden in ('chmod', 'chown', 'install -d', 'mkdir -p', 'rm ', 'systemctl',
                           'service ', 'apt-get', 'passwd', 'usermod', 'sshd -'):
@@ -470,7 +490,7 @@ class DevelopmentExperimentCIContracts(unittest.TestCase):
         safety = next(i for i, step in enumerate(steps) if step.startswith(
             'name: Source compile and focused harness safety tests\n'))
         self.assertEqual(steps.index(prepare) + 1, safety)
-        for name in REQUIRED_JOBS:
+        for name in REQUIRED_JOBS - {'catalog'}:
             self.assertNotIn('Prepare disposable SSH privilege-separation directory', self.jobs[name])
 
     def test_failed_experiment_retains_only_scan_gated_closed_evidence(self) -> None:

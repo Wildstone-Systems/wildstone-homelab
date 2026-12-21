@@ -291,6 +291,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
           ffmpeg -version
+      - name: Prepare disposable SSH privilege-separation directory
+        # Fixture infrastructure only: never configure or activate a host SSH service.
+        run: |
+          set -euo pipefail
+          if [ ! -e /run/sshd ] && [ ! -L /run/sshd ]; then
+            sudo -n mkdir -m 0755 -- /run/sshd
+          fi
+          test ! -L /run/sshd
+          test -d /run/sshd
+          test "$(stat -c %u -- /run/sshd)" = 0
+          mode="$(stat -c %a -- /run/sshd)"
+          (( (8#$mode & 0022) == 0 ))
       # Keep complete unit discovery ahead of every stateful Docker smoke. A
       # private tmpfs checkout and TMPDIR make unit ancestry independent of the
       # runner's overlay backing store. Units use the reviewed ABS 1000:1000
