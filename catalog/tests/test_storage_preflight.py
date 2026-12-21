@@ -395,6 +395,7 @@ class StoragePreflightTests(unittest.TestCase):
     def test_reviewed_audiobookshelf_and_future_entry_mount_fixture(self):
         import json
         from dataclasses import replace
+        from types import SimpleNamespace
         from unittest.mock import patch
         from catalog.schema import _parse_installation_policy
         from catalog.storage_preflight import inspect, StorageRefusal
@@ -411,9 +412,23 @@ class StoragePreflightTests(unittest.TestCase):
         policy = _parse_installation_policy({"bindings": [future]})
         selected = replace(self.selections, binding_sources=((future["id"], str(self.path)),))
         raw = self.fake_mountinfo(source=future["expected_mount_source"])
+        real = os.statvfs(self.path)
+        minimum = future["minimum_free_bytes"]
+        # Capacity, like mount identity, is synthetic: a 1 GiB tmpfs cannot
+        # retain 1 GiB free after checkout. This does not qualify host storage.
+        space = SimpleNamespace(f_bavail=minimum, f_frsize=1,
+                                f_fsid=real.f_fsid, f_flag=real.f_flag)
         with patch("catalog.storage_preflight._read_mountinfo", return_value=raw), patch(
-                "catalog.storage_preflight._descriptor_mount_id", return_value=123):
-            self.assertIsNotNone(inspect(policy, selected))
+                "catalog.storage_preflight._descriptor_mount_id", return_value=123), patch(
+                "catalog.storage_preflight.os.fstatvfs", return_value=space):
+            with self.subTest(capacity="below-minimum"):
+                space.f_bavail = minimum - 1
+                with self.assertRaisesRegex(StorageRefusal, "storage: insufficient space"):
+                    inspect(policy, selected)
+            with self.subTest(capacity="at-minimum"):
+                space.f_bavail = minimum
+                snapshot = inspect(policy, selected)
+                self.assertEqual(snapshot.free_bytes, ((future["id"], minimum),))
 
     def test_final_sweep_rechecks_earlier_component_and_mount_sources(self):
         from dataclasses import replace

@@ -337,9 +337,36 @@ class DevelopmentExperimentCIContracts(unittest.TestCase):
         self.assertNotIn('discover -s catalog/tests', block)
         before_scan = block.split('      - name: Scan development experiment evidence\n', 1)[0]
         self.assertNotRegex(before_scan, r'(?m)^        if:')
-        for forbidden in ('openssh-server', 'systemctl', 'usermod', 'passwd', 'mkdir /run/sshd',
+        for forbidden in ('openssh-server', 'systemctl', 'usermod', 'passwd', 'mkdir -p /run/sshd',
                           'GITHUB_ACTIONS=true', 'env -i', 'WILDSTONE_EXHAUSTIVE_RECOVERY_TESTS'):
             self.assertNotIn(forbidden, block)
+
+    def test_privsep_fixture_creates_only_absent_directory_and_validates_without_repair(self) -> None:
+        block = self.jobs['catalog-development-experiment']
+        steps = re.split(r'(?m)^      - ', block)[1:]
+        prepare = next((step for step in steps if step.startswith(
+            'name: Prepare disposable SSH privilege-separation directory\n')), '')
+        self.assertIn('set -euo pipefail', prepare)
+        expected = (
+            'if [ ! -e /run/sshd ] && [ ! -L /run/sshd ]; then\n'
+            '            sudo -n mkdir -m 0755 -- /run/sshd\n'
+            '          fi\n'
+            '          test ! -L /run/sshd\n'
+            '          test -d /run/sshd\n'
+            '          test "$(stat -c %u -- /run/sshd)" = 0\n'
+            '          mode="$(stat -c %a -- /run/sshd)"\n'
+            '          (( (8#$mode & 0022) == 0 ))'
+        )
+        self.assertIn(expected, prepare)
+        self.assertEqual(1, prepare.count('sudo -n mkdir'))
+        for forbidden in ('chmod', 'chown', 'install -d', 'mkdir -p', 'rm ', 'systemctl',
+                          'service ', 'apt-get', 'passwd', 'usermod', 'sshd -'):
+            self.assertNotIn(forbidden, prepare)
+        safety = next(i for i, step in enumerate(steps) if step.startswith(
+            'name: Source compile and focused harness safety tests\n'))
+        self.assertEqual(steps.index(prepare) + 1, safety)
+        for name in REQUIRED_JOBS:
+            self.assertNotIn('Prepare disposable SSH privilege-separation directory', self.jobs[name])
 
     def test_failed_experiment_retains_only_scan_gated_closed_evidence(self) -> None:
         block = self.jobs['catalog-development-experiment']

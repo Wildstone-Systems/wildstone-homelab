@@ -435,6 +435,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
           ffmpeg -version
+      - name: Prepare disposable SSH privilege-separation directory
+        # Fixture infrastructure only: never configure or activate a host SSH service.
+        run: |
+          set -euo pipefail
+          if [ ! -e /run/sshd ] && [ ! -L /run/sshd ]; then
+            sudo -n mkdir -m 0755 -- /run/sshd
+          fi
+          test ! -L /run/sshd
+          test -d /run/sshd
+          test "$(stat -c %u -- /run/sshd)" = 0
+          mode="$(stat -c %a -- /run/sshd)"
+          (( (8#$mode & 0022) == 0 ))
       - name: Source compile and focused harness safety tests
         run: |
           set -euo pipefail
