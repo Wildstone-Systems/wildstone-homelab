@@ -295,16 +295,15 @@ jobs:
       - name: Isolated unprivileged full catalog unit suite
         run: |
           set -euo pipefail
-          unit_workspace="$RUNNER_TEMP/catalog-unit-workspace"
+          unit_workspace="$(mktemp -d /var/tmp/catalog-unit-workspace.XXXXXXXX)"
           unit_docker_root="$RUNNER_TEMP/catalog-unit-docker"
-          install -d -m 0755 "$unit_workspace"
           install -d -m 0755 "$unit_docker_root/volumes"
           sudo -n env \
             UNIT_UID=1000 UNIT_GID=1000 RUNNER_TEMP="$RUNNER_TEMP" \
             UNIT_WORKSPACE="$unit_workspace" UNIT_DOCKER_ROOT="$unit_docker_root" \
             unshare --mount --propagation private --fork sh -ceu '
               mount --bind "$UNIT_DOCKER_ROOT" /var/lib/docker
-              mount -t tmpfs -o size=1g,mode=0755 tmpfs "$UNIT_WORKSPACE"
+              mount -t tmpfs -o size=1g,mode=0700 tmpfs "$UNIT_WORKSPACE"
               cp -a . "$UNIT_WORKSPACE/repo"
               cp -a "$RUNNER_TEMP/catalog-venv" "$UNIT_WORKSPACE/venv"
               mkdir -m 0700 "$UNIT_WORKSPACE/home" "$UNIT_WORKSPACE/tmp"

@@ -26,7 +26,7 @@ CATALOG_UNIT_COMMAND = (
 )
 CATALOG_UNIT_NAMESPACE = (
     'mount --bind "$UNIT_DOCKER_ROOT" /var/lib/docker',
-    'mount -t tmpfs -o size=1g,mode=0755 tmpfs "$UNIT_WORKSPACE"',
+    'mount -t tmpfs -o size=1g,mode=0700 tmpfs "$UNIT_WORKSPACE"',
     'cp -a . "$UNIT_WORKSPACE/repo"',
     'cp -a "$RUNNER_TEMP/catalog-venv" "$UNIT_WORKSPACE/venv"',
     'chown -hR "$UNIT_UID:$UNIT_GID" "$UNIT_WORKSPACE"',
@@ -234,6 +234,23 @@ class CatalogCIContracts(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIn(command, block)
         self.assertRegex(block, r"WILDSTONE_CATALOG_EVIDENCE:\s*\$\{\{ runner\.temp \}\}/catalog-evidence")
+
+    def test_catalog_unit_root_is_unique_private_and_outside_runner_ancestors(self) -> None:
+        step = self.jobs['catalog'].split(
+            '- name: Isolated unprivileged full catalog unit suite\n', 1)[1].split(
+                '      - name:', 1)[0]
+        self.assertNotIn('unit_workspace="$RUNNER_TEMP/', step)
+        allocation = 'unit_workspace="$(mktemp -d /var/tmp/catalog-unit-workspace.XXXXXXXX)"'
+        mount = 'mount -t tmpfs -o size=1g,mode=0700 tmpfs "$UNIT_WORKSPACE"'
+        self.assertIn(allocation, step)
+        self.assertIn(mount, step)
+        self.assertNotIn('install -d -m 0755 "$unit_workspace"', step)
+        self.assertNotIn('chmod', step)
+        self.assertLess(step.index(allocation), step.index('sudo -n env'))
+        self.assertLess(step.index(mount), step.index('cp -a .'))
+        _, unprivileged = step.split("            ' sh '", 1)
+        self.assertNotIn('RUNNER_TEMP', unprivileged)
+        self.assertNotIn('UNIT_DOCKER_ROOT', unprivileged)
 
     def test_catalog_units_copy_verified_venv_before_drop_without_following_symlinks(self) -> None:
         step = self.jobs['catalog'].split(
