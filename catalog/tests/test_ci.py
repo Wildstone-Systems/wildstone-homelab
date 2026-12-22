@@ -402,7 +402,7 @@ class CatalogCIContracts(unittest.TestCase):
                 check(step.replace(old, new))
 
     def test_partitioning_does_not_change_required_jobs_or_downstream_order(self) -> None:
-        self.assertEqual(set(self.jobs), REQUIRED_JOBS | {'catalog-development-experiment'})
+        self.assertEqual(set(self.jobs), REQUIRED_JOBS | {'catalog-development-experiment', 'ip-native-development'})
         block = self.jobs['catalog']
         self.assertRegex(block, r'(?m)^    timeout-minutes: 90$')
         names = [

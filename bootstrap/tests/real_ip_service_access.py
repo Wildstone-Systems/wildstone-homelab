@@ -1,0 +1,247 @@
+"""Opt-in GitHub-hosted disposable real-app experiment, not installer acceptance.
+
+Never invoke against a user machine, shared daemon or self-hosted runner. The
+workflow runs this driver with production imports from an extracted exact-commit
+archive. No captured passwords, traces, network bodies or app logs are exported.
+"""
+import os
+from urllib.parse import urlsplit
+
+
+def browser_request_allowed(ingress, method, url):
+    parsed = urlsplit(url)
+    if parsed.scheme == 'https' and parsed.netloc in (ingress, ingress + ':8443'):
+        return True
+    return (parsed.scheme == 'http' and parsed.netloc == ingress and method in ('GET', 'HEAD')
+            and parsed.path in ('/', '/wildstone-local-root.crt', '/favicon.ico'))
+
+
+def authorize_hosted_fixture(environment, confirmed):
+    if (not confirmed or environment.get('GITHUB_ACTIONS') != 'true'
+            or environment.get('RUNNER_ENVIRONMENT') != 'github-hosted'):
+        raise ValueError('explicit disposable GitHub-hosted fixture authorization required')
+
+
+def exercise_browser(foundation, settings, runtime, root, progress):
+    """Pinned upstream native UI actions; fixture users only, no API auth bypass."""
+    import secrets
+    from pathlib import Path
+    from playwright.sync_api import sync_playwright, Error
+    home = 'https://' + settings.ingress
+    arcane = home + ':8443'
+    launchpad = 'http://' + settings.ingress + '/'
+    # Chromium on Linux uses this private HOME's NSS database for local anchors.
+    os.environ['HOME'] = str(root / 'browser-home')
+    Path(os.environ['HOME']).mkdir(mode=0o700)
+    with sync_playwright() as playwright:
+        progress('untrusted-browser')
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            try:
+                page.goto(home + '/', timeout=30000)
+            except Error as error:
+                if 'ERR_CERT_AUTHORITY_INVALID' not in str(error):
+                    raise ValueError('unexpected untrusted browser failure') from None
+            else:
+                raise ValueError('browser unexpectedly trusted fixture CA before import')
+        finally:
+            browser.close()
+        trust = foundation._layout(settings).repo / 'platform/caddy/wildstone-local-root.crt'
+        database = Path(os.environ['HOME']) / '.pki/nssdb'
+        database.mkdir(parents=True)
+        runtime.run(('certutil', '-N', '-d', 'sql:' + str(database), '--empty-password'))
+        runtime.run(('certutil', '-A', '-d', 'sql:' + str(database), '-n', 'wildstone-owned-fixture',
+                     '-t', 'CT,C,C', '-i', str(trust)))
+        progress('trusted-browser-launchpad')
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            context = browser.new_context(viewport={'width': 1440, 'height': 1000}, locale='en-US')
+            blocked_navigation = []
+            def route_request(route):
+                req = route.request
+                if browser_request_allowed(settings.ingress, req.method, req.url):
+                    route.continue_()
+                else:
+                    if req.is_navigation_request():
+                        blocked_navigation.append(True)
+                    route.abort()
+            context.route('**/*', route_request)
+            page = context.new_page()
+            page.set_default_timeout(60000)
+            response = page.goto(launchpad)
+            assert response.status == 200
+            assert page.get_by_role('link', name='Open Homarr').get_attribute('href') == home + '/'
+            assert page.get_by_role('link', name='Open Arcane').get_attribute('href') == arcane + '/'
+            assert page.locator('form, input').count() == 0
+            progress('homarr-native-owner')
+            page.get_by_role('link', name='Open Homarr').click()
+            page.get_by_role('heading', name='Welcome home.').wait_for()
+            assert urlsplit(page.url).netloc == settings.ingress
+            page.get_by_role('button', name='Get started').click()
+            page.get_by_role('heading', name='Create your administrator').wait_for()
+            password = secrets.token_urlsafe(32) + 'Aa1!'
+            page.get_by_label('Administrator username').fill('fixture-owner')
+            page.get_by_label('Password', exact=True).fill(password)
+            page.get_by_label('Confirm password').fill(password)
+            page.locator('button[type=submit]').click()
+            page.get_by_role('heading', name='Start with familiar defaults').wait_for()
+            page.get_by_role('button', name='Review (6/6)').click()
+            page.get_by_role('button', name='Build my board').click()
+            page.get_by_role('heading', name='Your first board is ready.').wait_for()
+            page.get_by_role('link', name='Open my board').click()
+            page.locator('[data-testid="board-canvas"][data-board-hydrated="true"]').wait_for()
+            progress('homarr-native-login')
+            context.clear_cookies()
+            page.goto(home + '/auth/login?callbackUrl=/boards/dashboard')
+            page.get_by_label('Username').fill('fixture-owner')
+            page.locator('#password').fill(password)
+            page.locator('button[type=submit]').click()
+            page.wait_for_url(home + '/boards/dashboard')
+            page.locator('[data-testid="board-canvas"][data-board-hydrated="true"]').wait_for()
+            homarr_sessions = [c for c in context.cookies() if c['name'] == 'homarr.session-token']
+            assert homarr_sessions and all(c['secure'] and c['httpOnly'] and c['sameSite'] == 'Lax' for c in homarr_sessions)
+            page.reload()
+            page.locator('[data-testid="board-canvas"][data-board-hydrated="true"]').wait_for()
+            progress('arcane-native-login')
+            page.goto(launchpad)
+            page.get_by_role('link', name='Open Arcane').click()
+            page.get_by_label('Username').fill('wildstone-operator')
+            native_password = (settings.root / 'srv/wildstone/platform/arcane/data/initial-admin-password').read_text().strip()
+            page.get_by_label('Password', exact=True).fill(native_password)
+            page.get_by_role('button', name='Sign in to Arcane', exact=True).click()
+            page.wait_for_url(arcane + '/dashboard')
+            dialog = page.get_by_role('dialog', name='Change Default Password')
+            dialog.wait_for()
+            dialog.get_by_role('textbox', name='Current Password').fill(native_password)
+            dialog.get_by_role('textbox', name='New Password', exact=True).fill(password)
+            dialog.get_by_role('textbox', name='Confirm New Password').fill(password)
+            dialog.get_by_role('button', name='Change Password', exact=True).click()
+            dialog.wait_for(state='hidden')
+            response = context.request.get(arcane + '/api/auth/me')
+            assert response.status == 200
+            me = response.json()['data']
+            assert me['username'] == 'wildstone-operator' and me['isGlobalAdmin'] is True
+            assert me['requiresPasswordChange'] is False
+            sessions = [c for c in context.cookies() if c['name'] == '__Host-token' or c['name'].startswith('__Host-token.')]
+            assert sessions and all(c['secure'] and c['httpOnly'] and c['sameSite'] == 'Lax' for c in sessions)
+            page.reload()
+            page.wait_for_url(arcane + '/dashboard')
+            assert not blocked_navigation
+            # Deliberately no screenshots, HAR, tracing or raw response export.
+            return {'browser_ca_import_verified': True, 'untrusted_browser_refused': True,
+                    'launch_links_exercised': True, 'homarr_native_owner_and_login': True,
+                    'arcane_native_login_and_password_change': True, 'secure_session_cookies': True}
+        finally:
+            browser.close()
+
+
+def main(argv=None):
+    import argparse
+    import hashlib
+    import ipaddress
+    import json
+    from pathlib import Path
+    import re
+    import socket
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--confirm-disposable-runner', action='store_true')
+    parser.add_argument('--root', type=Path, required=True)
+    parser.add_argument('--report', type=Path, required=True)
+    args = parser.parse_args(argv)
+    # This guard is intentionally before imports of production adapters or writes.
+    try:
+        authorize_hosted_fixture(os.environ, args.confirm_disposable_runner)
+    except ValueError:
+        return 2
+    from bootstrap import foundation, network_discovery
+    runtime = foundation.Runtime()
+    stage = 'fixture-preflight'
+    report = {'status': 'FAIL', 'scope': 'development-real-app-experiment',
+              'cleanup_verified': False, 'owner_client_verified': False, 'required_ci': False}
+    projects = []
+    network_created = False
+    def progress(value):
+        nonlocal stage
+        stage = value
+    try:
+        if (os.geteuid() != 0 or args.root.exists() or Path('/srv/wildstone').exists()
+                or not args.root.is_absolute() or args.root.is_symlink()
+                or runtime.run(('docker', 'ps', '-aq')).strip()
+                or runtime.run(('docker', 'network', 'ls', '--filter', 'name=^wildstone-routing$', '--format', '{{.ID}}')).strip()):
+            raise ValueError('disposable fixture requires clean runner')
+        # No DNS, route, hosts-file, forwarding or network configuration changes.
+        snapshot = network_discovery.inspect()
+        settings = network_discovery.select(snapshot)
+        from dataclasses import replace
+        settings = replace(settings, root=args.root, uid=0, gid=0)
+        for port in (80, 443, 8443):
+            with socket.socket() as sock:
+                sock.bind((settings.ingress, port))
+        progress('fixture-files')
+        args.root.mkdir(mode=0o700)
+        # Arcane's source-owned read-only project mount is fixed absolute.
+        # This path is created only after the clean hosted-runner guard above.
+        Path('/srv/wildstone/config/projects').mkdir(parents=True)
+        config = foundation._configuration(settings)
+        for path, content in config.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            path.chmod(0o644 if path.name == 'Caddyfile' else 0o600)
+        for path in foundation.plan(settings)['state_paths']:
+            Path(path).mkdir(parents=True, exist_ok=True)
+        # Explicit disposable fixture startup secrets, not application-user APIs.
+        import secrets
+        for relative in foundation.SECRET_PATHS:
+            path = foundation._layout(settings).runtime / 'current' / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(secrets.token_hex(32))
+            path.chmod(0o600)
+        progress('pinned-image-acquisition')
+        for project in ('caddy', 'homarr', 'arcane'):
+            image = re.search(r'^    image: (\S+)$', (foundation.SOURCE / 'platform' / project / 'compose.yaml').read_text(), re.M).group(1)
+            runtime.run(('docker', 'pull', '--platform', 'linux/amd64', image), timeout=360)
+            observed = json.loads(runtime.run(('docker', 'image', 'inspect', image)))
+            if len(observed) != 1 or not any(d.endswith('@' + image.split('@')[1]) for d in observed[0]['RepoDigests']):
+                raise ValueError('pinned image readback failed')
+        progress('canonical-services')
+        runtime.ensure_network(settings)
+        network_created = True
+        for project in ('caddy', 'homarr', 'arcane'):
+            projects.append(project)
+            runtime.start_service(settings, project, project)
+            if project == 'caddy':
+                runtime.export_root(settings)
+        runtime.probe_homarr(settings)
+        runtime.probe_arcane_handoff(settings)
+        runtime.probe_launchpad(settings)
+        report.update(exercise_browser(foundation, settings, runtime, args.root, progress))
+        report['runtime_source_sha256'] = hashlib.sha256(Path(foundation.__file__).read_bytes()).hexdigest()
+        report['ca_certificate_sha256'] = foundation.public_ca_fingerprint(settings)
+        report['status'] = 'PASS'
+    except Exception:
+        # Third-party failures can contain URLs, bodies and credentials. Only the
+        # closed stage escapes; the hosted runner's private scratch is not uploaded.
+        report['status'] = 'FAIL'
+    finally:
+        report['stage'] = stage
+        try:
+            for project in reversed(projects):
+                runtime.compose(settings, project, 'down', '--timeout', '20')
+            if network_created:
+                runtime.run(('docker', 'network', 'rm', 'wildstone-routing'))
+            report['cleanup_verified'] = not runtime.run(('docker', 'ps', '-aq')).strip() and not runtime.run(
+                ('docker', 'network', 'ls', '--filter', 'name=^wildstone-routing$', '--format', '{{.ID}}')).strip()
+        except Exception:
+            report['cleanup_verified'] = False
+        if not report['cleanup_verified']:
+            report['status'] = 'FAIL'
+        args.report.write_text(json.dumps(report, sort_keys=True) + '\n')
+        # Only closed nonsecret evidence is public; the hosted upload step runs
+        # as the ordinary runner user, not this root-owned fixture process.
+        args.report.chmod(0o644)
+    return 0 if report['status'] == 'PASS' else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

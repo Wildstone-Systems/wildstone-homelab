@@ -15,7 +15,7 @@ def _settings():
                          for network in foundation.routes.PRIVATE_IPV4_NETWORKS)]
     if len(candidates) != 1:
         raise RuntimeError('guest private ingress is ambiguous')
-    return foundation.Settings(Path('/'), candidates[0], '172.28.0.0/24', 1000, 1000)
+    return foundation.Settings(Path('/'), candidates[0], '172.28.0.0/24', 1000, 1000, 'commissioned-oidc')
 
 
 def _owner():

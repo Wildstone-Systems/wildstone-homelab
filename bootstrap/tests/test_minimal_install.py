@@ -185,7 +185,7 @@ class MinimalTests(unittest.TestCase):
         self.assertTrue(any(event[0] == 'start' for event in events))
 
     def run_setup(self, answers, *, network_values=None, real_network_checks=False, missing=False, pull_error=None, boot_result=True, **kwargs):
-        available = {'status': 'homarr-available-unonboarded', 'route': 'https://wildstone.home.arpa',
+        available = {'status': 'homarr-available-unonboarded', 'route': 'https://192.168.50.10',
                      **{field: False for field in ('dashboard_ready', 'user_authenticated',
                         'onboarding_verified', 'client_dns_verified', 'client_trust_verified', 'reboot_qualified')}}
         with contextlib.ExitStack() as stack:

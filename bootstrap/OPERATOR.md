@@ -172,53 +172,67 @@ the summary, not just the exit code. Exit 1 is refusal/failure/uncertainty, 2 is
 invalid invocation or missing root/terminal, and 3 leaves approved partial work
 in place. No automatic rollback, reset or retry follows.
 
-## 2. Open your IP landing page — DNS can wait
+## 2. Open your IP launchpad — no DNS or SSH prerequisite
 
-After basic deployment, open the exact `http://<detected-private-IP>/` URL printed
-by the installer from another device on that LAN. This serves a real read-only
-Wildstone start page through the existing Caddy HTTP port 80. No DNS records,
-client CA installation, hostname redirect, JavaScript or external page resources
-are needed. Bookmark it; no application credentials belong on plain HTTP.
+Open the exact `http://<detected-private-IP>/` address printed by installation
+from a device on the same trusted LAN. The read-only launchpad has real outgoing
+**Open Homarr** (`https://<IP>/`, TCP 443) and **Open Arcane**
+(`https://<IP>:8443/`, TCP 8443) links. Caddy publishes all three TCP ports only
+on that confirmed RFC1918 address. No additional DNS server, router DNS changes,
+OIDC commissioning or SSH tunnel is needed for basic application access.
+The HTTP page accepts no credentials and does not assert current service health.
 
-The page explains the installed foundation's roles and where to continue later.
-It is not Homarr, Arcane, a service-health dashboard or an account-creation API.
-Homarr's actual `AUTH_URL` and OIDC issuer use the existing HTTPS hostnames;
-Arcane's `ARCANE_APP_URL` also remains HTTPS. They are deliberately **not** proxied
-under the IP page: their native login/onboarding is a separate secure-access
-step, not a DNS-free capability established by the landing page's HTTP 200.
+### Trust the correct private CA before entering credentials
 
-Only the approved RFC1918 ingress authority and Caddy's normalized root path
-accept GET/HEAD on the HTTP landing route. Normal root aliases (`//`, `/./`,
-`/a/../`, `/%2e/`, `/%2f`) return the same harmless static page; this is not a
-literal raw-URI restriction. Arbitrary non-root paths such as `/admin`, `/foo`,
-`/foo/bar` and `/../admin`, other hosts and other methods stay 404. Normalization
-does not grant filesystem or application access. Existing HTTPS application
-routes, private bindings and the loopback health endpoint are preserved.
-The page makes no claim that your browser has verified application access.
+The application links are HTTPS with a server-local CA, not publicly trusted
+certificates. A browser warning is expected until your client trusts that CA.
+This is a **client trust gate**, not a DNS requirement. Do not disable HTTPS,
+secure cookies, origin checks or certificate validation to get past it.
+
+1. Keep the **Public root CA certificate SHA-256** printed by the installer in
+   your trusted private terminal. It is the X.509 DER certificate fingerprint,
+   not the SHA-256 of the PEM text file. If that trusted value is unavailable,
+   stop and obtain it through a trusted console/operator channel.
+2. Use **Download public root CA certificate** on the launchpad. Only
+   `/wildstone-local-root.crt` is served; private keys and state are never exported.
+   HTTP alone cannot authenticate the download. On a client with OpenSSL:
+
+   ```sh
+   openssl x509 -in wildstone-local-root.crt -noout -fingerprint -sha256
+   ```
+
+3. Compare the hexadecimal fingerprint with the installer value (OpenSSL may add
+   colons/use uppercase). Only after an exact comparison, import the public CA
+   into your operating system/browser's trusted certificate authorities using
+   that client's supported certificate settings. Trust stores differ by client;
+   installing it in one browser does not prove another device trusts it.
+4. Reopen the two HTTPS links. Require a valid certificate for the actual private
+   IP with no trust/name warning before typing passwords. The installer verifies
+   its own trusted-IP health/auth-settings path, not your client's connection.
+
+HTTP only serves GET/HEAD on the exact approved IP's normalized root and public
+certificate path. Unknown hosts, other paths and credential-bearing methods
+remain 404. No directory browsing is enabled. The existing loopback health
+endpoint and private LDAP/Docker boundaries remain unchanged.
 
 ### Existing prepared installations: no automatic migration
 
-This change alters canonical Caddy configuration bytes. A preparation made with
-an older renderer fails the existing exact-configuration verifier; the installer
-must refuse without replacing its configuration, custody or receipt. Do not rerun
-this candidate over the working VM to obtain the new page. Keep that VM intact;
-use a **separate fresh VM** for the new candidate trial. No updater, adoption,
-reset or automatic migration is included.
+This changes canonical Compose/environment and Caddy bytes, including Homarr's
+authentication profile. Existing prepared state must match exactly or installation
+refuses without rewriting configuration, data, custody or receipts. Do not rerun
+this candidate over an incompatible working VM. A separately authorized
+**fresh VM** is needed for installer qualification; any separately approved
+operator correction of a working VM is not automatic installer migration.
+Old published releases and their pasted commands remain immutable.
 
-### Deferred: secure application access
+### Optional later: hostname/OIDC commissioning
 
-You can stop at the IP page and return to these steps later. When you choose to
-use native application setup, point all three names at the reviewed private ingress:
-
-- `https://wildstone.home.arpa` — Homarr native setup/household hub.
-- `https://auth.wildstone.home.arpa` — Authelia household authentication.
-- `https://arcane.wildstone.home.arpa` — separate local infrastructure admin.
-
-Export/trust only the public certificate
-`/srv/wildstone/config/platform/caddy/wildstone-local-root.crt` on intended clients.
-Verify its provenance/fingerprint through your trusted SSH/console channel. Never
-export Caddy's private key/data tree or bypass certificate verification with `-k`.
-Server-side TLS checks do not configure a browser's DNS or trust store.
+`commissioned-oidc` is an explicit internal settings profile for the parked
+commissioning seam, not the public basic setup default. It retains the reviewed
+hostname/OIDC routes and credential custody. Changing a prepared installation's
+profile is a conflicting configuration, never automatic adoption or an updater.
+Basic `ip-native` Homarr uses local credentials; its native administrator and
+household users are managed manually in Homarr, not in LLDAP.
 
 ## 3. Retrieve Arcane credentials privately, with consent
 
@@ -231,7 +245,7 @@ in at its HTTPS URL and perform the native forced first-password change.
 Administrator authentication remains untested by installation.
 
 If reveal was skipped, the root operator can deliberately retrieve it later from
-a private SSH/TTY session (do not record or redirect the session):
+a private local-console/TTY session (SSH is optional; do not record or redirect it):
 
 ```sh
 sudo sh -c 'cat /srv/wildstone/platform/arcane/data/initial-admin-password > /dev/tty'
@@ -243,9 +257,10 @@ regenerate credentials or change the database. Arcane's direct rootful Docker
 socket makes its administrator host-root equivalent. It is separate from
 household membership and is not contained by Caddy or a read-only project bind.
 
-## 4. Reach LLDAP and create household identity manually
+## 4. Optional later: private LLDAP administration
 
-Use the CLI's **runtime-discovered and verified** private SSH forwarding command.
+This is not needed for native Homarr or Arcane access. For separately authorized
+identity commissioning, obtain a **runtime-discovered and verified** private SSH forwarding command.
 It inspects the canonical running LLDAP container and verifies its actual UI
 endpoint. Docker internal-network publication can suppress the nominal host
 loopback binding: do not assume the SSH destination is `127.0.0.1:17170` on the
@@ -279,10 +294,11 @@ The installer has not created these people or granted household authority.
 
 ## 5. Complete Homarr native setup
 
-Only after directory users/groups exist, visit `https://wildstone.home.arpa` and
-follow Homarr's native OIDC onboarding. Authenticate the intended directory user
-through Authelia and review the initial external administrator group mapping
-(`wildstone_owners`) before completing setup. If onboarding was already claimed,
+After verifying client CA trust, use **Open Homarr** on the launchpad at
+`https://<detected-private-IP>/`. Choose **Get started**, create your administrator
+with a private local password, and finish Homarr's native first-board wizard.
+No directory user/group or Authelia login is required in basic `ip-native`.
+If onboarding was already claimed,
 use the existing administrator and preserve state; do not force a fresh claim.
 Account/SSO proof and any board/link/ACL customization are operator commissioning,
 not installation success. A custom built-in dashboard is not delivered by this

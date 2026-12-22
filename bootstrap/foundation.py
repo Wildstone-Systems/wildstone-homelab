@@ -208,6 +208,28 @@ class Runtime:
         self.probe_issuer(settings)
         self.probe_arcane_handoff(settings)
         self.probe_homarr(settings)
+        if settings.access_profile == 'ip-native':
+            self.probe_launchpad(settings)
+
+    def probe_launchpad(self, settings):
+        """Verify served launch links and public certificate, not a browser session."""
+        expected = (
+            ('/', routes.render_landing_page(settings.ingress, native=True).encode()),
+            ('/wildstone-local-root.crt', (_layout(settings).repo / 'platform/caddy/wildstone-local-root.crt').read_bytes()),
+        )
+        try:
+            for path, body in expected:
+                connection = http.client.HTTPConnection(settings.ingress, 80, timeout=10)
+                try:
+                    connection.request('GET', path)
+                    response = connection.getresponse()
+                    if response.status != 200 or response.read(65537) != body:
+                        raise ValueError
+                finally:
+                    connection.close()
+            return {'launchpad_verified': True}
+        except (OSError, ValueError, http.client.HTTPException):
+            raise FoundationError('IP launchpad/public certificate readback failed') from None
 
     def check_projects(self, settings, *, projects=('identity', 'caddy')):
         for project in projects:
@@ -441,7 +463,8 @@ class Runtime:
         Login writes session/last-login/activity state; an uncertain response
         is not retried here and never authorizes a reset or database repair.
         """
-        host = 'arcane.wildstone.home.arpa'
+        origin = urlsplit(service_origins(settings)['arcane'])
+        host, port = origin.hostname, origin.port or 443
         try:
             trust = _layout(settings).repo / 'platform/caddy/wildstone-local-root.crt'
             context = ssl.create_default_context(cafile=str(trust))
@@ -455,9 +478,9 @@ class Runtime:
                 return value
 
             def request(method, path, *, body=None, auth=None):
-                connection = http.client.HTTPSConnection(host, 443, context=context, timeout=10)
+                connection = http.client.HTTPSConnection(host, port, context=context, timeout=10)
                 try:
-                    with socket.create_connection((settings.ingress, 443), timeout=10) as raw:
+                    with socket.create_connection((settings.ingress, port), timeout=10) as raw:
                         connection.sock = context.wrap_socket(raw, server_hostname=host)
                         # Password verification can be CPU-bound on a supported
                         # small host. Keep connect/TLS and other reads at 10s;
@@ -527,7 +550,7 @@ class Runtime:
         database heartbeat and Redis; ready returns an empty 200. Neither is
         proof of onboarding, Owner permissions or a user's DNS/client trust.
         """
-        host = 'wildstone.home.arpa'
+        host = urlsplit(service_origins(settings)['homarr']).hostname
         trust = _layout(settings).repo / 'platform/caddy/wildstone-local-root.crt'
         try:
             context = ssl.create_default_context(cafile=str(trust))
@@ -578,6 +601,17 @@ class Settings:
     routing_subnet: str
     uid: int
     gid: int
+    access_profile: str = 'ip-native'
+
+
+def service_origins(settings):
+    """Source-owned authentication/origin policy, never arbitrary browser input."""
+    address = str(routes.validate_ingress_address(settings.ingress))
+    if settings.access_profile == 'ip-native':
+        return {'homarr': 'https://' + address, 'arcane': 'https://' + address + ':8443'}
+    if settings.access_profile == 'commissioned-oidc':
+        return {'homarr': 'https://wildstone.home.arpa', 'arcane': 'https://arcane.wildstone.home.arpa'}
+    raise FoundationError('unknown foundation access profile')
 
 
 def _layout(settings):
@@ -588,6 +622,7 @@ def _layout(settings):
 
 def _configuration(settings):
     address = routes.validate_ingress_address(settings.ingress)
+    origins = service_origins(settings)
     subnet = ipaddress.IPv4Network(settings.routing_subnet, strict=True)
     if not any(subnet.subnet_of(net) for net in routes.PRIVATE_IPV4_NETWORKS):
         raise FoundationError('routing subnet must be RFC1918')
@@ -630,16 +665,21 @@ def _configuration(settings):
                      'AUTHELIA_CONFIG_PATH': layout.repo / 'platform/identity'},
         'caddy': {'CADDY_UID': settings.uid, 'CADDY_GID': settings.gid,
                   'WILDSTONE_INGRESS_BIND_ADDRESS': address,
+                  'WILDSTONE_HTTP_PORT': 80, 'WILDSTONE_HTTPS_PORT': 443,
+                  'WILDSTONE_ARCANE_HTTPS_PORT': 8443,
                   'CADDY_CONFIG_DIR': layout.repo / 'platform/caddy',
                   'CADDY_DATA_PATH': state / 'caddy/data',
                   'CADDY_RUNTIME_CONFIG_PATH': state / 'caddy/config'},
         'homarr': {'HOMARR_APPDATA_PATH': state / 'homarr/appdata',
+                   'WILDSTONE_HOMARR_AUTH_PROVIDERS': ('credentials' if settings.access_profile == 'ip-native' else 'oidc'),
+                   'WILDSTONE_HOMARR_AUTH_URL': origins['homarr'],
                    'CADDY_PUBLIC_ROOT_CA_FILE': layout.repo / 'platform/caddy/wildstone-local-root.crt'},
         # Root-owned 0600 Compose file secrets retain their host ownership.
         # Arcane's supported root runtime can read them after identity setup;
         # it already has host-root authority through the direct Docker socket.
         # Caddy's runtime and durable directory ownership remain independent.
         'arcane': {'PUID': 0, 'PGID': 0,
+                   'WILDSTONE_ARCANE_APP_URL': origins['arcane'],
                    'ARCANE_TRUSTED_PROXIES': subnet, 'ARCANE_DATA_PATH': state / 'arcane/data',
                    'ARCANE_ENCRYPTION_KEY_FILE': layout.runtime / 'current/arcane/encryption-key'},
     }
@@ -652,7 +692,8 @@ def _configuration(settings):
             f'{key}={value}\n' for key, value in sorted((common | values).items())).encode()
     config[layout.repo / 'platform/identity/configuration.yml'] = (
         SOURCE / 'platform/identity/config/configuration.yml').read_bytes()
-    config[layout.repo / 'platform/caddy/Caddyfile'] = routes.render_caddyfile(manifest, ingress=str(address)).encode()
+    config[layout.repo / 'platform/caddy/Caddyfile'] = routes.render_caddyfile(
+        manifest, ingress=str(address), native=settings.access_profile == 'ip-native').encode()
     config[layout.repo / 'platform/caddy/dnsmasq.conf'] = routes.render_dnsmasq_fragment(manifest, address).encode()
     config[layout.repo / 'platform/caddy/routes.json'] = json.dumps({
         'schema_version': 1, 'certificate_mode': 'internal',
@@ -683,10 +724,13 @@ def plan(settings):
             'files': [str(path) for path in sorted(config)],
             'routing_subnet': settings.routing_subnet,
             'landing_url': 'http://' + settings.ingress + '/',
-            'landing_scope': 'read-only orientation; no DNS/client trust or native app login',
+            'access_profile': settings.access_profile,
+            'service_origins': service_origins(settings),
+            'ingress_tcp_ports': [80, 443, 8443],
+            'landing_scope': 'read-only launchpad; native HTTPS needs verified client CA trust, not DNS or SSH',
             'startup': ['lldap', 'caddy', 'authelia'],
             'configured_only': ['arcane', 'homarr'], 'reboot_qualified': False,
-            'gates': ['private DNS and client trust', 'independent age escrow/backup',
+            'gates': [('verified client CA trust' if settings.access_profile == 'ip-native' else 'private DNS and client trust'), 'independent age escrow/backup',
                       'Homarr/Arcane onboarding', 'boot-time secret reprojection']}
 
 
@@ -827,7 +871,7 @@ def arcane_plan(settings, *, custody=None):
     binding += (layout.repo / 'secrets/foundation.sops.json').read_bytes()
     binding += repr((layout.identity.stat().st_dev, layout.identity.stat().st_ino)).encode()
     return {'approval': hashlib.sha256(binding).hexdigest(),
-            'startup': ['arcane'], 'route': 'https://arcane.wildstone.home.arpa',
+            'startup': ['arcane'], 'route': service_origins(settings)['arcane'],
             'image': re.search(r'^    image: (\S+)$', (
                 layout.repo / 'projects/arcane/compose.yaml').read_text(), re.M).group(1),
             'project_path': str(layout.repo / 'projects/arcane'),
@@ -856,7 +900,7 @@ def start_arcane(settings, *, approval, runtime=None, custody=None):
     except (FoundationError, OSError, ValueError):
         raise FoundationError('Arcane startup incomplete at ' + stage +
                               '; existing state preserved; inspect before retry') from None
-    return {'status': 'operator-first-sign-in-pending', 'route': 'https://arcane.wildstone.home.arpa',
+    return {'status': 'operator-first-sign-in-pending', 'route': service_origins(settings)['arcane'],
             'authority': 'separate local administrator; host-root-equivalent',
             'admin_authenticated': False,
             'initial_password_file': str(settings.root / 'srv/wildstone/platform/arcane/data/initial-admin-password'),
@@ -903,7 +947,7 @@ def reveal_arcane_initial_password(settings, *, _lldap=False):
         if not password or len(password) > 4096 or any(c < 33 or c > 126 for c in password):
             return 'refuse_secret_display'
         heading = (b'LLDAP: use the verified private SSH tunnel\nUsername: admin\n' if _lldap else
-                   b'Arcane: https://arcane.wildstone.home.arpa\nUsername: wildstone-operator\n')
+                   ('Arcane: ' + service_origins(settings)['arcane'] + '\nUsername: wildstone-operator\n').encode())
         os.write(tty, heading + b'Initial password: ' + password + (
             b'\nTechnical bind credential: preserve it; personal accounts are created separately.\n' if _lldap else
             b'\nChange this password on first sign-in.\n'))
@@ -913,6 +957,24 @@ def reveal_arcane_initial_password(settings, *, _lldap=False):
     finally:
         if tty is not None:
             os.close(tty)
+
+
+def public_ca_fingerprint(settings):
+    """Public X.509 SHA-256 identity for independent client trust verification."""
+    path = _layout(settings).repo / 'platform/caddy/wildstone-local-root.crt'
+    try:
+        _safe_components(path)
+        info = path.stat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o644
+                or not 0 < info.st_size <= 65536):
+            raise ValueError
+        text = path.read_text(encoding='ascii')
+        if not re.fullmatch(r'-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n?', text):
+            raise ValueError
+        return hashlib.sha256(ssl.PEM_cert_to_DER_cert(text)).hexdigest()
+    except (OSError, ValueError, UnicodeError):
+        raise FoundationError('verified public Caddy root required') from None
 
 
 def homarr_plan(settings, *, custody=None):
@@ -944,13 +1006,13 @@ def homarr_plan(settings, *, custody=None):
     binding += repr((layout.identity.stat().st_dev, layout.identity.stat().st_ino)).encode()
     binding += certificate
     return {'approval': hashlib.sha256(binding).hexdigest(),
-            'startup': ['homarr'], 'route': 'https://wildstone.home.arpa',
+            'startup': ['homarr'], 'route': service_origins(settings)['homarr'],
             'image': re.search(r'^    image: (\S+)$', (
                 layout.repo / 'projects/homarr/compose.yaml').read_text(), re.M).group(1),
             'project_path': str(layout.repo / 'projects/homarr'),
             'published_ports': [], 'requires_existing_image': True,
             'effects': 'Homarr startup/application initialization only; no onboarding or login',
-            'gates': ['private DNS and client trust', 'Homarr onboarding and Owner OIDC login'],
+            'gates': (['verified client CA trust', 'Homarr native onboarding and login'] if settings.access_profile == 'ip-native' else ['private DNS and client trust', 'Homarr onboarding and Owner OIDC login']),
             'reboot_qualified': False}
 
 
@@ -975,10 +1037,10 @@ def start_homarr(settings, *, approval, runtime=None, custody=None):
                               '; existing state preserved; inspect before retry') from None
     # "unonboarded" is this operation's incomplete installer stage, not a
     # database assertion: an existing user's boards are never queried or changed.
-    return {'status': 'homarr-available-unonboarded', 'route': 'https://wildstone.home.arpa',
+    return {'status': 'homarr-available-unonboarded', 'route': service_origins(settings)['homarr'],
             'dashboard_ready': False, 'user_authenticated': False, 'onboarding_verified': False,
             'client_dns_verified': False, 'client_trust_verified': False,
-            'gates': ['private DNS and client trust', 'Homarr onboarding and Owner OIDC login'],
+            'gates': (['verified client CA trust', 'Homarr native onboarding and login'] if settings.access_profile == 'ip-native' else ['private DNS and client trust', 'Homarr onboarding and Owner OIDC login']),
             'reboot_qualified': False}
 
 

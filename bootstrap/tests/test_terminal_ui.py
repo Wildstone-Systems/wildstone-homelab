@@ -62,7 +62,7 @@ class PresenterTests(unittest.TestCase):
                                'Authelia digest helper', 'digest-pinned linux/amd64',
                                'host-root-equivalent Docker', 'failed gate blocks Docker',
                                'No reboot or Docker restart', 'never repaired or adopted',
-                               'No personal accounts', 'Client DNS/trust', 'cold-boot'):
+                               'No personal accounts', 'verified client CA trust', 'cold-boot'):
                 self.assertIn(disclosure, flat)
 
     def test_preview_is_offline_no_inspection_no_writes_and_exclusive(self):

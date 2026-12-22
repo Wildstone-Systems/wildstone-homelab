@@ -155,13 +155,13 @@ class Terminal:
             'Data and custody: /srv/wildstone configuration/application data; /var/lib/wildstone age custody; /run/wildstone private secret projection.',
             'Application directories: ' + str(uid) + ':' + str(gid) + ' (release-owned, not your login). Root authority creates/verifies local Git, encrypted technical credentials, a private installation receipt and the transient pinned Authelia digest helper.',
             'Downloads: ' + str(missing) + ' missing digest-pinned linux/amd64 images; registry cache growth has unknown size. Startup order: LLDAP -> Caddy -> Authelia -> Arcane -> Homarr.',
-            'Private access: Caddy alone publishes LAN TCP 80/443; HTTP serves a read-only landing page only at the detected IP. Existing hostname HTTPS routes remain for later application setup. LLDAP administration stays private. Arcane has host-root-equivalent Docker socket access and a separate local administrator.',
+            'Private access: Caddy alone publishes LAN TCP 80/443/8443 at the confirmed private IP. HTTP is a read-only launchpad; HTTPS 443 serves Homarr native credentials/setup and HTTPS 8443 serves Arcane local login. No DNS, OIDC or SSH tunnel is required. Credentials require verified client CA trust. LLDAP administration stays private. Arcane has host-root-equivalent Docker socket access and a separate local administrator.',
             'Boot: copy the verified release and enable the required secret gate before future Docker startup. A failed gate blocks Docker; SSH recovery stays independent. No reboot or Docker restart now.'])
 
         self.section('Safety and remaining setup')
         self.summary([
             'Existing conflicts are never repaired or adopted. No personal accounts, dashboard claim, public exposure, upgrades, removal, reset or automatic retry.',
-            'Still separate: Client DNS/trust, account setup, off-host backups and cold-boot qualification.'])
+            'Still separate: verified client CA trust, manual native account setup, off-host backups and cold-boot qualification. DNS/OIDC commissioning is optional later.'])
         self.text()
 
     def failure(self, stage, verified):
@@ -181,11 +181,15 @@ class Terminal:
         self.section('Open your private homelab')
         if ingress is not None:
             self.command('http://' + ingress + '/')
+            self.text('Homarr — native setup / local login')
+            self.command('https://' + ingress + '/')
+            self.text('Arcane — independent server administrator')
+            self.command('https://' + ingress + ':8443/')
         self.text('Read-only LAN landing page. No DNS records or client CA trust are needed for this page; application access is separate.')
         self.section('Next, on your clients')
         self.summary(['Bookmark the IP address. No need to configure DNS now.',
                       'Account and application setup remain separate. No dashboard/ACL setup was performed; the landing page is not an administration console.',
-                      'When ready for secure application access, follow bootstrap/OPERATOR.md for account setup and the deferred hostname/HTTPS steps. Native applications are not served through the HTTP landing page.'])
+                      'Before signing in, import only the independently verified CA offered on the launchpad. Compare its certificate SHA-256 fingerprint with the installer terminal; HTTP cannot authenticate the download. Do not bypass certificate warnings. Then use the native setup/login links; DNS and SSH are not prerequisites. See bootstrap/OPERATOR.md.'])
         self.section('Keep recovery independent')
         self.text('Cold boot remains unqualified. Recovery: incomplete until independent age escrow, off-host backup and a tested restore. SSH/direct Compose remain recovery paths. Read bootstrap/OPERATOR.md and bootstrap/BOOT.md; stop Arcane and verify it stopped before custody/reset/restore.')
 

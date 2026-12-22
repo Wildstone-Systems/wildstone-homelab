@@ -70,6 +70,10 @@ def serve(binary, canonical, directory):
         ports[original] = port
         server['listen'] = [f'127.0.0.1:{port}']
         server.setdefault('automatic_https', {})['disable_redirects'] = True
+        if original in (':80', ':8080'):
+            # Preserve the canonical cleartext listener when rebasing its port;
+            # otherwise Caddy sees a non-HTTP port plus an IP Host and enables TLS.
+            server['automatic_https']['disable'] = True
         server['protocols'] = ['h1', 'h2']
     profile['admin'] = {'disabled': True, 'config': {'persist': False}}
     profile['storage'] = {'module': 'file_system', 'root': str(directory / 'storage')}
@@ -148,7 +152,7 @@ def main():
     evidence.mkdir(exist_ok=False)
     sys.path.insert(0, str(args.source_root.resolve()))
     from bootstrap import foundation as f
-    settings = f.Settings(Path('/opt/wildstone-fixture'), IP, '10.71.0.0/24', 10001, 10001)
+    settings = f.Settings(Path('/opt/wildstone-fixture'), IP, '10.71.0.0/24', 10001, 10001, 'commissioned-oidc')
     text = next(v.decode() for p, v in f._configuration(settings).items() if p.name == 'Caddyfile')
     # Reconstruct the previous renderer's default-deny HTTP site and prove the
     # missing operator path on real Caddy, before serving the new canonical one.

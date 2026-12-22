@@ -24,9 +24,9 @@ class LandingTests(unittest.TestCase):
         for host, upstream in [('auth.wildstone.home.arpa', 'wildstone-auth:9091'),
                                ('wildstone.home.arpa', 'household-hub:7575'),
                                ('arcane.wildstone.home.arpa', 'wildstone-arcane:3552')]:
-            self.assertIn(host + ' {\n\ttls internal\n\treverse_proxy ' + upstream, page)
-        for forbidden in ('file_server', 'browse', '<script', '<form', '<input',
-                          'https://fonts.', 'docker.sock', 'age.key', 'sops', '<a '):
+            self.assertIn(host + ' {\n\ttls internal\n\t@invalid_sni expression {http.request.tls.server_name} != "' + host + '"\n\trespond @invalid_sni 421\n\treverse_proxy ' + upstream, page)
+        for forbidden in ('\n\t\t\tbrowse', '<script', '<form', '<input',
+                          'https://fonts.', 'docker.sock', 'age.key', 'sops'):
             self.assertNotIn(forbidden, page)
 
     def test_invalid_or_public_ip_never_renders(self):
@@ -61,7 +61,7 @@ class LandingTests(unittest.TestCase):
                                crypto=Crypto(), custody=FakeRunner())
             page = settings.root / 'srv/wildstone/config/platform/caddy/Caddyfile'
             text = page.read_text()
-            start = text.index('http:// {')
+            start = text.index('http://' + settings.ingress + ' {')
             end = text.index('\n\n', text.index('\n}', start))
             page.write_text(text[:start] + 'http:// {\n\trespond 404\n}' + text[end:])
             def snapshot():
@@ -92,6 +92,9 @@ class LandingTests(unittest.TestCase):
         ui.success(['runtime verified'], ingress='192.168.50.10')
         text = output.getvalue()
         self.assertIn('http://192.168.50.10/', text)
+        self.assertIn('https://192.168.50.10/', text)
+        self.assertIn('https://192.168.50.10:8443/', text)
+        self.assertIn('verified CA', ' '.join(text.split()))
         self.assertIn('No DNS records or client CA trust', text)
         self.assertIn('Account and application setup remain separate', ' '.join(text.split()))
         self.assertNotIn('https://wildstone.home.arpa', text)

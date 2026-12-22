@@ -15,6 +15,14 @@ on:
         description: Run isolated development browser/SSH experiment (not release qualification)
         type: boolean
         default: false
+      ip_service_access_experiment:
+        description: Authorize isolated hosted IP-native Homarr/Arcane development experiment (not release qualification)
+        type: boolean
+        default: false
+      expected_source_commit:
+        description: Exact reviewed SHA required for the IP-native development experiment
+        type: string
+        default: ''
       verify_owned_recreation:
         description: Separately authorize owned-fixture recreation and fresh SSH endpoint rediscovery (development experiment only)
         type: boolean
@@ -28,6 +36,13 @@ permissions:
   contents: read
 
 jobs:
+  ip-native-development:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.ip_service_access_experiment }}
+    uses: ./.github/workflows/ip-service-access.yml
+    with:
+      confirm_disposable_runner: ${{ inputs.ip_service_access_experiment }}
+      expected_source_commit: ${{ inputs.expected_source_commit }}
+
   bootstrap:
     name: bootstrap preflight
     runs-on: ubuntu-latest

@@ -259,7 +259,7 @@ class ArcaneTests(unittest.TestCase):
             response_headers = [('Set-Cookie', '__Host-token=REPLACED-runtime-session; Secure; HttpOnly; Path=/')] if session == 'cookie' else []
             connections = []
             def connection(host, port, **kwargs):
-                self.assertEqual((host, port), ('arcane.wildstone.home.arpa', 443))
+                self.assertEqual((host, port), ('192.168.50.10', 8443))
                 self.assertEqual(kwargs['timeout'], 10)
                 item = mock.Mock()
                 item.getresponse.return_value.status = 200
@@ -275,9 +275,9 @@ class ArcaneTests(unittest.TestCase):
             tls.assert_called_once_with(cafile=str(f._layout(self.settings).repo / 'platform/caddy/wildstone-local-root.crt'))
             self.assertEqual(connect.call_count, 3)
             for call in connect.call_args_list:
-                self.assertEqual(call.args[0], (self.settings.ingress, 443))
+                self.assertEqual(call.args[0], (self.settings.ingress, 8443))
             for call in tls.return_value.wrap_socket.call_args_list:
-                self.assertEqual(call.kwargs['server_hostname'], 'arcane.wildstone.home.arpa')
+                self.assertEqual(call.kwargs['server_hostname'], '192.168.50.10')
             self.assertEqual(connections[0].request.call_args.args[:2], ('GET', '/api/agents/0/settings/public'))
             call = connections[1].request.call_args
             self.assertEqual(call.args[:2], ('POST', '/api/auth/login'))

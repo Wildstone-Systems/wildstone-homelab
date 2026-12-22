@@ -17,11 +17,12 @@ from bootstrap.tests.test_secret_custody import FakeRunner
 
 
 class HomarrTests(unittest.TestCase):
+    access_profile = 'ip-native'
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.settings = f.Settings(Path(self.temporary.name), '192.168.50.10',
-                                   '172.28.0.0/24', os.getuid(), os.getgid())
+                                   '172.28.0.0/24', os.getuid(), os.getgid(), self.access_profile)
         self.custody = FakeRunner()
         crypto = mock.Mock()
         crypto.signing_key.return_value = 'REPLACED-runtime-signing-key'
@@ -46,7 +47,7 @@ class HomarrTests(unittest.TestCase):
         self.assertTrue(hasattr(f, 'homarr_plan'), 'Homarr approved startup missing')
         planned = f.homarr_plan(self.settings, custody=self.custody)
         self.assertEqual(planned['startup'], ['homarr'])
-        self.assertEqual(planned['route'], 'https://wildstone.home.arpa')
+        self.assertEqual(planned['route'], 'https://192.168.50.10')
         self.assertTrue(planned['requires_existing_image'])
         self.assertIn('@sha256:', planned['image'])
         self.assertEqual(planned['published_ports'], [])
@@ -59,11 +60,11 @@ class HomarrTests(unittest.TestCase):
             report = f.start_homarr(self.settings, approval=planned['approval'],
                                     runtime=runtime, custody=self.custody)
             self.assertEqual(report['status'], 'homarr-available-unonboarded')
-            self.assertEqual(report['route'], 'https://wildstone.home.arpa')
+            self.assertEqual(report['route'], 'https://192.168.50.10')
             for field in ('dashboard_ready', 'user_authenticated', 'onboarding_verified',
                           'client_dns_verified', 'client_trust_verified', 'reboot_qualified'):
                 self.assertIs(report[field], False)
-            self.assertIn('private DNS and client trust', report['gates'])
+            self.assertIn('verified client CA trust', report['gates'])
             self.assertEqual(runtime.mock_calls, [
                 mock.call.check_projects(self.settings, projects=('homarr',)),
                 mock.call.ensure_network(self.settings),
@@ -138,7 +139,7 @@ class HomarrTests(unittest.TestCase):
         bodies = [json.dumps({'status': 'healthy', 'healthChecks': {
             'database': {'status': 'healthy'}, 'redis': {'status': 'healthy'}}}).encode(), b'']
         def connection(host, port, **kwargs):
-            self.assertEqual((host, port), ('wildstone.home.arpa', 443))
+            self.assertEqual((host, port), ('192.168.50.10', 443))
             self.assertEqual(kwargs['timeout'], 10)
             item = mock.Mock()
             item.getresponse.return_value.status = 200
@@ -155,7 +156,7 @@ class HomarrTests(unittest.TestCase):
         for call in connect.call_args_list:
             self.assertEqual(call.args[0], (self.settings.ingress, 443))
         for call in tls.return_value.wrap_socket.call_args_list:
-            self.assertEqual(call.kwargs['server_hostname'], 'wildstone.home.arpa')
+            self.assertEqual(call.kwargs['server_hostname'], '192.168.50.10')
         for item, path in zip(connections, ('/api/health/live', '/api/health/ready')):
             item.request.assert_called_once_with('GET', path, headers={'Accept': 'application/json'})
             item.getresponse.return_value.read.assert_called_once_with(65537)
