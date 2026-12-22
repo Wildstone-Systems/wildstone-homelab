@@ -22,7 +22,44 @@ def authorize_hosted_fixture(environment, confirmed):
         raise ValueError('explicit disposable GitHub-hosted fixture authorization required')
 
 
-def exercise_browser(foundation, settings, runtime, root, progress):
+def failure_details(error):
+    """Closed hints only: never stringify exceptions or export their payloads."""
+    import re
+    cls = type(error)
+    if cls.__module__ == 'playwright._impl._errors' and cls.__name__ in ('Error', 'TimeoutError', 'TargetClosedError'):
+        kind = {'Error': 'playwright-error', 'TimeoutError': 'timeout', 'TargetClosedError': 'target-closed'}[cls.__name__]
+    else:
+        kind = next((name for category, name in (
+            (AssertionError, 'assertion'), (TimeoutError, 'timeout'),
+            (ValueError, 'value-error'), (OSError, 'os-error'))
+            if isinstance(error, category)), 'other')
+    tokens = (
+        ('ERR_CERT_AUTHORITY_INVALID', 'certificate-authority'),
+        ('ERR_CERT_COMMON_NAME_INVALID', 'certificate-name'),
+        ('ERR_CONNECTION_REFUSED', 'connection-refused'),
+        ('ERR_CONNECTION_RESET', 'connection-reset'),
+        ('ERR_CONNECTION_CLOSED', 'connection-closed'),
+        ('ERR_NAME_NOT_RESOLVED', 'name-resolution'),
+        ('ERR_SSL_PROTOCOL_ERROR', 'tls-protocol'),
+        ('ERR_TIMED_OUT', 'transport-timeout'),
+        ('ERR_ABORTED', 'navigation-aborted'),
+    )
+    current, seen = error, set()
+    for _ in range(4):
+        if not isinstance(current, BaseException) or id(current) in seen:
+            break
+        seen.add(id(current))
+        args = BaseException.args.__get__(current)
+        message = args[0][:4096] if args and type(args[0]) is str else ''
+        for token, category in tokens:
+            if re.search(r'(?<![A-Z0-9_])' + token + r'(?![A-Z0-9_])', message):
+                return {'exception_kind': kind, 'transport_error': category}
+        cause = BaseException.__cause__.__get__(current)
+        current = cause if cause is not None else BaseException.__context__.__get__(current)
+    return {'exception_kind': kind, 'transport_error': 'not-classified'}
+
+
+def exercise_browser(foundation, settings, runtime, root, progress, browser_step=lambda value: None):
     """Pinned upstream native UI actions; fixture users only, no API auth bypass."""
     import secrets
     from pathlib import Path
@@ -75,21 +112,36 @@ def exercise_browser(foundation, settings, runtime, root, progress):
             assert page.get_by_role('link', name='Open Arcane').get_attribute('href') == arcane + '/'
             assert page.locator('form, input').count() == 0
             progress('homarr-native-owner')
+            browser_step('homarr-open-link')
             page.get_by_role('link', name='Open Homarr').click()
+            browser_step('homarr-welcome')
             page.get_by_role('heading', name='Welcome home.').wait_for()
+            browser_step('homarr-origin')
             assert urlsplit(page.url).netloc == settings.ingress
+            browser_step('homarr-get-started')
             page.get_by_role('button', name='Get started').click()
+            browser_step('homarr-admin-form')
             page.get_by_role('heading', name='Create your administrator').wait_for()
             password = secrets.token_urlsafe(32) + 'Aa1!'
+            browser_step('homarr-admin-username')
             page.get_by_label('Administrator username').fill('fixture-owner')
+            browser_step('homarr-admin-password')
             page.get_by_label('Password', exact=True).fill(password)
+            browser_step('homarr-admin-confirm')
             page.get_by_label('Confirm password').fill(password)
+            browser_step('homarr-admin-submit')
             page.locator('button[type=submit]').click()
+            browser_step('homarr-defaults')
             page.get_by_role('heading', name='Start with familiar defaults').wait_for()
+            browser_step('homarr-review')
             page.get_by_role('button', name='Review (6/6)').click()
+            browser_step('homarr-build')
             page.get_by_role('button', name='Build my board').click()
+            browser_step('homarr-finish')
             page.get_by_role('heading', name='Your first board is ready.').wait_for()
+            browser_step('homarr-open-board')
             page.get_by_role('link', name='Open my board').click()
+            browser_step('homarr-board')
             page.locator('[data-testid="board-canvas"][data-board-hydrated="true"]').wait_for()
             progress('homarr-native-login')
             context.clear_cookies()
@@ -161,9 +213,14 @@ def main(argv=None):
               'cleanup_verified': False, 'owner_client_verified': False, 'required_ci': False}
     projects = []
     network_created = False
+    last_browser_step = 'not-started'
     def progress(value):
-        nonlocal stage
+        nonlocal stage, last_browser_step
         stage = value
+        last_browser_step = 'not-started'
+    def browser_step(value):
+        nonlocal last_browser_step
+        last_browser_step = value
     try:
         if (os.geteuid() != 0 or args.root.exists() or Path('/srv/wildstone').exists()
                 or not args.root.is_absolute() or args.root.is_symlink()
@@ -215,13 +272,14 @@ def main(argv=None):
         runtime.probe_homarr(settings)
         runtime.probe_arcane_handoff(settings)
         runtime.probe_launchpad(settings)
-        report.update(exercise_browser(foundation, settings, runtime, args.root, progress))
+        report.update(exercise_browser(foundation, settings, runtime, args.root, progress, browser_step))
         report['runtime_source_sha256'] = hashlib.sha256(Path(foundation.__file__).read_bytes()).hexdigest()
         report['ca_certificate_sha256'] = foundation.public_ca_fingerprint(settings)
         report['status'] = 'PASS'
-    except Exception:
+    except Exception as error:
         # Third-party failures can contain URLs, bodies and credentials. Only the
-        # closed stage escapes; the hosted runner's private scratch is not uploaded.
+        # closed state/class/token categories escape, never raw exception text.
+        report.update({'browser_step': last_browser_step, **failure_details(error)})
         report['status'] = 'FAIL'
     finally:
         report['stage'] = stage

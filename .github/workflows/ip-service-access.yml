@@ -150,7 +150,22 @@ jobs:
               'browser_ca_import_verified', 'untrusted_browser_refused', 'launch_links_exercised',
               'homarr_native_owner_and_login', 'arcane_native_login_and_password_change', 'secure_session_cookies'}
           digests = {'runtime_source_sha256', 'ca_certificate_sha256'}
-          assert set(report) <= booleans | digests | {'status', 'scope', 'stage'}
+          diagnostics = {'browser_step', 'exception_kind', 'transport_error'}
+          assert set(report) <= booleans | digests | diagnostics | {'status', 'scope', 'stage'}
+          if diagnostics & set(report):
+              assert diagnostics <= set(report) and report['status'] == 'FAIL'
+              assert all(isinstance(report[k], str) for k in diagnostics)
+              assert report['browser_step'] in {'not-started', 'homarr-open-link',
+                  'homarr-welcome', 'homarr-origin', 'homarr-get-started', 'homarr-admin-form',
+                  'homarr-admin-username', 'homarr-admin-password', 'homarr-admin-confirm',
+                  'homarr-admin-submit', 'homarr-defaults', 'homarr-review', 'homarr-build',
+                  'homarr-finish', 'homarr-open-board', 'homarr-board'}
+              assert report['exception_kind'] in {'assertion', 'timeout', 'playwright-error',
+                  'target-closed', 'value-error', 'os-error', 'other'}
+              assert report['transport_error'] in {'not-classified', 'certificate-authority',
+                  'certificate-name', 'connection-refused', 'connection-reset', 'connection-closed',
+                  'name-resolution', 'tls-protocol', 'transport-timeout', 'navigation-aborted'}
+              assert report['browser_step'] == 'not-started' or report['stage'] == 'homarr-native-owner'
           assert all(type(report[k]) is bool for k in set(report) & booleans)
           assert all(re.fullmatch('[0-9a-f]{64}', report[k]) for k in set(report) & digests)
           assert report['status'] in ('PASS', 'FAIL')
