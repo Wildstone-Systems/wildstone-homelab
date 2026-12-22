@@ -208,13 +208,14 @@ class Runtime:
         self.probe_issuer(settings)
         self.probe_arcane_handoff(settings)
         self.probe_homarr(settings)
-        if settings.access_profile == 'ip-native':
+        if settings.access_profile == 'hostname-native':
             self.probe_launchpad(settings)
 
     def probe_launchpad(self, settings):
         """Verify served launch links and public certificate, not a browser session."""
         expected = (
-            ('/', routes.render_landing_page(settings.ingress, native=True).encode()),
+            ('/', routes.render_landing_page(
+                settings.ingress, manifest=_route_manifest(), native=True).encode()),
             ('/wildstone-local-root.crt', (_layout(settings).repo / 'platform/caddy/wildstone-local-root.crt').read_bytes()),
         )
         try:
@@ -601,17 +602,25 @@ class Settings:
     routing_subnet: str
     uid: int
     gid: int
-    access_profile: str = 'ip-native'
+    access_profile: str = 'hostname-native'
+
+
+def _route_manifest():
+    """Return the single source-owned foundation hostname inventory."""
+    return routes.Manifest(1, 'internal', (
+        routes.Route('auth', 'auth.wildstone.home.arpa', 'wildstone-auth:9091'),
+        routes.Route('homarr', 'wildstone.home.arpa', 'household-hub:7575'),
+        routes.Route('arcane', 'arcane.wildstone.home.arpa', 'wildstone-arcane:3552'),
+    ))
 
 
 def service_origins(settings):
     """Source-owned authentication/origin policy, never arbitrary browser input."""
-    address = str(routes.validate_ingress_address(settings.ingress))
-    if settings.access_profile == 'ip-native':
-        return {'homarr': 'https://' + address, 'arcane': 'https://' + address + ':8443'}
-    if settings.access_profile == 'commissioned-oidc':
-        return {'homarr': 'https://wildstone.home.arpa', 'arcane': 'https://arcane.wildstone.home.arpa'}
-    raise FoundationError('unknown foundation access profile')
+    routes.validate_ingress_address(settings.ingress)
+    if settings.access_profile not in ('hostname-native', 'commissioned-oidc'):
+        raise FoundationError('unknown foundation access profile')
+    hosts = {route.name: route.host for route in _route_manifest().routes}
+    return {name: 'https://' + hosts[name] for name in ('homarr', 'arcane')}
 
 
 def _layout(settings):
@@ -636,11 +645,7 @@ def _configuration(settings):
             c not in '/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-' for c in str(root)):
         raise FoundationError('unsafe root')
     layout = _layout(settings)
-    manifest = routes.Manifest(1, 'internal', (
-        routes.Route('auth', 'auth.wildstone.home.arpa', 'wildstone-auth:9091'),
-        routes.Route('homarr', 'wildstone.home.arpa', 'household-hub:7575'),
-        routes.Route('arcane', 'arcane.wildstone.home.arpa', 'wildstone-arcane:3552'),
-    ))
+    manifest = _route_manifest()
     config = {layout.repo / 'projects' / project / 'compose.yaml':
               (SOURCE / 'platform' / project / 'compose.yaml').read_bytes()
               for project in ('identity', 'caddy', 'homarr', 'arcane')}
@@ -666,12 +671,11 @@ def _configuration(settings):
         'caddy': {'CADDY_UID': settings.uid, 'CADDY_GID': settings.gid,
                   'WILDSTONE_INGRESS_BIND_ADDRESS': address,
                   'WILDSTONE_HTTP_PORT': 80, 'WILDSTONE_HTTPS_PORT': 443,
-                  'WILDSTONE_ARCANE_HTTPS_PORT': 8443,
                   'CADDY_CONFIG_DIR': layout.repo / 'platform/caddy',
                   'CADDY_DATA_PATH': state / 'caddy/data',
                   'CADDY_RUNTIME_CONFIG_PATH': state / 'caddy/config'},
         'homarr': {'HOMARR_APPDATA_PATH': state / 'homarr/appdata',
-                   'WILDSTONE_HOMARR_AUTH_PROVIDERS': ('credentials' if settings.access_profile == 'ip-native' else 'oidc'),
+                   'WILDSTONE_HOMARR_AUTH_PROVIDERS': ('credentials' if settings.access_profile == 'hostname-native' else 'oidc'),
                    'WILDSTONE_HOMARR_AUTH_URL': origins['homarr'],
                    'CADDY_PUBLIC_ROOT_CA_FILE': layout.repo / 'platform/caddy/wildstone-local-root.crt'},
         # Root-owned 0600 Compose file secrets retain their host ownership.
@@ -693,7 +697,7 @@ def _configuration(settings):
     config[layout.repo / 'platform/identity/configuration.yml'] = (
         SOURCE / 'platform/identity/config/configuration.yml').read_bytes()
     config[layout.repo / 'platform/caddy/Caddyfile'] = routes.render_caddyfile(
-        manifest, ingress=str(address), native=settings.access_profile == 'ip-native').encode()
+        manifest, ingress=str(address), native=True).encode()
     config[layout.repo / 'platform/caddy/dnsmasq.conf'] = routes.render_dnsmasq_fragment(manifest, address).encode()
     config[layout.repo / 'platform/caddy/routes.json'] = json.dumps({
         'schema_version': 1, 'certificate_mode': 'internal',
@@ -710,6 +714,9 @@ def plan(settings):
     payload += repr(settings).encode()
     payload += hashlib.sha256(Path(__file__).read_bytes()).digest()
     layout = _layout(settings)
+    manifest = _route_manifest()
+    dns_records = routes.render_dnsmasq_fragment(
+        manifest, routes.validate_ingress_address(settings.ingress))
     return {'approval': hashlib.sha256(payload).hexdigest(),
             'ownership': {'uid': settings.uid, 'gid': settings.gid},
             'arcane_runtime_identity': {'uid': 0, 'gid': 0},
@@ -725,12 +732,14 @@ def plan(settings):
             'routing_subnet': settings.routing_subnet,
             'landing_url': 'http://' + settings.ingress + '/',
             'access_profile': settings.access_profile,
+            'hostname_inventory': {route.name: route.host for route in manifest.routes},
             'service_origins': service_origins(settings),
-            'ingress_tcp_ports': [80, 443, 8443],
-            'landing_scope': 'read-only launchpad; native HTTPS needs verified client CA trust, not DNS or SSH',
+            'dns_records': dns_records,
+            'ingress_tcp_ports': [80, 443],
+            'landing_scope': 'read-only numeric bootstrap; named HTTPS requires private DNS and verified client CA trust',
             'startup': ['lldap', 'caddy', 'authelia'],
             'configured_only': ['arcane', 'homarr'], 'reboot_qualified': False,
-            'gates': [('verified client CA trust' if settings.access_profile == 'ip-native' else 'private DNS and client trust'), 'independent age escrow/backup',
+            'gates': ['private DNS and client trust', 'independent age escrow/backup',
                       'Homarr/Arcane onboarding', 'boot-time secret reprojection']}
 
 
@@ -1012,7 +1021,7 @@ def homarr_plan(settings, *, custody=None):
             'project_path': str(layout.repo / 'projects/homarr'),
             'published_ports': [], 'requires_existing_image': True,
             'effects': 'Homarr startup/application initialization only; no onboarding or login',
-            'gates': (['verified client CA trust', 'Homarr native onboarding and login'] if settings.access_profile == 'ip-native' else ['private DNS and client trust', 'Homarr onboarding and Owner OIDC login']),
+            'gates': (['private DNS and client trust', 'Homarr native onboarding and login'] if settings.access_profile == 'hostname-native' else ['private DNS and client trust', 'Homarr onboarding and Owner OIDC login']),
             'reboot_qualified': False}
 
 
@@ -1040,7 +1049,7 @@ def start_homarr(settings, *, approval, runtime=None, custody=None):
     return {'status': 'homarr-available-unonboarded', 'route': service_origins(settings)['homarr'],
             'dashboard_ready': False, 'user_authenticated': False, 'onboarding_verified': False,
             'client_dns_verified': False, 'client_trust_verified': False,
-            'gates': (['verified client CA trust', 'Homarr native onboarding and login'] if settings.access_profile == 'ip-native' else ['private DNS and client trust', 'Homarr onboarding and Owner OIDC login']),
+            'gates': (['private DNS and client trust', 'Homarr native onboarding and login'] if settings.access_profile == 'hostname-native' else ['private DNS and client trust', 'Homarr onboarding and Owner OIDC login']),
             'reboot_qualified': False}
 
 

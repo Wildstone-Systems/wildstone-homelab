@@ -89,7 +89,7 @@ class HomarrComposeTests(unittest.TestCase):
         import tempfile
         from bootstrap import foundation
         for profile, provider, origin in (
-            ('ip-native', 'credentials', 'https://192.168.50.10'),
+            ('hostname-native', 'credentials', 'https://wildstone.home.arpa'),
             ('commissioned-oidc', 'oidc', 'https://wildstone.home.arpa'),
         ):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:

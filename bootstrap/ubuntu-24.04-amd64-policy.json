@@ -6,7 +6,6 @@
   "planned_ports": [
     {"protocol": "tcp", "port": 80, "expected_compose_project": "wildstone-caddy"},
     {"protocol": "tcp", "port": 443, "expected_compose_project": "wildstone-caddy"},
-    {"protocol": "tcp", "port": 8443, "expected_compose_project": "wildstone-caddy"},
     {"protocol": "udp", "port": 443, "expected_compose_project": "wildstone-caddy"},
     {"protocol": "tcp", "port": 17170, "expected_compose_project": "wildstone-identity"}
   ],

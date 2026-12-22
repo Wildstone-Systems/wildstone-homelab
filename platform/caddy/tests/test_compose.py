@@ -115,7 +115,6 @@ class ComposeContractTests(unittest.TestCase):
             [
                 ("127.0.0.1", 18080, 80, "tcp"),
                 ("127.0.0.1", 18443, 443, "tcp"),
-                ("127.0.0.1", 18843, 8443, "tcp"),
             ],
             published,
         )
@@ -142,7 +141,8 @@ class ComposeContractTests(unittest.TestCase):
 
         self.assertNotIn(2019, targets)
         self.assertNotIn(8080, targets)
-        self.assertEqual({80, 443, 8443}, targets)
+        self.assertEqual({80, 443}, targets)
+        self.assertNotIn("WILDSTONE_ARCANE_HTTPS_PORT", (PROJECT / "compose.fixture.env").read_text())
 
     def test_foundation_canonical_names_resolve_to_ingress_on_routing(self) -> None:
         # OIDC clients must reach the canonical HTTPS issuer through Caddy,

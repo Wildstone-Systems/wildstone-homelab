@@ -222,7 +222,9 @@ def check_network_alias_collisions(manifest: Manifest, network: str) -> None:
         )
 
 
-def render_landing_page(ingress: str, *, native: bool = False) -> str:
+def render_landing_page(
+    ingress: str, *, manifest: Manifest | None = None, native: bool = False
+) -> str:
     """Read-only public-safe orientation; no app sessions or dynamic health claims.
 
     Only a canonical RFC1918 address enters this constant HTML. Keep it inline so
@@ -281,30 +283,35 @@ remain separate. Backups, account setup and cold-boot qualification are not
 confirmed by this page.</p></footer>
 </main></body></html>'''
     if native:
+        if manifest is None:
+            raise ManifestError('hostname-native landing requires route manifest')
+        hosts = {route.name: route.host for route in manifest.routes}
+        if not {'homarr', 'arcane'}.issubset(hosts):
+            raise ManifestError('hostname-native landing requires Homarr and Arcane routes')
+        records = render_dnsmasq_fragment(manifest, validate_ingress_address(address))
         start = page.index('<div class="grid">')
         end = page.index('</div>', start) + len('</div>')
         page = page[:start] + '''<div class="grid">
 <article><span class="step">01 / HOUSEHOLD</span><h2>Homarr</h2>
 <p>Create your first administrator in Homarr's native setup wizard, or sign in
-with your existing local Homarr account. No LDAP, OIDC or DNS setup is required.</p>
-<a class="address" href="https://''' + address + '''/">Open Homarr</a></article>
+with your existing local Homarr account. OIDC commissioning is not required.</p>
+<a class="address" href="https://''' + hosts['homarr'] + '''/">Open Homarr</a></article>
 <article><span class="step">02 / SERVER ADMINISTRATION</span><h2>Arcane</h2>
 <p>Sign in as wildstone-operator with the native initial password handed to you
 privately by the installer, then change it in Arcane. Existing accounts keep
- their credentials. Arcane controls Docker with server-root-equivalent authority;
+their credentials. Arcane controls Docker with server-root-equivalent authority;
 do not share its administrator account with household users.</p>
-<a class="address" href="https://''' + address + ''':8443/">Open Arcane</a></article>
-<article><span class="step">03 / VERIFY BEFORE SIGNING IN</span><h2>Private HTTPS trust</h2>
-<p>These links use encrypted HTTPS with your server's private CA, not a public
-certificate. Your browser initially warns until you trust the correct CA.
-Before entering credentials, compare the certificate SHA-256 fingerprint against
- the installer terminal over a trusted channel. HTTP alone cannot authenticate
-this download. Import the verified certificate into your device or browser's
-trusted certificate authorities; do not disable certificate validation.</p>
+<a class="address" href="https://''' + hosts['arcane'] + '''/">Open Arcane</a></article>
+<article><span class="step">03 / DNS AND HTTPS TRUST</span><h2>Prepare this client</h2>
+<p>The named application links require DNS records pointing to this ingress and
+trust in the independently verified Wildstone public root CA. HTTP cannot
+authenticate its own CA download. Compare the certificate SHA-256 fingerprint
+against the installer terminal before importing it; never disable certificate
+validation.</p>
+<pre>''' + records + '''</pre>
 <a href="/wildstone-local-root.crt" download>Download public root CA certificate</a>
-<p>Never import a CA you have not independently verified. No DNS or SSH tunnel
-is needed for these links. Account setup, backups and your own client connection
-remain unverified by this page.</p></article></div>''' + page[end:]
+<p>Generating these records does not configure your router, resolver, browser, or
+remote access. Account setup, backups and client readiness remain separate.</p></article></div>''' + page[end:]
     return page
 
 
@@ -346,20 +353,14 @@ def render_caddyfile(manifest: Manifest, *, ingress: str | None = None, native: 
             '\t\t}\n'
             '\t\trespond 200 {\n'
             '\t\t\tbody <<LANDING\n'
-            + render_landing_page(address, native=native) + '\nLANDING\n'
+            + render_landing_page(address, manifest=manifest, native=native) + '\nLANDING\n'
             '\t\t}\n'
             '\t}\n'
             '\thandle {\n\t\trespond 404\n\t}\n}'
         )
         if native:
-            # Numeric URL clients correctly omit TLS SNI (RFC 6066). Select the
-            # exact IP certificate for those handshakes, then enforce explicit
-            # SNI/Host equality per HTTPS origin below. Global strict_sni_host
-            # rejects empty-SNI IP clients with 421, even with a valid IP SAN.
-            sections[0] = sections[0].replace(
-                '\tservers {\n\t\tstrict_sni_host on\n\t}\n', f'\tdefault_sni {address}\n')
-            # An explicit HTTP authority outranks automatic HTTPS redirects;
-            # a generic host matcher alone does not retain the HTTP launchpad.
+            # An explicit numeric HTTP authority outranks automatic HTTPS
+            # redirects while leaving numeric HTTPS without an application site.
             sections[2] = sections[2].replace('http:// {\n', f'http://{address} {{\n', 1)
             sections.append('http:// {\n\trespond 404\n}')
             public_ca = (
@@ -374,14 +375,6 @@ def render_caddyfile(manifest: Manifest, *, ingress: str | None = None, native: 
                 '\t\theader Cache-Control no-store\n'
                 '\t\tfile_server {\n\t\t\troot /etc/caddy\n\t\t}\n\t}\n')
             sections[2] = sections[2].replace('\thandle {\n', public_ca + '\thandle {\n')
-            for port, upstream in ((443, 'household-hub:7575'), (8443, 'wildstone-arcane:3552')):
-                authority = address if port == 443 else f'{address}:{port}'
-                sections.append(
-                    f'https://{authority} {{\n\ttls internal\n'
-                    f'\t@invalid_sni expression {{http.request.tls.server_name}} != "" && {{http.request.tls.server_name}} != "{address}"\n'
-                    '\trespond @invalid_sni 421\n'
-                    f'\treverse_proxy {upstream}\n}}')
-            sections.extend(('https:// {\n\trespond 404\n}', 'https://:8443 {\n\trespond 404\n}'))
     elif native:
         raise ManifestError('native access requires private ingress')
     for route in sorted(manifest.routes, key=lambda item: (item.host, item.name)):

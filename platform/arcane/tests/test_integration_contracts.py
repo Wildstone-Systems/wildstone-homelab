@@ -135,7 +135,7 @@ class ArcaneIntegrationContractTests(unittest.TestCase):
                 timeout=10,
             ).stdout
         )
-        self.assertEqual({80, 443, 8443}, {port["target"] for port in caddy_model["services"]["caddy"]["ports"]})
+        self.assertEqual({80, 443}, {port["target"] for port in caddy_model["services"]["caddy"]["ports"]})
 
     def test_authentication_is_local_only_and_independent_from_identity(self) -> None:
         environment = render_compose()["services"]["arcane"]["environment"]

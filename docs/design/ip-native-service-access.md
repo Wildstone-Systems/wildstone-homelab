@@ -1,10 +1,18 @@
-# IP-native foundation access — source contract and development evidence
+# IP-native foundation access — superseded source contract and historical evidence
 
-Status: source/fixture implementation; three hosted development experiments have
-failed. One advanced through Homarr into Arcane; the latest timed out between the
-welcome click and administrator heading. Full native access remains **unqualified**.
-This is not release qualification or proof of an owner's browser.
-The source branch does not authorize operational changes to an existing VM.
+Status: **superseded by hostname-native access**. Homarr now uses
+`https://wildstone.home.arpa` and Arcane uses
+`https://arcane.wildstone.home.arpa` on shared TCP 443; numeric HTTP remains only
+the read-only launcher and public-CA handoff. Numeric HTTPS and TCP 8443 are not
+application aliases. The cookie-boundary decision is recorded in
+[`pr399-cookie-isolation-options.md`](pr399-cookie-isolation-options.md).
+
+The source/fixture implementation and failed experiments below are retained as
+historical evidence. Three hosted development experiments failed. One advanced
+through Homarr into Arcane; the latest timed out between the welcome click and
+administrator heading. Those runs did not qualify full native access and are not
+release qualification or proof of an owner's browser. The source branch did not
+authorize operational changes to an existing VM.
 
 ## Reviewed upstream authority (exact pinned tags)
 
@@ -55,9 +63,12 @@ The source branch does not authorize operational changes to an existing VM.
   - `tests/utils/auth.util.ts` exercises `/login`, **Sign in to Arcane**, dashboard,
     forced **Change Default Password**, and authenticated `/api/auth/me`.
 
-## Selected canonical policy
+## Historical selected canonical policy
 
-Basic `Settings.access_profile` is **`ip-native`**:
+> The policy in this section describes the superseded IP-native experiment and
+> is retained only to interpret the historical evidence below.
+
+Basic `Settings.access_profile` was **`ip-native`**:
 
 | Endpoint | Purpose | Authentication / trust |
 |---|---|---|

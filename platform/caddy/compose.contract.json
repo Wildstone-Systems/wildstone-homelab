@@ -23,11 +23,6 @@
       "service": "caddy",
       "target": 443,
       "protocol": "tcp"
-    },
-    {
-      "service": "caddy",
-      "target": 8443,
-      "protocol": "tcp"
     }
   ]
 }
