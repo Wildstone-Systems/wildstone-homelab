@@ -9,9 +9,9 @@ PROJECT = Path(__file__).resolve().parents[1]
 IMAGE = "ghcr.io/homarr-labs/homarr:v2.15.0@sha256:0ea7b4fcefdb21c4fbaffcb8195f5644fbcd32123cc1558d4dd2ed11f9081883"
 
 
-def render() -> dict:
+def render(*, env_file: Path | None = None) -> dict:
     result = subprocess.run(
-        ["docker", "compose", "--env-file", str(PROJECT / "compose.fixture.env"),
+        ["docker", "compose", "--env-file", str(env_file if env_file is not None else PROJECT / "compose.fixture.env"),
          "-f", str(PROJECT / "compose.yaml"), "config", "--format", "json"],
         check=True, capture_output=True, text=True, env={}, timeout=30,
     )
@@ -80,6 +80,31 @@ class HomarrComposeTests(unittest.TestCase):
         self.assertNotIn("AUTH_OIDC_CLIENT_SECRET\"", rendered)
         self.assertNotIn("SECRET_ENCRYPTION_KEY\"", rendered)
         self.assertNotIn("AUTH_SECRET\"", rendered)
+
+    def test_default_fixture_retains_commissioned_oidc_origins(self) -> None:
+        self.assertEqual('oidc', self.service['environment']['AUTH_PROVIDERS'])
+        self.assertEqual('https://wildstone.home.arpa', self.service['environment']['AUTH_URL'])
+
+    def test_source_selected_profiles_render_exact_auth_provider_and_origin(self) -> None:
+        import tempfile
+        from bootstrap import foundation
+        for profile, provider, origin in (
+            ('ip-native', 'credentials', 'https://192.168.50.10'),
+            ('commissioned-oidc', 'oidc', 'https://wildstone.home.arpa'),
+        ):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:
+                settings = foundation.Settings(Path(directory), '192.168.50.10',
+                    '10.71.0.0/24', 1000, 1000, access_profile=profile)
+                config = foundation._configuration(settings)
+                env_file = Path(directory) / 'homarr.fixture.env'
+                env_file.write_bytes(next(content for path, content in config.items()
+                    if str(path).endswith('projects/homarr/.env')))
+                environment = render(env_file=env_file)['services']['homarr']['environment']
+                self.assertEqual(provider, environment['AUTH_PROVIDERS'])
+                self.assertEqual(origin, environment['AUTH_URL'])
+                self.assertEqual('https://auth.wildstone.home.arpa', environment['AUTH_OIDC_ISSUER'])
+                self.assertEqual('true', environment['AUTH_TRUST_HOST'])
+                self.assertNotIn('NODE_TLS_REJECT_UNAUTHORIZED', environment)
 
     def test_oidc_uses_only_caddy_public_root_ca_for_tls_trust(self) -> None:
         trust_path = "/run/wildstone/trust/caddy-local-root.crt"
