@@ -498,12 +498,12 @@ def _setup(policy_path=None, *, _commission=False, details=False):
                 return 3
             attempted = 'basic deployment readback'
             runtime = foundation.Runtime()
-            with stage('Verifying five-service deployment and trusted IP application origins'):
+            with stage('Verifying five-service deployment and trusted named application origins'):
                 runtime.verify_basic(settings)
                 fingerprint = foundation.public_ca_fingerprint(settings)
             ui.section('Verify your private HTTPS certificate before signing in')
             ui.command('Public root CA certificate SHA-256: ' + fingerprint)
-            ui.text('Compare this fingerprint with the downloaded certificate on your client before importing it. HTTP alone cannot authenticate the CA. No DNS or SSH tunnel is needed for Homarr or Arcane; LLDAP administration remains a separate optional private operation.')
+            ui.text('Compare this fingerprint with the downloaded certificate on your client before importing it. HTTP alone cannot authenticate the CA. Application access also requires the generated DNS records; client DNS/trust, personal setup and optional remote access remain separate from deployment health.')
             basic_ready = True
             return 0
         return 3
@@ -578,7 +578,9 @@ def _setup(policy_path=None, *, _commission=False, details=False):
         print = report_output
         if not _commission:
             if basic_ready:
-                ui.success(verified, ingress=settings.ingress)
+                ui.success(verified, ingress=settings.ingress,
+                           origins=foundation.service_origins(settings),
+                           dns_records=foundation.plan(settings)['dns_records'])
             else:
                 ui.failure(ui.failed_stage or (attempted if attempted != 'none' else 'inspection or approval'), verified)
                 ui.report('Boot gate: installed/enabled offline; cold-boot qualification remains outstanding.'
@@ -638,7 +640,7 @@ def main(argv=None):
             'Foundation order: LLDAP -> Caddy -> Authelia -> Arcane -> Homarr\n'
             'Deployment requires Ubuntu Server 24.04 LTS x86-64, Docker Engine,\n'
             'Docker Compose, Git, SOPS and age; qualified storage/network/time.\n'
-            'Initial IP landing needs no DNS records or client CA trust. Native HTTPS links need verified CA trust, not DNS or SSH.\n'
+            'Initial IP landing needs no DNS records or client CA trust. Named HTTPS applications need generated DNS records and verified CA trust.\n'
             'Application HTTPS access can be set up later. None are verified here. Use --plan for details.'
         ),
     )
@@ -677,9 +679,9 @@ Prerequisites (NOT verified):
 - Storage ownership, required mounts and installation identity; CPU/RAM sizing unqualified.
   Default 10 GiB free-space guard is provisional headroom, not a qualified minimum;
   /srv/wildstone is the default state root. Never create substitute media directories.
-- Confirmed private ingress address, available TCP 80/443/8443 and loopback 127.0.0.1:17170,
+- Confirmed private ingress address, available TCP 80/443 and loopback 127.0.0.1:17170,
   and synchronized time. Initial read-only HTTP landing needs no DNS records/client CA trust.
-  Native HTTPS login needs verified client CA trust, not DNS or SSH tunnels.
+  Named HTTPS login needs the generated DNS records and verified client CA trust; remote access is separate.
 - Reviewed configuration, complete secret projection and external wildstone-routing network.
 
 Read-only host inspection is a separate existing command:
@@ -704,13 +706,13 @@ verification permits atomic exclusive creation; existing bytes are preserved.
 Intended foundation dependency order (not shell commands):
 1. LLDAP — platform/identity/compose.yaml; private directory; optional later SSH-tunnel administration.
 2. Caddy — platform/caddy/compose.yaml; read-only landing at http://<detected-private-IP>/,
-   real outgoing HTTPS IP links and exact public CA download; no DNS required.
+   named application links, exact required DNS records and exact public CA download.
 3. Authelia — platform/identity/compose.yaml; healthy LLDAP required; optional later OIDC profile.
    LLDAP and Authelia share one Compose project; this is not a second Compose model.
-4. Arcane — platform/arcane/compose.yaml; separate local administrator at https://<detected-private-IP>:8443/;
+4. Arcane — platform/arcane/compose.yaml; separate local administrator at https://arcane.wildstone.home.arpa/;
    Docker socket access is host-root-equivalent, not household Owner authority.
 5. Homarr — platform/homarr/compose.yaml; routing and verified public CA trust required.
-   Native URL: https://<detected-private-IP>/; native credentials, not OIDC-only authentication.
+   Native URL: https://wildstone.home.arpa/; native credentials, not OIDC-only authentication.
    Native setup page; account setup PENDING. No automatic claims, groups, boards or ACL writes.
 
 --setup supports bounded approved prerequisite acquisition, foundation deployment,

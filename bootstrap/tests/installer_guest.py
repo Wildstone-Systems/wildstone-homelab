@@ -706,7 +706,7 @@ def homarr_native_welcome(settings, transport):
                 raise ValueError()
             return value
 
-        connection = transport._Connection(settings.ingress,
+        connection = transport._Connection(HOSTS[0],
             context=transport._trusted_context('/srv/wildstone/config/platform/caddy/wildstone-local-root.crt'),
             ingress=settings.ingress, timeout=10)
         response = None

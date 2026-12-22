@@ -462,7 +462,7 @@ No new prompts are needed for unchanged ordinary stages; cancellation/partial
 acquisition preserves completed work and reports uncertainty without rollback.
 
 The current archive-shipped [operator runbook](OPERATOR.md) is the ordered basic
-walkthrough: inspect/help/plan/setup, friendly bounded approvals, IP-native launch links/public CA trust,
+walkthrough: inspect/help/plan/setup, friendly bounded approvals, a numeric bootstrap plus named application links/DNS/public CA trust,
 private consent-based Arcane credential retrieval and native Homarr setup,
 optional later private LLDAP identity commissioning, then boot/recovery
 and refusal/rerun limits. Follow it rather than older commissioning recipes.

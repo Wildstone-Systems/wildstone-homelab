@@ -66,33 +66,22 @@ def main(argv=None):
                     response.begin()
                     return response.status
 
-        # Python/OpenSSL correctly sends no SNI when server_hostname is an IP.
-        # No backend is started: 502 demonstrates routing, NOT app readiness.
-        for _ in range(100):
-            try:
-                assert https(443, settings.ingress, settings.ingress) == 502
-                break
-            except ssl.SSLError:
-                time.sleep(.05)
-        else:
-            raise AssertionError('trusted no-SNI IP certificate unavailable')
+        # No backend is started: named 502 demonstrates routing, NOT app readiness.
         for port, host, sni, expected in (
-            (443, settings.ingress, settings.ingress, 502),
-            (8443, settings.ingress + ':8443', settings.ingress, 502),
-            (443, 'auth.wildstone.home.arpa', settings.ingress, 421),
-            (443, settings.ingress, 'auth.wildstone.home.arpa', 421),
-            (8443, settings.ingress + ':8443', 'auth.wildstone.home.arpa', 421),
-            (443, 'unknown.invalid', settings.ingress, 404),
-            (8443, 'unknown.invalid:8443', settings.ingress, 404),
+            (443, 'wildstone.home.arpa', 'wildstone.home.arpa', 502),
+            (443, 'arcane.wildstone.home.arpa', 'arcane.wildstone.home.arpa', 502),
+            (443, 'auth.wildstone.home.arpa', 'wildstone.home.arpa', 421),
+            (443, 'wildstone.home.arpa', 'auth.wildstone.home.arpa', 421),
         ):
             observed = https(port, host, sni)
             assert observed == expected, (port, host, sni, observed)
             sni_checks.append({'port': port, 'host': host, 'sni': sni if sni != settings.ingress else '(absent)', 'status': observed})
         status, headers, body = request(ports[':80'])
         assert status == 200 and 'Location' not in headers
-        assert body.decode() == foundation.routes.render_landing_page(settings.ingress, native=True)
-        assert b'href="https://192.168.50.10/"' in body
-        assert b'href="https://192.168.50.10:8443/"' in body
+        assert body.decode() == foundation.routes.render_landing_page(
+            settings.ingress, manifest=foundation._route_manifest(), native=True)
+        assert b'href="https://wildstone.home.arpa/"' in body
+        assert b'href="https://arcane.wildstone.home.arpa/"' in body
         assert request(ports[':80'], path='/wildstone-local-root.crt')[0::2] == (200, certificate)
         assert request(ports[':80'], method='HEAD', path='/wildstone-local-root.crt')[0::2] == (200, b'')
         for host in ('unknown.invalid', '192.168.50.11', '8.8.8.8', '192.168.50.10.evil.invalid', None):

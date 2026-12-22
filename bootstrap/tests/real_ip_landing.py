@@ -152,7 +152,7 @@ def main():
     evidence.mkdir(exist_ok=False)
     sys.path.insert(0, str(args.source_root.resolve()))
     from bootstrap import foundation as f
-    settings = f.Settings(Path('/opt/wildstone-fixture'), IP, '10.71.0.0/24', 10001, 10001, 'commissioned-oidc')
+    settings = f.Settings(Path('/opt/wildstone-fixture'), IP, '10.71.0.0/24', 10001, 10001)
     text = next(v.decode() for p, v in f._configuration(settings).items() if p.name == 'Caddyfile')
     # Reconstruct the previous renderer's default-deny HTTP site and prove the
     # missing operator path on real Caddy, before serving the new canonical one.
@@ -172,7 +172,8 @@ def main():
         assert status == 200 and 'Location' not in headers
         assert headers['Content-Type'] == 'text/html; charset=utf-8'
         assert headers['Cache-Control'] == 'no-store'
-        assert body.decode() == f.routes.render_landing_page(IP)
+        assert body.decode() == f.routes.render_landing_page(
+            IP, manifest=f._route_manifest(), native=True)
         (evidence / 'served.html').write_bytes(body)
         checks.append({'host': IP, 'method': 'GET', 'status': status})
         for host in ('unknown.invalid', '192.168.50.11', '8.8.8.8', '127.0.0.1',

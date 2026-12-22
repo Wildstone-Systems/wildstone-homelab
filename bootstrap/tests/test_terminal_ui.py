@@ -85,8 +85,10 @@ class PresenterTests(unittest.TestCase):
         self.assertIn('SIMULATED', text)
         self.assertIn('no approval', text)
         self.assertIn('http://192.168.50.10/', text)
-        self.assertIn('No need to configure DNS now', ' '.join(text.split()))
-        self.assertNotIn('https://wildstone.home.arpa', text)
+        self.assertIn('DNS and client trust are separate pending work', ' '.join(text.split()))
+        self.assertIn('https://wildstone.home.arpa', text)
+        self.assertIn('https://arcane.wildstone.home.arpa', text)
+        self.assertIn('host-record=wildstone.home.arpa,192.168.50.10', text)
         self.assertIn('Next, on your clients', text)
         for args in (['--preview', '--setup'], ['--preview', '--plan'],
                      ['--preview', '--policy', 'PRIVATE'], ['--preview', '--details']):
@@ -236,6 +238,17 @@ class PresenterTests(unittest.TestCase):
         ui.success(['five services verified'])
         self.assertIn('account setup PENDING', output.getvalue())
         self.assertIn('restore', output.getvalue())
+
+    def test_handoff_separates_deployment_dns_trust_setup_and_remote_gates(self):
+        output = io.StringIO(); ui = terminal_ui.Terminal(output)
+        ui.success(['five-service deployment health verified'], ingress='192.168.50.10')
+        text = ' '.join(output.getvalue().split())
+        for fact in ('Deployment health: verified', 'Client DNS: pending',
+                     'Client CA trust: pending', 'Personal setup: pending',
+                     'Remote access: not configured'):
+            self.assertIn(fact, text)
+        self.assertNotIn('https://192.168.50.10/', text)
+        self.assertNotIn(':8443', text)
 
 
 if __name__ == '__main__':

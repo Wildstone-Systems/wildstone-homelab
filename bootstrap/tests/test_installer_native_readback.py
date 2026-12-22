@@ -123,10 +123,11 @@ class TrustedWireTests(unittest.TestCase):
         self.context.load_verify_locations.assert_called_once_with(
             cafile='/srv/wildstone/config/platform/caddy/wildstone-local-root.crt')
         connect.assert_called_once_with(('10.0.2.15', 443), 10)
-        self.context.wrap_socket.assert_called_once_with(self.wire, server_hostname='10.0.2.15')
+        self.context.wrap_socket.assert_called_once_with(
+            self.wire, server_hostname='wildstone.home.arpa')
         outgoing = b''.join(args.args[0] for args in self.wire.sendall.call_args_list)
         self.assertIn(b'GET /api/trpc/onboard.currentStep HTTP/1.1\r\n', outgoing)
-        self.assertIn(b'Host: 10.0.2.15\r\n', outgoing)
+        self.assertIn(b'Host: wildstone.home.arpa\r\n', outgoing)
         self.assertNotIn(b'Cookie:', outgoing)
         self.assertNotIn(b'Authorization:', outgoing)
         self.assertNotIn(b'POST', outgoing)

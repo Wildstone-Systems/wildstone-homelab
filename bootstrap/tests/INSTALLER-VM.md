@@ -11,9 +11,10 @@ commissioning criteria below are historical/future work, not basic-release gates
 household dashboard or complete recovery. Existing accounts/state are preserved.
 
 Basic access now starts at `http://<detected-private-IP>/`, with outgoing HTTPS
-links to Homarr at `https://<IP>/` and Arcane at `https://<IP>:8443/`. Native
-Homarr credentials/setup and Arcane local login need no DNS, OIDC commissioning
-or SSH tunnel. Credentials require independently verified private-CA client trust;
+links to Homarr at `https://wildstone.home.arpa/` and Arcane at
+`https://arcane.wildstone.home.arpa/`, both on TCP 443. Native Homarr
+credentials/setup and Arcane local login need generated client DNS records and
+independently verified private-CA trust, but not OIDC commissioning or an SSH tunnel;
 the HTTP page offers only the exact public certificate, not credentials or keys.
 LLDAP administration stays private and is optional later identity commissioning,
 not a normal basic onboarding gate. The guest may still separately inspect its

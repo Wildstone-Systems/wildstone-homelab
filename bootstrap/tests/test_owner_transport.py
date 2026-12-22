@@ -43,14 +43,15 @@ class OwnerTransportTests(unittest.TestCase):
     def test_basic_readback_never_starts_services_and_refuses_unhealthy(self):
         import tempfile
         from dataclasses import replace
-        for profile in ('ip-native', 'commissioned-oidc'):
+        for profile in ('hostname-native', 'commissioned-oidc'):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:
                 settings = replace(self.settings, root=Path(directory), access_profile=profile)
                 certificate = b'fixture-public-certificate'
                 ca = f._layout(settings).repo / 'platform/caddy/wildstone-local-root.crt'
                 ca.parent.mkdir(parents=True)
                 ca.write_bytes(certificate)
-                body = f.routes.render_landing_page(settings.ingress, native=True).encode()
+                body = f.routes.render_landing_page(
+                    settings.ingress, manifest=f._route_manifest(), native=True).encode()
                 with mock.patch.object(self.runtime, 'check_projects') as projects, \
                         mock.patch.object(self.runtime, 'service_health') as health, \
                         mock.patch.object(self.runtime, 'probe_issuer') as issuer, \
@@ -71,7 +72,7 @@ class OwnerTransportTests(unittest.TestCase):
                             ('identity', 'authelia'), ('arcane', 'arcane'), ('homarr', 'homarr'))])
                     for probe in (issuer, arcane, homarr):
                         probe.assert_called_once_with(settings)
-                    if profile == 'ip-native':
+                    if profile == 'hostname-native':
                         landing.assert_called_once_with(settings)
                         self.assertEqual(connection.call_args_list, [mock.call(settings.ingress, 80, timeout=10)] * 2)
                         self.assertEqual(connection.return_value.request.call_args_list,
@@ -89,7 +90,7 @@ class OwnerTransportTests(unittest.TestCase):
                     for probe in (issuer, arcane, homarr, landing, connection):
                         probe.assert_not_called()
                     start.assert_not_called()
-                    if profile == 'ip-native':
+                    if profile == 'hostname-native':
                         health.side_effect = None
                         response.read.side_effect = [body, b'wrong-certificate']
                         with self.assertRaisesRegex(f.FoundationError, 'launchpad/public certificate readback failed'):

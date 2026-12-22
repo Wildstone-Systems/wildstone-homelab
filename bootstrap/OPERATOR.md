@@ -172,21 +172,36 @@ the summary, not just the exit code. Exit 1 is refusal/failure/uncertainty, 2 is
 invalid invocation or missing root/terminal, and 3 leaves approved partial work
 in place. No automatic rollback, reset or retry follows.
 
-## 2. Open your IP launchpad — no DNS or SSH prerequisite
+## 2. Open the IP launchpad, then prepare named application access
 
 Open the exact `http://<detected-private-IP>/` address printed by installation
-from a device on the same trusted LAN. The read-only launchpad has real outgoing
-**Open Homarr** (`https://<IP>/`, TCP 443) and **Open Arcane**
-(`https://<IP>:8443/`, TCP 8443) links. Caddy publishes all three TCP ports only
-on that confirmed RFC1918 address. No additional DNS server, router DNS changes,
-OIDC commissioning or SSH tunnel is needed for basic application access.
+from a device on the same trusted LAN. The read-only launchpad shows the exact
+manifest-derived A records plus **Open Homarr** (`https://wildstone.home.arpa/`)
+and **Open Arcane** (`https://arcane.wildstone.home.arpa/`) links. Both named
+applications use canonical Host/SNI on TCP 443 at the confirmed RFC1918 ingress;
+numeric HTTPS and TCP 8443 are not application paths. OIDC commissioning is not
+required, but client DNS and private-CA trust are application prerequisites.
 The HTTP page accepts no credentials and does not assert current service health.
+
+The installer-generated dnsmasq fragment is
+`/srv/wildstone/config/platform/caddy/dnsmasq.conf`. Generation does
+not configure any router, resolver, DHCP client or tailnet. For LAN clients,
+install the exact records on the household resolver and distribute that resolver
+through DHCP, or use router conditional forwarding for only the selected suffix.
+For remote clients, Tailscale can use restricted nameserver forwarding for the
+same namespace; MagicDNS does not accept arbitrary application A records. Choose
+later between identical LAN answers plus a qualified subnet route, or separate
+LAN/Tailscale views generated from the same manifest. Current Caddy binds only
+the RFC1918 ingress, so returning a Tailscale IP does not make Caddy listen there.
+Direct Tailscale ingress needs separately approved explicit bind/firewall/ownership
+work. Inspect existing DNS ownership, ACLs, resolver reachability, loops, exit-node
+behavior and overlapping remote subnets before changes.
 
 ### Trust the correct private CA before entering credentials
 
 The application links are HTTPS with a server-local CA, not publicly trusted
 certificates. A browser warning is expected until your client trusts that CA.
-This is a **client trust gate**, not a DNS requirement. Do not disable HTTPS,
+This is a **client trust gate**, separate from the DNS gate. Do not disable HTTPS,
 secure cookies, origin checks or certificate validation to get past it.
 
 1. Keep the **Public root CA certificate SHA-256** printed by the installer in
@@ -206,9 +221,10 @@ secure cookies, origin checks or certificate validation to get past it.
    into your operating system/browser's trusted certificate authorities using
    that client's supported certificate settings. Trust stores differ by client;
    installing it in one browser does not prove another device trusts it.
-4. Reopen the two HTTPS links. Require a valid certificate for the actual private
-   IP with no trust/name warning before typing passwords. The installer verifies
-   its own trusted-IP health/auth-settings path, not your client's connection.
+4. Reopen the two named HTTPS links. Require a valid certificate for each
+   canonical hostname with no trust/name warning before typing passwords. The
+   installer verifies deployment health using explicit ingress plus named Host/SNI;
+   it does not verify your client's DNS or trust setup.
 
 HTTP only serves GET/HEAD on the exact approved IP's normalized root and public
 certificate path. Unknown hosts, other paths and credential-bearing methods
@@ -231,7 +247,7 @@ Old published releases and their pasted commands remain immutable.
 commissioning seam, not the public basic setup default. It retains the reviewed
 hostname/OIDC routes and credential custody. Changing a prepared installation's
 profile is a conflicting configuration, never automatic adoption or an updater.
-Basic `ip-native` Homarr uses local credentials; its native administrator and
+Basic `hostname-native` Homarr uses local credentials; its native administrator and
 household users are managed manually in Homarr, not in LLDAP.
 
 ## 3. Retrieve Arcane credentials privately, with consent
@@ -295,9 +311,9 @@ The installer has not created these people or granted household authority.
 ## 5. Complete Homarr native setup
 
 After verifying client CA trust, use **Open Homarr** on the launchpad at
-`https://<detected-private-IP>/`. Choose **Get started**, create your administrator
+`https://wildstone.home.arpa/`. Choose **Get started**, create your administrator
 with a private local password, and finish Homarr's native first-board wizard.
-No directory user/group or Authelia login is required in basic `ip-native`.
+No directory user/group or Authelia login is required in basic `hostname-native`.
 If onboarding was already claimed,
 use the existing administrator and preserve state; do not force a fresh claim.
 Account/SSO proof and any board/link/ACL customization are operator commissioning,

@@ -211,7 +211,10 @@ dnsmasq. The generator emits exact A records: one `host-record` per manifest hos
 it emits no wildcard, suffix rule, or AAAA record. Substitute the host's confirmed
 RFC 1918 ingress address and the household resolver's address below.
 
-Generate the fragment atomically, back up the prior installed fragment (if any),
+The installer already renders the manifest-derived fragment at
+`/srv/wildstone/config/platform/caddy/dnsmasq.conf`; this file is a handoff and
+does not prove that any client uses it. To regenerate an operator-staged copy,
+generate the fragment atomically, back up the prior installed fragment (if any),
 install the generated file, test the complete dnsmasq configuration, and only
 then restart dnsmasq so it rereads the configuration fragment:
 
@@ -250,6 +253,13 @@ curl --cacert /srv/wildstone/config/platform/caddy/wildstone-local-root.crt \
 
 Other resolver types require a separately reviewed adapter; do not translate the
 fragment by hand during this first profile.
+
+The generated fragment is a handoff artifact; generation does not configure a
+router, resolver, DHCP server, client, or tailnet. On a LAN, either install the
+exact records on the authoritative household resolver and use DHCP resolver distribution
+or configure router conditional forwarding for only the selected
+namespace. Inventory existing DNS ownership, router support, resolver reachability,
+ACLs, loops and overlapping remote subnets before any separately approved change.
 
 ## Certificate trust installation
 
@@ -314,11 +324,23 @@ Choose one qualified path:
 - bind an additional explicitly reviewed Tailscale address in a separate
   Compose override.
 
-In the Tailscale DNS settings, delegate only the selected private suffix
+In the Tailscale DNS settings, use a restricted nameserver and delegate only the selected private suffix
 (`home.arpa` or the owned-domain suffix) to the household resolver. Approve the
 minimum subnet route, verify a remote client can route to the returned private
 address, and run the trusted HTTPS probe. Do not advertise unrelated LAN
 subnets or replace the client's global resolver.
+
+MagicDNS does not accept arbitrary application records. Two later designs are
+possible from the same manifest: keep identical LAN answers plus a qualified subnet route, or
+generate explicit LAN/Tailscale DNS views when routing requires different
+answers. The current Compose project binds Caddy to the confirmed RFC 1918 ingress address only.
+Returning a Tailscale IP from DNS will not make Caddy listen on that Tailscale address.
+Direct tailnet ingress requires a separately approved explicit bind, ownership
+and firewall review; never relax the production bind to all interfaces or an
+arbitrary `100.64.0.0/10` address.
+Exit-node behavior and remote subnet overlap are discovery items, not assumed
+features. This repository does not configure router or tailnet state and does
+not ship a DNS service.
 
 Rollback removes the suffix delegation and route approval first, verifies that
 the remote client no longer receives the private answer, and then removes any

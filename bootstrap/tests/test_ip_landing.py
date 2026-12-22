@@ -86,20 +86,20 @@ class LandingTests(unittest.TestCase):
         self.assertIn('IP landing needs no DNS records or client CA trust', output.getvalue())
         self.assertNotIn('qualified storage/network/DNS/time', output.getvalue())
 
-    def test_success_handoff_is_ip_first_and_does_not_require_dns(self):
+    def test_success_handoff_keeps_ip_bootstrap_and_requires_named_app_dns(self):
         output = io.StringIO()
         ui = terminal_ui.Terminal(output, width=100)
         ui.success(['runtime verified'], ingress='192.168.50.10')
         text = output.getvalue()
         self.assertIn('http://192.168.50.10/', text)
-        self.assertIn('https://192.168.50.10/', text)
-        self.assertIn('https://192.168.50.10:8443/', text)
+        self.assertIn('https://wildstone.home.arpa/', text)
+        self.assertIn('https://arcane.wildstone.home.arpa/', text)
         self.assertIn('verified CA', ' '.join(text.split()))
         self.assertIn('No DNS records or client CA trust', text)
         self.assertIn('Account and application setup remain separate', ' '.join(text.split()))
-        self.assertNotIn('https://wildstone.home.arpa', text)
-        self.assertNotIn('Point all three', text)
-        self.assertNotIn('Trust ONLY', text)
+        self.assertIn('Client DNS: pending', text)
+        self.assertNotIn('https://192.168.50.10/', text)
+        self.assertNotIn(':8443', text)
 
 
 if __name__ == '__main__':

@@ -9,9 +9,10 @@ from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 
-def browser_request_allowed(ingress, method, url):
+def browser_request_allowed(ingress, origins, method, url):
     parsed = urlsplit(url)
-    if parsed.scheme == 'https' and parsed.netloc in (ingress, ingress + ':8443'):
+    if parsed.scheme == 'https' and parsed.netloc in {
+            urlsplit(origin).netloc for origin in origins.values()}:
         return True
     return (parsed.scheme == 'http' and parsed.netloc == ingress and method in ('GET', 'HEAD')
             and parsed.path in ('/', '/wildstone-local-root.crt', '/favicon.ico'))
@@ -163,15 +164,19 @@ def exercise_browser(foundation, settings, runtime, root, progress, browser_step
     import secrets
     from pathlib import Path
     from playwright.sync_api import sync_playwright, Error
-    home = 'https://' + settings.ingress
-    arcane = home + ':8443'
+    origins = foundation.service_origins(settings)
+    home = origins['homarr']
+    arcane = origins['arcane']
     launchpad = 'http://' + settings.ingress + '/'
     # Chromium on Linux uses this private HOME's NSS database for local anchors.
     os.environ['HOME'] = str(root / 'browser-home')
     Path(os.environ['HOME']).mkdir(mode=0o700)
     with sync_playwright() as playwright:
+        host_rules = ','.join('MAP ' + urlsplit(origin).hostname + ' ' + settings.ingress
+                              for origin in origins.values())
         progress('untrusted-browser')
-        browser = playwright.chromium.launch(headless=True)
+        browser = playwright.chromium.launch(
+            headless=True, args=['--host-resolver-rules=' + host_rules])
         try:
             page = browser.new_page()
             try:
@@ -190,13 +195,14 @@ def exercise_browser(foundation, settings, runtime, root, progress, browser_step
         runtime.run(('certutil', '-A', '-d', 'sql:' + str(database), '-n', 'wildstone-owned-fixture',
                      '-t', 'CT,C,C', '-i', str(trust)))
         progress('trusted-browser-launchpad')
-        browser = playwright.chromium.launch(headless=True)
+        browser = playwright.chromium.launch(
+            headless=True, args=['--host-resolver-rules=' + host_rules])
         try:
             context = browser.new_context(viewport={'width': 1440, 'height': 1000}, locale='en-US')
             blocked_navigation = []
             def route_request(route):
                 req = route.request
-                if browser_request_allowed(settings.ingress, req.method, req.url):
+                if browser_request_allowed(settings.ingress, origins, req.method, req.url):
                     route.continue_()
                 else:
                     if req.is_navigation_request():
@@ -216,8 +222,8 @@ def exercise_browser(foundation, settings, runtime, root, progress, browser_step
             browser_step('homarr-welcome')
             page.get_by_role('heading', name='Welcome home.').wait_for()
             browser_step('homarr-origin')
-            assert urlsplit(page.url).netloc == settings.ingress
-            with observe_homarr_welcome(page, settings.ingress, transition_diagnostics):
+            assert urlsplit(page.url).netloc == urlsplit(home).netloc
+            with observe_homarr_welcome(page, urlsplit(home).netloc, transition_diagnostics):
                 browser_step('homarr-get-started')
                 page.get_by_role('button', name='Get started').click()
                 browser_step('homarr-admin-form')
@@ -349,12 +355,13 @@ def main(argv=None):
                 or runtime.run(('docker', 'ps', '-aq')).strip()
                 or runtime.run(('docker', 'network', 'ls', '--filter', 'name=^wildstone-routing$', '--format', '{{.ID}}')).strip()):
             raise ValueError('disposable fixture requires clean runner')
-        # No DNS, route, hosts-file, forwarding or network configuration changes.
+        # No DNS, route, hosts-file, forwarding or network configuration changes;
+        # Chromium receives only an explicit test-process host mapping.
         snapshot = network_discovery.inspect()
         settings = network_discovery.select(snapshot)
         from dataclasses import replace
         settings = replace(settings, root=args.root, uid=0, gid=0)
-        for port in (80, 443, 8443):
+        for port in (80, 443):
             with socket.socket() as sock:
                 sock.bind((settings.ingress, port))
         progress('fixture-files')

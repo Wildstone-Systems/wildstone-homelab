@@ -13,22 +13,25 @@ class ExperimentTests(unittest.TestCase):
                 with self.subTest(env=env), self.assertRaises(ValueError):
                     experiment.authorize_hosted_fixture(env, confirmed)
 
-    def test_browser_boundary_allows_only_launchpad_reads_and_https_ip_apps(self):
+    def test_browser_boundary_allows_only_launchpad_reads_and_named_https_apps(self):
         from bootstrap.tests import real_ip_service_access as experiment
         ingress = '192.168.50.10'
+        origins = {'homarr': 'https://wildstone.home.arpa',
+                   'arcane': 'https://arcane.wildstone.home.arpa'}
         for url, method, allowed in [
             ('http://192.168.50.10/', 'GET', True),
             ('http://192.168.50.10/wildstone-local-root.crt', 'GET', True),
             ('http://192.168.50.10/api/auth/login', 'POST', False),
-            ('https://192.168.50.10/api/auth/login', 'POST', True),
-            ('https://192.168.50.10:8443/api/auth/login', 'POST', True),
-            ('https://wildstone.home.arpa/', 'GET', False),
+            ('https://192.168.50.10/api/auth/login', 'POST', False),
+            ('https://192.168.50.10:8443/api/auth/login', 'POST', False),
+            ('https://wildstone.home.arpa/', 'GET', True),
+            ('https://arcane.wildstone.home.arpa/api/auth/login', 'POST', True),
             ('https://8.8.8.8/', 'GET', False),
             ('https://192.168.50.10.evil.invalid/', 'GET', False),
             ('https://192.168.50.10:3552/', 'GET', False),
         ]:
             with self.subTest(url=url):
-                self.assertIs(experiment.browser_request_allowed(ingress, method, url), allowed)
+                self.assertIs(experiment.browser_request_allowed(ingress, origins, method, url), allowed)
 
     def test_hosted_compose_pin_is_system_wide_and_verified_by_actual_runtime(self):
         from pathlib import Path
@@ -89,7 +92,7 @@ class ExperimentTests(unittest.TestCase):
 class HomarrWelcomeObserverTests(unittest.TestCase):
     def test_only_source_known_same_origin_post_endpoints_are_classified(self):
         from bootstrap.tests import real_ip_service_access as experiment
-        host = '192.168.50.10'
+        host = 'wildstone.home.arpa'
         for path, kind in (('/api/onboarding/claim', 'bootstrapclaim'),
                            ('/api/trpc/onboard.nextStep?batch=1', 'onboard-nextstep'),
                            ('/api/trpc/onboard.nextStep,other.mutation?batch=1', 'onboard-nextstep'),
@@ -211,7 +214,7 @@ class DiagnosticTests(unittest.TestCase):
         # ONLY the owned-TLS-reproduced Node->Chromium public GET substitution.
         # No other browser operation, assertion, request or deadline may change.
         # Strip only the exact passive wrapper; keep its original click/wait.
-        wrapped = ("            with observe_homarr_welcome(page, settings.ingress, transition_diagnostics):\n"
+        wrapped = ("            with observe_homarr_welcome(page, urlsplit(home).netloc, transition_diagnostics):\n"
                    "                browser_step('homarr-get-started')\n"
                    "                page.get_by_role('button', name='Get started').click()\n"
                    "                browser_step('homarr-admin-form')\n"
@@ -230,7 +233,7 @@ class DiagnosticTests(unittest.TestCase):
             "            assert response.status == 200\n"
             "            me = response.json()['data']")
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         '98a44ca55138a981b9f7605fa59a26813e3ad5ab249ce2198f4cf489365e95bc')
+                         'a8e8ec224a42b4ae856b5e87592e6ecb2b7534407156fff434445d3c16c24d2f')
 
     def test_main_failure_keeps_cleanup_and_exports_last_state_only(self):
         import json
