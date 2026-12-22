@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace
+import errno
 import hashlib
 import http.client
 import json
@@ -359,7 +360,9 @@ _GIT_SAFE_CONFIG = frozenset({
     "gc.autoDetach=false", "core.attributesFile=/dev/null",
     "core.hooksPath=/dev/null", "commit.gpgSign=false", "tag.gpgSign=false",
     "credential.helper=", "credential.interactive=false", "core.askPass=/bin/false",
-    "protocol.allow=never", "protocol.file.allow=always",
+    "protocol.allow=never", "protocol.file.allow=always", "log.showSignature=false",
+    "gpg.program=/bin/false", "gpg.openpgp.program=/bin/false",
+    "gpg.ssh.program=/bin/false", "gpg.x509.program=/bin/false",
 })
 _GIT_FLAG_GLOBALS = frozenset({
     "--no-replace-objects", "--no-optional-locks", "--literal-pathspecs",
@@ -1259,24 +1262,28 @@ def _states(
 
 
 def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]:
-    def checkpoint() -> None:
+    def boundary(name: str, revalidate: bool = False) -> None:
+        if stage is not None:
+            stage(name, revalidate)
+
+    def checkpoint(name: str) -> None:
         budget.check()
         budget.scan(root)
-        if stage is not None:
-            stage()
+        boundary(name, True)
 
-    checkpoint()
+    checkpoint("setup")
     repository = root / ("config-repository-" + os.urandom(8).hex())
     repository.mkdir(mode=0o700)
     (repository / "projects").mkdir(mode=0o700)
     transactions = root / ("transactions-" + os.urandom(8).hex())
     transactions.mkdir(mode=0o700)
+    boundary("catalog-render")
     catalog_root, catalog_path, entry, rendered = _catalog_fixture(root, budget)
     known_hosts = root / ("known-hosts-" + os.urandom(8).hex() + ".json")
     assignments = ("render-project", "custom-app", "pending-app")
     known_hosts.write_bytes(_canonical_json({"schema_version": 1, "hosts": {_HOST: list(assignments)}}))
     known_hosts.chmod(0o600)
-    checkpoint()
+    checkpoint("git-bootstrap")
 
     _git(budget, repository, "init", "-q", "-b", "main")
     _git(budget, repository, "config", "user.name", "Qualification")
@@ -1296,19 +1303,28 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
     custody.write_bytes(_canonical_json({"recipient": "age1genericrecipient", "schema_version": 1}))
     _git(budget, repository, "add", ".sops.yaml", "platform/identity/config.sops.json", "recovery/custody.json")
     _git(budget, repository, "commit", "-q", "-m", "generic configuration authority")
-    checkpoint()
+    checkpoint("managed-publication")
 
+    boundary("managed-inventory")
     managed_source = root / ("source-managed-" + os.urandom(8).hex())
     managed_allowlist = _write_inventory(managed_source, rendered.inventory)
+    boundary("managed-request")
     reference = CatalogReference(entry.catalog_project_id, entry.catalog_project_version, entry.catalog_project_digest)
     managed_request = _request(
         managed_source, managed_allowlist, "render-project", _SERVICE_MANAGED,
         repository, transactions, catalog_path, catalog_root, reference, assignments,
     )
+    boundary("managed-publish")
     managed = _publish_request(budget, managed_request)
-    if managed.state != "managed" or _states(repository, catalog_path, known_hosts, budget)["render-project"] != "managed":
+    boundary("managed-result-state")
+    if managed.state != "managed":
         raise _refused()
-    checkpoint()
+    boundary("managed-classifier")
+    managed_states = _states(repository, catalog_path, known_hosts, budget)
+    boundary("managed-classifier-result")
+    if managed_states["render-project"] != "managed":
+        raise _refused()
+    checkpoint("modified-source")
 
     modified_source = root / ("source-modified-" + os.urandom(8).hex())
     shutil.copytree(repository / "projects/render-project", modified_source)
@@ -1346,7 +1362,7 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
     dirty_path.write_bytes(_canonical_json({"candidate": True}))
     if _states(repository, catalog_path, known_hosts, budget)["render-project"] != "dirty":
         raise _refused()
-    checkpoint()
+    checkpoint("dirty-observation")
     dirty_path.unlink()
     dirty_root.chmod(0o500)
 
@@ -1368,9 +1384,9 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
     (pending / "project.metadata.json").write_bytes(_canonical_json(pending_metadata))
     if _states(repository, catalog_path, known_hosts, budget)["pending-app"] != "pending":
         raise _refused()
-    checkpoint()
+    checkpoint("pending-cleanup")
     shutil.rmtree(pending)
-    checkpoint()
+    checkpoint("conflict-setup")
 
     # Unrelated staged and untracked state must refuse before publication/index mutation.
     (repository / "unrelated-staged").write_text("generic\n", encoding="utf-8")
@@ -1378,11 +1394,13 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
     _git(budget, repository, "add", "unrelated-staged")
     head_before = _git(budget, repository, "rev-parse", "HEAD")
     index_before = _git(budget, repository, "write-tree")
+    boundary("custom-render")
     custom_source, custom_allowlist = _custom_source(root, budget)
     custom_request = _request(
         custom_source, custom_allowlist, "custom-app", _SERVICE_CUSTOM,
         repository, transactions, catalog_path, catalog_root, None, assignments,
     )
+    boundary("conflict-refusal")
     refusing_publication = _publication_for(budget)
     try:
         refusing_publication.prepare(custom_request)
@@ -1395,11 +1413,11 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
         raise _refused()
     if _git(budget, repository, "rev-parse", "HEAD") != head_before or _git(budget, repository, "write-tree") != index_before:
         raise _refused()
-    checkpoint()
+    checkpoint("conflict-cleanup")
     _git(budget, repository, "reset", "-q", "--", "unrelated-staged")
     (repository / "unrelated-staged").unlink()
     (repository / "unrelated-untracked").unlink()
-    checkpoint()
+    checkpoint("custom-publication")
 
     lost = 0
     def lost_response() -> None:
@@ -1412,13 +1430,14 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
         raise _refused()
     if int(_git(budget, repository, "rev-list", "--count", f"{custom.parent_commit}..{custom.commit}")) != 1:
         raise _refused()
-    checkpoint()
+    checkpoint("modified-publication")
 
     modified = _publish_request(budget, modified_request)
     final_states = _states(repository, catalog_path, known_hosts, budget)
     if modified.state != "modified" or final_states.get("render-project") != "modified" or final_states.get("custom-app") != "custom":
         raise _refused()
 
+    boundary("backup-evidence")
     # Commit canonical identifier-only restore evidence for the exact custom commit.
     metadata_bytes = (repository / "projects/custom-app/project.metadata.json").read_bytes()
     evidence_document = {
@@ -1435,6 +1454,7 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
     _git(budget, repository, "add", f"recovery/evidence/{_SERVICE_CUSTOM}.json")
     _git(budget, repository, "commit", "-q", "-m", "record generic restore evidence")
 
+    boundary("bundle-restore")
     bundle_stage = root / ("bundle-stage-" + os.urandom(8).hex())
     bundle_stage.mkdir(mode=0o700)
     bundle = bundle_stage / ("configuration-" + os.urandom(8).hex() + ".bundle")
@@ -1449,7 +1469,7 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
     validated = validate_backup_evidence(
         restored, restored_evidence, operation_budget=budget.production,
     )
-    checkpoint()
+    checkpoint("restore-validation")
     if validated.configuration_commit != custom.commit:
         raise _refused()
     if not (restored / ".sops.yaml").is_file() or not (restored / "platform/identity/config.sops.json").is_file():
@@ -1472,7 +1492,7 @@ def _qualification(root: Path, budget: _Budget, stage=None) -> dict[str, object]
             if len(payload) > _MAX_BYTES or forbidden_payload.search(payload):
                 raise _refused()
 
-    checkpoint()
+    checkpoint("final-scan")
     digests = {
         "bundle": hashlib.sha256(bundle.read_bytes()).hexdigest(),
         "catalog": entry.catalog_project_digest,
@@ -1510,9 +1530,59 @@ _WORKER_STAGES = {
 }
 
 
+_QUALIFICATION_BOUNDARIES = frozenset({
+    "unknown", "setup", "catalog-render", "git-bootstrap", "managed-publication",
+    "managed-inventory", "managed-request", "managed-publish", "managed-result-state",
+    "managed-classifier", "managed-classifier-result",
+    "modified-source", "dirty-observation", "pending-cleanup", "conflict-setup",
+    "custom-render", "conflict-refusal", "conflict-cleanup", "custom-publication",
+    "modified-publication", "backup-evidence", "bundle-restore", "restore-validation",
+    "final-scan",
+})
+_WORKER_EXCEPTION_TYPES = (
+    SmokeError, SmokeCleanupRequired, PublicationError, ValidationError,
+    OSError, FileNotFoundError, PermissionError, FileExistsError, NotADirectoryError,
+    IsADirectoryError, BlockingIOError, TimeoutError, ImportError, ModuleNotFoundError,
+    RuntimeError, ValueError, TypeError, KeyError, MemoryError, AssertionError,
+    subprocess.CalledProcessError, subprocess.TimeoutExpired,
+)
+
+
+def _worker_failure_payload(stage: int, boundary: str, error: BaseException) -> bytes:
+    # Only fixed names cross the pipe; never exception text, argv or filesystem data.
+    category = "Exception"
+    os_error = "none"
+    for _ in range(4):
+        if type(error) in _WORKER_EXCEPTION_TYPES:
+            category = type(error).__name__
+        if isinstance(error, OSError) and type(error.errno) is int:
+            os_error = errno.errorcode.get(error.errno, "none")
+        cause = error.__cause__
+        if cause is None:
+            break
+        error = cause
+    if boundary not in _QUALIFICATION_BOUNDARIES:
+        boundary = "unknown"
+    return f"!{stage}|{boundary}|{category}|{os_error}".encode("ascii")
+
+
 def _worker_refusal(payload: bytes) -> SmokeError:
     stage = _WORKER_STAGES.get(payload)
     diagnostic = "worker refused" if stage is None else f"worker refused at {stage}"
+    if stage is None and len(payload) <= 160:
+        fields = payload.split(b"|")
+        if len(fields) == 4:
+            token, boundary, category, os_error = fields
+            if (
+                token in _WORKER_STAGES
+                and boundary in {name.encode("ascii") for name in _QUALIFICATION_BOUNDARIES}
+                and category in {kind.__name__.encode("ascii") for kind in _WORKER_EXCEPTION_TYPES} | {b"Exception"}
+                and os_error in {name.encode("ascii") for name in errno.errorcode.values()} | {b"none"}
+            ):
+                diagnostic = (
+                    f"worker refused at {_WORKER_STAGES[token]} "
+                    f"[{boundary.decode('ascii')}; {category.decode('ascii')}; {os_error.decode('ascii')}]"
+                )
     return _refused(RuntimeError(diagnostic))
 
 
@@ -1520,6 +1590,7 @@ def _worker_main() -> int:
     global _DEADLINE_SECONDS, _MAX_BYTES, _MAX_COMMANDS, _MAX_ENTRIES, _MAX_OUTPUT
     global _MAX_READS, _RLIMIT_AS, _RLIMIT_CPU, _RLIMIT_FSIZE, _RLIMIT_NOFILE, _RLIMIT_NPROC
     stage = 1
+    boundary = "unknown"
     pipe_fd = -1
     try:
         raw = os.environ.pop(_WORKER_ENV)
@@ -1585,9 +1656,16 @@ def _worker_main() -> int:
         stage = 4
         owned.revalidate()
         stage = 5
+        def qualification_stage(name: str, revalidate: bool = False) -> None:
+            nonlocal boundary
+            boundary = name
+            if revalidate:
+                owned.revalidate()
+
         with denied_network(), guarded_subprocesses(budget, owned), deterministic_environment():
-            record = _qualification(owned.root, budget, owned.revalidate)
+            record = _qualification(owned.root, budget, qualification_stage)
         stage = 6
+        boundary = "unknown"
         owned.revalidate()
         if namespace_enabled:
             record["skipped_capabilities"] = []
@@ -1604,10 +1682,10 @@ def _worker_main() -> int:
                 continue
             view = view[written:]
         os._exit(0)
-    except BaseException:
+    except BaseException as exc:
         if pipe_fd >= 0:
             try:
-                os.write(pipe_fd, f"!{stage}".encode("ascii"))
+                os.write(pipe_fd, _worker_failure_payload(stage, boundary, exc))
             except OSError:
                 pass
         os._exit(70)

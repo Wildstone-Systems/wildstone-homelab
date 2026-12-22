@@ -5,6 +5,240 @@ architecture, product, and recovery runbooks link here instead of defining a
 second ownership model. These procedures are review material; they do not
 authorize a live deployment.
 
+Project metadata v3 adds a closed reviewed installation policy for every bind.
+Clients select only canonical printable-ASCII absolute host paths for the exact
+declared binding IDs and a reviewed canonical time zone. V3 storage, mount, and
+policy paths reject non-ASCII, control characters, backslashes, traversal,
+repeated separators, and trailing separators in both JSON Schema and runtime
+validation. Binding kind, target, access, creation policy, ownership, mode,
+mountpoint/source/filesystem evidence, and free-space minimum remain catalog
+authority and are compared exactly with the rendered checked-in policy before
+fresh publication, update, reset, or classification. Rendering writes one
+selection map into the fixture environment, normalized Compose model, and
+metadata before repeating the full real-Compose model equality check. Metadata
+v1 and v2 remain supported with their existing path behavior for existing
+non-installation projects.
+
+## Read-only installation storage evidence (issue #391 slice 3)
+
+`catalog.storage_preflight.inspect(reviewed_policy, selections)` returns an exact
+frozen, bounded evidence record. `revalidate(evidence, reviewed_policy, selections)`
+returns `None` only after a new complete observation matches; failures raise a
+fixed redacted `StorageRefusal`. These are internal privileged-backend seams,
+not DTO parsers: the caller must derive the exact `InstallationPolicy` from the
+validated, reviewed v3 catalog metadata, never from client policy. Selections are
+exact `RenderBindings` containing the request's paths. No policy-weakening knobs,
+filesystem-root overrides, injected observation providers, or mutating operations
+are exposed. Full policy syntax uses the same parser as `ProjectMetadata`, and
+complete, unique, canonical ASCII, disjoint path selections use the production
+renderer validator. Returned authority and paths are copied, not caller aliases.
+
+Every directory component is opened without following links, fingerprinted by
+stable device, inode, type/mode and UID/GID, and pinned during observation.
+Ordinary entry creation/deletion in mutable application storage or shared
+ancestors changes directory ctime, not path identity; directory mtime/ctime is
+therefore not compared. Ephemeral private evidence uses those five identity
+fields directly, preserving the existing public operation-plan chain and approval
+digest shape, including GID. This does not change immutable catalog,
+configuration, Git or receipt file content/ctime custody checks.
+An absent application-owned leaf requires its exact existing parent; required
+external paths never become planned-absent evidence. Existing directories must
+match declared owner/group/mode and the application's UID/GID DAC access, not
+just inspecting-root access. Final-directory aliases are refused. No directory
+contents are recursively scanned. Kernel mountinfo is read through one retained
+read-only descriptor and matched to each final/parent descriptor's kernel mount
+ID and device. Evidence includes the effective mount record (ID, parent ID,
+device, root, exact mountpoint, source, filesystem, mount/optional/super options).
+Exact mountpoint, source and filesystem requirements are enforced when declared.
+`read_only` is application bind policy: an external read-only input may live on
+a writable or read-only host filesystem. Application-owned writable paths (or
+the exact parent of a missing create-leaf path) require `rw` in both per-mount
+and superblock options, and a clear `fstatvfs.f_flag & ST_RDONLY`. Malformed or
+contradictory option lists refuse. Evidence retains both option lists and the
+relevant statvfs read-only flag; changes require fresh evidence even for external
+read-only binds that remain permitted under either host access mode.
+Free bytes are recorded when required and must still meet the threshold, while
+filesystem identity remains exact; harmless free-byte variation is not drift.
+
+One bounded call comprises forward capture, semantic authority/mount checks,
+reverse observation, then final authority/mount/namespace/component-metadata
+checks, including no-follow named-edge reopening under retained parent
+descriptors. It ends at the last retained-path/metadata/deadline check, not at deployment.
+This is point-in-time evidence, **not atomic multi-object isolation, a writer
+fence, or post-return immutability**. There is no hostile-root or transient
+permission-change attestation: changes restored before observation are not
+promised detectable. Later approved deployment must
+revalidate immediately before its first mutation. No plan, approval, publication,
+adapter, Docker, network, Homarr, or CLI behavior is added by this slice.
+
+All passes share cumulative byte, entry/work, syscall and monotonic-time budgets:
+64 MiB charged bytes, 32 million charged entry/work and syscall units, and ten
+seconds. The inherited renderer/timezone validator is conservatively charged its
+whole authority-work ceiling plus bounded binding-comparison work on each call,
+even with a warm cache. Mountinfo additionally caps each read at 2 MiB and 16,384
+entries. At most 4,096 component descriptors are pinned (plus mountinfo and
+transient traversal/fdinfo descriptors); exhaustion refuses. Unconditional FD
+cleanup is outside the observation deadline/work ceiling and itself bounded by
+the descriptor count. Kernel filesystem calls cannot be preempted by Python;
+an over-deadline syscall refuses when it returns. No hard real-time completion
+claim is made for an unresponsive filesystem.
+
+**Bootstrap reuse assessment:** `bootstrap/preflight.py`'s `_descriptor_path`,
+`_fingerprint`, `_path_unchanged`, `_read_fd`, and `findmnt` probe were inspected.
+They allow a nearest existing ancestor rather than only a missing leaf, lack
+cumulative syscall/deadline accounting, omit mode from the comparable fingerprint,
+and use a general command runner with buffered output. Direct reuse cannot meet
+this contract. Extracting and retrofitting them would change bootstrap's existing
+missing-path/command/diagnostic behavior and broaden this read-only catalog slice.
+Bootstrap is deliberately unchanged; no general storage framework is introduced.
+Only the existing v3 policy parser is extracted within `catalog/schema.py` for
+shared production validation, without changing metadata behavior.
+
+Qualification (isolated temporary fixtures and real local read-only observation;
+no host mounts or application deployment):
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest catalog.tests.test_storage_preflight -v
+```
+
+The suite crosses every captured mutable source with later observation phases,
+including final validation, accepts ordinary directory namespace activity and
+ctime-only restoration, and refuses current owner/mode/path/mount/space changes
+and late earlier-path replacement. It charges exact cumulative budget boundaries,
+injects every observed read I/O call failure, rejects hostile
+DTO/container/evidence shapes without callbacks, and checks descriptor cleanup
+on success, refusal and interruption. Every storage-only case runs under process,
+network and publication-mutation tripwires. The reviewed Audiobookshelf policy
+and future source/filesystem-policy fixture are included. The public regression
+below additionally uses inspected owned Git/Compose-config and synthetic runtime
+fixtures to verify fresh API/CLI status and duplicate execution during ordinary
+storage namespace activity, without extra Compose startup or receipt rewrites:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest catalog.tests.test_storage_status_churn -v
+```
+
+## Read-only installation Git evidence (issue #391 slice 4a)
+
+`catalog.git_observation.observe_project(...)` is an internal backend prerequisite,
+not the installation plan/approval API. It observes an existing canonical absolute
+repository, catalog/source authority, known-host registry and private publication
+transaction root. It returns frozen slot-only records containing exact HEAD,
+parents and tree, logical/physical index digests, retained repository/project
+namespace identities, index/worktree cleanliness, target
+custody state, last project commit, committed file paths/blob IDs/Git modes/byte
+counts/SHA-256 digests, catalog tuple and desired/observed configuration digests.
+No file contents, raw Git output, credential references or application data are
+returned. `absent` means no target in HEAD, index, filesystem or classifier
+report; it is distinct from `managed` and an uncommitted `pending` project.
+`dirty`, `modified` and `custom` remain observations, not permission to publish.
+Invalid authoritative metadata, wrong-host authority, malformed or contradictory **any-project**
+classification, duplicate identities and unavailable evidence raise the same
+fixed redacted `ObservationError`. The existing Arcane observer, catalog parser,
+project validator, renderer and pure state classifier remain semantic authority.
+
+Any child of the configured private transaction root sets `publication_pending`,
+including a malformed journal, orphan session or unknown entry. This deliberately
+conservative signal blocks later automatic planning approval; it does not parse,
+retire, recover or clean pending evidence. The root must already exist with the
+publication contract's owner and mode 0700. This observer neither acquires the
+installation lock nor fences external writers; its eventual canonical-plan caller
+must do so and refuse pending evidence or unsuitable states.
+
+Git runs only a closed read-command grammar through the existing bounded process
+supervisor, with fixed executable, sanitized environment, no optional locks,
+replacement refs, lazy promisor fetching, hooks, maintenance, credentials, shell
+or ambient Git variables. Signature display is fixed off (`log.showSignature=false`)
+and OpenPGP/SSH/X.509 verifier programs are pinned to `/bin/false` in the observer,
+Publication and Arcane Git transports. Signed history remains observable without
+running configured verifiers; the snapshot makes no signature-authenticity claim.
+Qualification uses a real scratch SSH-signed commit and a trusted private
+invocation-only recorder, not an untrusted verifier or external service.
+Missing promised objects refuse without fetching or writing the object database;
+the real partial-clone sabotage test exercises this.
+Both Git directory and worktree are bound to retained no-follow descriptor chains;
+only those descriptors and the sealed index copy described below are inherited.
+Shallow/grafted history refuses exact-parent
+claims. No `Publication.prepare`, `write-tree`, staging, commit, refresh, `status`
+or `diff-files` is used. In particular Git status/diff-files can run repository
+clean filters, so cleanliness instead compares parsed HEAD/index entries and
+bounded descriptor-read file bytes/modes. Untracked content, including ignored
+content, conservatively makes the whole worktree unclean. Unsupported objects,
+unmerged indexes and noncanonical names refuse rather than being silently omitted.
+
+Before **any** Git subprocess, the observer opens and retains `.git/index`
+without following links, reads it descriptor-relatively under the existing
+4-MiB file ceiling, verifies its checksum and parses entries, padding and exact
+extension boundaries. Its checksum/object-ID width must also match the pinned
+HEAD before any index consumer. The supported subset is SHA-1/SHA-256 index versions 2/3,
+regular stage-zero entries and a structurally validated `TREE` cache extension.
+Split-index `link`, version 4, sparse indexes, unknown extensions and malformed
+structures refuse without invoking an index consumer. `core.splitIndex` is not
+authority, nor is the presence of `sharedindex.*`: unreferenced shared files do
+not prevent a supported ordinary index observation. No conversion or repair runs.
+
+Git `ls-files` can freshen a referenced shared index's mtime/ctime even with
+optional locks disabled. Therefore validation alone is insufficient: all observer
+Git calls, including those delegated by Arcane classification, receive an exact
+byte-for-byte **sealed anonymous memfd** index through a controlled
+`GIT_INDEX_FILE=/proc/self/fd/<fd>`. The original source descriptor is retained but
+never inherited. Kernel write/grow/shrink/seal seals are verified before Git can
+run; unavailable memfd/sealing support refuses without an unsafe fallback. This
+private copy is not an index rewrite, and its bounded copy bytes are charged to
+the operation budget. A named-index swap or same-inode rewrite at child launch
+cannot redirect a reader to a split index and touch its shared file.
+
+The retained original and its named entry are checked before and after every Git
+call. Initial/final baselines and the final observation boundary reread original
+content and finish with another retained/named metadata check after the read.
+Device/inode, type/mode, link count, size, mtime and ctime must match the original
+evidence; races refuse without repairing either index. These checks use the same
+bounded operation and point-in-time boundary described below, not a later
+independent observation or a writer fence.
+
+The existing Compose renderer may materialize private disposable scratch for
+validation; no replacement renderer or no-materialization requirement is added.
+
+One operation shares 90 seconds, 1,024 Git calls/32 MiB Git output, 1,032 total
+subprocesses/48 MiB combined output, 90 seconds aggregate subprocess time and the
+inherited finite filesystem/object budgets (65,536 entries, 4,096 file reads,
+64 MiB charged filesystem bytes). Each Git child additionally retains the supervisor's local
+10-second/4-MiB output ceiling and whole-group cleanup on success and failure.
+The whole tracked tree/index caps at 4,096 regular entries; committed target
+files retain the schema's per-project bounds. Callers may supply only an exact
+`OperationLimits` record through `operation_limits`, with nonnegative built-in
+integer count/byte ceilings and finite positive built-in numeric time ceilings
+that only reduce these limits. Fields are copied once into a private record before use.
+The mutable `operation_budget` argument has been removed: caller deadlines,
+clocks, counters, locks and active-subprocess state are never accepted or read.
+Each call issues its own fresh zero-counter budget and monotonic deadline;
+exhausted Git-call limits refuse before launching another subprocess. Later
+caller mutation of the original limits record cannot extend the private budget.
+Large repositories or many projects can exhaust aggregate work before individual
+project ceilings;
+this is a refusal, not partial evidence. Kernel filesystem calls cannot be
+preempted; deadlines are checked when calls return and cleanup is finite but may
+extend past the observation deadline.
+
+The explicit final boundary checks retained project/template content in forward
+and reverse passes, metadata and namespace, catalog/host authority, private entry
+identity, whole tracked worktree, HEAD/tree/parents and logical/physical index,
+then performs a final project/template metadata/namespace and caller-visible
+ancestry sweep followed by the final index content/retained-and-named metadata
+check in that same boundary. Same-inode rewrites/restorations are checked with ctime as well as
+content. This is bounded **point-in-time evidence, not atomic multi-object
+isolation or post-return immutability**. A mutation after an object's last check,
+or a change that restores all observed kernel evidence, is outside that claim.
+Fresh approved publication/deployment must observe again under its writer fence.
+No canonical plan, approval, publication/recovery, bindings, runtime, Homarr or
+application-state mutation is added here.
+
+Qualification uses real disposable repositories and the production observer:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest catalog.tests.test_git_observation -v
+```
+
 ## One project root and one classifier
 
 Every durable project definition has exactly one canonical path:

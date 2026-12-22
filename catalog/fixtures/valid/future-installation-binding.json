@@ -1,0 +1,14 @@
+{
+  "id": "audiobook-archive",
+  "target": "/archives/audiobooks",
+  "kind": "external",
+  "read_only": true,
+  "create_policy": "require-existing",
+  "uid": 2000,
+  "gid": 2000,
+  "mode": "0750",
+  "mountpoint_required": true,
+  "expected_mount_source": "/dev/mapper/reviewed-audiobooks",
+  "allowed_filesystems": ["ext4", "xfs"],
+  "minimum_free_bytes": 1073741824
+}

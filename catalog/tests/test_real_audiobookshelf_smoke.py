@@ -91,28 +91,85 @@ class DriverBoundaryTests(unittest.TestCase):
                     smoke.DockerEndpoint.open(Path(directory))
                 popen.assert_not_called()
 
+    def test_docker_boundary_fixture_never_touches_daemon_or_launches_process(self):
+        original_open = os.open
+
+        def owned_open(path, *args, **kwargs):
+            if os.fsdecode(path) in ("/var/run/docker.sock", "/run/docker.sock"):
+                raise AssertionError("unit fixture attempted real Docker socket open")
+            return original_open(path, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=owned_open), mock.patch.object(
+            subprocess, "Popen", side_effect=AssertionError("unit fixture attempted real process launch")
+        ) as launch, mock.patch(
+            "socket.socket", side_effect=AssertionError("unit fixture attempted socket creation")
+        ) as socket_create, mock.patch.object(
+            os, "killpg", side_effect=AssertionError("unit fixture attempted process-group signal")
+        ) as signal_group:
+            self.test_docker_endpoint_uses_private_config_and_exact_local_socket()
+        launch.assert_not_called()
+        socket_create.assert_not_called()
+        signal_group.assert_not_called()
+
     def test_docker_endpoint_uses_private_config_and_exact_local_socket(self):
         smoke = load_driver()
-        endpoint = mock.Mock()
-        endpoint.socket_fd = os.open("/var/run/docker.sock", os.O_PATH | os.O_NOFOLLOW)
-        endpoint.command.side_effect = lambda argv: ("docker", "--config", "/private", "--host", f"unix:///proc/self/fd/{endpoint.socket_fd}", *argv[1:])
-        endpoint.environment.return_value = {"PATH": "/usr/bin", "HOME": "/nonexistent", "DOCKER_CONFIG": "/private", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
-        endpoint.validate.return_value = None
-        original_popen = smoke.subprocess.Popen
-        try:
+        events = []
+
+        def completed_pipe(payload):
+            read_fd, write_fd = os.pipe()
+            with os.fdopen(write_fd, "wb") as writer:
+                writer.write(payload)
+            return os.fdopen(read_fd, "rb", buffering=0)
+
+        # Exercise the real selector/read/retire path without starting a process.
+        # Endpoint.open's socket checks are separate: this routing fixture retains
+        # an owned inert file, never a daemon socket or the caller's Docker access.
+        with (
+            tempfile.NamedTemporaryFile() as inert,
+            completed_pipe(b"fixture ps\n") as stdout,
+            completed_pipe(b"fixture stderr\n") as stderr,
+        ):
+            endpoint = smoke.DockerEndpoint(
+                Path("/private"), Path(inert.name), inert.fileno(), smoke._fd_identity(inert.fileno()),
+            )
+            process = mock.Mock(spec=("pid", "stdout", "stderr", "poll", "wait", "returncode"))
+            process.pid = 43210  # Never passed to an OS process/group operation.
+            process.stdout, process.stderr = stdout, stderr
+            process.returncode = 0
+            process.poll.return_value = 0
+            process.wait.side_effect = lambda **kwargs: events.append("wait") or 0
+            original_validate = endpoint.validate
+
+            def validate():
+                events.append("validate")
+                original_validate()
+
+            def completed_process(*args, **kwargs):
+                events.append("popen")
+                return process
+
             with mock.patch.object(smoke, "DOCKER_ENDPOINT", endpoint), mock.patch.object(
-                smoke.subprocess, "Popen", wraps=original_popen
-            ) as popen:
-                smoke.run(("docker", "ps"))
-        finally:
-            os.close(endpoint.socket_fd)
-        command = popen.call_args.args[0]
-        self.assertEqual(command[:4], ["docker", "--config", "/private", "--host"])
-        self.assertEqual(command[4], f"unix:///proc/self/fd/{endpoint.socket_fd}")
-        self.assertEqual(popen.call_args.kwargs["pass_fds"], (endpoint.socket_fd,))
-        self.assertEqual(popen.call_args.kwargs["env"], endpoint.environment.return_value)
-        self.assertNotIn("DOCKER_CONTEXT", popen.call_args.kwargs["env"])
-        self.assertEqual(endpoint.validate.call_count, 2)
+                endpoint, "validate", side_effect=validate
+            ) as validation, mock.patch.object(
+                smoke.subprocess, "Popen", side_effect=completed_process
+            ) as popen, mock.patch.object(smoke, "_group_exists", return_value=False) as group_exists:
+                result = smoke.run(("docker", "ps"))
+
+            popen.assert_called_once_with(
+                ["docker", "--config", "/private", "--host", f"unix:///proc/self/fd/{inert.fileno()}", "ps"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env={**smoke.SAFE_ENV, "DOCKER_CONFIG": "/private"}, close_fds=True,
+                pass_fds=(inert.fileno(),), start_new_session=True, bufsize=0,
+            )
+            self.assertNotIn("DOCKER_CONTEXT", popen.call_args.kwargs["env"])
+            self.assertEqual(validation.call_count, 2)
+            self.assertEqual(events, ["validate", "popen", "wait", "validate"])
+            group_exists.assert_called_once_with(process.pid)
+            process.wait.assert_called_once_with(timeout=2)
+            self.assertEqual(result, smoke.CommandResult(0, b"fixture ps\n", b"fixture stderr\n"))
+            self.assertTrue(stdout.closed)
+            self.assertTrue(stderr.closed)
+            self.assertEqual(smoke._fd_identity(inert.fileno()), endpoint.socket_identity)
 
     def test_docker_endpoint_refuses_non_socket_and_replacement(self):
         smoke = load_driver()

@@ -953,6 +953,37 @@ def _recover(values: dict[str, str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments and arguments[0] in {'install-plan', 'install-execute', 'install-status'}:
+        if arguments[1:] == ['--help']:
+            approval = ' --approval APPROVAL_JSON' if arguments[0] == 'install-execute' else ''
+            print('python3 -m catalog ' + arguments[0] +
+                  ' --backend-config TRUSTED_BACKEND_JSON --request REQUEST_JSON' + approval +
+                  '\ninstall-plan accepts --stage publish|deploy (default publish). See catalog/INSTALLATION.md.')
+            return 0
+        from catalog import install_operation
+        try:
+            allowed = {'--backend-config', '--request'}
+            if arguments[0] == 'install-execute':
+                allowed.add('--approval')
+            if arguments[0] == 'install-plan' and '--stage' in arguments[1::2]:
+                allowed.add('--stage')
+            values = _parse(arguments[1:], allowed)
+            config = install_operation.BackendConfig(**publication_module._closed_json(
+                _read_bounded_regular_path(Path(values['--backend-config']), 1024 * 1024)))
+            request = _read_bounded_regular_path(Path(values['--request']), 1024 * 1024)
+            if arguments[0] == 'install-execute':
+                approval = _read_bounded_regular_path(Path(values['--approval']), 1024 * 1024)
+                result = install_operation.execute(request, approval, config)
+            else:
+                if arguments[0] == 'install-plan':
+                    result = install_operation.plan(request, config, stage=values.get('--stage', 'publish'))
+                else:
+                    result = install_operation.status(request, config)
+        except (ValueError, TypeError, OSError, publication_module.PublicationError):
+            result = {'result': 'refused', 'state': 'unchanged', 'commit': None,
+                      'reason': 'installation input refused'}
+        _json(result)
+        return 0 if result['result'] in {'planned', 'published', 'complete'} else 2
     if arguments == ["--help"]:
         print(_HELP[None])
         return 0

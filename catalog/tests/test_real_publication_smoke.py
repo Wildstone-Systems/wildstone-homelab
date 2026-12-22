@@ -130,6 +130,48 @@ class RealPublicationSmokeTests(unittest.TestCase):
             with self.assertRaisesRegex(smoke.SmokeError, "^publication qualification refused$"):
                 smoke.subprocess.Popen(rejected[2])
 
+    def test_production_git_signature_isolation_literals_are_accepted(self) -> None:
+        from catalog import publication
+        from catalog.tests import real_publication_smoke as smoke
+
+        with mock.patch.object(publication, "_run_git_process", return_value=b"") as run:
+            publication._git_command(123, ("rev-parse", "HEAD"), mock.Mock())
+        command = run.call_args.args[0]
+        required = {
+            "log.showSignature=false", "gpg.program=/bin/false",
+            "gpg.openpgp.program=/bin/false", "gpg.ssh.program=/bin/false",
+            "gpg.x509.program=/bin/false",
+        }
+        emitted = {command[index + 1] for index, value in enumerate(command[:-1]) if value == "-c"}
+        self.assertTrue(required.issubset(emitted))
+        self.assertEqual(smoke._validate_local_command(command, mock.Mock()), tuple(command))
+
+    def test_signature_isolation_rejects_altered_values_keys_and_programs(self) -> None:
+        from catalog import publication
+        from catalog.tests import real_publication_smoke as smoke
+
+        with mock.patch.object(publication, "_run_git_process", return_value=b"") as run:
+            publication._git_command(123, ("rev-parse", "HEAD"), mock.Mock())
+        command = run.call_args.args[0]
+        replacements = [("log.showSignature=false", "log.showSignature=true"),
+                        ("log.showSignature=false", "log.showSignaturex=false"),
+                        ("log.showSignature=false", "unknown.option=false")]
+        for key in ("gpg.program", "gpg.openpgp.program", "gpg.ssh.program", "gpg.x509.program"):
+            for replacement in (
+                key + "=/bin/true", key + "=/usr/bin/gpg", key + "=/bin/false --extra",
+                key + "x=/bin/false", key.upper() + "=/bin/false",
+            ):
+                replacements.append((key + "=/bin/false", replacement))
+        with smoke.guarded_subprocesses(authority=mock.Mock()), mock.patch.object(
+            smoke, "_ORIGINAL_POPEN",
+        ) as spawn:
+            for original, replacement in replacements:
+                with self.subTest(replacement=replacement):
+                    altered = [replacement if value == original else value for value in command]
+                    with self.assertRaisesRegex(smoke.SmokeError, "^publication qualification refused$"):
+                        smoke.subprocess.Popen(altered)
+            spawn.assert_not_called()
+
     def test_git_alias_and_docker_foreign_inputs_refuse_before_spawn(self) -> None:
         from catalog.tests import real_publication_smoke as smoke
 
@@ -438,6 +480,206 @@ class RealPublicationSmokeTests(unittest.TestCase):
         self.assertEqual(str(error.__cause__), "worker refused")
         self.assertNotIn("secret", repr(error.__cause__))
         self.assertNotIn("attacker", repr(error.__cause__))
+
+    def test_worker_diagnostic_is_bounded_allowlisted_and_secret_free(self) -> None:
+        import errno
+        from catalog.tests import real_publication_smoke as smoke
+
+        secret = "/private/attacker-material"
+        outer = smoke.ValidationError(secret)
+        outer.__cause__ = FileNotFoundError(errno.ENOENT, secret, secret)
+        payload = smoke._worker_failure_payload(5, "catalog-render", outer)
+        self.assertEqual(payload, b"!5|catalog-render|FileNotFoundError|ENOENT")
+        error = smoke._worker_refusal(payload)
+        self.assertEqual(str(error), "publication qualification refused")
+        self.assertEqual(str(error.__cause__),
+                         "worker refused at qualification [catalog-render; FileNotFoundError; ENOENT]")
+        self.assertNotIn(secret, repr(error.__cause__))
+        cases = (
+            (PermissionError(errno.EACCES, secret), b"PermissionError|EACCES"),
+            (OSError(errno.ENOSPC, secret), b"OSError|ENOSPC"),
+            (OSError(987654, secret), b"OSError|none"),
+            (smoke.subprocess.CalledProcessError(1, [secret], output=secret, stderr=secret),
+             b"CalledProcessError|none"),
+        )
+        for failure, suffix in cases:
+            with self.subTest(category=type(failure).__name__):
+                encoded = smoke._worker_failure_payload(5, "catalog-render", failure)
+                self.assertEqual(encoded, b"!5|catalog-render|" + suffix)
+                self.assertLessEqual(len(encoded), 160)
+                self.assertNotIn(secret, str(smoke._worker_refusal(encoded).__cause__))
+
+        class AttackerError(Exception):
+            def __str__(self):
+                raise AssertionError("exception text must never be inspected")
+
+        self.assertEqual(smoke._worker_failure_payload(5, secret, AttackerError()),
+                         b"!5|unknown|Exception|none")
+        for malformed in (
+            b"!5|catalog-render|FileNotFoundError|ENOENT|extra",
+            b"!5|/private/attacker-material|FileNotFoundError|ENOENT",
+            b"!5|catalog-render|AttackerError|ENOENT",
+            b"!5|catalog-render|OSError|999999",
+            b"!8|catalog-render|OSError|ENOENT",
+            b"!5|" + b"x" * 1000,
+        ):
+            with self.subTest(payload=malformed):
+                self.assertEqual(str(smoke._worker_refusal(malformed).__cause__), "worker refused")
+
+        cyclic = RuntimeError(secret)
+        cyclic.__cause__ = cyclic
+        self.assertEqual(smoke._worker_failure_payload(5, "setup", cyclic),
+                         b"!5|setup|RuntimeError|none")
+
+    def test_fake_worker_transmits_diagnostic_without_exec_or_namespace(self) -> None:
+        from contextlib import nullcontext
+        from catalog.tests import real_publication_smoke as smoke
+
+        limits = {
+            "deadline": smoke._DEADLINE_SECONDS, "max_bytes": smoke._MAX_BYTES,
+            "max_commands": smoke._MAX_COMMANDS, "max_entries": smoke._MAX_ENTRIES,
+            "max_output": smoke._MAX_OUTPUT, "max_reads": smoke._MAX_READS,
+            "rlimit_as": smoke._RLIMIT_AS, "rlimit_cpu": smoke._RLIMIT_CPU,
+            "rlimit_fsize": smoke._RLIMIT_FSIZE, "rlimit_nofile": smoke._RLIMIT_NOFILE,
+            "rlimit_nproc": smoke._RLIMIT_NPROC,
+        }
+        state = {"chain": [[10, "fixture", 11, [1, 2, 3]]], "limits": limits,
+                 "pipe": 12, "root": "/unused-fixture", "root_fd": 11,
+                 "root_identity": [1, 2, 3]}
+        owned = mock.MagicMock()
+        failure = smoke.ValidationError("/private/attacker-material")
+        failure.__cause__ = ModuleNotFoundError("private dependency detail")
+
+        def refuse(_root, _budget, stage):
+            stage("catalog-render")
+            raise failure
+
+        with mock.patch.dict(os.environ, {smoke._WORKER_ENV: json.dumps(state)}), \
+                mock.patch.object(smoke, "Path", return_value=mock.MagicMock()), \
+                mock.patch.object(smoke, "_OwnedRoot", return_value=owned), \
+                mock.patch.object(smoke, "_apply_worker_limits"), \
+                mock.patch.object(smoke, "_enable_network_namespace", return_value=False), \
+                mock.patch.object(smoke.tempfile, "tempdir"), \
+                mock.patch.object(smoke, "_Budget"), \
+                mock.patch.object(smoke, "denied_network", side_effect=nullcontext), \
+                mock.patch.object(smoke, "guarded_subprocesses", return_value=nullcontext()), \
+                mock.patch.object(smoke, "deterministic_environment", side_effect=nullcontext), \
+                mock.patch.object(smoke, "_qualification", side_effect=refuse), \
+                mock.patch.object(smoke.os, "write") as write, \
+                mock.patch.object(smoke.os, "_exit") as exit_worker:
+            smoke._worker_main()
+        write.assert_called_once_with(12, b"!5|catalog-render|ModuleNotFoundError|none")
+        exit_worker.assert_called_once_with(70)
+        self.assertEqual(owned.revalidate.call_count, 1)
+
+    def test_qualification_labels_render_before_calling_fake_renderer(self) -> None:
+        from catalog.tests import real_publication_smoke as smoke
+
+        with tempfile.TemporaryDirectory() as directory:
+            stages = []
+            with mock.patch.object(smoke, "_catalog_fixture", side_effect=LookupError("fixture")):
+                with self.assertRaises(LookupError):
+                    smoke._qualification(
+                        Path(directory), mock.Mock(), lambda name, _revalidate: stages.append(name),
+                    )
+            self.assertEqual(stages, ["setup", "catalog-render"])
+
+    def test_managed_phase_refusals_identify_only_fixed_state_only_boundaries(self) -> None:
+        from types import SimpleNamespace
+        from catalog.tests import real_publication_smoke as smoke
+
+        cases = (
+            ("inventory", "managed-inventory"), ("request", "managed-request"),
+            ("publish", "managed-publish"), ("result-state", "managed-result-state"),
+            ("classifier-call", "managed-classifier"),
+            ("classifier-result", "managed-classifier-result"),
+            ("success", "modified-source"),
+        )
+        class ManagedComplete(BaseException):
+            pass
+
+        for failure, expected in cases:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                entry = SimpleNamespace(catalog_project_id="render-project",
+                    catalog_project_version="1", catalog_project_digest="1" * 64)
+                stages = []
+                def stage(name, revalidate=False):
+                    stages.append((name, revalidate))
+                    if name == "modified-source":
+                        raise ManagedComplete
+                def action(name, result):
+                    if failure == name:
+                        raise LookupError("/private/attacker-material")
+                    return result
+                with mock.patch.object(smoke, "_catalog_fixture", return_value=(
+                            root / "catalog", root / "catalog.json", entry, mock.Mock())), \
+                        mock.patch.object(smoke, "_git", return_value=""), \
+                        mock.patch.object(smoke, "_write_inventory",
+                            side_effect=lambda *_: action("inventory", root / "allowlist")), \
+                        mock.patch.object(smoke, "_request",
+                            side_effect=lambda *_: action("request", object())), \
+                        mock.patch.object(smoke, "_publish_request", side_effect=lambda *_:
+                            action("publish", SimpleNamespace(state=
+                                "custom" if failure == "result-state" else "managed"))), \
+                        mock.patch.object(smoke, "_states", side_effect=lambda *_:
+                            action("classifier-call", {"render-project":
+                                "modified" if failure == "classifier-result" else "managed"})) as classify, \
+                        mock.patch.object(smoke.subprocess, "Popen", side_effect=AssertionError("no spawn")):
+                    with self.assertRaises((LookupError, smoke.SmokeError, ManagedComplete)):
+                        smoke._qualification(root, mock.Mock(), stage)
+                self.assertEqual(stages[-1][0], expected)
+                self.assertEqual(classify.call_count,
+                                 int(failure in {"classifier-call", "classifier-result", "success"}))
+                self.assertEqual(sum(revalidate for _, revalidate in stages),
+                                 4 if failure == "success" else 3)
+                if failure != "success":
+                    self.assertFalse(stages[-1][1])
+                    payload = smoke._worker_failure_payload(5, expected, smoke.SmokeError())
+                    self.assertEqual(payload, f"!5|{expected}|SmokeError|none".encode("ascii"))
+
+    def test_boundary_markers_preserve_twelve_checkpoint_revalidations(self) -> None:
+        import ast
+        import copy
+        from catalog.tests import real_publication_smoke as smoke
+
+        tree = ast.parse(Path(smoke.__file__).read_text(encoding="utf-8"))
+        qualification = copy.deepcopy(next(node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_qualification"))
+        # Execute only the actual marker/checkpoint definitions and calls, never
+        # qualification filesystem, Git, Docker or namespace operations.
+        qualification.body = [node for node in qualification.body if
+            (isinstance(node, ast.FunctionDef) and node.name in {"checkpoint", "boundary"}) or (
+                isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id in {"checkpoint", "boundary"})]
+        worker = next(node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_worker_main")
+        callback = copy.deepcopy(next(node for node in ast.walk(worker)
+            if isinstance(node, ast.FunctionDef) and node.name == "qualification_stage"))
+        factory = ast.parse(
+            "def factory(owned):\n    boundary = 'unknown'\n    return qualification_stage\n"
+        ).body[0]
+        factory.body.insert(1, callback)
+        module = ast.fix_missing_locations(ast.Module(body=[qualification, factory], type_ignores=[]))
+        namespace = {"Path": Path, "_Budget": object}
+        exec(compile(module, "<marker-only-regression>", "exec"), namespace)
+        owned = mock.Mock()
+        actual_stage = namespace["factory"](owned)
+        observed = []
+
+        def record(*args):
+            observed.append(args)
+            actual_stage(*args)
+
+        namespace["_qualification"](object(), mock.Mock(), record)
+        self.assertEqual(owned.revalidate.call_count, 12)
+        self.assertEqual(sum(bool(args[1]) for args in observed), 12)
+        self.assertEqual([args[0] for args in observed if not args[1]], [
+            "catalog-render", "managed-inventory", "managed-request", "managed-publish",
+            "managed-result-state", "managed-classifier", "managed-classifier-result",
+            "custom-render", "conflict-refusal", "backup-evidence", "bundle-restore",
+        ])
 
     def test_supervisor_enforces_first_over_wall_process_fs_and_output(self) -> None:
         from catalog.tests import real_publication_smoke as smoke
