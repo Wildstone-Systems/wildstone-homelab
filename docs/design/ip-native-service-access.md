@@ -128,6 +128,19 @@ manual workflow to exist on the default branch before the first branch trial.
 All existing required jobs remain unchanged; the experiment has no dependency
 on their completion. A direct standalone dispatch is also defined once registered.
 
+Before browser preparation or fixture startup, the hosted job downloads reviewed
+Compose **v2.40.3**, checks SHA-256
+`dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372`, installs
+that identical blob into `/usr/local/lib/docker/cli-plugins/docker-compose` and
+`/usr/libexec/docker/cli-plugins/docker-compose`, compares both installed files,
+and checks both direct versions. It also requires
+`env -u DOCKER_CONFIG HOME=/nonexistent docker compose version --short` to report
+`2.40.3` and invokes the actual `foundation.Runtime().run` version command as
+root with production `SAFE_ENV`. A home-only plugin installation is insufficient:
+production runtime deliberately uses `HOME=/nonexistent` and discards
+`DOCKER_CONFIG`. These installation/version commands run only on the authorized
+disposable hosted runner; local safety tests fake the subprocess boundary.
+
 It refuses non-GitHub-hosted execution before mutation. On its disposable runner,
 it requires no existing containers/canonical `/srv/wildstone`/routing network,
 uses source discovery for an actual RFC1918 address, reserves TCP80/443/8443,

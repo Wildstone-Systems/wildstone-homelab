@@ -30,6 +30,38 @@ class ExperimentTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertIs(experiment.browser_request_allowed(ingress, method, url), allowed)
 
+    def test_hosted_compose_pin_is_system_wide_and_verified_by_actual_runtime(self):
+        from pathlib import Path
+        text = (Path(__file__).resolve().parents[2] / '.github/workflows/ip-service-access.yml').read_text()
+        start = text.find('      - name: Install and verify reviewed system Docker Compose\n')
+        self.assertGreaterEqual(start, 0, 'hosted runtime Compose pin missing')
+        end = text.index('      - name:', start + 10)
+        step = text[start:end]
+        self.assertLess(start, text.index('      - name: Prepare bounded browser dependencies'))
+        for required in (
+            'v=v2.40.3',
+            'dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372',
+            'sha256sum -c -',
+            'sudo install -m 0755 "$download" /usr/local/lib/docker/cli-plugins/docker-compose',
+            'sudo install -m 0755 "$download" /usr/libexec/docker/cli-plugins/docker-compose',
+            'cmp "$download" /usr/local/lib/docker/cli-plugins/docker-compose',
+            'cmp "$download" /usr/libexec/docker/cli-plugins/docker-compose',
+            'test "$(env -u DOCKER_CONFIG HOME=/nonexistent docker compose version --short)" = "${v#v}"',
+            "foundation.Runtime().run(('docker', 'compose', 'version', '--short'))",
+        ):
+            self.assertIn(required, step)
+        self.assertNotIn('$HOME/.docker', step)
+        # Exercise the actual production command/environment seam without Docker.
+        import subprocess
+        from bootstrap import foundation
+        with mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
+                ('docker', 'compose', 'version', '--short'), 0, b'2.40.3\n', b'')) as run:
+            self.assertEqual(foundation.Runtime().run(('docker', 'compose', 'version', '--short')), b'2.40.3\n')
+        self.assertEqual(run.call_args.args[0], ('docker', 'compose', 'version', '--short'))
+        self.assertEqual(run.call_args.kwargs['env'], foundation.SAFE_ENV)
+        self.assertEqual(run.call_args.kwargs['env']['HOME'], '/nonexistent')
+        self.assertNotIn('DOCKER_CONFIG', run.call_args.kwargs['env'])
+
     def test_experiment_is_opt_in_and_uses_extracted_production_imports(self):
         from pathlib import Path
         root = Path(__file__).resolve().parents[2]

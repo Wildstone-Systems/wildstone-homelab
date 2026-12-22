@@ -62,6 +62,32 @@ jobs:
             bootstrap.tests.test_ip_service_experiment bootstrap.tests.test_ip_landing \
             bootstrap.tests.test_foundation_homarr bootstrap.tests.test_foundation_arcane \
             bootstrap.tests.test_minimal_install bootstrap.tests.test_prepared_continuation -q
+      - name: Install and verify reviewed system Docker Compose
+        run: |
+          set -euo pipefail
+          v=v2.40.3
+          download="$IP_NATIVE_SCRATCH/docker-compose"
+          curl -fsSL -o "$download" \
+            "https://github.com/docker/compose/releases/download/$v/docker-compose-linux-x86_64"
+          echo "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372  $download" | sha256sum -c -
+          # Runtime's SAFE_ENV uses HOME=/nonexistent, so a user plugin is not
+          # the selected closure. Reuse the reviewed system-wide fixture pin.
+          sudo install -d -m 0755 /usr/local/lib/docker/cli-plugins /usr/libexec/docker/cli-plugins
+          sudo install -m 0755 "$download" /usr/local/lib/docker/cli-plugins/docker-compose
+          sudo install -m 0755 "$download" /usr/libexec/docker/cli-plugins/docker-compose
+          cmp "$download" /usr/local/lib/docker/cli-plugins/docker-compose
+          cmp "$download" /usr/libexec/docker/cli-plugins/docker-compose
+          test "$(/usr/local/lib/docker/cli-plugins/docker-compose version --short)" = "${v#v}"
+          test "$(/usr/libexec/docker/cli-plugins/docker-compose version --short)" = "${v#v}"
+          test "$(env -u DOCKER_CONFIG HOME=/nonexistent docker compose version --short)" = "${v#v}"
+          # Verify root's actual production argv and exact SAFE_ENV as well;
+          # this command asks only for the plugin version, never the daemon.
+          sudo python3 -B - "$IP_NATIVE_SCRATCH/source" <<'PY'
+          import sys
+          sys.path.insert(0, sys.argv[1])
+          from bootstrap import foundation
+          assert foundation.Runtime().run(('docker', 'compose', 'version', '--short')).strip() == b'2.40.3'
+          PY
       - name: Prepare bounded browser dependencies
         run: |
           set -euo pipefail
