@@ -134,8 +134,8 @@ Dispatch the already registered `architecture.yml` workflow on the reviewed bran
 with `ip_service_access_experiment=true` and
 `expected_source_commit=<full exact 40-character dispatched commit>`.
 Leave `development_experiment=false` and `verify_owned_recreation=false`.
-Its independent `ip-native-development` job calls
-`.github/workflows/ip-service-access.yml` / `ip-native-experiment` with explicit
+Its independent `hostname-native-development` job calls
+`.github/workflows/ip-service-access.yml` / `hostname-native-experiment` with explicit
 `confirm_disposable_runner=true`. This wrapper avoids requiring a new standalone
 manual workflow to exist on the default branch before the first branch trial.
 All existing required jobs remain unchanged; the experiment has no dependency
@@ -156,7 +156,7 @@ disposable hosted runner; local safety tests fake the subprocess boundary.
 
 It refuses non-GitHub-hosted execution before mutation. On its disposable runner,
 it requires no existing containers/canonical `/srv/wildstone`/routing network,
-uses source discovery for an actual RFC1918 address, reserves TCP80/443/8443,
+uses source discovery for an actual RFC1918 address, reserves TCP80/443,
 builds and extracts the exact commit's development archive, and imports production
 code **from that extraction**, not checkout. It prepares explicit disposable
 fixture storage/secrets (not a full custody installation), starts the three real

@@ -404,7 +404,7 @@ class Runtime:
         This proves routing/trust, not that household DNS or client trust is set.
         No redirects, proxies, alternate authorities or insecure TLS fallback.
         """
-        host = 'auth.wildstone.home.arpa'
+        host = route_inventory()['auth'].host
         issuer = 'https://' + host
         trust = _layout(settings).repo / 'platform/caddy/wildstone-local-root.crt'
         try:
@@ -614,18 +614,28 @@ def _route_manifest():
     ))
 
 
+def route_inventory(manifest=None):
+    """Export one validated manifest snapshot keyed by required route name."""
+    snapshot = _route_manifest() if manifest is None else manifest
+    inventory = {route.name: route for route in snapshot.routes}
+    if len(inventory) != len(snapshot.routes) or set(inventory) != {'auth', 'homarr', 'arcane'}:
+        raise FoundationError('foundation route inventory conflict')
+    return inventory
+
+
 def service_origins(settings, *, manifest=None):
     """Source-owned authentication/origin policy, never arbitrary browser input."""
     routes.validate_ingress_address(settings.ingress)
     if settings.access_profile not in ('hostname-native', 'commissioned-oidc'):
         raise FoundationError('unknown foundation access profile')
-    hosts = {route.name: route.host for route in (manifest or _route_manifest()).routes}
-    return {name: 'https://' + hosts[name] for name in ('homarr', 'arcane')}
+    inventory = route_inventory(manifest)
+    return {name: 'https://' + inventory[name].host for name in ('homarr', 'arcane')}
 
 
 def naming_handoff(settings):
     """Return terminal/link/DNS naming from one manifest snapshot."""
     manifest = _route_manifest()
+    route_inventory(manifest)
     address = routes.validate_ingress_address(settings.ingress)
     return {
         'origins': service_origins(settings, manifest=manifest),
@@ -639,9 +649,11 @@ def _layout(settings):
                               settings.root / 'run/wildstone/secrets')
 
 
-def _configuration(settings):
+def _configuration(settings, *, manifest=None):
+    manifest = _route_manifest() if manifest is None else manifest
+    route_inventory(manifest)
     address = routes.validate_ingress_address(settings.ingress)
-    origins = service_origins(settings)
+    origins = service_origins(settings, manifest=manifest)
     subnet = ipaddress.IPv4Network(settings.routing_subnet, strict=True)
     if not any(subnet.subnet_of(net) for net in routes.PRIVATE_IPV4_NETWORKS):
         raise FoundationError('routing subnet must be RFC1918')
@@ -655,7 +667,6 @@ def _configuration(settings):
             c not in '/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-' for c in str(root)):
         raise FoundationError('unsafe root')
     layout = _layout(settings)
-    manifest = _route_manifest()
     config = {layout.repo / 'projects' / project / 'compose.yaml':
               (SOURCE / 'platform' / project / 'compose.yaml').read_bytes()
               for project in ('identity', 'caddy', 'homarr', 'arcane')}
@@ -717,14 +728,15 @@ def _configuration(settings):
 
 def plan(settings):
     """Read-only, exact-input/config-byte-bound approval; no tool acquisition."""
-    config = _configuration(settings)
+    manifest = _route_manifest()
+    inventory = route_inventory(manifest)
+    config = _configuration(settings, manifest=manifest)
     payload = json.dumps({str(path): hashlib.sha256(value).hexdigest()
                           for path, value in sorted(config.items())}, sort_keys=True).encode()
     # Include network/ownership even when a future canonical Compose stops using one.
     payload += repr(settings).encode()
     payload += hashlib.sha256(Path(__file__).read_bytes()).digest()
     layout = _layout(settings)
-    manifest = _route_manifest()
     dns_records = routes.render_dnsmasq_fragment(
         manifest, routes.validate_ingress_address(settings.ingress))
     return {'approval': hashlib.sha256(payload).hexdigest(),
@@ -742,8 +754,8 @@ def plan(settings):
             'routing_subnet': settings.routing_subnet,
             'landing_url': 'http://' + settings.ingress + '/',
             'access_profile': settings.access_profile,
-            'hostname_inventory': {route.name: route.host for route in manifest.routes},
-            'service_origins': service_origins(settings),
+            'hostname_inventory': {name: route.host for name, route in inventory.items()},
+            'service_origins': service_origins(settings, manifest=manifest),
             'dns_records': dns_records,
             'ingress_tcp_ports': [80, 443],
             'landing_scope': 'read-only numeric bootstrap; named HTTPS requires private DNS and verified client CA trust',

@@ -1,8 +1,11 @@
 """Hostname-native service access contracts; no runtime effects."""
 from pathlib import Path
+import json
 import unittest
+from unittest import mock
 
-from bootstrap import foundation
+from bootstrap import foundation, install
+from bootstrap.tests import installer_guest
 
 
 class HostnameAccessTests(unittest.TestCase):
@@ -101,6 +104,81 @@ class HostnameAccessTests(unittest.TestCase):
         self.assertEqual({80, 443}, {entry['port'] for entry in policy['planned_ports']
             if entry['protocol'] == 'tcp'
             and entry['expected_compose_project'] == 'wildstone-caddy'})
+
+    def test_alternate_manifest_drives_every_hostname_consumer_without_default_leakage(self):
+        manifest = foundation.routes.Manifest(1, 'internal', (
+            foundation.routes.Route('auth', 'login.fixture.internal', 'wildstone-auth:9091'),
+            foundation.routes.Route('homarr', 'home.fixture.internal', 'household-hub:7575'),
+            foundation.routes.Route('arcane', 'manager.fixture.internal', 'wildstone-arcane:3552'),
+        ))
+        old_names = ('auth.wildstone.home.arpa', 'wildstone.home.arpa',
+                     'arcane.wildstone.home.arpa')
+        settings = self.settings()
+
+        issuer = 'https://login.fixture.internal'
+        documents = [
+            {'issuer': issuer, 'jwks_uri': issuer + '/jwks'},
+            {'keys': [{
+                'kty': 'RSA', 'alg': 'RS256', 'use': 'sig', 'kid': 'fixture',
+                'n': 'REPLACED-modulus', 'e': 'AQAB'}]},
+        ]
+        connection_hosts = []
+        requests = []
+
+        class Response:
+            status = 200
+            def __init__(self, document): self.document = document
+            def read(self, _limit): return json.dumps(self.document).encode()
+
+        class Connection:
+            def __init__(self, host, port, *, context, timeout):
+                connection_hosts.append((host, port, context, timeout))
+                self.sock = None
+            def request(self, method, path, headers):
+                requests.append((method, path, headers, connection_hosts[-1][0]))
+            def getresponse(self): return Response(documents.pop(0))
+            def close(self): pass
+
+        wires = [mock.MagicMock(), mock.MagicMock()]
+        context = mock.Mock()
+        context.wrap_socket.side_effect = wires
+
+        with mock.patch.object(foundation, '_route_manifest', return_value=manifest), \
+                mock.patch.object(foundation.ssl, 'create_default_context', return_value=context), \
+                mock.patch.object(foundation.socket, 'create_connection', side_effect=wires), \
+                mock.patch.object(foundation.http.client, 'HTTPSConnection', Connection):
+            inventory = foundation.route_inventory()
+            self.assertEqual(set(inventory), {'auth', 'homarr', 'arcane'})
+            config = foundation._configuration(settings)
+            naming = foundation.naming_handoff(settings)
+            installed = manifest
+            install._verify_installed_routes(settings, installed, {
+                'homarr': {'route': 'https://home.fixture.internal'},
+                'arcane': {'route': 'https://manager.fixture.internal'},
+            })
+            self.assertEqual(foundation.Runtime().probe_issuer(settings),
+                             {'issuer': issuer, 'jwks_verified': True})
+            self.assertEqual(installer_guest.route_hosts(foundation), (
+                'home.fixture.internal', 'login.fixture.internal',
+                'manager.fixture.internal'))
+            self.assertEqual(installer_guest.homarr_route_host(foundation),
+                             'home.fixture.internal')
+
+        routed_names = {'Caddyfile', 'dnsmasq.conf', 'routes.json'}
+        routed_config = [value for path, value in config.items()
+                         if path.name in routed_names or
+                         str(path).endswith(('projects/homarr/.env', 'projects/arcane/.env'))]
+        rendered = b'\n'.join(routed_config).decode('utf-8', 'replace')
+        closed = json.dumps({'naming': naming, 'requests': requests}, sort_keys=True,
+                            default=lambda _value: 'REPLACED-context')
+        self.assertIn('host-record=home.fixture.internal,192.168.50.10', closed)
+        self.assertEqual([entry[0] for entry in connection_hosts],
+                         ['login.fixture.internal', 'login.fixture.internal'])
+        self.assertTrue(all(entry[3] == 'login.fixture.internal' for entry in requests))
+        self.assertEqual([call.kwargs['server_hostname'] for call in context.wrap_socket.call_args_list],
+                         ['login.fixture.internal', 'login.fixture.internal'])
+        for old in old_names:
+            self.assertNotIn(old, rendered + closed)
 
 
 if __name__ == '__main__':

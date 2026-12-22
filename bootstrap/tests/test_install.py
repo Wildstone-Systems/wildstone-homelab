@@ -853,7 +853,7 @@ class InstallCliTests(unittest.TestCase):
             'platform/identity/compose.yaml', 'platform/caddy/compose.yaml',
             'platform/arcane/compose.yaml', 'platform/homarr/compose.yaml',
             'separate local administrator', 'Recovery: incomplete',
-            'https://wildstone.home.arpa/', 'https://arcane.wildstone.home.arpa/',
+            'manifest-owned Homarr HTTPS route', 'manifest-owned Arcane HTTPS route',
             'native credentials', 'not installed',
         ):
             self.assertIn(text, result.stdout)

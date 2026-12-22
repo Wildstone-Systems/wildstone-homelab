@@ -16,6 +16,7 @@ directory. Browser-only host resolver rules map both canonical hosts to owned
 writes only closed facts; it never exports cookie values or request headers.
 """
 import argparse
+from contextlib import ExitStack, contextmanager
 import http.server
 from importlib.metadata import version
 import json
@@ -33,6 +34,10 @@ HOST_MAP = {
     'wildstone.home.arpa': '127.0.0.1',
 }
 COOKIE_NAMES = ('__Host-token', '__Host-token.1', '__Secure-refresh')
+COOKIE_ATTRIBUTES = (
+    'Secure', 'HttpOnly', 'host-only', 'Path=/', 'Path=/api/auth',
+    'SameSite=Lax:access/chunks', 'SameSite=Strict:refresh',
+)
 EVIDENCE_FIELDS = (
     'schema_version', 'same_host_port_leak_demonstrated',
     'distinct_host_isolation_demonstrated', 'same_ip_mapping_used',
@@ -76,12 +81,53 @@ class _Backend(http.server.BaseHTTPRequestHandler):
 
 def _server(cert, key):
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Backend)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(certfile=cert, keyfile=key)
-    server.socket = context.wrap_socket(server.socket, server_side=True)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server, thread
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certfile=cert, keyfile=key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread
+    except BaseException:
+        server.server_close()
+        raise
+
+
+def _stop_server(server, thread):
+    failure = None
+    try:
+        server.shutdown()
+    except BaseException as error:
+        failure = error
+    try:
+        server.server_close()
+    except BaseException as error:
+        failure = failure or error
+    try:
+        thread.join(timeout=5)
+    except BaseException as error:
+        failure = failure or error
+    if thread.is_alive():
+        raise RuntimeError('owned cookie fixture listener did not stop')
+    if failure is not None:
+        raise RuntimeError('owned cookie fixture listener cleanup failed') from failure
+
+
+@contextmanager
+def _owned_servers(cert, key, *, factory=_server):
+    with ExitStack() as cleanup:
+        listeners = []
+        for _ in range(2):
+            server, thread = factory(cert, key)
+            cleanup.callback(_stop_server, server, thread)
+            listeners.append((server, thread))
+        yield listeners
+
+
+def _closed_cookie_metadata(cookies):
+    """Reduce browser cookies to fixed non-value boundary facts."""
+    return {(item['name'], item['domain'], item['path'], item['secure'],
+             item['httpOnly'], item['sameSite']) for item in cookies}
 
 
 def _install_private_trust(home, ca):
@@ -114,67 +160,66 @@ def run(ca, cert, key, browser_home):
         raise RuntimeError('certutil from libnss3-tools required')
     from playwright.sync_api import sync_playwright
 
-    first, first_thread = _server(cert, key)
-    second, second_thread = _server(cert, key)
     previous_home = os.environ.get('HOME')
     try:
-        browser_home.mkdir(mode=0o700)
-        os.environ['HOME'] = str(browser_home)
-        _install_private_trust(browser_home, ca)
-        ports = {first.server_port, second.server_port}
-        rules = ','.join('MAP ' + host + ' ' + address for host, address in HOST_MAP.items())
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(
-                headless=True, args=['--host-resolver-rules=' + rules])
-            try:
-                context = browser.new_context()
+        with _owned_servers(cert, key) as listeners:
+            (first, _), (second, _) = listeners
+            browser_home.mkdir(mode=0o700)
+            os.environ['HOME'] = str(browser_home)
+            _install_private_trust(browser_home, ca)
+            ports = {first.server_port, second.server_port}
+            rules = ','.join('MAP ' + host + ' ' + address for host, address in HOST_MAP.items())
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(
+                    headless=True, args=['--host-resolver-rules=' + rules])
+                try:
+                    context = browser.new_context()
 
-                def restrict_to_owned_fixture(route):
-                    target = urlsplit(route.request.url)
-                    if (route.request.method == 'GET' and target.scheme == 'https' and
-                            target.hostname in HOST_MAP and target.port in ports and
-                            target.path in ('/set', '/api/auth/fixture')):
-                        route.continue_()
-                    else:
-                        route.abort()
+                    def restrict_to_owned_fixture(route):
+                        target = urlsplit(route.request.url)
+                        if (route.request.method == 'GET' and target.scheme == 'https' and
+                                target.hostname in HOST_MAP and target.port in ports and
+                                target.path in ('/set', '/api/auth/fixture')):
+                            route.continue_()
+                        else:
+                            route.abort()
 
-                context.route('**/*', restrict_to_owned_fixture)
-                page = context.new_page()
-                page.set_default_timeout(15000)
-                arcane = 'arcane.wildstone.home.arpa'
-                homarr = 'wildstone.home.arpa'
-                set_result = _closed_json(page.goto(
-                    f'https://{arcane}:{first.server_port}/set', wait_until='load'))
-                if set_result != {'synthetic_cookie_metadata_set': True}:
-                    raise RuntimeError('owned browser cookie setup failed')
+                    context.route('**/*', restrict_to_owned_fixture)
+                    page = context.new_page()
+                    page.set_default_timeout(15000)
+                    arcane = 'arcane.wildstone.home.arpa'
+                    homarr = 'wildstone.home.arpa'
+                    set_result = _closed_json(page.goto(
+                        f'https://{arcane}:{first.server_port}/set', wait_until='load'))
+                    if set_result != {'synthetic_cookie_metadata_set': True}:
+                        raise RuntimeError('owned browser cookie setup failed')
 
-                # Browser metadata proves Secure/HttpOnly/path and host-only setup;
-                # values are neither compared nor included in the result.
-                cookies = context.cookies()
-                metadata = {(item['name'], item['domain'], item['path'],
-                             item['secure'], item['httpOnly']) for item in cookies}
-                expected_metadata = {
-                    ('__Host-token', arcane, '/', True, True),
-                    ('__Host-token.1', arcane, '/', True, True),
-                    ('__Secure-refresh', arcane, '/api/auth', True, True),
-                }
-                if metadata != expected_metadata:
-                    raise RuntimeError('owned browser cookie metadata assertion failed')
+                    # Browser metadata proves Secure/HttpOnly/path, SameSite and
+                    # host-only setup; values never enter the closed evidence.
+                    cookies = context.cookies()
+                    metadata = _closed_cookie_metadata(cookies)
+                    expected_metadata = {
+                        ('__Host-token', arcane, '/', True, True, 'Lax'),
+                        ('__Host-token.1', arcane, '/', True, True, 'Lax'),
+                        ('__Secure-refresh', arcane, '/api/auth', True, True, 'Strict'),
+                    }
+                    if metadata != expected_metadata:
+                        raise RuntimeError('owned browser cookie metadata assertion failed')
 
-                same_host = _closed_json(page.goto(
-                    f'https://{arcane}:{second.server_port}/api/auth/fixture', wait_until='load'))
-                distinct_host = _closed_json(page.goto(
-                    f'https://{homarr}:{second.server_port}/api/auth/fixture', wait_until='load'))
-                if same_host != {
-                        'expected_cookie_set_received': True,
-                        'wrong_backend_cookie_absent': False,
-                } or distinct_host != {
-                        'expected_cookie_set_received': False,
-                        'wrong_backend_cookie_absent': True,
-                }:
-                    raise RuntimeError('owned browser cookie boundary assertion failed')
-            finally:
-                browser.close()
+                    same_host = _closed_json(page.goto(
+                        f'https://{arcane}:{second.server_port}/api/auth/fixture', wait_until='load'))
+                    distinct_host = _closed_json(page.goto(
+                        f'https://{homarr}:{second.server_port}/api/auth/fixture', wait_until='load'))
+                    if same_host != {
+                            'expected_cookie_set_received': True,
+                            'wrong_backend_cookie_absent': False,
+                    } or distinct_host != {
+                            'expected_cookie_set_received': False,
+                            'wrong_backend_cookie_absent': True,
+                    }:
+                        raise RuntimeError('owned browser cookie boundary assertion failed')
+                finally:
+                    browser.close()
         return {
             'schema_version': 2,
             'same_host_port_leak_demonstrated': True,
@@ -183,17 +228,14 @@ def run(ca, cert, key, browser_home):
             'wrong_backend_cookie_absent': True,
             'ca_verification': 'normal-browser-nss',
             'cookie_names': list(COOKIE_NAMES),
-            'cookie_attributes': ['Secure', 'HttpOnly', 'host-only', 'Path=/', 'Path=/api/auth'],
+            'cookie_attributes': list(COOKIE_ATTRIBUTES),
         }
     finally:
         if previous_home is None:
             os.environ.pop('HOME', None)
         else:
             os.environ['HOME'] = previous_home
-        for server, thread in ((first, first_thread), (second, second_thread)):
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=5)
+
 
 
 def main(argv=None):

@@ -402,7 +402,7 @@ class CatalogCIContracts(unittest.TestCase):
                 check(step.replace(old, new))
 
     def test_partitioning_does_not_change_required_jobs_or_downstream_order(self) -> None:
-        self.assertEqual(set(self.jobs), REQUIRED_JOBS | {'catalog-development-experiment', 'ip-native-development'})
+        self.assertEqual(set(self.jobs), REQUIRED_JOBS | {'catalog-development-experiment', 'hostname-native-development'})
         block = self.jobs['catalog']
         self.assertRegex(block, r'(?m)^    timeout-minutes: 90$')
         names = [
@@ -586,6 +586,15 @@ class DevelopmentExperimentCIContracts(unittest.TestCase):
             with self.subTest(job=job):
                 self.assertNotRegex(self.jobs[job], r'(?m)^    (if|needs):')
         self.assertIn('timeout-minutes: 90', self.jobs['catalog'])
+
+    def test_hostname_native_experiment_labels_replace_active_ip_native_labels(self) -> None:
+        reusable = (ROOT / '.github/workflows/ip-service-access.yml').read_text(encoding='utf-8')
+        self.assertIn('hostname-native-development', reusable)
+        self.assertIn('hostname-native-experiment', reusable)
+        self.assertIn('HOSTNAME_NATIVE_SCRATCH', reusable)
+        self.assertNotIn('ip-native-development', self.text + reusable)
+        self.assertNotIn('ip-native-experiment', self.text + reusable)
+        self.assertNotIn('IP_NATIVE_', reusable)
 
 
 if __name__ == "__main__":

@@ -318,7 +318,7 @@ class DiagnosticTests(unittest.TestCase):
                 (evidence / 'report.json').write_text(json.dumps(value))
                 output = io.StringIO()
                 outputs.append(output)
-                with mock.patch.dict(os.environ, {'IP_NATIVE_SCRATCH': directory}), \
+                with mock.patch.dict(os.environ, {'HOSTNAME_NATIVE_SCRATCH': directory}), \
                         contextlib.redirect_stdout(output):
                     exec(compile(code, '<closed-workflow-validator>', 'exec'), {})
                 return output.getvalue()

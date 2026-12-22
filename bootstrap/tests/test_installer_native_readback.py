@@ -172,6 +172,11 @@ class ProofWelcomeTests(unittest.TestCase):
             'local_auth_enabled': True, 'oidc_disabled': True}
         foundation.Runtime.return_value.lldap_handoff.return_value = {'private_ui_verified': True}
         foundation._module.return_value = object()
+        foundation.route_inventory.return_value = {
+            'homarr': SimpleNamespace(host='wildstone.home.arpa'),
+            'auth': SimpleNamespace(host='auth.wildstone.home.arpa'),
+            'arcane': SimpleNamespace(host='arcane.wildstone.home.arpa'),
+        }
         for pending, receipt_exists in ((False, False), (True, False), (True, True)):
             with self.subTest(pending=pending, receipt=receipt_exists), ExitStack() as stack:
                 fake_path('/var/lib/wildstone/homarr-onboarding/receipt.json').exists.return_value = receipt_exists

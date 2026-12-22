@@ -16,11 +16,11 @@ on:
         type: boolean
         default: false
       ip_service_access_experiment:
-        description: Authorize isolated hosted IP-native Homarr/Arcane development experiment (not release qualification)
+        description: Authorize isolated hosted hostname-native Homarr/Arcane development experiment (not release qualification)
         type: boolean
         default: false
       expected_source_commit:
-        description: Exact reviewed SHA required for the IP-native development experiment
+        description: Exact reviewed SHA required for the hostname-native development experiment
         type: string
         default: ''
       verify_owned_recreation:
@@ -36,7 +36,7 @@ permissions:
   contents: read
 
 jobs:
-  ip-native-development:
+  hostname-native-development:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.ip_service_access_experiment }}
     uses: ./.github/workflows/ip-service-access.yml
     with:
