@@ -1,26 +1,32 @@
 #!/usr/bin/env python3
-"""Opt-in owned TLS fixture for host-only cookie isolation.
+"""Opt-in Chromium proof for host-only cookie isolation on owned loopback TLS.
 
-Run only with an owned certificate/key whose SANs cover both fixture names:
+Prerequisites are the reviewed Playwright 1.66.1 Python package, its matching
+Playwright Chromium installation, and ``certutil`` from ``libnss3-tools``. Create
+an owned CA and leaf certificate whose SANs contain both canonical hosts, then run:
 
   python3 -B -m bootstrap.tests.real_hostname_cookie_scope \
-    --authorize-owned-fixture --ca fixture-ca.crt --cert fixture.crt \
-    --key fixture.key --evidence NEW_EMPTY_DIRECTORY
+    --authorize-owned-browser-fixture --ca fixture-ca.crt --cert fixture.crt \
+    --key fixture.key --evidence NEW_NONEXISTENT_DIRECTORY
 
-The fixture binds loopback only, maps both names to 127.0.0.1 inside this process,
-uses normal CA/hostname verification, and writes only closed facts. It never logs
-cookie values or request headers and does not inspect real browser/account state.
+The explicit authorization permits two loopback-only HTTPS listeners, a pinned
+headless Chromium process, and a private NSS database below the new evidence
+directory. Browser-only host resolver rules map both canonical hosts to owned
+127.0.0.1 listeners. TLS and hostname validation remain enabled. The fixture
+writes only closed facts; it never exports cookie values or request headers.
 """
 import argparse
-import http.client
-import http.cookiejar
 import http.server
+from importlib.metadata import version
 import json
+import os
 from pathlib import Path
-import socket
+import shutil
 import ssl
+import subprocess
 import threading
-import urllib.request
+from urllib.parse import urlsplit
+
 
 HOST_MAP = {
     'arcane.wildstone.home.arpa': '127.0.0.1',
@@ -33,46 +39,33 @@ EVIDENCE_FIELDS = (
     'wrong_backend_cookie_absent', 'ca_verification', 'cookie_names',
     'cookie_attributes',
 )
-
-
-def _cookie(name, host, path):
-    return http.cookiejar.Cookie(
-        version=0, name=name, value='REPLACED-synthetic-cookie',
-        port=None, port_specified=False, domain=host, domain_specified=False,
-        domain_initial_dot=False, path=path, path_specified=True,
-        secure=True, expires=None, discard=True, comment=None,
-        comment_url=None, rest={'HttpOnly': None, 'SameSite': 'Lax'},
-        rfc2109=False,
-    )
-
-
-def synthetic_jar(host):
-    jar = http.cookiejar.CookieJar()
-    jar.set_cookie(_cookie('__Host-token', host, '/'))
-    jar.set_cookie(_cookie('__Host-token.1', host, '/'))
-    refresh = _cookie('__Secure-refresh', host, '/api/auth')
-    refresh._rest['SameSite'] = 'Strict'
-    jar.set_cookie(refresh)
-    return jar
-
-
-def selected_names(jar, url):
-    request = urllib.request.Request(url)
-    jar.add_cookie_header(request)
-    raw = request.get_header('Cookie', '')
-    return tuple(sorted(part.split('=', 1)[0] for part in raw.split('; ') if part))
+_SYNTHETIC_VALUE = 'REPLACED-owned-browser-cookie'
 
 
 class _Backend(http.server.BaseHTTPRequestHandler):
-    expected_absent = False
-    observation = None
-
     def do_GET(self):
-        names = {part.split('=', 1)[0] for part in self.headers.get('Cookie', '').split('; ') if '=' in part}
-        type(self).observation = not bool(names.intersection(COOKIE_NAMES))
-        body = json.dumps({'wrong_backend_cookie_absent': type(self).observation}, sort_keys=True).encode()
-        self.send_response(200)
+        if self.path == '/set':
+            body = json.dumps({'synthetic_cookie_metadata_set': True}).encode()
+            self.send_response(200)
+            for name in COOKIE_NAMES[:2]:
+                self.send_header('Set-Cookie',
+                                 f'{name}={_SYNTHETIC_VALUE}; Secure; HttpOnly; SameSite=Lax; Path=/')
+            self.send_header('Set-Cookie',
+                             f'{COOKIE_NAMES[2]}={_SYNTHETIC_VALUE}; Secure; HttpOnly; SameSite=Strict; Path=/api/auth')
+        elif self.path == '/api/auth/fixture':
+            # Observe only fixed names and immediately reduce them to closed facts.
+            names = {part.split('=', 1)[0] for part in
+                     self.headers.get('Cookie', '').split('; ') if '=' in part}
+            body = json.dumps({
+                'expected_cookie_set_received': names.intersection(COOKIE_NAMES) == set(COOKIE_NAMES),
+                'wrong_backend_cookie_absent': not bool(names.intersection(COOKIE_NAMES)),
+            }, sort_keys=True).encode()
+            self.send_response(200)
+        else:
+            body = b''
+            self.send_response(404)
         self.send_header('Content-Type', 'application/json')
+        self.send_header('Cache-Control', 'no-store')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -91,74 +84,141 @@ def _server(cert, key):
     return server, thread
 
 
-def _owned_request(host, port, jar, ca):
-    context = ssl.create_default_context()
-    context.load_verify_locations(cafile=ca)
-    request = urllib.request.Request(f'https://{host}:{port}/api/auth/fixture')
-    jar.add_cookie_header(request)
-    raw = socket.create_connection((HOST_MAP[host], port), timeout=5)
-    connection = http.client.HTTPSConnection(host, port, context=context, timeout=5)
-    try:
-        connection.sock = context.wrap_socket(raw, server_hostname=host)
-        headers = {'Host': host}
-        cookie = request.get_header('Cookie')
-        if cookie:
-            headers['Cookie'] = cookie
-        connection.request('GET', '/api/auth/fixture', headers=headers)
-        response = connection.getresponse()
-        body = response.read(1025)
-        if response.status != 200 or len(body) > 1024:
-            raise RuntimeError('owned cookie fixture request failed')
-        return json.loads(body)
-    finally:
-        connection.close()
+def _install_private_trust(home, ca):
+    database = home / '.pki/nssdb'
+    database.mkdir(parents=True, mode=0o700)
+    commands = (
+        ('certutil', '-N', '-d', 'sql:' + str(database), '--empty-password'),
+        ('certutil', '-A', '-d', 'sql:' + str(database), '-n',
+         'wildstone-owned-cookie-fixture', '-t', 'CT,C,C', '-i', str(ca)),
+    )
+    for command in commands:
+        subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=15)
 
 
-def run(ca, cert, key):
+def _closed_json(response):
+    if response is None or response.status != 200:
+        raise RuntimeError('owned browser cookie fixture request failed')
+    document = response.json()
+    if not isinstance(document, dict):
+        raise RuntimeError('owned browser cookie fixture response invalid')
+    return document
+
+
+def run(ca, cert, key, browser_home):
+    if version('playwright') != '1.66.1':
+        raise RuntimeError('reviewed Playwright 1.66.1 required')
+    if shutil.which('certutil') is None:
+        raise RuntimeError('certutil from libnss3-tools required')
+    from playwright.sync_api import sync_playwright
+
     first, first_thread = _server(cert, key)
     second, second_thread = _server(cert, key)
+    previous_home = os.environ.get('HOME')
     try:
-        old = synthetic_jar('127.0.0.1')
-        old_result = _owned_request('arcane.wildstone.home.arpa', first.server_port,
-                                    synthetic_jar('arcane.wildstone.home.arpa'), ca)
-        # The cookie-jar fact below is the historical same-host/different-port proof;
-        # the two TLS requests separately prove the backend-observed isolation result.
-        same_port_leak = bool(selected_names(old, f'https://127.0.0.1:{second.server_port}/'))
-        isolated = _owned_request('wildstone.home.arpa', second.server_port,
-                                  synthetic_jar('arcane.wildstone.home.arpa'), ca)
-        absent = isolated == {'wrong_backend_cookie_absent': True}
-        if old_result != {'wrong_backend_cookie_absent': False} or not same_port_leak or not absent:
-            raise RuntimeError('owned cookie fixture assertion failed')
+        browser_home.mkdir(mode=0o700)
+        os.environ['HOME'] = str(browser_home)
+        _install_private_trust(browser_home, ca)
+        ports = {first.server_port, second.server_port}
+        rules = ','.join('MAP ' + host + ' ' + address for host, address in HOST_MAP.items())
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                headless=True, args=['--host-resolver-rules=' + rules])
+            try:
+                context = browser.new_context()
+
+                def restrict_to_owned_fixture(route):
+                    target = urlsplit(route.request.url)
+                    if (route.request.method == 'GET' and target.scheme == 'https' and
+                            target.hostname in HOST_MAP and target.port in ports and
+                            target.path in ('/set', '/api/auth/fixture')):
+                        route.continue_()
+                    else:
+                        route.abort()
+
+                context.route('**/*', restrict_to_owned_fixture)
+                page = context.new_page()
+                page.set_default_timeout(15000)
+                arcane = 'arcane.wildstone.home.arpa'
+                homarr = 'wildstone.home.arpa'
+                set_result = _closed_json(page.goto(
+                    f'https://{arcane}:{first.server_port}/set', wait_until='load'))
+                if set_result != {'synthetic_cookie_metadata_set': True}:
+                    raise RuntimeError('owned browser cookie setup failed')
+
+                # Browser metadata proves Secure/HttpOnly/path and host-only setup;
+                # values are neither compared nor included in the result.
+                cookies = context.cookies()
+                metadata = {(item['name'], item['domain'], item['path'],
+                             item['secure'], item['httpOnly']) for item in cookies}
+                expected_metadata = {
+                    ('__Host-token', arcane, '/', True, True),
+                    ('__Host-token.1', arcane, '/', True, True),
+                    ('__Secure-refresh', arcane, '/api/auth', True, True),
+                }
+                if metadata != expected_metadata:
+                    raise RuntimeError('owned browser cookie metadata assertion failed')
+
+                same_host = _closed_json(page.goto(
+                    f'https://{arcane}:{second.server_port}/api/auth/fixture', wait_until='load'))
+                distinct_host = _closed_json(page.goto(
+                    f'https://{homarr}:{second.server_port}/api/auth/fixture', wait_until='load'))
+                if same_host != {
+                        'expected_cookie_set_received': True,
+                        'wrong_backend_cookie_absent': False,
+                } or distinct_host != {
+                        'expected_cookie_set_received': False,
+                        'wrong_backend_cookie_absent': True,
+                }:
+                    raise RuntimeError('owned browser cookie boundary assertion failed')
+            finally:
+                browser.close()
         return {
-            'schema_version': 1,
+            'schema_version': 2,
             'same_host_port_leak_demonstrated': True,
             'distinct_host_isolation_demonstrated': True,
             'same_ip_mapping_used': True,
             'wrong_backend_cookie_absent': True,
-            'ca_verification': 'normal',
+            'ca_verification': 'normal-browser-nss',
             'cookie_names': list(COOKIE_NAMES),
             'cookie_attributes': ['Secure', 'HttpOnly', 'host-only', 'Path=/', 'Path=/api/auth'],
         }
     finally:
+        if previous_home is None:
+            os.environ.pop('HOME', None)
+        else:
+            os.environ['HOME'] = previous_home
         for server, thread in ((first, first_thread), (second, second_thread)):
-            server.shutdown(); server.server_close(); thread.join(timeout=5)
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--authorize-owned-fixture', action='store_true')
-    parser.add_argument('--ca', required=True)
-    parser.add_argument('--cert', required=True)
-    parser.add_argument('--key', required=True)
+    parser.add_argument('--authorize-owned-browser-fixture', action='store_true')
+    parser.add_argument('--ca', required=True, type=Path)
+    parser.add_argument('--cert', required=True, type=Path)
+    parser.add_argument('--key', required=True, type=Path)
     parser.add_argument('--evidence', type=Path, required=True)
     args = parser.parse_args(argv)
-    if not args.authorize_owned_fixture:
-        parser.error('explicit owned-fixture authorization required')
-    if args.evidence.exists() or not all(Path(item).is_file() for item in (args.ca, args.cert, args.key)):
+    if not args.authorize_owned_browser_fixture:
+        parser.error('explicit owned-browser-fixture authorization required')
+    if args.evidence.exists() or not all(item.is_file() for item in (args.ca, args.cert, args.key)):
         parser.error('new evidence directory and owned TLS files required')
-    result = run(args.ca, args.cert, args.key)
     args.evidence.mkdir(mode=0o700)
-    (args.evidence / 'cookie-scope.json').write_text(json.dumps(result, sort_keys=True) + '\n')
+    try:
+        result = run(args.ca.absolute(), args.cert.absolute(), args.key.absolute(),
+                     args.evidence / 'browser-home')
+        if set(result) != set(EVIDENCE_FIELDS):
+            raise RuntimeError('owned browser cookie evidence closure failed')
+        (args.evidence / 'cookie-scope.json').write_text(
+            json.dumps(result, sort_keys=True) + '\n')
+    except BaseException:
+        # Keep private browser state for inspection, but never publish partial proof.
+        raise
     return 0
 
 

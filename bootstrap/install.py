@@ -578,9 +578,9 @@ def _setup(policy_path=None, *, _commission=False, details=False):
         print = report_output
         if not _commission:
             if basic_ready:
+                naming = foundation.naming_handoff(settings)
                 ui.success(verified, ingress=settings.ingress,
-                           origins=foundation.service_origins(settings),
-                           dns_records=foundation.plan(settings)['dns_records'])
+                           origins=naming['origins'], dns_records=naming['dns_records'])
             else:
                 ui.failure(ui.failed_stage or (attempted if attempted != 'none' else 'inspection or approval'), verified)
                 ui.report('Boot gate: installed/enabled offline; cold-boot qualification remains outstanding.'

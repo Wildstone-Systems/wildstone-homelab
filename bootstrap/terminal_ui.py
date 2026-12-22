@@ -120,10 +120,15 @@ class Terminal:
 
     def preview(self):
         """Renderer demonstration only: no host adapters, input, probes or writes."""
+        from pathlib import Path
+        from bootstrap import foundation
+        settings = foundation.Settings(Path('/opt/wildstone-preview'),
+                                       '192.168.50.10', '10.71.0.0/24', 10001, 10001)
+        naming = foundation.naming_handoff(settings)
         self.welcome(preview=True)
         self.text('SIMULATED sample, not host status. No host inspection, downloads, files, credentials or approval. This command records no approval and cannot install anything.')
         self.deployment_summary('192.168.50.10 (example)', '10.71.0.0/24 (example)',
-                                10001, 10001, 5)
+                                10001, 10001, 5, **naming)
         self.text('SIMULATED consent prompt: Install this foundation (yes/no)? [not read]')
         self.section('SIMULATED activity — elapsed time, never guessed percentages')
         # One short, explicitly simulated wait exercises the same real lifecycle.
@@ -137,20 +142,13 @@ class Terminal:
         self.section('SIMULATED completion sample — no services were installed or verified')
         self.success(['SIMULATED sample: five services/private HTTPS verified',
                       'SIMULATED sample: boot gate installed/enabled offline, not cold-boot qualified'],
-                     ingress='192.168.50.10')
+                     ingress='192.168.50.10', **naming)
         self.text('End of UI preview — no installation; all example status above is SIMULATED.')
 
     def deployment_summary(self, ingress, subnet, uid, gid, missing, *, existing=False,
-                           origins=None, dns_records=None):
-        origins = origins or {'homarr': 'https://wildstone.home.arpa',
-                              'arcane': 'https://arcane.wildstone.home.arpa'}
+                           origins, dns_records):
         if isinstance(dns_records, str):
             dns_records = dns_records.splitlines()
-        dns_records = dns_records or [
-            'host-record=arcane.wildstone.home.arpa,' + ingress.split()[0],
-            'host-record=auth.wildstone.home.arpa,' + ingress.split()[0],
-            'host-record=wildstone.home.arpa,' + ingress.split()[0],
-        ]
         self.section('Review your foundation')
         self.text('Verify and continue existing preparation without regenerating keys, projecting secrets or replacing its receipt.' if existing else 'Install your private-LAN foundation. Review the changes below, then choose yes or no.')
 
@@ -189,15 +187,11 @@ class Terminal:
             self.handoff(ingress, origins=origins, dns_records=dns_records)
 
     def handoff(self, ingress, *, origins=None, dns_records=None):
-        origins = origins or {'homarr': 'https://wildstone.home.arpa',
-                              'arcane': 'https://arcane.wildstone.home.arpa'}
+        if ingress is not None and (origins is None or dns_records is None):
+            raise TypeError('manifest-derived origins and DNS records are required')
         if isinstance(dns_records, str):
             dns_records = dns_records.splitlines()
-        dns_records = dns_records or ([
-            'host-record=arcane.wildstone.home.arpa,' + ingress,
-            'host-record=auth.wildstone.home.arpa,' + ingress,
-            'host-record=wildstone.home.arpa,' + ingress,
-        ] if ingress is not None else [])
+        dns_records = dns_records or []
         self.section('Open your private homelab')
         if ingress is not None:
             self.command('http://' + ingress + '/')

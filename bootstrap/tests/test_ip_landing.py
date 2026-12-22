@@ -87,9 +87,12 @@ class LandingTests(unittest.TestCase):
         self.assertNotIn('qualified storage/network/DNS/time', output.getvalue())
 
     def test_success_handoff_keeps_ip_bootstrap_and_requires_named_app_dns(self):
+        settings = foundation.Settings(Path('/opt/wildstone-fixture'), '192.168.50.10',
+                                       '10.71.0.0/24', 10001, 10001)
         output = io.StringIO()
         ui = terminal_ui.Terminal(output, width=100)
-        ui.success(['runtime verified'], ingress='192.168.50.10')
+        ui.success(['runtime verified'], ingress='192.168.50.10',
+                   **foundation.naming_handoff(settings))
         text = output.getvalue()
         self.assertIn('http://192.168.50.10/', text)
         self.assertIn('https://wildstone.home.arpa/', text)

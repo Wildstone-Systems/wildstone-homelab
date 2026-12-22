@@ -23,11 +23,16 @@ class PresenterTests(unittest.TestCase):
             self.assertTrue(all(len(line) <= width for line in text.splitlines()), text)
 
     def test_grouped_deployment_review_has_rules_spacing_and_hanging_bullets(self):
+        from bootstrap import foundation
+        settings = foundation.Settings(foundation.Path('/opt/wildstone-fixture'),
+                                       '192.168.50.10', '10.71.0.0/24', 10001, 10001)
+        naming = foundation.naming_handoff(settings)
         for width in (80, 40):
             output = io.StringIO()
             ui = terminal_ui.Terminal(output, width=width)
             ui.welcome()
-            ui.deployment_summary('192.168.50.10', '10.71.0.0/24', 10001, 10001, 5)
+            ui.deployment_summary('192.168.50.10', '10.71.0.0/24', 10001, 10001, 5,
+                                  **naming)
             text = output.getvalue()
             lines = text.splitlines()
             self.assertTrue(lines[1].startswith('+') and lines[1].endswith('+'), text)
@@ -95,6 +100,45 @@ class PresenterTests(unittest.TestCase):
             with mock.patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit) as error:
                 install.main(args)
             self.assertEqual(error.exception.code, 2)
+
+    def test_manifest_inventory_drives_preview_review_and_handoff_without_default_name_leaks(self):
+        from bootstrap import foundation
+        manifest = foundation.routes.Manifest(1, 'internal', (
+            foundation.routes.Route('auth', 'login.fixture.test', 'wildstone-auth:9091'),
+            foundation.routes.Route('homarr', 'home.fixture.test', 'household-hub:7575'),
+            foundation.routes.Route('arcane', 'containers.fixture.test', 'wildstone-arcane:3552'),
+        ))
+        settings = foundation.Settings(foundation.Path('/opt/wildstone-fixture'),
+                                       '192.168.50.10', '10.71.0.0/24', 10001, 10001)
+        with mock.patch.object(foundation, '_route_manifest', return_value=manifest):
+            naming = foundation.naming_handoff(settings)
+            outputs = []
+            preview = io.StringIO()
+            with mock.patch('sys.stdout', preview):
+                terminal_ui.Terminal(interval=10).preview()
+            outputs.append(preview.getvalue())
+            review = io.StringIO()
+            terminal_ui.Terminal(review).deployment_summary(
+                settings.ingress, settings.routing_subnet, settings.uid, settings.gid, 0,
+                origins=naming['origins'], dns_records=naming['dns_records'])
+            outputs.append(review.getvalue())
+            handoff = io.StringIO()
+            terminal_ui.Terminal(handoff).success(
+                ['fixture deployment'], ingress=settings.ingress,
+                origins=naming['origins'], dns_records=naming['dns_records'])
+            outputs.append(handoff.getvalue())
+        for output in outputs:
+            self.assertIn('https://home.fixture.test', output)
+            self.assertIn('https://containers.fixture.test', output)
+            self.assertIn('host-record=login.fixture.test,192.168.50.10', output)
+            self.assertNotIn('wildstone.home.arpa', output)
+
+    def test_named_terminal_renderers_require_manifest_derived_inventory(self):
+        ui = terminal_ui.Terminal(io.StringIO())
+        with self.assertRaises(TypeError):
+            ui.deployment_summary('192.168.50.10', '10.71.0.0/24', 10001, 10001, 0)
+        with self.assertRaises(TypeError):
+            ui.handoff('192.168.50.10')
 
     def test_command_preserves_copyable_line_without_accepting_terminal_controls(self):
         output = io.StringIO(); ui = terminal_ui.Terminal(output, width=24)
@@ -240,8 +284,12 @@ class PresenterTests(unittest.TestCase):
         self.assertIn('restore', output.getvalue())
 
     def test_handoff_separates_deployment_dns_trust_setup_and_remote_gates(self):
+        from bootstrap import foundation
+        settings = foundation.Settings(foundation.Path('/opt/wildstone-fixture'),
+                                       '192.168.50.10', '10.71.0.0/24', 10001, 10001)
+        naming = foundation.naming_handoff(settings)
         output = io.StringIO(); ui = terminal_ui.Terminal(output)
-        ui.success(['five-service deployment health verified'], ingress='192.168.50.10')
+        ui.success(['five-service deployment health verified'], ingress='192.168.50.10', **naming)
         text = ' '.join(output.getvalue().split())
         for fact in ('Deployment health: verified', 'Client DNS: pending',
                      'Client CA trust: pending', 'Personal setup: pending',

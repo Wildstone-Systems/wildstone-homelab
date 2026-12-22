@@ -73,6 +73,29 @@ python3 -B tools/architecture/check_boundaries.py
 python3 -B tools/architecture/check_compose.py
 ```
 
+### Opt-in browser cookie boundary fixture
+
+The cookie-scope unit tests are source/policy checks only and never launch a
+browser. The integration proof requires the reviewed `playwright==1.66.1`
+Python package, its matching Playwright Chromium installation, and `certutil`
+from `libnss3-tools`. Prepare an owned CA plus a leaf certificate/key whose SANs
+cover `wildstone.home.arpa` and `arcane.wildstone.home.arpa`. Then explicitly
+authorize only the two loopback TLS listeners, pinned headless browser, private
+NSS database and browser-local host mapping with this exact command:
+
+```bash
+python3 -B -m bootstrap.tests.real_hostname_cookie_scope \
+  --authorize-owned-browser-fixture \
+  --ca fixture-ca.crt --cert fixture.crt --key fixture.key \
+  --evidence "${TMPDIR:?}/cookie-scope-NEW-UNUSED-NAME"
+```
+
+The evidence path must not already exist. The fixture does not alter system DNS,
+hosts files or browser profiles; it leaves certificate and hostname validation
+enabled and exports only fixed cookie names, attributes and pass/fail facts.
+Installing prerequisites or generating certificates is outside this command's
+authorization.
+
 The optional VM driver reuses the existing checksum-image, QEMU, pinned SSH,
 resource-budget and identity-checked cleanup machinery. It provisions a fresh
 Ubuntu 24.04 minimal amd64 guest with the already reviewed prerequisite adapter,

@@ -614,13 +614,23 @@ def _route_manifest():
     ))
 
 
-def service_origins(settings):
+def service_origins(settings, *, manifest=None):
     """Source-owned authentication/origin policy, never arbitrary browser input."""
     routes.validate_ingress_address(settings.ingress)
     if settings.access_profile not in ('hostname-native', 'commissioned-oidc'):
         raise FoundationError('unknown foundation access profile')
-    hosts = {route.name: route.host for route in _route_manifest().routes}
+    hosts = {route.name: route.host for route in (manifest or _route_manifest()).routes}
     return {name: 'https://' + hosts[name] for name in ('homarr', 'arcane')}
+
+
+def naming_handoff(settings):
+    """Return terminal/link/DNS naming from one manifest snapshot."""
+    manifest = _route_manifest()
+    address = routes.validate_ingress_address(settings.ingress)
+    return {
+        'origins': service_origins(settings, manifest=manifest),
+        'dns_records': routes.render_dnsmasq_fragment(manifest, address).splitlines(),
+    }
 
 
 def _layout(settings):

@@ -33,10 +33,9 @@ class Approval:
         # Older frozen preparation/receipt fixtures did not carry display-only
         # origins or DNS output. Derive those from the same current manifest;
         # never reinterpret the approved preparation or mutate its receipt.
-        origins = self.preparation.get('service_origins') or foundation.service_origins(settings)
-        dns_records = self.preparation.get('dns_records') or foundation.routes.render_dnsmasq_fragment(
-            foundation._route_manifest(),
-            foundation.routes.validate_ingress_address(settings.ingress))
+        naming = foundation.naming_handoff(settings)
+        origins = self.preparation.get('service_origins') or naming['origins']
+        dns_records = self.preparation.get('dns_records') or naming['dns_records']
         Terminal().deployment_summary(settings.ingress, settings.routing_subnet,
                                       settings.uid, settings.gid, len(self.images['missing']),
                                       existing=existing, origins=origins, dns_records=dns_records)
