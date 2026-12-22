@@ -59,6 +59,21 @@ def failure_details(error):
     return {'exception_kind': kind, 'transport_error': 'not-classified'}
 
 
+def browser_arcane_me(page):
+    """One public GET in Chromium's verified origin/cookie/TLS context.
+
+    APIRequestContext is Node HTTPS, not the browser's NSS trust store. Keep the
+    prior APIRequestContext default 30-second request cap, including body read.
+    """
+    return page.evaluate("""async () => {
+        const response = await fetch('/api/auth/me', {
+            method: 'GET', credentials: 'same-origin', redirect: 'error',
+            signal: AbortSignal.timeout(30000)
+        });
+        return {status: response.status, document: await response.json()};
+    }""")
+
+
 def exercise_browser(foundation, settings, runtime, root, progress, browser_step=lambda value: None):
     """Pinned upstream native UI actions; fixture users only, no API auth bypass."""
     import secrets
@@ -156,29 +171,50 @@ def exercise_browser(foundation, settings, runtime, root, progress, browser_step
             page.reload()
             page.locator('[data-testid="board-canvas"][data-board-hydrated="true"]').wait_for()
             progress('arcane-native-login')
+            browser_step('arcane-launchpad')
             page.goto(launchpad)
+            browser_step('arcane-open-link')
             page.get_by_role('link', name='Open Arcane').click()
+            browser_step('arcane-username')
             page.get_by_label('Username').fill('wildstone-operator')
+            browser_step('arcane-initial-password')
             native_password = (settings.root / 'srv/wildstone/platform/arcane/data/initial-admin-password').read_text().strip()
+            browser_step('arcane-password')
             page.get_by_label('Password', exact=True).fill(native_password)
+            browser_step('arcane-submit')
             page.get_by_role('button', name='Sign in to Arcane', exact=True).click()
+            browser_step('arcane-dashboard')
             page.wait_for_url(arcane + '/dashboard')
+            browser_step('arcane-password-dialog')
             dialog = page.get_by_role('dialog', name='Change Default Password')
             dialog.wait_for()
+            browser_step('arcane-current-password')
             dialog.get_by_role('textbox', name='Current Password').fill(native_password)
+            browser_step('arcane-new-password')
             dialog.get_by_role('textbox', name='New Password', exact=True).fill(password)
+            browser_step('arcane-confirm-password')
             dialog.get_by_role('textbox', name='Confirm New Password').fill(password)
+            browser_step('arcane-change-submit')
             dialog.get_by_role('button', name='Change Password', exact=True).click()
+            browser_step('arcane-change-dismissed')
             dialog.wait_for(state='hidden')
-            response = context.request.get(arcane + '/api/auth/me')
-            assert response.status == 200
-            me = response.json()['data']
+            browser_step('arcane-me')
+            response = browser_arcane_me(page)
+            browser_step('arcane-me-status')
+            assert response['status'] == 200
+            browser_step('arcane-me-identity')
+            me = response['document']['data']
             assert me['username'] == 'wildstone-operator' and me['isGlobalAdmin'] is True
+            browser_step('arcane-me-change-complete')
             assert me['requiresPasswordChange'] is False
+            browser_step('arcane-session')
             sessions = [c for c in context.cookies() if c['name'] == '__Host-token' or c['name'].startswith('__Host-token.')]
             assert sessions and all(c['secure'] and c['httpOnly'] and c['sameSite'] == 'Lax' for c in sessions)
+            browser_step('arcane-reload')
             page.reload()
+            browser_step('arcane-final-navigation')
             page.wait_for_url(arcane + '/dashboard')
+            browser_step('arcane-boundary')
             assert not blocked_navigation
             # Deliberately no screenshots, HAR, tracing or raw response export.
             return {'browser_ca_import_verified': True, 'untrusted_browser_refused': True,

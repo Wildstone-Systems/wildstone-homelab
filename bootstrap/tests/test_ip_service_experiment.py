@@ -86,6 +86,30 @@ class ExperimentTests(unittest.TestCase):
                                             '--report', '/refused.json']), 2)
 
 
+class ArcaneTransportTests(unittest.TestCase):
+    def test_me_readback_uses_one_relative_authenticated_browser_fetch(self):
+        from bootstrap.tests import real_ip_service_access as experiment
+        payload = {'status': 200, 'document': {'data': {'username': 'fixture-operator'}}}
+        class Page:
+            calls = []
+            @property
+            def request(self):
+                raise AssertionError('Node APIRequestContext must not be selected')
+            def evaluate(self, script):
+                self.calls.append(script)
+                return payload
+        page = Page()
+        self.assertIs(experiment.browser_arcane_me(page), payload)
+        self.assertEqual(len(page.calls), 1)
+        script = page.calls[0]
+        self.assertEqual(script.count('fetch('), 1)
+        for required in ("fetch('/api/auth/me'", "method: 'GET'", "credentials: 'same-origin'",
+                         "redirect: 'error'", 'AbortSignal.timeout(30000)', 'response.status', 'response.json()'):
+            self.assertIn(required, script)
+        for forbidden in ('https://', 'ignoreHTTPS', 'rejectUnauthorized', 'Authorization', 'Cookie:'):
+            self.assertNotIn(forbidden, script)
+
+
 class DiagnosticTests(unittest.TestCase):
     def test_browser_markers_do_not_change_requests_assertions_or_deadlines(self):
         import ast
@@ -103,12 +127,27 @@ class DiagnosticTests(unittest.TestCase):
             'homarr-admin-form', 'homarr-admin-username', 'homarr-admin-password',
             'homarr-admin-confirm', 'homarr-admin-submit', 'homarr-defaults',
             'homarr-review', 'homarr-build', 'homarr-finish', 'homarr-open-board', 'homarr-board',
+            'arcane-launchpad', 'arcane-open-link', 'arcane-username', 'arcane-initial-password',
+            'arcane-password', 'arcane-submit', 'arcane-dashboard', 'arcane-password-dialog',
+            'arcane-current-password', 'arcane-new-password', 'arcane-confirm-password',
+            'arcane-change-submit', 'arcane-change-dismissed', 'arcane-me', 'arcane-me-status',
+            'arcane-me-identity', 'arcane-me-change-complete', 'arcane-session', 'arcane-reload',
+            'arcane-final-navigation', 'arcane-boundary',
         })
-        # Exact feac browser body after removing ONLY state-marker statements and
-        # the optional no-op callback argument. No browser operation is removed.
+        # Exact feac browser body after removing state-only markers and reversing
+        # ONLY the owned-TLS-reproduced Node->Chromium public GET substitution.
+        # No other browser operation, assertion, request or deadline may change.
         original = '\n'.join(line for line in body.splitlines()
                              if not line.lstrip().startswith('browser_step('))
         original = original.replace(', browser_step=lambda value: None', '')
+        qualified_change = ("response = browser_arcane_me(page)\n"
+                            "            assert response['status'] == 200\n"
+                            "            me = response['document']['data']")
+        self.assertEqual(original.count(qualified_change), 1)
+        original = original.replace(qualified_change,
+            "response = context.request.get(arcane + '/api/auth/me')\n"
+            "            assert response.status == 200\n"
+            "            me = response.json()['data']")
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
                          '98a44ca55138a981b9f7605fa59a26813e3ad5ab249ce2198f4cf489365e95bc')
 
@@ -196,6 +235,14 @@ class DiagnosticTests(unittest.TestCase):
                 return output.getvalue()
             self.assertEqual(json.loads(validate(legacy)), legacy)
             self.assertEqual(json.loads(validate(closed)), closed)
+            arcane = dict(closed, stage='arcane-native-login', browser_step='arcane-me')
+            self.assertEqual(json.loads(validate(arcane)), arcane)
+            self.assertEqual(json.loads(validate(dict(arcane, browser_step='not-started'))),
+                             dict(arcane, browser_step='not-started'))
+            for mismatch in (dict(arcane, stage='homarr-native-owner'),
+                             dict(arcane, stage='homarr-native-login')):
+                with self.assertRaises(AssertionError):
+                    validate(mismatch)
             sentinel = 'REPLACED-secret-url-password-cookie'
             for key in ('browser_step', 'exception_kind', 'transport_error'):
                 for bad in (sentinel, sentinel * 1000, None, [], True):

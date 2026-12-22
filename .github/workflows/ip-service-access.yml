@@ -159,13 +159,21 @@ jobs:
                   'homarr-welcome', 'homarr-origin', 'homarr-get-started', 'homarr-admin-form',
                   'homarr-admin-username', 'homarr-admin-password', 'homarr-admin-confirm',
                   'homarr-admin-submit', 'homarr-defaults', 'homarr-review', 'homarr-build',
-                  'homarr-finish', 'homarr-open-board', 'homarr-board'}
+                  'homarr-finish', 'homarr-open-board', 'homarr-board',
+                  'arcane-launchpad', 'arcane-open-link', 'arcane-username', 'arcane-initial-password',
+                  'arcane-password', 'arcane-submit', 'arcane-dashboard', 'arcane-password-dialog',
+                  'arcane-current-password', 'arcane-new-password', 'arcane-confirm-password',
+                  'arcane-change-submit', 'arcane-change-dismissed', 'arcane-me', 'arcane-me-status',
+                  'arcane-me-identity', 'arcane-me-change-complete', 'arcane-session', 'arcane-reload',
+                  'arcane-final-navigation', 'arcane-boundary'}
               assert report['exception_kind'] in {'assertion', 'timeout', 'playwright-error',
                   'target-closed', 'value-error', 'os-error', 'other'}
               assert report['transport_error'] in {'not-classified', 'certificate-authority',
                   'certificate-name', 'connection-refused', 'connection-reset', 'connection-closed',
                   'name-resolution', 'tls-protocol', 'transport-timeout', 'navigation-aborted'}
-              assert report['browser_step'] == 'not-started' or report['stage'] == 'homarr-native-owner'
+              if report['browser_step'] != 'not-started':
+                  expected_stage = 'arcane-native-login' if report['browser_step'].startswith('arcane-') else 'homarr-native-owner'
+                  assert report['stage'] == expected_stage
           assert all(type(report[k]) is bool for k in set(report) & booleans)
           assert all(re.fullmatch('[0-9a-f]{64}', report[k]) for k in set(report) & digests)
           assert report['status'] in ('PASS', 'FAIL')

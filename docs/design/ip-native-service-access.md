@@ -1,7 +1,8 @@
 # IP-native foundation access — source contract and development evidence
 
-Status: source/fixture implementation; real-app hosted experiment is prepared,
-**not yet run**. This is not release qualification or proof of an owner's browser.
+Status: source/fixture implementation; two hosted development experiments have
+failed. The latest advanced through Homarr into Arcane; full native access remains
+**unqualified**. This is not release qualification or proof of an owner's browser.
 The source branch does not authorize operational changes to an existing VM.
 
 ## Reviewed upstream authority (exact pinned tags)
@@ -158,6 +159,66 @@ cookies, user passwords or secret files leave private runner scratch. The fixtur
 filesystem is disposed with the hosted runner, not offered as reusable installation.
 Existing required workflows/gates are unchanged. Experiment success is not full
 installer, cold-boot, release, independent review or owner-client qualification.
+
+## Hosted failure and bounded transport reproduction
+
+- Run `51012541764`, job `157492204033`, source `feac4992…`, failed at
+  `homarr-native-owner`; cleanup passed. No retained evidence identifies its
+  underlying cause. It remains historically **unattributed**, not fixed by a
+  later successful traversal.
+- Run `51015008102`, job `157500689711`, source `801948b5…`, failed at
+  `arcane-native-login` with `browser_step=not-started`,
+  `exception_kind=playwright-error`, `transport_error=not-classified` and verified
+  cleanup. Stage placement shows that Homarr owner creation, native login,
+  secure-cookie checks and reload completed on this run. It does **not** locate
+  the failed Arcane action or prove that `/api/auth/me` was reached.
+
+The reviewed Playwright **1.66.1** wheel's `driver/package/lib/coreBundle.js`
+(`packages/playwright-core/src/server/fetch.ts`) implements APIRequestContext
+using Node's `https.request`, with separate TLS verification. Its browser-context
+variant shares cookies, not Chromium's NSS server trust store. The generated
+`APIRequestContext.get` documentation specifies a 30,000 ms default request cap.
+Importing a private CA into Chromium NSS therefore does not configure this client.
+
+`bootstrap.tests.real_arcane_browser_transport` reproduces that seam using only
+an owned loopback HTTPS fixture, a generated private test CA, a private NSS HOME
+and the same hash-locked Playwright/browser pin as the hosted experiment:
+
+```sh
+# From the source root; use an isolated environment with reviewed Playwright
+# 1.66.1/browser installed, openssl and certutil. Both evidence directories must
+# be new. No Docker, system trust import or operator application is involved.
+"$fixture_python" -B -m bootstrap.tests.real_arcane_browser_transport \
+  --certutil "$fixture_certutil" --evidence "$owned_scratch/legacy" --legacy
+# Expected exit 1: RED-LEGACY-TRANSPORT; verified Chromium HTTPS succeeds,
+# Node APIRequestContext rejects the CA before any HTTP GET reaches the endpoint.
+"$fixture_python" -B -m bootstrap.tests.real_arcane_browser_transport \
+  --certutil "$fixture_certutil" --evidence "$owned_scratch/browser"
+# Expected exit 0: GREEN-BROWSER-TRANSPORT; browser_arcane_me performs exactly
+# one authenticated GET with the exact Host and same-origin fetch metadata.
+```
+
+Both paths reproduced as specified locally, with verified listener/browser
+cleanup. The corrected experiment uses browser `fetch('/api/auth/me')`,
+`credentials: 'same-origin'`, redirect refusal and a 30,000 ms abort cap through
+JSON body consumption. It neither disables certificate verification nor adds a
+trust/credential environment variable. All identity, password-change, secure
+cookie and reload assertions remain. This establishes a **harness defect if the
+old API read-back is reached**, not the exact historical Arcane failure cause.
+Closed Arcane action markers now distinguish an earlier form/navigation failure
+from the corrected read-back on the next authorized hosted experiment.
+
+The pinned Arcane `first-login-password-dialog.svelte` and
+`ui/input-group/input-group-input.svelte` render labeled password inputs without
+an explicit textbox role. However, the pinned Playwright engine matches all
+three existing `get_by_role('textbox', ...)` locators uniquely in that exact DOM
+shape and successfully fills them; `get_by_label` also matches. The proposed
+role-selection defect was **not reproduced**, so those selectors were preserved.
+
+The helper's DTO/session are explicitly synthetic transport fixtures, not actual
+Arcane authentication proof. Its private CA keys and NSS files stay in private
+scratch; only its closed `report.json` is suitable for retained evidence. The
+new exact-head real-app experiment and owner-client gates remain pending.
 
 ## Pending gates
 
