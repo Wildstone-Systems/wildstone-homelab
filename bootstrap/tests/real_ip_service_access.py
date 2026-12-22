@@ -5,6 +5,7 @@ workflow runs this driver with production imports from an extracted exact-commit
 archive. No captured passwords, traces, network bodies or app logs are exported.
 """
 import os
+from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 
@@ -59,6 +60,89 @@ def failure_details(error):
     return {'exception_kind': kind, 'transport_error': 'not-classified'}
 
 
+def homarr_transition_endpoint(ingress, method, url):
+    """Classify only pinned Welcome POST paths; never retain their URLs."""
+    if method != 'POST' or not isinstance(url, str) or len(url) > 4096:
+        return None
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if parsed.scheme != 'https' or parsed.netloc != ingress:
+        return None
+    if parsed.path == '/api/onboarding/claim':
+        return 'bootstrapclaim'
+    if parsed.path.startswith('/api/trpc/') and 'onboard.nextStep' in parsed.path[len('/api/trpc/'):].split(','):
+        return 'onboard-nextstep'
+    if parsed.path == '/init':
+        # Locale prefix is "never"; Welcome's onSuccess calls the Next server
+        # action at this current route. Status alone does not prove its effect.
+        return 'revalidate-init'
+    return None
+
+
+@contextmanager
+def observe_homarr_welcome(page, ingress, destination):
+    """One passive, bounded observation of the existing click->admin wait only."""
+    facts = {'responses': [], 'responses_truncated': False, 'observer_error': False,
+             'ui_captured': False, 'ui': {'welcome_visible': False,
+                 'known_alert_visible': False, 'start_button_disabled': False}}
+    def received(response):
+        try:
+            kind = homarr_transition_endpoint(ingress, response.request.method, response.url)
+            if kind is None:
+                return
+            status = response.status
+            if type(status) is not int or not 100 <= status <= 599:
+                facts['observer_error'] = True
+                return
+            if len(facts['responses']) == 8:
+                facts['responses_truncated'] = True
+            else:
+                facts['responses'].append({'endpoint_kind': kind, 'status': status})
+        except Exception:
+            facts['observer_error'] = True
+    registered = False
+    failed = False
+    try:
+        page.on('response', received)
+        registered = True
+    except Exception:
+        facts['observer_error'] = True
+    try:
+        yield facts
+    except Exception:
+        failed = True
+        try:
+            ui = page.evaluate("""() => {
+                const title = document.querySelector('#onboarding-welcome-title');
+                const hero = title?.closest('section');
+                const visible = el => Boolean(el && el.getClientRects().length &&
+                    getComputedStyle(el).visibility !== 'hidden');
+                const button = Array.from(hero?.querySelectorAll('button') ?? [])
+                    .find(el => el.textContent.trim() === 'Get started');
+                return {welcome_visible: visible(title),
+                    known_alert_visible: Array.from(document.querySelectorAll('[role=alert]')).some(visible),
+                    start_button_disabled: Boolean(button?.disabled)};
+            }""")
+            if (type(ui) is not dict or set(ui) != set(facts['ui'])
+                    or not all(type(value) is bool for value in ui.values())):
+                raise ValueError('invalid fixed UI snapshot')
+            facts['ui'] = ui
+            facts['ui_captured'] = True
+        except Exception:
+            facts['observer_error'] = True
+        raise
+    finally:
+        if registered:
+            try:
+                page.remove_listener('response', received)
+            except Exception:
+                facts['observer_error'] = True
+        if failed and destination is not None:
+            destination.update(facts)
+
+
 def browser_arcane_me(page):
     """One public GET in Chromium's verified origin/cookie/TLS context.
 
@@ -74,7 +158,7 @@ def browser_arcane_me(page):
     }""")
 
 
-def exercise_browser(foundation, settings, runtime, root, progress, browser_step=lambda value: None):
+def exercise_browser(foundation, settings, runtime, root, progress, browser_step=lambda value: None, transition_diagnostics=None):
     """Pinned upstream native UI actions; fixture users only, no API auth bypass."""
     import secrets
     from pathlib import Path
@@ -133,10 +217,11 @@ def exercise_browser(foundation, settings, runtime, root, progress, browser_step
             page.get_by_role('heading', name='Welcome home.').wait_for()
             browser_step('homarr-origin')
             assert urlsplit(page.url).netloc == settings.ingress
-            browser_step('homarr-get-started')
-            page.get_by_role('button', name='Get started').click()
-            browser_step('homarr-admin-form')
-            page.get_by_role('heading', name='Create your administrator').wait_for()
+            with observe_homarr_welcome(page, settings.ingress, transition_diagnostics):
+                browser_step('homarr-get-started')
+                page.get_by_role('button', name='Get started').click()
+                browser_step('homarr-admin-form')
+                page.get_by_role('heading', name='Create your administrator').wait_for()
             password = secrets.token_urlsafe(32) + 'Aa1!'
             browser_step('homarr-admin-username')
             page.get_by_label('Administrator username').fill('fixture-owner')
@@ -250,6 +335,7 @@ def main(argv=None):
     projects = []
     network_created = False
     last_browser_step = 'not-started'
+    transition_diagnostics = {}
     def progress(value):
         nonlocal stage, last_browser_step
         stage = value
@@ -308,7 +394,7 @@ def main(argv=None):
         runtime.probe_homarr(settings)
         runtime.probe_arcane_handoff(settings)
         runtime.probe_launchpad(settings)
-        report.update(exercise_browser(foundation, settings, runtime, args.root, progress, browser_step))
+        report.update(exercise_browser(foundation, settings, runtime, args.root, progress, browser_step, transition_diagnostics))
         report['runtime_source_sha256'] = hashlib.sha256(Path(foundation.__file__).read_bytes()).hexdigest()
         report['ca_certificate_sha256'] = foundation.public_ca_fingerprint(settings)
         report['status'] = 'PASS'
@@ -316,6 +402,8 @@ def main(argv=None):
         # Third-party failures can contain URLs, bodies and credentials. Only the
         # closed state/class/token categories escape, never raw exception text.
         report.update({'browser_step': last_browser_step, **failure_details(error)})
+        if transition_diagnostics:
+            report['homarr_transition'] = transition_diagnostics
         report['status'] = 'FAIL'
     finally:
         report['stage'] = stage

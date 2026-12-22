@@ -151,7 +151,22 @@ jobs:
               'homarr_native_owner_and_login', 'arcane_native_login_and_password_change', 'secure_session_cookies'}
           digests = {'runtime_source_sha256', 'ca_certificate_sha256'}
           diagnostics = {'browser_step', 'exception_kind', 'transport_error'}
-          assert set(report) <= booleans | digests | diagnostics | {'status', 'scope', 'stage'}
+          assert set(report) <= booleans | digests | diagnostics | {'status', 'scope', 'stage', 'homarr_transition'}
+          if 'homarr_transition' in report:
+              assert report['status'] == 'FAIL' and report['stage'] == 'homarr-native-owner'
+              assert diagnostics <= set(report) and report['browser_step'] in {'homarr-get-started', 'homarr-admin-form'}
+              facts = report['homarr_transition']
+              assert type(facts) is dict and set(facts) == {'responses', 'responses_truncated', 'observer_error', 'ui_captured', 'ui'}
+              assert all(type(facts[k]) is bool for k in ('responses_truncated', 'observer_error', 'ui_captured'))
+              assert type(facts['responses']) is list and len(facts['responses']) <= 8
+              for item in facts['responses']:
+                  assert type(item) is dict and set(item) == {'endpoint_kind', 'status'}
+                  assert type(item['endpoint_kind']) is str and item['endpoint_kind'] in {'bootstrapclaim', 'onboard-nextstep', 'revalidate-init'}
+                  assert type(item['status']) is int and 100 <= item['status'] <= 599
+              assert not facts['responses_truncated'] or len(facts['responses']) == 8
+              assert type(facts['ui']) is dict and set(facts['ui']) == {'welcome_visible', 'known_alert_visible', 'start_button_disabled'}
+              assert all(type(v) is bool for v in facts['ui'].values())
+              assert facts['ui_captured'] or (facts['observer_error'] and not any(facts['ui'].values()))
           if diagnostics & set(report):
               assert diagnostics <= set(report) and report['status'] == 'FAIL'
               assert all(isinstance(report[k], str) for k in diagnostics)

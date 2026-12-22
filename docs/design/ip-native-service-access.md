@@ -1,8 +1,9 @@
 # IP-native foundation access — source contract and development evidence
 
-Status: source/fixture implementation; two hosted development experiments have
-failed. The latest advanced through Homarr into Arcane; full native access remains
-**unqualified**. This is not release qualification or proof of an owner's browser.
+Status: source/fixture implementation; three hosted development experiments have
+failed. One advanced through Homarr into Arcane; the latest timed out between the
+welcome click and administrator heading. Full native access remains **unqualified**.
+This is not release qualification or proof of an owner's browser.
 The source branch does not authorize operational changes to an existing VM.
 
 ## Reviewed upstream authority (exact pinned tags)
@@ -219,6 +220,53 @@ The helper's DTO/session are explicitly synthetic transport fixtures, not actual
 Arcane authentication proof. Its private CA keys and NSS files stay in private
 scratch; only its closed `report.json` is suitable for retained evidence. The
 new exact-head real-app experiment and owner-client gates remain pending.
+
+## Single bounded welcome-transition observation
+
+Run `51019678630`, job `157516435018`, source `680c42b6…`, timed out at
+`homarr-admin-form` after the Get started click returned; cleanup passed. This
+identifies the failed transition, **not its cause**. Arcane was not reached on
+this run; the prior Node/browser TLS reproduction does not attribute either
+historical application failure.
+
+Pinned `welcome.tsx` performs one claim POST, then `onboard.nextStep`, then the
+`revalidatePathActionAsync('/init')` Next server action. Claim rejects cross-site
+`sec-fetch-site`, sets a secure HttpOnly SameSite=Strict claim cookie, and the
+tRPC middleware requires a valid claim before advancing the `start` step.
+The React provider uses `httpBatchStreamLink`; locale prefix is `never`.
+**Important:** `claim-state.ts` returns `ready` for initial `currentStep=start`.
+OnboardingStudio's useEffect does not automatically claim before this initial
+welcome button; the claim effect applies to subsequent unprivileged steps.
+The pinned e2e helper uses the same single click followed by the administrator
+heading wait. No source-proven hydration-ready flag or production defect was
+established, so no readiness workaround, retry, sleep or profile change is added.
+
+One passive response listener now brackets only that existing click and heading
+wait. On failure, `homarr_transition` retains at most eight endpoint-kind/status
+pairs (`bootstrapclaim`, `onboard-nextstep`, `revalidate-init`; HTTP integer only),
+truncation/observer flags and one fixed DOM snapshot: welcome-title visibility,
+ARIA-alert visibility and start-button disabled state. Disabled is an observed
+DOM fact, not proof of a particular React pending state. No response body, error
+code, header, cookie, URL or text is exported; no extra request is made. The
+listener is removed after this transition and observer errors preserve the
+original exception. Existing 60-second waits and authentication assertions stay.
+
+`revalidate-init` means an observed POST to the pinned current `/init` route;
+without reading server-action headers/bodies it does not attest action execution.
+Similarly, tRPC HTTP200 is not proof of successful streamed mutation, and an empty
+response list means no matching completed response was observed—not proof that
+no request was sent or that hydration was the cause.
+
+Owned TLS/Chromium synthetic tests compared listener-off/listener-on success,
+claim rejection and inert-button scenarios: identical request sequences (three,
+one and zero POSTs respectively), expected fixed DOM facts and verified cleanup.
+These test observer neutrality only, **not real Homarr onboarding**.
+
+Proportionality gate: parent may review and dispatch **one** exact-head causal
+experiment. If these facts still cannot establish a causal seam, leave a blocked
+**draft** PR stating the native gate failure and missing evidence; do not add
+another generic diagnostic chain or retry the UI into green. No working-VM
+account claim or operator test is authorized by this source work.
 
 ## Pending gates
 

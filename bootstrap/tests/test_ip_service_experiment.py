@@ -86,6 +86,79 @@ class ExperimentTests(unittest.TestCase):
                                             '--report', '/refused.json']), 2)
 
 
+class HomarrWelcomeObserverTests(unittest.TestCase):
+    def test_only_source_known_same_origin_post_endpoints_are_classified(self):
+        from bootstrap.tests import real_ip_service_access as experiment
+        host = '192.168.50.10'
+        for path, kind in (('/api/onboarding/claim', 'bootstrapclaim'),
+                           ('/api/trpc/onboard.nextStep?batch=1', 'onboard-nextstep'),
+                           ('/api/trpc/onboard.nextStep,other.mutation?batch=1', 'onboard-nextstep'),
+                           ('/init', 'revalidate-init')):
+            self.assertEqual(experiment.homarr_transition_endpoint(host, 'POST', 'https://' + host + path), kind)
+        for method, url in (('GET', 'https://' + host + '/init'),
+                            ('POST', 'http://' + host + '/api/onboarding/claim'),
+                            ('POST', 'https://' + host + '.invalid/api/onboarding/claim'),
+                            ('POST', 'https://' + host + '/api/trpc/onboard.nextStepOther'),
+                            ('POST', 'https://' + host + '/auth/login'), ('POST', 'x' * 4097)):
+            self.assertIsNone(experiment.homarr_transition_endpoint(host, method, url))
+
+    def test_passive_observer_preserves_actions_failure_and_closed_facts(self):
+        import json
+        from types import SimpleNamespace
+        from bootstrap.tests import real_ip_service_access as experiment
+        sentinel = 'REPLACED-private-url-body-cookie'
+        class Page:
+            def on(self, event, callback):
+                self.callback = callback
+            def remove_listener(self, event, callback):
+                self.assert_detached = callback is self.callback
+            def evaluate(self, script):
+                self.ui_reads += 1
+                return {'welcome_visible': True, 'known_alert_visible': True, 'start_button_disabled': False}
+        class Response:
+            request = SimpleNamespace(method='POST')
+            url = 'https://192.168.50.10/api/onboarding/claim?ignored=' + sentinel
+            status = 423
+            @property
+            def headers(self):
+                raise AssertionError('headers must not be read')
+            def body(self):
+                raise AssertionError('body must not be read')
+        page = Page()
+        page.ui_reads = 0
+        output = {}
+        with experiment.observe_homarr_welcome(page, '192.168.50.10', output) as facts:
+            page.callback(Response())
+        self.assertEqual(output, {})
+        self.assertEqual(page.ui_reads, 0)
+        self.assertTrue(page.assert_detached)
+        self.assertEqual(facts['responses'], [{'endpoint_kind': 'bootstrapclaim', 'status': 423}])
+        failure = TimeoutError(sentinel)
+        with self.assertRaises(TimeoutError) as observed:
+            with experiment.observe_homarr_welcome(page, '192.168.50.10', output):
+                for _ in range(10):
+                    page.callback(Response())
+                raise failure
+        self.assertIs(observed.exception, failure)
+        self.assertEqual(len(output['responses']), 8)
+        self.assertTrue(output['responses_truncated'])
+        self.assertTrue(output['ui_captured'])
+        self.assertFalse(output['observer_error'])
+        self.assertEqual(page.ui_reads, 1)
+        self.assertNotIn(sentinel, json.dumps(output))
+        # Observer/snapshot failures never replace the original transition error.
+        page.evaluate = mock.Mock(side_effect=RuntimeError(sentinel))
+        with self.assertRaises(TimeoutError) as observed:
+            with experiment.observe_homarr_welcome(page, '192.168.50.10', output):
+                bad = SimpleNamespace(request=SimpleNamespace(method='POST'), url=Response.url, status=True)
+                page.callback(bad)
+                raise failure
+        self.assertIs(observed.exception, failure)
+        self.assertTrue(output['observer_error'])
+        self.assertFalse(output['ui_captured'])
+        self.assertNotIn(sentinel, json.dumps(output))
+
+
 class ArcaneTransportTests(unittest.TestCase):
     def test_me_readback_uses_one_relative_authenticated_browser_fetch(self):
         from bootstrap.tests import real_ip_service_access as experiment
@@ -137,9 +210,17 @@ class DiagnosticTests(unittest.TestCase):
         # Exact feac browser body after removing state-only markers and reversing
         # ONLY the owned-TLS-reproduced Node->Chromium public GET substitution.
         # No other browser operation, assertion, request or deadline may change.
+        # Strip only the exact passive wrapper; keep its original click/wait.
+        wrapped = ("            with observe_homarr_welcome(page, settings.ingress, transition_diagnostics):\n"
+                   "                browser_step('homarr-get-started')\n"
+                   "                page.get_by_role('button', name='Get started').click()\n"
+                   "                browser_step('homarr-admin-form')\n"
+                   "                page.get_by_role('heading', name='Create your administrator').wait_for()")
+        self.assertEqual(body.count(wrapped), 1)
+        body = body.replace(wrapped, '\n'.join(line[4:] for line in wrapped.splitlines()[1:]))
         original = '\n'.join(line for line in body.splitlines()
                              if not line.lstrip().startswith('browser_step('))
-        original = original.replace(', browser_step=lambda value: None', '')
+        original = original.replace(', browser_step=lambda value: None', '').replace(', transition_diagnostics=None', '')
         qualified_change = ("response = browser_arcane_me(page)\n"
                             "            assert response['status'] == 200\n"
                             "            me = response['document']['data']")
@@ -169,9 +250,13 @@ class DiagnosticTests(unittest.TestCase):
         source = mock.MagicMock()
         source.__truediv__.return_value = source
         source.read_text.return_value = '    image: fixture-image@' + digest
-        def fail_browser(f, settings, rt, root, progress, browser_step):
+        transition = {'responses': [{'endpoint_kind': 'bootstrapclaim', 'status': 423}],
+                      'responses_truncated': False, 'observer_error': False, 'ui_captured': True,
+                      'ui': {'welcome_visible': True, 'known_alert_visible': True, 'start_button_disabled': False}}
+        def fail_browser(f, settings, rt, root, progress, browser_step, transition_diagnostics):
             progress('homarr-native-owner')
-            browser_step('homarr-admin-submit')
+            browser_step('homarr-admin-form')
+            transition_diagnostics.update(transition)
             raise TimeoutError(sentinel)
         settings = foundation.Settings(Path('/'), '192.168.50.10', '10.71.0.0/24', 0, 0)
         with tempfile.TemporaryDirectory() as directory:
@@ -194,7 +279,8 @@ class DiagnosticTests(unittest.TestCase):
                     str(Path(directory) / 'fixture'), '--report', str(report)]), 1)
             result = json.loads(report.read_text())
             self.assertEqual(result['stage'], 'homarr-native-owner')
-            self.assertEqual(result['browser_step'], 'homarr-admin-submit')
+            self.assertEqual(result['browser_step'], 'homarr-admin-form')
+            self.assertEqual(result['homarr_transition'], transition)
             self.assertEqual(result['exception_kind'], 'timeout')
             self.assertEqual(result['transport_error'], 'not-classified')
             self.assertTrue(result['cleanup_verified'])
@@ -243,6 +329,25 @@ class DiagnosticTests(unittest.TestCase):
                              dict(arcane, stage='homarr-native-login')):
                 with self.assertRaises(AssertionError):
                     validate(mismatch)
+            welcome_facts = {'responses': [{'endpoint_kind': 'bootstrapclaim', 'status': 200}],
+                             'responses_truncated': False, 'observer_error': False, 'ui_captured': True,
+                             'ui': {'welcome_visible': True, 'known_alert_visible': False, 'start_button_disabled': True}}
+            welcome = dict(closed, browser_step='homarr-admin-form', homarr_transition=welcome_facts)
+            self.assertEqual(json.loads(validate(welcome)), welcome)
+            for bad_facts in (dict(welcome_facts, secret='REPLACED-secret-url-password-cookie'),
+                              dict(welcome_facts, responses=[{'endpoint_kind': 'unknown-secret', 'status': 200}]),
+                              dict(welcome_facts, responses=[{'endpoint_kind': 'bootstrapclaim', 'status': True}]),
+                              dict(welcome_facts, responses=[{'endpoint_kind': 'bootstrapclaim', 'status': 600}]),
+                              dict(welcome_facts, responses=welcome_facts['responses'] * 9),
+                              dict(welcome_facts, ui={'welcome_visible': 'secret'}),
+                              dict(welcome_facts, ui_captured=False),
+                              dict(welcome_facts, responses_truncated=True)):
+                with self.assertRaises(AssertionError):
+                    validate(dict(welcome, homarr_transition=bad_facts))
+            for wrong in (dict(welcome, status='PASS'), dict(welcome, browser_step='homarr-admin-submit'),
+                          dict(welcome, stage='arcane-native-login')):
+                with self.assertRaises(AssertionError):
+                    validate(wrong)
             sentinel = 'REPLACED-secret-url-password-cookie'
             for key in ('browser_step', 'exception_kind', 'transport_error'):
                 for bad in (sentinel, sentinel * 1000, None, [], True):
