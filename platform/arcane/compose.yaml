@@ -21,7 +21,7 @@ services:
       retries: 5
       start_period: 15s
     environment:
-      ARCANE_APP_URL: https://arcane.wildstone.home.arpa
+      ARCANE_APP_URL: ${WILDSTONE_ARCANE_APP_URL:-https://arcane.wildstone.home.arpa}
       ARCANE_ENCRYPTION_KEY_FILE: /run/secrets/arcane_encryption_key
       ARCANE_DEFAULT_ADMIN_USERNAME: ${ARCANE_DEFAULT_ADMIN_USERNAME:-wildstone-operator}
       ARCANE_DEFAULT_ADMIN_DISABLED: "false"

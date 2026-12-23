@@ -123,7 +123,8 @@ class TrustedWireTests(unittest.TestCase):
         self.context.load_verify_locations.assert_called_once_with(
             cafile='/srv/wildstone/config/platform/caddy/wildstone-local-root.crt')
         connect.assert_called_once_with(('10.0.2.15', 443), 10)
-        self.context.wrap_socket.assert_called_once_with(self.wire, server_hostname='wildstone.home.arpa')
+        self.context.wrap_socket.assert_called_once_with(
+            self.wire, server_hostname='wildstone.home.arpa')
         outgoing = b''.join(args.args[0] for args in self.wire.sendall.call_args_list)
         self.assertIn(b'GET /api/trpc/onboard.currentStep HTTP/1.1\r\n', outgoing)
         self.assertIn(b'Host: wildstone.home.arpa\r\n', outgoing)
@@ -171,6 +172,11 @@ class ProofWelcomeTests(unittest.TestCase):
             'local_auth_enabled': True, 'oidc_disabled': True}
         foundation.Runtime.return_value.lldap_handoff.return_value = {'private_ui_verified': True}
         foundation._module.return_value = object()
+        foundation.route_inventory.return_value = {
+            'homarr': SimpleNamespace(host='wildstone.home.arpa'),
+            'auth': SimpleNamespace(host='auth.wildstone.home.arpa'),
+            'arcane': SimpleNamespace(host='arcane.wildstone.home.arpa'),
+        }
         for pending, receipt_exists in ((False, False), (True, False), (True, True)):
             with self.subTest(pending=pending, receipt=receipt_exists), ExitStack() as stack:
                 fake_path('/var/lib/wildstone/homarr-onboarding/receipt.json').exists.return_value = receipt_exists

@@ -17,10 +17,15 @@ canonical internal-bridge address, not an assumed published loopback port; Engin
 29 may suppress that publication. No public/LAN LLDAP route is created. Re-run
 read-only endpoint discovery if the container/address changes. Preserve the
 technical bind credential: changing it independently breaks Authelia's LDAP bind.
-Create the personal account and intended household group separately, then use
-Homarr's native first-run OIDC setup at `https://wildstone.home.arpa`. Arcane stays
-at its separate private URL/local username and requires native first-password
-change. No automated application login is required by basic deployment.
+Homarr's basic profile uses native credentials at
+`https://wildstone.home.arpa`; it does not require LLDAP/OIDC commissioning.
+Arcane uses its independent local administrator at
+`https://arcane.wildstone.home.arpa`, with OIDC disabled. The numeric HTTP ingress
+is a credential-free launcher/public-CA handoff; clients must separately resolve
+the named routes and trust the independently verified private CA. Numeric HTTPS
+and TCP 8443 are not application access paths. `commissioned-oidc` remains an
+explicit optional/future profile, never an automatic migration. No automated
+application login is required by basic deployment.
 
 Technical passwords are offered only after explicit confirmation on a foreground
 controlling `/dev/tty` in a private, nonrecorded SSH/console. No secret is printed

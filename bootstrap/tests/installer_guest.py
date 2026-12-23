@@ -212,7 +212,15 @@ def extract_release(raw, digest, target):
 STATE = Path('/var/lib/wildstone-installer-acceptance')
 SERVICES = {'lldap': 'identity', 'authelia': 'identity', 'caddy': 'caddy',
             'arcane': 'arcane', 'homarr': 'homarr'}
-HOSTS = ('wildstone.home.arpa', 'auth.wildstone.home.arpa', 'arcane.wildstone.home.arpa')
+
+
+def route_hosts(foundation):
+    inventory = foundation.route_inventory()
+    return tuple(inventory[name].host for name in ('homarr', 'auth', 'arcane'))
+
+
+def homarr_route_host(foundation):
+    return foundation.route_inventory()['homarr'].host
 
 
 def validate_proof(proof):
@@ -341,9 +349,11 @@ def setup(digest):
         raise ValueError('archive body bound exceeded')
     source = extract_release(raw, digest, STATE / 'extracted')
     write_private(STATE / 'source', str(source).encode())
+    sys.path.insert(0, str(source))
+    from bootstrap import foundation
     # Operator prerequisite only: isolated guest DNS, not a replacement installer stage.
     with Path('/etc/hosts').open('a') as stream:
-        stream.write('\n10.0.2.15 ' + ' '.join(HOSTS) + '\n')
+        stream.write('\n10.0.2.15 ' + ' '.join(route_hosts(foundation)) + '\n')
     driver = ApprovalDriver()  # No fixture human account or unused password.
     try:
         result = private_terminal([sys.executable, '-I', '-B', __file__, '--mode', 'cli'], driver, timeout=4700)
@@ -488,7 +498,7 @@ HOMARR_HTTP_DIAGNOSTIC = r"""
 """
 
 
-def trusted_health_diagnostic(settings):
+def trusted_health_diagnostic(settings, foundation):
     import http.client
     import socket
     import ssl
@@ -504,8 +514,9 @@ def trusted_health_diagnostic(settings):
             raw = socket.create_connection((settings.ingress, 443), timeout=10)
             try:
                 row['stage'] = 'tls'
-                wrapped = context.wrap_socket(raw, server_hostname='wildstone.home.arpa')
-                connection = http.client.HTTPSConnection('wildstone.home.arpa', context=context, timeout=10)
+                host = homarr_route_host(foundation)
+                wrapped = context.wrap_socket(raw, server_hostname=host)
+                connection = http.client.HTTPSConnection(host, context=context, timeout=10)
                 connection.sock = wrapped
                 row['trusted_tls'] = bool(wrapped.getpeercert())
                 row['stage'] = 'http'
@@ -586,7 +597,7 @@ def diagnose_foundation():
                 row['canonical_health_process']['elapsed_seconds'] = round(time.monotonic() - start, 3)
         except Exception:
             row['diagnostic_error'] = 'bounded-state-inspection-failed'
-    result['trusted_https'] = trusted_health_diagnostic(settings)
+    result['trusted_https'] = trusted_health_diagnostic(settings, foundation)
     return result
 
 
@@ -688,7 +699,7 @@ def diagnose_arcane():
     return result
 
 
-def homarr_native_welcome(settings, transport):
+def homarr_native_welcome(settings, transport, foundation=None):
     """Observe native welcome only, never claim or authenticate an instance.
 
     Homarr v2.15.0 / ae07400d304f5ed2f36763cfbc6b1d3f5565f957:
@@ -706,7 +717,9 @@ def homarr_native_welcome(settings, transport):
                 raise ValueError()
             return value
 
-        connection = transport._Connection('wildstone.home.arpa',
+        if foundation is None:
+            from bootstrap import foundation
+        connection = transport._Connection(homarr_route_host(foundation),
             context=transport._trusted_context('/srv/wildstone/config/platform/caddy/wildstone-local-root.crt'),
             ingress=settings.ingress, timeout=10)
         response = None
@@ -797,7 +810,8 @@ def proof(*, _emit=True):
               'account_setup_pending': homarr_welcome['native_welcome_pending'],
               'lldap_operator_access': lldap['private_ui_verified'], 'boot_installed': True, 'boot_gate_active': active,
               'boot_order_verified': boot_order,
-              'dns': all(socket.gethostbyname(host) == settings.ingress for host in HOSTS),
+              'dns': all(socket.gethostbyname(host) == settings.ingress
+                         for host in route_hosts(foundation)),
               'client_ca': True, 'durable_digest': durable.hexdigest(),
               'generation': os.readlink('/run/wildstone/secrets/current'),
               'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),

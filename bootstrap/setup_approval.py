@@ -30,9 +30,15 @@ class Approval:
             Terminal().text('Existing matching prepared installation verified. Continue without regenerating keys, projecting secrets, rewriting configuration or replacing its receipt.')
         self.approved = False
         from bootstrap.terminal_ui import Terminal
+        # Older frozen preparation/receipt fixtures did not carry display-only
+        # origins or DNS output. Derive those from the same current manifest;
+        # never reinterpret the approved preparation or mutate its receipt.
+        naming = foundation.naming_handoff(settings)
+        origins = self.preparation.get('service_origins') or naming['origins']
+        dns_records = self.preparation.get('dns_records') or naming['dns_records']
         Terminal().deployment_summary(settings.ingress, settings.routing_subnet,
                                       settings.uid, settings.gid, len(self.images['missing']),
-                                      existing=existing)
+                                      existing=existing, origins=origins, dns_records=dns_records)
         if details:
             print(json.dumps({'preparation': self.preparation, 'images': self.images, 'boot': self.boot,
                               'network': snapshot}, indent=2, sort_keys=True))

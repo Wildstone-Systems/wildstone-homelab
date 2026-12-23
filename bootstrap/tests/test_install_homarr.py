@@ -40,7 +40,7 @@ class OnboardingCliTests(unittest.TestCase):
                 mod.Session = FixtureSession
             return mod
         with tempfile.TemporaryDirectory() as directory:
-            settings = f.Settings(Path(directory), '192.168.50.10', '10.71.0.0/24', os.getuid(), os.getgid())
+            settings = f.Settings(Path(directory), '192.168.50.10', '10.71.0.0/24', os.getuid(), os.getgid(), 'commissioned-oidc')
             receipt = settings.root / 'var/lib/wildstone/homarr-onboarding/receipt.json'
             receipt.parent.parent.mkdir(parents=True)
             with mock.patch.object(f, '_module', side_effect=module), \
@@ -105,7 +105,7 @@ class OnboardingCliTests(unittest.TestCase):
             mod.Session, mod._Connection, mod._prompt_password = FixtureSession, Connection, password
             return mod
         with tempfile.TemporaryDirectory() as directory:
-            settings = f.Settings(Path(directory), '192.168.50.10', '10.71.0.0/24', os.getuid(), os.getgid())
+            settings = f.Settings(Path(directory), '192.168.50.10', '10.71.0.0/24', os.getuid(), os.getgid(), 'commissioned-oidc')
             (settings.root / 'var/lib/wildstone').mkdir(parents=True)
             with mock.patch.object(f, '_module', side_effect=module), \
                     mock.patch('socket.socket', side_effect=AssertionError('socket forbidden')), \
@@ -126,6 +126,7 @@ class OnboardingCliTests(unittest.TestCase):
     def test_cli_calls_actual_start_plan_and_start_without_live_runtime(self):
         from bootstrap.tests import test_foundation_homarr
         prepared = test_foundation_homarr.HomarrTests()
+        prepared.access_profile = 'commissioned-oidc'
         prepared.setUp()
         try:
             helper = cli_fixture.GuidedSetupTests()
@@ -166,7 +167,7 @@ class OnboardingCliTests(unittest.TestCase):
         real_module = f._module
         for mask in (0o022, 0o777):
             with tempfile.TemporaryDirectory() as directory:
-                settings = f.Settings(Path(directory), '192.168.50.10', '10.71.0.0/24', os.getuid(), os.getgid())
+                settings = f.Settings(Path(directory), '192.168.50.10', '10.71.0.0/24', os.getuid(), os.getgid(), 'commissioned-oidc')
                 parent = settings.root / 'var/lib/wildstone'
                 parent.mkdir(parents=True)
                 synced = []
@@ -204,7 +205,7 @@ class OnboardingCliTests(unittest.TestCase):
     def test_unsafe_existing_receipt_directory_is_not_repaired_or_used(self):
         for fault in ('public', 'symlink', 'file'):
             with tempfile.TemporaryDirectory() as directory:
-                settings = f.Settings(Path(directory), '192.168.50.10', '10.71.0.0/24', os.getuid(), os.getgid())
+                settings = f.Settings(Path(directory), '192.168.50.10', '10.71.0.0/24', os.getuid(), os.getgid(), 'commissioned-oidc')
                 parent = settings.root / 'var/lib/wildstone'
                 parent.mkdir(parents=True)
                 evidence = parent / 'homarr-onboarding'
@@ -230,7 +231,7 @@ class OnboardingCliTests(unittest.TestCase):
     def test_pending_receipt_from_ambiguous_write_never_replays_and_session_closes(self):
         real_module = f._module
         with tempfile.TemporaryDirectory() as directory:
-            settings = f.Settings(Path(directory), '192.168.50.10', '10.71.0.0/24', os.getuid(), os.getgid())
+            settings = f.Settings(Path(directory), '192.168.50.10', '10.71.0.0/24', os.getuid(), os.getgid(), 'commissioned-oidc')
             (settings.root / 'var/lib/wildstone').mkdir(parents=True)
             http = fixture.FakeHTTP()
             def fetch(path, **kwargs):

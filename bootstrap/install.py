@@ -232,6 +232,20 @@ def _service_ownership(settings):
         raise foundation.FoundationError('service identity collision')
 
 
+def _verify_installed_routes(settings, manifest, service_results):
+    """Close installed routes and service readback against one source snapshot."""
+    from bootstrap import foundation
+    snapshot = foundation._route_manifest()
+    expected = foundation.route_inventory(snapshot)
+    if ({route.host for route in manifest.routes} !=
+            {route.host for route in expected.values()}):
+        raise foundation.FoundationError('Installed route readback missing')
+    origins = foundation.service_origins(settings, manifest=snapshot)
+    if any(service_results[name].get('route') != origins[name]
+           for name in ('homarr', 'arcane')):
+        raise foundation.FoundationError('Installed route readback missing')
+
+
 def _setup(policy_path=None, *, _commission=False, details=False):
     # Imports are deliberately lazy: --plan remains free of inspection/tool calls.
     from bootstrap import foundation, foundation_images, preflight, terminal_ui
@@ -302,7 +316,7 @@ def _setup(policy_path=None, *, _commission=False, details=False):
             subnet = input('Nonoverlapping RFC1918 routing subnet (CIDR): ')
             uid = int(input('Reviewed Caddy/Arcane numeric UID: '))
             gid = int(input('Reviewed Caddy/Arcane numeric GID: '))
-            settings = foundation.Settings(Path('/'), ingress, subnet, uid, gid)
+            settings = foundation.Settings(Path('/'), ingress, subnet, uid, gid, 'commissioned-oidc')
         else:
             from bootstrap import network_discovery, setup_approval
             with stage('Inspecting private LAN and routing allocations'):
@@ -338,8 +352,9 @@ def _setup(policy_path=None, *, _commission=False, details=False):
             print('Exact foundation preparation plan (paths, images, custody, ownership and gates):')
             print(json.dumps(plan, indent=2, sort_keys=True))
             print('Validated private ingress: ' + settings.ingress)
-            print('Fixed routes: https://auth.wildstone.home.arpa, https://wildstone.home.arpa, '
-                  'https://arcane.wildstone.home.arpa. Caddy binds ingress TCP 80/443; '
+            fixed_routes = ', '.join('https://' + host
+                for host in plan['hostname_inventory'].values())
+            print('Fixed routes: ' + fixed_routes + '. Caddy binds ingress TCP 80/443; '
                   'LLDAP administration stays private; a verified SSH tunnel is provided after deployment.\n'
                   'Preparation creates/verifies configuration, Git/SOPS/age custody, durable state '
                   'and one complete secret projection. It may run/remove the already-local pinned Authelia '
@@ -416,7 +431,7 @@ def _setup(policy_path=None, *, _commission=False, details=False):
         with stage(terminal_ui.ARCANE_STAGE):
             result = foundation.start_arcane(settings, approval=arcane['approval'])
             if (not isinstance(result, dict) or result.get('status') != 'operator-first-sign-in-pending'
-                    or result.get('route') != 'https://arcane.wildstone.home.arpa'):
+                    or result.get('route') != foundation.service_origins(settings)['arcane']):
                 raise foundation.FoundationError('Arcane readiness readback missing')
         if _commission:
             print('Arcane operator-first-sign-in-pending: sign in as wildstone-operator and change the native generated password in the Web UI. '
@@ -436,7 +451,7 @@ def _setup(policy_path=None, *, _commission=False, details=False):
             homarr_result = foundation.start_homarr(settings, approval=homarr['approval'])
             if (not isinstance(homarr_result, dict)
                     or homarr_result.get('status') != 'homarr-available-unonboarded'
-                    or homarr_result.get('route') != 'https://wildstone.home.arpa'
+                    or homarr_result.get('route') != foundation.service_origins(settings)['homarr']
                     or any(homarr_result.get(field) is not False for field in (
                         'dashboard_ready', 'user_authenticated', 'onboarding_verified',
                         'client_dns_verified', 'client_trust_verified', 'reboot_qualified'))):
@@ -449,17 +464,18 @@ def _setup(policy_path=None, *, _commission=False, details=False):
             foundation.verify(settings)
             manifest = foundation.routes.load_manifest(
                 settings.root / 'srv/wildstone/config/platform/caddy/routes.json')
+            _verify_installed_routes(settings, manifest, {
+                'homarr': homarr_result, 'arcane': result})
             installed_routes = frozenset('https://' + route.host for route in manifest.routes)
-            if installed_routes != frozenset(('https://auth.wildstone.home.arpa',
-                    homarr_result['route'], result['route'])):
-                raise foundation.FoundationError('Installed route readback missing')
         if _commission:  # Optional legacy commissioning seam; not part of --setup.
+            inventory = foundation.route_inventory()
+            origins = foundation.service_origins(settings)
             print('Exact fresh Homarr onboarding plan:\n'
                   'Private household board: everyone view; no apps or administrator links.\n'
                   'Private administration board: wildstone_owners view; inherited Owner admin; '
                   'no ordinary-user grant. URL-only links, no integrations or ping checks:\n'
-                  'Arcane: https://arcane.wildstone.home.arpa (independent local login).\n'
-                  'Authelia: https://auth.wildstone.home.arpa (household sign-in).\n'
+                  'Arcane: ' + origins['arcane'] + ' (independent local login).\n'
+                  'Authelia: https://' + inventory['auth'].host + ' (household sign-in).\n'
                   'Claim onboarding, create initial wildstone_owners group, then authenticate '
                   'the exact first Owner via private controlling TTY in one transient session. '
                   'The earlier account password is never stored or reused. '
@@ -489,21 +505,19 @@ def _setup(policy_path=None, *, _commission=False, details=False):
         ui.section('Private credential handoff — optional, never record this terminal')
         handoff = foundation.reveal_arcane_initial_password(settings)
         print('Arcane credential handoff: ' + handoff + '; administrator authentication remains untested.')
-        ui.text('Private SSH/TTY fallback: use the exact credential command in bootstrap/OPERATOR.md; never record or paste passwords into logs/chat.')
+        ui.text('Use this private installer console for the initial Arcane credential. If skipped, local-console recovery is documented in bootstrap/OPERATOR.md; SSH is optional, not an application access prerequisite.')
         if not _commission:
             if not boot_verified:
                 print('Basic deployment incomplete: boot gate not installed; account setup PENDING.')
                 return 3
             attempted = 'basic deployment readback'
             runtime = foundation.Runtime()
-            with stage('Verifying five-service deployment and private LLDAP tunnel'):
+            with stage('Verifying five-service deployment and trusted named application origins'):
                 runtime.verify_basic(settings)
-                endpoint = runtime.lldap_handoff(settings)
-            ui.section('LLDAP private administration — run this SSH tunnel on your client')
-            ui.command(endpoint['tunnel_command'])
-            print('Then open http://127.0.0.1:17170; username admin. Never expose this listener publicly.')
-            print('LLDAP credential handoff: ' + foundation.reveal_lldap_admin_password(settings))
-            ui.text('Private SSH/TTY fallback: use bootstrap/OPERATOR.md; never record passwords.')
+                fingerprint = foundation.public_ca_fingerprint(settings)
+            ui.section('Verify your private HTTPS certificate before signing in')
+            ui.command('Public root CA certificate SHA-256: ' + fingerprint)
+            ui.text('Compare this fingerprint with the downloaded certificate on your client before importing it. HTTP alone cannot authenticate the CA. Application access also requires the generated DNS records; client DNS/trust, personal setup and optional remote access remain separate from deployment health.')
             basic_ready = True
             return 0
         return 3
@@ -578,13 +592,22 @@ def _setup(policy_path=None, *, _commission=False, details=False):
         print = report_output
         if not _commission:
             if basic_ready:
-                ui.success(verified, ingress=settings.ingress)
+                naming = foundation.naming_handoff(settings)
+                ui.success(verified, ingress=settings.ingress,
+                           origins=naming['origins'], dns_records=naming['dns_records'])
             else:
                 ui.failure(ui.failed_stage or (attempted if attempted != 'none' else 'inspection or approval'), verified)
                 ui.report('Boot gate: installed/enabled offline; cold-boot qualification remains outstanding.'
                         if boot_verified else 'Boot gate: NOT installed/verified this run.')
                 ui.report('No further operations attempted. Review bootstrap/OPERATOR.md and bootstrap/BOOT.md; preserve all earlier approved effects.')
         else:
+            try:
+                naming = foundation.naming_handoff(settings)
+                inventory = foundation.route_inventory()
+            except (UnboundLocalError, AttributeError, TypeError, ValueError,
+                    foundation.FoundationError, foundation.routes.ManifestError):
+                naming = {'origins': {'arcane': 'the manifest-owned Arcane HTTPS route'}}
+                inventory = {}
             print('Verified this run: ' + ('; '.join(verified) if verified else 'none') + '.')
             if attempted != 'none':
                 print('Attempted through: ' + attempted + '; failed/unknown work is not verified. '
@@ -606,10 +629,11 @@ def _setup(policy_path=None, *, _commission=False, details=False):
                   'cold-boot qualification remains outstanding.')
             print(('Basic deployment complete; full commissioning/account setup pending. ' if basic_ready else
                    'Arcane/Homarr scope: full installation incomplete. ') +
-                  'Set LAN DNS for wildstone.home.arpa, auth.wildstone.home.arpa and '
-                  'arcane.wildstone.home.arpa to the reviewed ingress. Install ONLY the public CA '
+                  ('Set LAN DNS for ' + ', '.join(route.host for route in inventory.values())
+                   if inventory else 'Set LAN DNS for the manifest-owned route hostnames') +
+                  ' to the reviewed ingress. Install ONLY the public CA '
                   '/srv/wildstone/config/platform/caddy/wildstone-local-root.crt on clients; '
-                  'never export its private key. Arcane route: https://arcane.wildstone.home.arpa '
+                  'never export its private key. Arcane route: ' + naming['origins']['arcane'] + ' '
                   '(independent local login; credential custody/recovery: bootstrap/OPERATOR.md). '
                   'Boot-time secret reprojection/reboot qualification, release archive and full '
                   'five-service qualification remain outstanding. '
@@ -638,7 +662,7 @@ def main(argv=None):
             'Foundation order: LLDAP -> Caddy -> Authelia -> Arcane -> Homarr\n'
             'Deployment requires Ubuntu Server 24.04 LTS x86-64, Docker Engine,\n'
             'Docker Compose, Git, SOPS and age; qualified storage/network/time.\n'
-            'Initial IP landing needs no DNS records or client CA trust.\n'
+            'Initial IP landing needs no DNS records or client CA trust. Named HTTPS applications need generated DNS records and verified CA trust.\n'
             'Application HTTPS access can be set up later. None are verified here. Use --plan for details.'
         ),
     )
@@ -679,7 +703,7 @@ Prerequisites (NOT verified):
   /srv/wildstone is the default state root. Never create substitute media directories.
 - Confirmed private ingress address, available TCP 80/443 and loopback 127.0.0.1:17170,
   and synchronized time. Initial read-only HTTP landing needs no DNS records/client CA trust.
-  Application hostname DNS and client CA trust can be configured later.
+  Named HTTPS login needs the generated DNS records and verified client CA trust; remote access is separate.
 - Reviewed configuration, complete secret projection and external wildstone-routing network.
 
 Read-only host inspection is a separate existing command:
@@ -702,15 +726,15 @@ includes a root:root 0600 installation receipt at /srv/wildstone/.installation.j
 verification permits atomic exclusive creation; existing bytes are preserved.
 
 Intended foundation dependency order (not shell commands):
-1. LLDAP — platform/identity/compose.yaml; directory, verified private SSH-tunnel administration.
+1. LLDAP — platform/identity/compose.yaml; private directory; optional later SSH-tunnel administration.
 2. Caddy — platform/caddy/compose.yaml; read-only landing at http://<detected-private-IP>/,
-   no DNS required; existing private HTTPS application routes and public CA root retained.
-3. Authelia — platform/identity/compose.yaml; healthy LLDAP required, OIDC for Homarr.
+   named application links, exact required DNS records and exact public CA download.
+3. Authelia — platform/identity/compose.yaml; healthy LLDAP required; optional later OIDC profile.
    LLDAP and Authelia share one Compose project; this is not a second Compose model.
-4. Arcane — platform/arcane/compose.yaml; separate local administrator;
+4. Arcane — platform/arcane/compose.yaml; separate local administrator at the manifest-owned Arcane HTTPS route;
    Docker socket access is host-root-equivalent, not household Owner authority.
-5. Homarr — platform/homarr/compose.yaml; identity, routing and public CA trust required.
-   Deferred native application URL: https://wildstone.home.arpa (not the IP landing page).
+5. Homarr — platform/homarr/compose.yaml; routing and verified public CA trust required.
+   Native URL: the manifest-owned Homarr HTTPS route; native credentials, not OIDC-only authentication.
    Native setup page; account setup PENDING. No automatic claims, groups, boards or ACL writes.
 
 --setup supports bounded approved prerequisite acquisition, foundation deployment,

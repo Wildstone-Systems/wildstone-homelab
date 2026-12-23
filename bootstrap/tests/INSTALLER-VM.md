@@ -10,22 +10,20 @@ commissioning criteria below are historical/future work, not basic-release gates
 `BASIC-DEPLOYMENT-READY` means account setup is **PENDING**, not a commissioned
 household dashboard or complete recovery. Existing accounts/state are preserved.
 
-The operator uses the CLI's runtime-resolved, verified private LLDAP SSH tunnel
-(replace `SSH_USER` with the actual host login), then opens local
-`http://127.0.0.1:17170` as technical `admin`. The destination is the inspected
-canonical internal-bridge address, not an assumed published loopback port; Engine
-29 may suppress that publication. No public/LAN LLDAP route is created. Re-run
-read-only endpoint discovery if the container/address changes. Preserve the
-technical bind credential: changing it independently breaks Authelia's LDAP bind.
-Create the personal account and intended household group separately, then use
-Homarr's native first-run OIDC setup at `https://wildstone.home.arpa`. Arcane stays
-at its separate private URL/local username and requires native first-password
-change. No automated application login is required by basic deployment.
+Basic access now starts at `http://<detected-private-IP>/`, with outgoing HTTPS
+links to Homarr at `https://wildstone.home.arpa/` and Arcane at
+`https://arcane.wildstone.home.arpa/`, both on TCP 443. Native Homarr
+credentials/setup and Arcane local login need generated client DNS records and
+independently verified private-CA trust, but not OIDC commissioning or an SSH tunnel;
+the HTTP page offers only the exact public certificate, not credentials or keys.
+LLDAP administration stays private and is optional later identity commissioning,
+not a normal basic onboarding gate. The guest may still separately inspect its
+private endpoint as an isolation assertion; that is not user-facing SSH dependency.
 
 Technical passwords are offered only after explicit confirmation on a foreground
 controlling `/dev/tty` in a private, nonrecorded SSH/console. No secret is printed
 to captured stdout/stderr; noninteractive display refuses, and private terminal
-retrieval commands are provided. DNS/public-CA client trust, personal account
+retrieval commands are provided. Verified public-CA client trust, native account
 setup, full commissioning, off-host recovery/escrow and tested restores remain
 explicit operator work. Optional Owner/onboarding utilities/tests are retained;
 the public `--setup` sequence does not invoke them.

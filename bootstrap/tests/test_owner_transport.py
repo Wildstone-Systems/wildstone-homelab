@@ -41,14 +41,62 @@ class OwnerTransportTests(unittest.TestCase):
             return self.runtime.owner_opener(self.settings)
 
     def test_basic_readback_never_starts_services_and_refuses_unhealthy(self):
-        with mock.patch.object(self.runtime, 'check_projects'), mock.patch.object(
-                self.runtime, 'service_health') as health, mock.patch.object(self.runtime, 'probe_issuer'), \
-                mock.patch.object(self.runtime, 'probe_arcane_handoff'), mock.patch.object(self.runtime, 'probe_homarr'):
-            self.runtime.verify_basic(self.settings)
-            self.assertEqual(health.call_count, 5)
-            health.side_effect = f.FoundationError('unhealthy')
-            with self.assertRaises(f.FoundationError):
-                self.runtime.verify_basic(self.settings)
+        import tempfile
+        from dataclasses import replace
+        for profile in ('hostname-native', 'commissioned-oidc'):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:
+                settings = replace(self.settings, root=Path(directory), access_profile=profile)
+                certificate = b'fixture-public-certificate'
+                ca = f._layout(settings).repo / 'platform/caddy/wildstone-local-root.crt'
+                ca.parent.mkdir(parents=True)
+                ca.write_bytes(certificate)
+                body = f.routes.render_landing_page(
+                    settings.ingress, manifest=f._route_manifest(), native=True).encode()
+                with mock.patch.object(self.runtime, 'check_projects') as projects, \
+                        mock.patch.object(self.runtime, 'service_health') as health, \
+                        mock.patch.object(self.runtime, 'probe_issuer') as issuer, \
+                        mock.patch.object(self.runtime, 'probe_arcane_handoff') as arcane, \
+                        mock.patch.object(self.runtime, 'probe_homarr') as homarr, \
+                        mock.patch.object(self.runtime, 'probe_launchpad', wraps=self.runtime.probe_launchpad) as landing, \
+                        mock.patch.object(f.http.client, 'HTTPConnection') as connection, \
+                        mock.patch.object(self.runtime, 'start_service', side_effect=AssertionError('readback must not start')) as start, \
+                        mock.patch.object(self.runtime, 'run', side_effect=AssertionError('readback must not execute')), \
+                        mock.patch.object(f.socket, 'create_connection', side_effect=AssertionError('no real network')):
+                    response = connection.return_value.getresponse.return_value
+                    response.status = 200
+                    response.read.side_effect = [body, certificate]
+                    self.runtime.verify_basic(settings)
+                    projects.assert_called_once_with(settings, projects=('identity', 'caddy', 'arcane', 'homarr'))
+                    self.assertEqual(health.call_args_list, [mock.call(settings, project, service)
+                        for project, service in (('identity', 'lldap'), ('caddy', 'caddy'),
+                            ('identity', 'authelia'), ('arcane', 'arcane'), ('homarr', 'homarr'))])
+                    for probe in (issuer, arcane, homarr):
+                        probe.assert_called_once_with(settings)
+                    if profile == 'hostname-native':
+                        landing.assert_called_once_with(settings)
+                        self.assertEqual(connection.call_args_list, [mock.call(settings.ingress, 80, timeout=10)] * 2)
+                        self.assertEqual(connection.return_value.request.call_args_list,
+                            [mock.call('GET', '/'), mock.call('GET', '/wildstone-local-root.crt')])
+                        self.assertEqual(response.read.call_args_list, [mock.call(65537)] * 2)
+                        self.assertEqual(connection.return_value.close.call_count, 2)
+                    else:
+                        landing.assert_not_called()
+                        connection.assert_not_called()
+                    for probe in (issuer, arcane, homarr, landing, connection):
+                        probe.reset_mock()
+                    health.side_effect = f.FoundationError('unhealthy')
+                    with self.assertRaises(f.FoundationError):
+                        self.runtime.verify_basic(settings)
+                    for probe in (issuer, arcane, homarr, landing, connection):
+                        probe.assert_not_called()
+                    start.assert_not_called()
+                    if profile == 'hostname-native':
+                        health.side_effect = None
+                        response.read.side_effect = [body, b'wrong-certificate']
+                        with self.assertRaisesRegex(f.FoundationError, 'launchpad/public certificate readback failed'):
+                            self.runtime.verify_basic(settings)
+                        landing.assert_called_once_with(settings)
+                        start.assert_not_called()
 
     def test_operator_tunnel_uses_verified_reachable_bridge_not_suppressed_loopback(self):
         with mock.patch.object(f.os, 'geteuid', return_value=0), mock.patch.object(

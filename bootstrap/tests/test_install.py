@@ -367,7 +367,7 @@ class GuidedSetupTests(unittest.TestCase):
                 'login_effects': 'session creation and login metadata; no password reset',
                 'published_ports': [], 'image': 'REPLACED-pinned-image',
                 'project_path': '/srv/wildstone/config/projects/arcane',
-                'route': 'https://arcane.wildstone.home.arpa', 'reboot_qualified': False})
+                'route': foundation.service_origins(settings)['arcane'], 'reboot_qualified': False})
             events.append(('arcane_plan_output', output.getvalue(), report))
             return report
 
@@ -377,7 +377,7 @@ class GuidedSetupTests(unittest.TestCase):
                 return arcane_callbacks[1](settings, approval=approval)
             if arcane_error:
                 raise arcane_error
-            return {'status': 'operator-first-sign-in-pending', 'route': 'https://arcane.wildstone.home.arpa'} if arcane_result is None else arcane_result
+            return {'status': 'operator-first-sign-in-pending', 'route': foundation.service_origins(settings)['arcane']} if arcane_result is None else arcane_result
 
         def private_handoff(settings):
             import threading
@@ -392,6 +392,7 @@ class GuidedSetupTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(foundation, 'reveal_arcane_initial_password', side_effect=private_handoff))
             stack.enter_context(mock.patch.object(foundation, 'reveal_lldap_admin_password', side_effect=private_handoff))
             stack.enter_context(mock.patch.object(foundation.Runtime, 'verify_basic'))
+            stack.enter_context(mock.patch.object(foundation, 'public_ca_fingerprint', return_value='a' * 64))
             stack.enter_context(mock.patch.object(foundation.Runtime, 'lldap_handoff', return_value={'tunnel_command': 'REPLACED-verified-tunnel'}))
             stack.enter_context(mock.patch('sys.stdin', terminal))
             stack.enter_context(contextlib.redirect_stdout(output))
@@ -587,7 +588,7 @@ class GuidedSetupTests(unittest.TestCase):
                 mock.patch.object(f.Runtime, 'run', side_effect=AssertionError('real runtime forbidden')), \
                 mock.patch('socket.create_connection', side_effect=AssertionError('real HTTP forbidden')):
             settings = f.Settings(Path(directory), '192.168.50.10', '10.71.0.0/24',
-                                  os.getuid(), os.getgid())
+                                  os.getuid(), os.getgid(), 'commissioned-oidc')
             crypto = mock.Mock()
             crypto.signing_key.return_value = 'REPLACED-runtime-signing-key'
             crypto.client_digest.return_value = 'REPLACED-runtime-digest'
@@ -852,7 +853,8 @@ class InstallCliTests(unittest.TestCase):
             'platform/identity/compose.yaml', 'platform/caddy/compose.yaml',
             'platform/arcane/compose.yaml', 'platform/homarr/compose.yaml',
             'separate local administrator', 'Recovery: incomplete',
-            'https://wildstone.home.arpa', 'not installed',
+            'manifest-owned Homarr HTTPS route', 'manifest-owned Arcane HTTPS route',
+            'native credentials', 'not installed',
         ):
             self.assertIn(text, result.stdout)
         self.assertEqual(result.stderr, '')

@@ -1,0 +1,228 @@
+name: Hostname-native application development experiment
+
+on:
+  workflow_call:
+    inputs:
+      confirm_disposable_runner:
+        required: true
+        type: boolean
+      expected_source_commit:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      confirm_disposable_runner:
+        description: Authorize fixture containers, Docker-root Arcane and disposable users on this hosted runner only
+        required: true
+        type: boolean
+        default: false
+      expected_source_commit:
+        description: Exact reviewed 40-character branch commit (must equal dispatched SHA)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  hostname-native-experiment:
+    if: ${{ inputs.confirm_disposable_runner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Bind explicit development authorization to exact source
+        env:
+          EXPECTED_SOURCE_COMMIT: ${{ inputs.expected_source_commit }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os, re
+          expected = os.environ['EXPECTED_SOURCE_COMMIT']
+          assert re.fullmatch('[0-9a-f]{40}', expected)
+          assert expected == os.environ['GITHUB_SHA']
+          assert os.environ['RUNNER_ENVIRONMENT'] == 'github-hosted'
+          PY
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          umask 077
+          scratch=$(mktemp -d "${RUNNER_TEMP:?}/hostname-native.XXXXXX")
+          echo "HOSTNAME_NATIVE_SCRATCH=$scratch" >> "$GITHUB_ENV"
+          git archive --format=tar "$GITHUB_SHA" > "$scratch/source.tar"
+          mkdir "$scratch/source" "$scratch/extracted" "$scratch/evidence"
+          (umask 022; tar -xf "$scratch/source.tar" -C "$scratch/source")
+          printf '%s\n' "$GITHUB_SHA" > "$scratch/evidence/source-commit.txt"
+          sha256sum "$scratch/source.tar" > "$scratch/evidence/source.sha256"
+      - name: Focused fake-only safety and canonical contract tests
+        run: |
+          set -euo pipefail
+          cd "$HOSTNAME_NATIVE_SCRATCH/source"
+          python3 -B -m unittest bootstrap.tests.test_ip_service_access \
+            bootstrap.tests.test_ip_service_experiment bootstrap.tests.test_ip_landing \
+            bootstrap.tests.test_foundation_homarr bootstrap.tests.test_foundation_arcane \
+            bootstrap.tests.test_minimal_install bootstrap.tests.test_prepared_continuation -q
+      - name: Install and verify reviewed system Docker Compose
+        run: |
+          set -euo pipefail
+          v=v2.40.3
+          download="$HOSTNAME_NATIVE_SCRATCH/docker-compose"
+          curl -fsSL -o "$download" \
+            "https://github.com/docker/compose/releases/download/$v/docker-compose-linux-x86_64"
+          echo "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372  $download" | sha256sum -c -
+          # Runtime's SAFE_ENV uses HOME=/nonexistent, so a user plugin is not
+          # the selected closure. Reuse the reviewed system-wide fixture pin.
+          sudo install -d -m 0755 /usr/local/lib/docker/cli-plugins /usr/libexec/docker/cli-plugins
+          sudo install -m 0755 "$download" /usr/local/lib/docker/cli-plugins/docker-compose
+          sudo install -m 0755 "$download" /usr/libexec/docker/cli-plugins/docker-compose
+          cmp "$download" /usr/local/lib/docker/cli-plugins/docker-compose
+          cmp "$download" /usr/libexec/docker/cli-plugins/docker-compose
+          test "$(/usr/local/lib/docker/cli-plugins/docker-compose version --short)" = "${v#v}"
+          test "$(/usr/libexec/docker/cli-plugins/docker-compose version --short)" = "${v#v}"
+          test "$(env -u DOCKER_CONFIG HOME=/nonexistent docker compose version --short)" = "${v#v}"
+          # Verify root's actual production argv and exact SAFE_ENV as well;
+          # this command asks only for the plugin version, never the daemon.
+          sudo python3 -B - "$HOSTNAME_NATIVE_SCRATCH/source" <<'PY'
+          import sys
+          sys.path.insert(0, sys.argv[1])
+          from bootstrap import foundation
+          assert foundation.Runtime().run(('docker', 'compose', 'version', '--short')).strip() == b'2.40.3'
+          PY
+      - name: Prepare bounded browser dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-venv libnss3-tools
+          python3 -m venv "$HOSTNAME_NATIVE_SCRATCH/venv"
+          cd "$HOSTNAME_NATIVE_SCRATCH/source"
+          python3 -B -m catalog.tests.real_web_install_qualification --print-browser-requirements \
+            > "$HOSTNAME_NATIVE_SCRATCH/browser-requirements.txt"
+          "$HOSTNAME_NATIVE_SCRATCH/venv/bin/pip" install --require-hashes --no-deps \
+            -r "$HOSTNAME_NATIVE_SCRATCH/browser-requirements.txt"
+          export PLAYWRIGHT_BROWSERS_PATH="$HOSTNAME_NATIVE_SCRATCH/browsers"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
+          "$HOSTNAME_NATIVE_SCRATCH/venv/bin/python" -m playwright install --with-deps chromium
+          "$HOSTNAME_NATIVE_SCRATCH/venv/bin/python" -c 'from playwright.sync_api import sync_playwright'
+      - name: Build and extract exact-commit development runtime
+        run: |
+          set -euo pipefail
+          cd "$HOSTNAME_NATIVE_SCRATCH/source"
+          archive=$(python3 -B -m bootstrap.build_release --version "0.0.0-dev.${GITHUB_RUN_ID}" \
+            --output "$HOSTNAME_NATIVE_SCRATCH/build")
+          (cd "$(dirname "$archive")"; sha256sum -c "$(basename "$archive").sha256")
+          sha256sum "$archive" > "$HOSTNAME_NATIVE_SCRATCH/evidence/archive.sha256"
+          tar -xzf "$archive" -C "$HOSTNAME_NATIVE_SCRATCH/extracted" --strip-components=1
+          echo "HOSTNAME_NATIVE_ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - name: Exercise real pinned apps from extracted runtime, not checkout
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$HOSTNAME_NATIVE_SCRATCH"
+          sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
+            PLAYWRIGHT_BROWSERS_PATH="$PLAYWRIGHT_BROWSERS_PATH" \
+            "$HOSTNAME_NATIVE_SCRATCH/venv/bin/python" -I -B -c '
+          import runpy, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          sys.path.insert(0, str(root / "extracted"))
+          import bootstrap.foundation as f
+          assert Path(f.__file__).resolve().is_relative_to(root / "extracted")
+          sys.argv = [str(root / "source/bootstrap/tests/real_ip_service_access.py"),
+                      "--confirm-disposable-runner", "--root", str(root / "fixture"),
+                      "--report", str(root / "evidence/report.json")]
+          runpy.run_path(sys.argv[0], run_name="__main__")
+          ' "$HOSTNAME_NATIVE_SCRATCH" > "$HOSTNAME_NATIVE_SCRATCH/private-experiment.log" 2>&1
+      - name: Validate sanitized report only
+        id: report
+        if: ${{ always() && env.HOSTNAME_NATIVE_SCRATCH != '' }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          path = Path(os.environ['HOSTNAME_NATIVE_SCRATCH']) / 'evidence/report.json'
+          if not path.exists():
+              print('No experiment report; preparation failed before native application proof')
+              raise SystemExit(0)
+          report = json.loads(path.read_text())
+          booleans = {'cleanup_verified', 'owner_client_verified', 'required_ci',
+              'browser_ca_import_verified', 'untrusted_browser_refused', 'launch_links_exercised',
+              'homarr_native_owner_and_login', 'arcane_native_login_and_password_change', 'secure_session_cookies'}
+          digests = {'runtime_source_sha256', 'ca_certificate_sha256'}
+          diagnostics = {'browser_step', 'exception_kind', 'transport_error'}
+          assert set(report) <= booleans | digests | diagnostics | {'status', 'scope', 'stage', 'homarr_transition'}
+          if 'homarr_transition' in report:
+              assert report['status'] == 'FAIL' and report['stage'] == 'homarr-native-owner'
+              assert diagnostics <= set(report) and report['browser_step'] in {'homarr-get-started', 'homarr-admin-form'}
+              facts = report['homarr_transition']
+              assert type(facts) is dict and set(facts) == {'responses', 'responses_truncated', 'observer_error', 'ui_captured', 'ui'}
+              assert all(type(facts[k]) is bool for k in ('responses_truncated', 'observer_error', 'ui_captured'))
+              assert type(facts['responses']) is list and len(facts['responses']) <= 8
+              for item in facts['responses']:
+                  assert type(item) is dict and set(item) == {'endpoint_kind', 'status'}
+                  assert type(item['endpoint_kind']) is str and item['endpoint_kind'] in {'bootstrapclaim', 'onboard-nextstep', 'revalidate-init'}
+                  assert type(item['status']) is int and 100 <= item['status'] <= 599
+              assert not facts['responses_truncated'] or len(facts['responses']) == 8
+              assert type(facts['ui']) is dict and set(facts['ui']) == {'welcome_visible', 'known_alert_visible', 'start_button_disabled'}
+              assert all(type(v) is bool for v in facts['ui'].values())
+              assert facts['ui_captured'] or (facts['observer_error'] and not any(facts['ui'].values()))
+          if diagnostics & set(report):
+              assert diagnostics <= set(report) and report['status'] == 'FAIL'
+              assert all(isinstance(report[k], str) for k in diagnostics)
+              assert report['browser_step'] in {'not-started', 'homarr-open-link',
+                  'homarr-welcome', 'homarr-origin', 'homarr-get-started', 'homarr-admin-form',
+                  'homarr-admin-username', 'homarr-admin-password', 'homarr-admin-confirm',
+                  'homarr-admin-submit', 'homarr-defaults', 'homarr-review', 'homarr-build',
+                  'homarr-finish', 'homarr-open-board', 'homarr-board',
+                  'arcane-launchpad', 'arcane-open-link', 'arcane-username', 'arcane-initial-password',
+                  'arcane-password', 'arcane-submit', 'arcane-dashboard', 'arcane-password-dialog',
+                  'arcane-current-password', 'arcane-new-password', 'arcane-confirm-password',
+                  'arcane-change-submit', 'arcane-change-dismissed', 'arcane-me', 'arcane-me-status',
+                  'arcane-me-identity', 'arcane-me-change-complete', 'arcane-session', 'arcane-reload',
+                  'arcane-final-navigation', 'arcane-boundary'}
+              assert report['exception_kind'] in {'assertion', 'timeout', 'playwright-error',
+                  'target-closed', 'value-error', 'os-error', 'other'}
+              assert report['transport_error'] in {'not-classified', 'certificate-authority',
+                  'certificate-name', 'connection-refused', 'connection-reset', 'connection-closed',
+                  'name-resolution', 'tls-protocol', 'transport-timeout', 'navigation-aborted'}
+              if report['browser_step'] != 'not-started':
+                  expected_stage = 'arcane-native-login' if report['browser_step'].startswith('arcane-') else 'homarr-native-owner'
+                  assert report['stage'] == expected_stage
+          assert all(type(report[k]) is bool for k in set(report) & booleans)
+          assert all(re.fullmatch('[0-9a-f]{64}', report[k]) for k in set(report) & digests)
+          assert report['status'] in ('PASS', 'FAIL')
+          assert report['scope'] == 'development-real-app-experiment'
+          assert report['stage'] in {'fixture-preflight', 'fixture-files', 'pinned-image-acquisition',
+              'canonical-services', 'untrusted-browser', 'trusted-browser-launchpad',
+              'homarr-native-owner', 'homarr-native-login', 'arcane-native-login'}
+          if report['status'] == 'PASS':
+              assert all(report.get(k) is True for k in booleans - {'owner_client_verified', 'required_ci'})
+          assert report['owner_client_verified'] is False and report['required_ci'] is False
+          print(json.dumps(report, sort_keys=True))
+          PY
+      - name: Scan only allowlisted nonsecret evidence
+        id: scan
+        if: ${{ always() && env.HOSTNAME_NATIVE_SCRATCH != '' && steps.report.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          v=8.28.0
+          curl -fsSL -o "$HOSTNAME_NATIVE_SCRATCH/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v$v/gitleaks_${v}_linux_x64.tar.gz"
+          echo "a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb  $HOSTNAME_NATIVE_SCRATCH/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$HOSTNAME_NATIVE_SCRATCH/gitleaks.tar.gz" -C "$HOSTNAME_NATIVE_SCRATCH" gitleaks
+          "$HOSTNAME_NATIVE_SCRATCH/gitleaks" dir --redact --no-banner "$HOSTNAME_NATIVE_SCRATCH/evidence"
+      - name: Retain only exact public artifact and sanitized evidence
+        if: ${{ always() && env.HOSTNAME_NATIVE_SCRATCH != '' && steps.scan.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hostname-native-development-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            ${{ env.HOSTNAME_NATIVE_SCRATCH }}/evidence/source-commit.txt
+            ${{ env.HOSTNAME_NATIVE_SCRATCH }}/evidence/source.sha256
+            ${{ env.HOSTNAME_NATIVE_SCRATCH }}/evidence/archive.sha256
+            ${{ env.HOSTNAME_NATIVE_SCRATCH }}/evidence/report.json
+            ${{ env.HOSTNAME_NATIVE_ARCHIVE }}
+            ${{ env.HOSTNAME_NATIVE_ARCHIVE }}.sha256

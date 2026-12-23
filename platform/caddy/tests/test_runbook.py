@@ -88,6 +88,21 @@ class RunbookContractTests(unittest.TestCase):
         self.assertEqual(2, self.text.count("sudo systemctl restart dnsmasq"))
         self.assertNotIn("sudo systemctl reload dnsmasq", self.text)
 
+    def test_dns_handoff_is_explicit_about_lan_tailscale_and_current_binding(self) -> None:
+        for fact in (
+            "DHCP resolver distribution",
+            "conditional forwarding",
+            "restricted nameserver",
+            "MagicDNS does not accept arbitrary application records",
+            "RFC 1918 ingress address only",
+            "will not make Caddy listen on that Tailscale address",
+            "qualified subnet route",
+            "LAN/Tailscale DNS views",
+            "does not configure",
+        ):
+            with self.subTest(fact=fact):
+                self.assertIn(fact, self.text)
+
 
 if __name__ == "__main__":
     unittest.main()

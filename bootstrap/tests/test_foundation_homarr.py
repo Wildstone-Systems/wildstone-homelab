@@ -17,11 +17,12 @@ from bootstrap.tests.test_secret_custody import FakeRunner
 
 
 class HomarrTests(unittest.TestCase):
+    access_profile = 'hostname-native'
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.settings = f.Settings(Path(self.temporary.name), '192.168.50.10',
-                                   '172.28.0.0/24', os.getuid(), os.getgid())
+                                   '172.28.0.0/24', os.getuid(), os.getgid(), self.access_profile)
         self.custody = FakeRunner()
         crypto = mock.Mock()
         crypto.signing_key.return_value = 'REPLACED-runtime-signing-key'

@@ -15,7 +15,8 @@ class HomarrIntegrationContractTests(unittest.TestCase):
         self.assertEqual(identity, contract)
         compose = (PROJECT / "compose.yaml").read_text()
         expected = {
-            "AUTH_PROVIDERS": "oidc",
+            "AUTH_PROVIDERS": "${WILDSTONE_HOMARR_AUTH_PROVIDERS:-oidc}",
+            "AUTH_URL": "${WILDSTONE_HOMARR_AUTH_URL:-https://wildstone.home.arpa}",
             "AUTH_OIDC_ISSUER": identity["issuer"],
             "AUTH_OIDC_CLIENT_ID": identity["client_id"],
             "AUTH_OIDC_SCOPE_OVERWRITE": " ".join(identity["scopes"]),

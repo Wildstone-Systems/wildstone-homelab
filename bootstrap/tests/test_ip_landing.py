@@ -3,6 +3,7 @@ import io
 from pathlib import Path
 import unittest
 from bootstrap import foundation, terminal_ui
+from bootstrap.tests import real_ip_landing
 
 
 class LandingTests(unittest.TestCase):
@@ -24,9 +25,9 @@ class LandingTests(unittest.TestCase):
         for host, upstream in [('auth.wildstone.home.arpa', 'wildstone-auth:9091'),
                                ('wildstone.home.arpa', 'household-hub:7575'),
                                ('arcane.wildstone.home.arpa', 'wildstone-arcane:3552')]:
-            self.assertIn(host + ' {\n\ttls internal\n\treverse_proxy ' + upstream, page)
-        for forbidden in ('file_server', 'browse', '<script', '<form', '<input',
-                          'https://fonts.', 'docker.sock', 'age.key', 'sops', '<a '):
+            self.assertIn(host + ' {\n\ttls internal\n\t@invalid_sni expression {http.request.tls.server_name} != "' + host + '"\n\trespond @invalid_sni 421\n\treverse_proxy ' + upstream, page)
+        for forbidden in ('\n\t\t\tbrowse', '<script', '<form', '<input',
+                          'https://fonts.', 'docker.sock', 'age.key', 'sops'):
             self.assertNotIn(forbidden, page)
 
     def test_invalid_or_public_ip_never_renders(self):
@@ -46,6 +47,33 @@ class LandingTests(unittest.TestCase):
                          new.split('wildstone.home.arpa {')[1])
         self.assertIn('http:// {\n\trespond 404\n}', old)
 
+    def test_standalone_acceptance_reconstructs_a_real_default_deny_baseline(self):
+        manifest = foundation._route_manifest()
+        current = foundation.routes.render_caddyfile(
+            manifest, ingress='192.168.50.10', native=True)
+        baseline = real_ip_landing.default_deny_baseline(current, '192.168.50.10')
+        self.assertNotIn('http://192.168.50.10 {', baseline)
+        self.assertNotIn('<!doctype html>', baseline)
+        self.assertIn('http:// {\n\trespond 404\n}', baseline)
+        for route in manifest.routes:
+            marker = route.host + ' {'
+            self.assertEqual(current.split(marker, 1)[1], baseline.split(marker, 1)[1])
+
+    def test_standalone_browser_expects_the_manifest_launcher_links(self):
+        manifest = foundation.routes.Manifest(1, 'internal', (
+            foundation.routes.Route('auth', 'auth.fixture.invalid', 'auth:9091'),
+            foundation.routes.Route('homarr', 'home.fixture.invalid', 'homarr:7575'),
+            foundation.routes.Route('arcane', 'admin.fixture.invalid', 'arcane:3552'),
+        ))
+        self.assertEqual(
+            real_ip_landing.expected_landing_links(manifest),
+            {
+                'https://home.fixture.invalid/',
+                'https://admin.fixture.invalid/',
+                '/wildstone-local-root.crt',
+            },
+        )
+
     def test_previous_canonical_configuration_refuses_without_rewriting_state(self):
         import os
         import tempfile
@@ -61,7 +89,7 @@ class LandingTests(unittest.TestCase):
                                crypto=Crypto(), custody=FakeRunner())
             page = settings.root / 'srv/wildstone/config/platform/caddy/Caddyfile'
             text = page.read_text()
-            start = text.index('http:// {')
+            start = text.index('http://' + settings.ingress + ' {')
             end = text.index('\n\n', text.index('\n}', start))
             page.write_text(text[:start] + 'http:// {\n\trespond 404\n}' + text[end:])
             def snapshot():
@@ -86,17 +114,23 @@ class LandingTests(unittest.TestCase):
         self.assertIn('IP landing needs no DNS records or client CA trust', output.getvalue())
         self.assertNotIn('qualified storage/network/DNS/time', output.getvalue())
 
-    def test_success_handoff_is_ip_first_and_does_not_require_dns(self):
+    def test_success_handoff_keeps_ip_bootstrap_and_requires_named_app_dns(self):
+        settings = foundation.Settings(Path('/opt/wildstone-fixture'), '192.168.50.10',
+                                       '10.71.0.0/24', 10001, 10001)
         output = io.StringIO()
         ui = terminal_ui.Terminal(output, width=100)
-        ui.success(['runtime verified'], ingress='192.168.50.10')
+        ui.success(['runtime verified'], ingress='192.168.50.10',
+                   **foundation.naming_handoff(settings))
         text = output.getvalue()
         self.assertIn('http://192.168.50.10/', text)
+        self.assertIn('https://wildstone.home.arpa/', text)
+        self.assertIn('https://arcane.wildstone.home.arpa/', text)
+        self.assertIn('verified CA', ' '.join(text.split()))
         self.assertIn('No DNS records or client CA trust', text)
         self.assertIn('Account and application setup remain separate', ' '.join(text.split()))
-        self.assertNotIn('https://wildstone.home.arpa', text)
-        self.assertNotIn('Point all three', text)
-        self.assertNotIn('Trust ONLY', text)
+        self.assertIn('Client DNS: pending', text)
+        self.assertNotIn('https://192.168.50.10/', text)
+        self.assertNotIn(':8443', text)
 
 
 if __name__ == '__main__':

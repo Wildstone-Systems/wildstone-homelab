@@ -17,7 +17,7 @@
   "planned_ports": [
     {
       "protocol": "tcp",
-      "port": 8443,
+      "port": 443,
       "expected_compose_project": "validation-example"
     }
   ],

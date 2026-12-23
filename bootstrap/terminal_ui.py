@@ -120,10 +120,15 @@ class Terminal:
 
     def preview(self):
         """Renderer demonstration only: no host adapters, input, probes or writes."""
+        from pathlib import Path
+        from bootstrap import foundation
+        settings = foundation.Settings(Path('/opt/wildstone-preview'),
+                                       '192.168.50.10', '10.71.0.0/24', 10001, 10001)
+        naming = foundation.naming_handoff(settings)
         self.welcome(preview=True)
         self.text('SIMULATED sample, not host status. No host inspection, downloads, files, credentials or approval. This command records no approval and cannot install anything.')
         self.deployment_summary('192.168.50.10 (example)', '10.71.0.0/24 (example)',
-                                10001, 10001, 5)
+                                10001, 10001, 5, **naming)
         self.text('SIMULATED consent prompt: Install this foundation (yes/no)? [not read]')
         self.section('SIMULATED activity — elapsed time, never guessed percentages')
         # One short, explicitly simulated wait exercises the same real lifecycle.
@@ -137,10 +142,13 @@ class Terminal:
         self.section('SIMULATED completion sample — no services were installed or verified')
         self.success(['SIMULATED sample: five services/private HTTPS verified',
                       'SIMULATED sample: boot gate installed/enabled offline, not cold-boot qualified'],
-                     ingress='192.168.50.10')
+                     ingress='192.168.50.10', **naming)
         self.text('End of UI preview — no installation; all example status above is SIMULATED.')
 
-    def deployment_summary(self, ingress, subnet, uid, gid, missing, *, existing=False):
+    def deployment_summary(self, ingress, subnet, uid, gid, missing, *, existing=False,
+                           origins, dns_records):
+        if isinstance(dns_records, str):
+            dns_records = dns_records.splitlines()
         self.section('Review your foundation')
         self.text('Verify and continue existing preparation without regenerating keys, projecting secrets or replacing its receipt.' if existing else 'Install your private-LAN foundation. Review the changes below, then choose yes or no.')
 
@@ -155,13 +163,14 @@ class Terminal:
             'Data and custody: /srv/wildstone configuration/application data; /var/lib/wildstone age custody; /run/wildstone private secret projection.',
             'Application directories: ' + str(uid) + ':' + str(gid) + ' (release-owned, not your login). Root authority creates/verifies local Git, encrypted technical credentials, a private installation receipt and the transient pinned Authelia digest helper.',
             'Downloads: ' + str(missing) + ' missing digest-pinned linux/amd64 images; registry cache growth has unknown size. Startup order: LLDAP -> Caddy -> Authelia -> Arcane -> Homarr.',
-            'Private access: Caddy alone publishes LAN TCP 80/443; HTTP serves a read-only landing page only at the detected IP. Existing hostname HTTPS routes remain for later application setup. LLDAP administration stays private. Arcane has host-root-equivalent Docker socket access and a separate local administrator.',
+            'Private access: Caddy alone publishes LAN TCP 80/443 at the confirmed RFC1918 ingress. HTTP is a credential-free launchpad. Homarr ' + origins['homarr'] + ' and Arcane ' + origins['arcane'] + ' use canonical Host/SNI on 443. Client DNS and verified CA trust are prerequisites for application access; OIDC is not. LLDAP administration stays private. Arcane has host-root-equivalent Docker socket access and a separate local administrator.',
             'Boot: copy the verified release and enable the required secret gate before future Docker startup. A failed gate blocks Docker; SSH recovery stays independent. No reboot or Docker restart now.'])
 
         self.section('Safety and remaining setup')
         self.summary([
             'Existing conflicts are never repaired or adopted. No personal accounts, dashboard claim, public exposure, upgrades, removal, reset or automatic retry.',
-            'Still separate: Client DNS/trust, account setup, off-host backups and cold-boot qualification.'])
+            'Required DNS records (generated from the route manifest): ' + '; '.join(dns_records),
+            'Still separate: client DNS, verified client CA trust, manual native account setup, optional remote access, off-host backups and cold-boot qualification.'])
         self.text()
 
     def failure(self, stage, verified):
@@ -170,22 +179,32 @@ class Terminal:
             self.text('Verified this run: ' + ('; '.join(verified) if verified else 'none') + '.')
             self.text('Preserve existing state. No automatic rollback, reset or retry. Inspect the last stage and bootstrap/OPERATOR.md before a fresh approved plan.')
 
-    def success(self, verified, *, ingress=None):
+    def success(self, verified, *, ingress=None, origins=None, dns_records=None):
         with self.reporting():
             self.section('BASIC-DEPLOYMENT-READY')
             self.text('Basic deployment complete; account setup PENDING.')
             self.summary(verified)
-            self.handoff(ingress)
+            self.handoff(ingress, origins=origins, dns_records=dns_records)
 
-    def handoff(self, ingress):
+    def handoff(self, ingress, *, origins=None, dns_records=None):
+        if ingress is not None and (origins is None or dns_records is None):
+            raise TypeError('manifest-derived origins and DNS records are required')
+        if isinstance(dns_records, str):
+            dns_records = dns_records.splitlines()
+        dns_records = dns_records or []
         self.section('Open your private homelab')
         if ingress is not None:
             self.command('http://' + ingress + '/')
+            self.text('Homarr — native setup / local login')
+            self.command(origins['homarr'] + '/')
+            self.text('Arcane — independent server administrator')
+            self.command(origins['arcane'] + '/')
         self.text('Read-only LAN landing page. No DNS records or client CA trust are needed for this page; application access is separate.')
         self.section('Next, on your clients')
-        self.summary(['Bookmark the IP address. No need to configure DNS now.',
+        self.summary(['Deployment health: verified. Client DNS: pending. Client CA trust: pending. Personal setup: pending. Remote access: not configured.',
+                      'DNS and client trust are separate pending work. Required records: ' + '; '.join(dns_records),
                       'Account and application setup remain separate. No dashboard/ACL setup was performed; the landing page is not an administration console.',
-                      'When ready for secure application access, follow bootstrap/OPERATOR.md for account setup and the deferred hostname/HTTPS steps. Native applications are not served through the HTTP landing page.'])
+                      'Before signing in, configure name resolution and import only the independently verified CA offered on the launchpad. Compare its certificate SHA-256 fingerprint with the installer terminal; HTTP cannot authenticate the download. Do not bypass certificate warnings. Remote access is a separate approved operation. See bootstrap/OPERATOR.md.'])
         self.section('Keep recovery independent')
         self.text('Cold boot remains unqualified. Recovery: incomplete until independent age escrow, off-host backup and a tested restore. SSH/direct Compose remain recovery paths. Read bootstrap/OPERATOR.md and bootstrap/BOOT.md; stop Arcane and verify it stopped before custody/reset/restore.')
 

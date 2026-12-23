@@ -10,7 +10,7 @@ services:
     tmpfs:
       - /tmp:size=32m,mode=1777
     environment:
-      AUTH_PROVIDERS: oidc
+      AUTH_PROVIDERS: ${WILDSTONE_HOMARR_AUTH_PROVIDERS:-oidc}
       AUTH_OIDC_ISSUER: https://auth.wildstone.home.arpa
       AUTH_OIDC_CLIENT_ID: homarr
       AUTH_OIDC_CLIENT_NAME: Wildstone
@@ -23,7 +23,7 @@ services:
       AUTH_SECRET_FILE: /run/secrets/homarr_auth_secret
       SECRET_ENCRYPTION_KEY_FILE: /run/secrets/homarr_encryption_key
       AUTH_TRUST_HOST: "true"
-      AUTH_URL: https://wildstone.home.arpa
+      AUTH_URL: ${WILDSTONE_HOMARR_AUTH_URL:-https://wildstone.home.arpa}
       NODE_EXTRA_CA_CERTS: /run/wildstone/trust/caddy-local-root.crt
       LOCAL_CERTIFICATE_PATH: /run/wildstone/trust
     secrets:

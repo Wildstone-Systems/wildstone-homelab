@@ -327,6 +327,29 @@ class RenderTests(ManifestTestCase):
         self.assertNotIn("http://household-hub", rendered)
         self.assertNotIn("https://household-hub", rendered)
 
+    def test_hostname_native_landing_links_manifest_hosts_without_numeric_https_aliases(self) -> None:
+        document = valid_manifest()
+        document["routes"][0]["name"] = "homarr"
+        document["routes"].append({
+            "name": "arcane",
+            "host": "arcane.wildstone.home.arpa",
+            "upstream": "wildstone-arcane:3552",
+        })
+        manifest = self.load(document)
+        rendered = render_caddyfile(
+            manifest, ingress="192.168.50.10", native=True)
+
+        self.assertIn('href="https://wildstone.home.arpa/"', rendered)
+        self.assertIn('href="https://arcane.wildstone.home.arpa/"', rendered)
+        self.assertIn('host-record=wildstone.home.arpa,192.168.50.10', rendered)
+        self.assertIn('host-record=arcane.wildstone.home.arpa,192.168.50.10', rendered)
+        self.assertNotIn('https://192.168.50.10', rendered)
+        self.assertNotIn('8443', rendered)
+        self.assertNotIn('default_sni', rendered)
+        self.assertIn('strict_sni_host on', rendered)
+        self.assertIn('wildstone.home.arpa {\n\ttls internal', rendered)
+        self.assertIn('arcane.wildstone.home.arpa {\n\ttls internal', rendered)
+
 
 class DnsmasqRenderTests(ManifestTestCase):
     def test_dnsmasq_fragment_is_deterministic_exact_and_ipv4_only(self) -> None:
