@@ -3,6 +3,7 @@ import io
 from pathlib import Path
 import unittest
 from bootstrap import foundation, terminal_ui
+from bootstrap.tests import real_ip_landing
 
 
 class LandingTests(unittest.TestCase):
@@ -45,6 +46,33 @@ class LandingTests(unittest.TestCase):
         self.assertEqual(old.split('wildstone.home.arpa {')[1],
                          new.split('wildstone.home.arpa {')[1])
         self.assertIn('http:// {\n\trespond 404\n}', old)
+
+    def test_standalone_acceptance_reconstructs_a_real_default_deny_baseline(self):
+        manifest = foundation._route_manifest()
+        current = foundation.routes.render_caddyfile(
+            manifest, ingress='192.168.50.10', native=True)
+        baseline = real_ip_landing.default_deny_baseline(current, '192.168.50.10')
+        self.assertNotIn('http://192.168.50.10 {', baseline)
+        self.assertNotIn('<!doctype html>', baseline)
+        self.assertIn('http:// {\n\trespond 404\n}', baseline)
+        for route in manifest.routes:
+            marker = route.host + ' {'
+            self.assertEqual(current.split(marker, 1)[1], baseline.split(marker, 1)[1])
+
+    def test_standalone_browser_expects_the_manifest_launcher_links(self):
+        manifest = foundation.routes.Manifest(1, 'internal', (
+            foundation.routes.Route('auth', 'auth.fixture.invalid', 'auth:9091'),
+            foundation.routes.Route('homarr', 'home.fixture.invalid', 'homarr:7575'),
+            foundation.routes.Route('arcane', 'admin.fixture.invalid', 'arcane:3552'),
+        ))
+        self.assertEqual(
+            real_ip_landing.expected_landing_links(manifest),
+            {
+                'https://home.fixture.invalid/',
+                'https://admin.fixture.invalid/',
+                '/wildstone-local-root.crt',
+            },
+        )
 
     def test_previous_canonical_configuration_refuses_without_rewriting_state(self):
         import os

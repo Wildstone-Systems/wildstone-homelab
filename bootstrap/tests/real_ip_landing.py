@@ -107,7 +107,25 @@ def serve(binary, canonical, directory):
                 process.wait(timeout=5)
 
 
-def browser_check(port, directory):
+def default_deny_baseline(caddyfile, ingress):
+    """Remove the numeric launchpad while preserving the generic deny site."""
+    start_marker = f'http://{ingress} {{\n'
+    deny_marker = '\n\nhttp:// {\n\trespond 404\n}'
+    start = caddyfile.index(start_marker)
+    end = caddyfile.index(deny_marker, start)
+    return caddyfile[:start] + caddyfile[end + 2:]
+
+
+def expected_landing_links(manifest):
+    hosts = {route.name: route.host for route in manifest.routes}
+    return {
+        f"https://{hosts['homarr']}/",
+        f"https://{hosts['arcane']}/",
+        '/wildstone-local-root.crt',
+    }
+
+
+def browser_check(port, directory, manifest):
     from playwright.sync_api import sync_playwright
     results = []
     with sync_playwright() as playwright:
@@ -128,7 +146,11 @@ def browser_check(port, directory):
                 assert page.title() == 'Wildstone · Your private homelab'
                 assert page.get_by_role('heading', name='Your homelab starts here.').is_visible()
                 assert page.locator('article').count() == 3
-                assert page.locator('script, form, input, a').count() == 0
+                assert page.locator('script, form, input').count() == 0
+                assert page.locator('a').count() == 3
+                links = set(page.locator('a').evaluate_all(
+                    '(items) => items.map((item) => item.getAttribute("href"))'))
+                assert links == expected_landing_links(manifest), links
                 assert page.locator('body').evaluate('(e) => e.scrollWidth <= window.innerWidth')
                 assert not failures, failures
                 assert requests == [f'http://{IP}/'], requests
@@ -154,11 +176,9 @@ def main():
     from bootstrap import foundation as f
     settings = f.Settings(Path('/opt/wildstone-fixture'), IP, '10.71.0.0/24', 10001, 10001)
     text = next(v.decode() for p, v in f._configuration(settings).items() if p.name == 'Caddyfile')
-    # Reconstruct the previous renderer's default-deny HTTP site and prove the
-    # missing operator path on real Caddy, before serving the new canonical one.
-    start = text.index('http:// {')
-    end = text.index('\n\n', text.index('\n}', start))
-    before = text[:start] + 'http:// {\n\trespond 404\n}' + text[end:]
+    # Remove the numeric launchpad and prove the generic default-deny site on
+    # real Caddy before serving the new canonical configuration.
+    before = default_deny_baseline(text, IP)
     old = adapt(binary, before, evidence / 'before')
     new = adapt(binary, text, evidence / 'after')
     for name, server in old['apps']['http']['servers'].items():
@@ -203,7 +223,7 @@ def main():
             checks.append({'host': IP, 'path': path, 'method': 'GET', 'status': result[0]})
         assert request(ports[':8080'], '127.0.0.1', path='/healthz')[0] == 200
         assert request(ports[':8080'], '127.0.0.1')[0] == 404
-        browsers = browser_check(ports[':80'], evidence) if args.browser else []
+        browsers = browser_check(ports[':80'], evidence, f._route_manifest()) if args.browser else []
     report = {'runtime_source': str(Path(f.__file__).resolve()),
               'caddy_version': subprocess.check_output([str(binary), 'version'], text=True).strip(),
               'canonical_sha256': hashlib.sha256(text.encode()).hexdigest(),
