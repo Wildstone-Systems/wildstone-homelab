@@ -26,6 +26,6 @@
     "typescript": "5.9.3"
   },
   "overrides": {
-    "tar": "8.1.0"
+    "tar": "8.1.6"
   }
 }
