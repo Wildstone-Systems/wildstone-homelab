@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 
 import contract
 import engine
@@ -199,6 +200,17 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(payloads, [{"q": REQUEST["query"], "b": "", "l": "wt-wt"}])
         self.assertNotIn("sourceDate", result["data"]["items"][0])
 
+    def test_redirect_links_keep_their_full_target(self):
+        for target in ("https://example.com/guide", "https://example.com/p?a=1&b=2"):
+            wrapped = f"//duckduckgo.com/l/?uddg={quote(target, safe='')}&amp;rut=abc"
+            page = fixture("results.html").replace(
+                "https://EXAMPLE.COM/guide#section", wrapped
+            )
+            self.assertIn(wrapped, page)
+            with self.subTest(target=target):
+                result = engine.search(REQUEST, lambda _, page=page: page)
+                self.assertEqual(result["data"]["items"][0]["url"], target)
+
     def test_empty_and_blocked_not_confused(self):
         self.assertEqual(
             engine.search(REQUEST, lambda _: fixture("empty.html"))["data"]["items"], []
@@ -243,7 +255,11 @@ class EngineTests(unittest.TestCase):
                     engine.fetch({"q": "example"})
                 self.assertEqual(raised.exception.code, code)
                 req = opener.return_value.open.call_args.args[0]
-                self.assertEqual(req.full_url, "https://html.duckduckgo.com/html/")
+                self.assertEqual(req.get_method(), "GET")
+                self.assertIsNone(req.data)
+                self.assertEqual(
+                    req.full_url, "https://html.duckduckgo.com/html/?q=example"
+                )
                 if status == 200:
                     response.read.assert_called_once_with(engine.UPSTREAM_BYTES + 1)
                 self.assertEqual(opener.call_args.args[0].proxies, {})
@@ -276,6 +292,24 @@ class EngineTests(unittest.TestCase):
                     engine.fetch({"q": "sensitive"})
                 self.assertEqual(raised.exception.code, code)
                 self.assertNotIn("sensitive", str(raised.exception.response()))
+
+
+class StartupTests(unittest.TestCase):
+    def test_version_check_matches_the_lock(self):
+        lines = (HERE.parent / "requirements.in").read_text().split()
+        self.assertEqual(service.PINNED, dict(line.split("==") for line in lines))
+
+    def test_starts_with_locked_dependencies_only(self):
+        with patch.object(service.web, "run_app") as run_app:
+            service.main()
+            run_app.assert_called_once()
+        with (
+            patch.object(service.web, "run_app") as run_app,
+            patch.dict(service.PINNED, {"ddgs": "0"}),
+            self.assertRaises(SystemExit),
+        ):
+            service.main()
+        run_app.assert_not_called()
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):

@@ -55,9 +55,9 @@ and live conformance (#509) remain separate slices.
 
 ## Pinned upstream boundary
 
-Python 3.12.14, DDGS 9.16.0 and aiohttp 3.14.3 are pinned. `requirements.txt`
+Python 3.12.14, DDGS 9.16.3 and aiohttp 3.14.5 are pinned. `requirements.txt`
 locks transitive versions and distribution hashes (generated with uv 0.12.19).
-Updates require regenerating the lock and rerunning the pinned-engine fixtures.
+Updates require regenerating the lock, updating `PINNED` in `service.py` and rerunning the pinned-engine fixtures.
 The container base has an exact Python version tag; managed builds require a base digest as described in [RELEASE.md](RELEASE.md).
 The release image has not yet been built or verified.
 
@@ -66,7 +66,8 @@ Its generic dispatcher can silently fall back to `auto` for invalid backend
 selection and collapses blocked/no-result responses. A small streaming urllib
 transport therefore enforces one fixed DuckDuckGo endpoint, TLS verification,
 no ambient proxies, redirects, cookies or credentials, and explicit HTTP error
-classification. Only DuckDuckGo is supported; other engine names and comma
+classification. As in DDGS 9.16.3, the query is sent to DuckDuckGo in the GET
+URL. Only DuckDuckGo is supported; other engine names and comma
 lists are refused. A changed page layout or challenge is a provider error,
 never an empty success. The fixture suite executes the actual pinned DDGS parser
 without contacting a search engine.

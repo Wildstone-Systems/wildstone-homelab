@@ -8,12 +8,13 @@ The transport is streaming, has no ambient proxy/cookie state, and never redirec
 import logging
 import sys
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from contract import REQUEST_BYTES, Failure, decode, encode, normalize, validate
 from ddgs.engines.duckduckgo import Duckduckgo
 
+UPSTREAM_URL = "https://html.duckduckgo.com/html/"
 UPSTREAM_BYTES = 1024 * 1024
 UPSTREAM_TIMEOUT = 25
 
@@ -25,8 +26,8 @@ class NoRedirect(HTTPRedirectHandler):
 
 def fetch(payload):
     req = Request(
-        "https://html.duckduckgo.com/html/",
-        data=urlencode(payload).encode(),
+        f"{UPSTREAM_URL}?{urlencode(payload)}",
+        method="GET",
         headers={
             "User-Agent": "Wildstone-DDGS/1",
             "Accept": "text/html",
@@ -74,16 +75,22 @@ class Engine(Duckduckgo):
         self.transport = transport
 
     def request(self, method, url, **kwargs):
-        if (
-            method != "POST"
-            or url != "https://html.duckduckgo.com/html/"
-            or set(kwargs) != {"data"}
-        ):
+        if method != "GET" or url != UPSTREAM_URL or set(kwargs) != {"params"}:
             raise Failure("internal_error")
-        text = self.transport(kwargs["data"])
+        text = self.transport(kwargs["params"])
         if not isinstance(text, str) or len(text.encode("utf-8")) > UPSTREAM_BYTES:
             raise Failure("provider_unavailable")
         return text
+
+    def extract_tree(self, html_text):
+        # DDGS decodes a redirect link before splitting it on "&", which cuts
+        # the target at its first query separator. Unwrap it here instead.
+        tree = super().extract_tree(html_text)
+        for link in tree.xpath("//a[starts-with(@href, '//duckduckgo.com/l/?')]"):
+            target = parse_qs(urlsplit(link.get("href")).query).get("uddg")
+            if target:
+                link.set("href", target[0])
+        return tree
 
     def extract_results(self, html_text):
         tree = self.extract_tree(html_text)
