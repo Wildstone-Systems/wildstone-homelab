@@ -278,6 +278,28 @@ class EngineTests(unittest.TestCase):
                 self.assertNotIn("sensitive", str(raised.exception.response()))
 
 
+class EntrypointTests(unittest.TestCase):
+    def test_pinned_versions_match_requirements(self):
+        lines = (HERE.parent / "requirements.in").read_text().split()
+        self.assertEqual(
+            service.PINNED_VERSIONS, dict(line.split("==") for line in lines)
+        )
+
+    def test_starts_with_the_locked_dependencies(self):
+        with patch.object(service.web, "run_app") as run_app:
+            service.main()
+        run_app.assert_called_once()
+
+    def test_refuses_mismatched_dependencies(self):
+        with (
+            patch.object(service.web, "run_app") as run_app,
+            patch.dict(service.PINNED_VERSIONS, {"ddgs": "0"}),
+            self.assertRaises(SystemExit),
+        ):
+            service.main()
+        run_app.assert_not_called()
+
+
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.processes = []

@@ -22,6 +22,8 @@ from contract import (
 LOG = logging.getLogger("wildstone.ddgs")
 DEADLINE = 30
 REAP_SECONDS = 1
+# Must match requirements.in; the entrypoint refuses to start otherwise.
+PINNED_VERSIONS = {"ddgs": "9.16.1", "aiohttp": "3.14.5"}
 
 
 def event(name, **counts):
@@ -264,7 +266,7 @@ def main():
     LOG.setLevel(logging.INFO)
     from importlib.metadata import version
 
-    if version("ddgs") != "9.16.0" or version("aiohttp") != "3.14.3":
+    if any(version(name) != pin for name, pin in PINNED_VERSIONS.items()):
         event("dependency_mismatch")
         raise SystemExit(1)
     host = os.environ.get("DDGS_LISTEN_HOST", "127.0.0.1")
