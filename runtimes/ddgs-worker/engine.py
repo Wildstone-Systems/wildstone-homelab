@@ -69,6 +69,10 @@ def fetch(payload):
 
 
 class Engine(Duckduckgo):
+    # DDGS 9.16.3 switched to GET. fetch() sends one fixed-URL POST, so keep the
+    # query in the body instead of inheriting the upstream method.
+    search_method = "POST"
+
     def __init__(self, transport=fetch):
         # Use the pinned DDGS parser/payload without constructing its unbounded HTTP client.
         self.transport = transport
