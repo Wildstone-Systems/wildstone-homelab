@@ -173,6 +173,15 @@ class ContractTests(unittest.TestCase):
 
 
 class EngineTests(unittest.TestCase):
+    def test_startup_guard_matches_locked_versions(self):
+        # A dependency bump that misses service.PINNED ships a worker that
+        # exits at startup, which no other test here would notice.
+        lines = (HERE.parent / "requirements.in").read_text().split()
+        self.assertEqual(service.PINNED, dict(line.split("==") for line in lines))
+        with patch.object(service.web, "run_app") as run_app:
+            service.main()
+        run_app.assert_called_once()
+
     def test_pinned_ddgs_parser_and_backend(self):
         payloads = []
 

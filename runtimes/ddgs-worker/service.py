@@ -258,13 +258,17 @@ def create_app(worker=None, deadline=DEADLINE):
     return app
 
 
+# main() refuses to start on any other version. Must match requirements.in.
+PINNED = {"aiohttp": "3.14.5", "ddgs": "9.16.3"}
+
+
 def main():
     # Framework/parser/access logs may contain paths, headers, or malformed bytes.
     logging.basicConfig(level=logging.CRITICAL)
     LOG.setLevel(logging.INFO)
     from importlib.metadata import version
 
-    if version("ddgs") != "9.16.0" or version("aiohttp") != "3.14.3":
+    if any(version(name) != pinned for name, pinned in PINNED.items()):
         event("dependency_mismatch")
         raise SystemExit(1)
     host = os.environ.get("DDGS_LISTEN_HOST", "127.0.0.1")

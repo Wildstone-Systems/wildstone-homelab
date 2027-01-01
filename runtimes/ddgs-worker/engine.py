@@ -69,6 +69,10 @@ def fetch(payload):
 
 
 class Engine(Duckduckgo):
+    # DDGS 9.16.3 switched to GET. Keep POST: the transport sends the payload as a
+    # form body, which also keeps the query out of the request URL.
+    search_method = "POST"
+
     def __init__(self, transport=fetch):
         # Use the pinned DDGS parser/payload without constructing its unbounded HTTP client.
         self.transport = transport
