@@ -199,6 +199,17 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(payloads, [{"q": REQUEST["query"], "b": "", "l": "wt-wt"}])
         self.assertNotIn("sourceDate", result["data"]["items"][0])
 
+    def test_duckduckgo_redirect_links_are_unwrapped(self):
+        wrapped = (
+            "//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fguide&amp;rut=abc"
+        )
+        page = fixture("results.html").replace(
+            "https://EXAMPLE.COM/guide#section", wrapped
+        )
+        self.assertIn(wrapped, page)
+        result = engine.search(REQUEST, lambda _: page)
+        self.assertEqual(result["data"]["items"][0]["url"], "https://example.com/guide")
+
     def test_empty_and_blocked_not_confused(self):
         self.assertEqual(
             engine.search(REQUEST, lambda _: fixture("empty.html"))["data"]["items"], []
