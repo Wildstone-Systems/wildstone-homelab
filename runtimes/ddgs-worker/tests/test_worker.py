@@ -36,6 +36,26 @@ async def wait_for(predicate):
             await asyncio.sleep(0.005)
 
 
+class PinTests(unittest.TestCase):
+    def test_startup_pins_match_requirements(self):
+        lines = (HERE.parent / "requirements.in").read_text().split()
+        self.assertEqual(service.PINNED, dict(line.split("==") for line in lines))
+
+    def test_locked_environment_passes_startup_check(self):
+        with patch.object(service.web, "run_app") as run_app:
+            service.main()
+        run_app.assert_called_once()
+
+    def test_mismatched_dependency_refuses_startup(self):
+        with (
+            patch.dict(service.PINNED, {"ddgs": "0"}),
+            patch.object(service.web, "run_app") as run_app,
+            self.assertRaises(SystemExit),
+        ):
+            service.main()
+        run_app.assert_not_called()
+
+
 class ContractTests(unittest.TestCase):
     def test_request_fixture(self):
         self.assertEqual(validate(decode(encode(REQUEST))), REQUEST)

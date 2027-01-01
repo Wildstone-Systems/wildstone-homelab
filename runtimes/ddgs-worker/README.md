@@ -55,9 +55,10 @@ and live conformance (#509) remain separate slices.
 
 ## Pinned upstream boundary
 
-Python 3.12.14, DDGS 9.16.0 and aiohttp 3.14.3 are pinned. `requirements.txt`
+Python 3.12.14, DDGS 9.16.3 and aiohttp 3.14.5 are pinned. `requirements.txt`
 locks transitive versions and distribution hashes (generated with uv 0.12.19).
-Updates require regenerating the lock and rerunning the pinned-engine fixtures.
+Updates require regenerating the lock for Python 3.12, updating `PINNED` in
+`service.py` and rerunning the pinned-engine fixtures.
 The container base has an exact Python version tag; managed builds require a base digest as described in [RELEASE.md](RELEASE.md).
 The release image has not yet been built or verified.
 
